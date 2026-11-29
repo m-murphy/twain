@@ -112,6 +112,55 @@ Minor-allele recovery (loci where the major allele is called):
 - False alleles per mixture (default): median 2–4 alleles of other strains (contamination,
   up to 55) and 3–10 novel alleles (1.5–4 at ≥ 1% share).
 
+## 6. Where errors come from (inputs to the caller's error model)
+
+Scripts in `bench/errors/`; outputs in `~/data/mad4hatter_bench/errors_*.txt`.
+
+**Molecule vs read errors** (`molecule_vs_read.py`). In the 10 pure 3D7 samples (ISGlobal,
+100 to 100,000 parasites/µL), every difference from the strain allele inside the read-pair
+overlap is an error. A difference in both reads of a pair is in the molecule; one in a single
+read is a sequencing error.
+
+- Read errors: 2.0–2.2×10⁻³ per base in every sample. Comparing the two reads removes them.
+- Molecule errors: 0.8–1.3×10⁻³ per base. 11–15% are C→T or G→A, with no difference between
+  the low-density BOH22 samples and HFS22.
+- Molecule errors that reach ≥ 1% of the reads at a position (positions with ≥ 500 pairs)
+  depend on input density: 37–45 per sample at 100/µL, 3–5 at 1,000/µL, 2–23 at 10,000/µL,
+  0 at 100,000/µL. At ≥ 2%: 9–11 at 100/µL, none above.
+- 63% of molecule errors at ≥ 0.5% recur: the same change appears at ≥ 0.1% in at least half
+  of the other pure samples, across both runs. They are almost all A→G and T→C. The
+  sample-specific ones add C→T and G→A (80 of 364).
+- Across a run's pure samples, error counts are close to Poisson given each position's rate:
+  median dispersion index 1.1–1.3. Excess spread is concentrated in BOH22, the low-density
+  run (9% of events above 5, against 3% in HFS22).
+- Not covered: indel errors and stutter (read pairs with an indel were skipped), and the 9–10
+  loci per sample whose reads don't overlap.
+
+**Clone shares across loci** (`clone_bands.py`). In each lab mixture, a strain's band is the
+10th–90th percentile of its share across loci where its allele is unique and called.
+
+| Run | Minor strain's band at 5–10% minor (p10 and p90 as a ratio to the median) | Novel false alleles ≥ 0.5% inside the minor band, at 1–2% / 5–10% minor |
+|---|---|---|
+| HFS22 | 0.73–1.34 (5%), 0.87–1.15 (10%) | 2 of 8 / 0 of 5 |
+| BOH22 | 0.38–2.13 (5%), 0.44–1.66 (10%) | 51 of 62 / 41 of 81 |
+| ENV 2-strain | 0.46–2.06 (5%), 0.42–1.73 (10%) | 34 of 50 / 15 of 65 |
+| ENV 3- and 7-strain | 0.40–1.70 (3-strain, 10%), 0.43–1.90 (7-strain, 5%) | / 15 of 49 |
+
+- In a clean run the clone structure is tight, and false alleles fall outside it.
+- In low-template or noisier runs, a strain's share varies about twofold across loci. At
+  1–2% minor most false alleles sit inside the band. At 5–10% most fall outside.
+- Some false alleles sit at 25–50% share. They are at loci where truth and call differ in
+  representation (non-overlapping loci in ISGlobal), not real false alleles; to check.
+
+What this means for the error model:
+1. Compare both reads of a pair. That removes about two thirds of all errors outright.
+2. Learn molecule error rates per locus and position, across runs. Most errors at ≥ 0.5%
+   are recurring polymerase errors (A→G and T→C) at fixed positions.
+3. Model what's left per sample, with a spread that grows as input density falls. High-share
+   sample-specific errors appear only at low density, which is also where damage shows up.
+4. A sample-level clone prior is worth having for minors at ≥ 5% and in clean runs. At 1–2% in
+   low-template samples it can't separate errors from minors.
+
 ## Open questions and next measurements
 
 1. Merge rejections when a minor allele's SNP is in the forward/reverse overlap.
