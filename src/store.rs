@@ -85,6 +85,86 @@ fn encode(a: &AmpliconReads) -> (Vec<u8>, [u64; 7]) {
     (buf, fields)
 }
 
+/// One amplicon's block, as read back from the store.
+pub struct StoredAmplicon {
+    /// The DADA2-style input name, `<amplicon>_<sample>_trimmed`.
+    pub name: String,
+    pub f_seqs: Vec<Vec<u8>>,
+    pub f_counts: Vec<u32>,
+    /// Mean Phred score per position of each forward unique.
+    pub f_quals: Vec<Vec<f32>>,
+    pub r_seqs: Vec<Vec<u8>>,
+    pub r_counts: Vec<u32>,
+    pub r_quals: Vec<Vec<f32>>,
+    /// (forward unique, reverse unique, read pairs), 0-based, in first-appearance order.
+    pub pairs: Vec<(u32, u32, u32)>,
+}
+
+/// Reads every non-empty amplicon block of one sample's store.
+pub fn read(dir: &Path, sample: &str) -> Result<Vec<StoredAmplicon>> {
+    use anyhow::{bail, Context};
+    use flate2::read::ZlibDecoder;
+    use std::io::Read as _;
+
+    let index = fs::read_to_string(dir.join(format!("{sample}.derep.tsv")))
+        .with_context(|| format!("reading the store index for {sample}"))?;
+    let bin = fs::read(dir.join(format!("{sample}.derep.bin")))?;
+    let mut lines = index.lines();
+    let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
+    let col = |n: &str| header.iter().position(|h| *h == n).with_context(|| format!("column {n}"));
+    let (c_name, c_off, c_size) = (col("sample_name")?, col("offset")?, col("size")?);
+    let mut out = Vec::new();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        let (off, size): (usize, usize) = (f[c_off].parse()?, f[c_size].parse()?);
+        if size == 0 {
+            continue;
+        }
+        let mut raw = Vec::new();
+        ZlibDecoder::new(&bin[off..off + size]).read_to_end(&mut raw)?;
+        let mut pos = 0usize;
+        let mut u32s = |n: usize| -> Result<Vec<u32>> {
+            if pos + 4 * n > raw.len() {
+                bail!("truncated block for {}", f[c_name]);
+            }
+            let v = raw[pos..pos + 4 * n].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            pos += 4 * n;
+            Ok(v)
+        };
+        let h = u32s(5)?;
+        let (n_f, n_r, n_pairs, len_f, len_r) = (h[0] as usize, h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize);
+        let (f_counts, f_lens) = (u32s(n_f)?, u32s(n_f)?);
+        let (r_counts, r_lens) = (u32s(n_r)?, u32s(n_r)?);
+        let (fq, rq) = (u32s(len_f)?, u32s(len_r)?);
+        let (pf, pr, pc) = (u32s(n_pairs)?, u32s(n_pairs)?, u32s(n_pairs)?);
+        let seqs = &raw[pos..];
+        let split = |lens: &[u32], counts: &[u32], quals: &[u32], start: usize| {
+            let (mut s, mut q, mut at, mut qa) = (Vec::new(), Vec::new(), start, 0usize);
+            for (&l, &c) in lens.iter().zip(counts) {
+                let l = l as usize;
+                s.push(seqs[at..at + l].to_vec());
+                q.push(quals[qa..qa + l].iter().map(|&x| x as f32 / c.max(1) as f32).collect());
+                at += l;
+                qa += l;
+            }
+            (s, q)
+        };
+        let (f_seqs, f_quals) = split(&f_lens, &f_counts, &fq, 0);
+        let (r_seqs, r_quals) = split(&r_lens, &r_counts, &rq, len_f);
+        out.push(StoredAmplicon {
+            name: f[c_name].to_string(),
+            f_seqs,
+            f_counts,
+            f_quals,
+            r_seqs,
+            r_counts,
+            r_quals,
+            pairs: pf.iter().zip(&pr).zip(&pc).map(|((&a, &b), &c)| (a - 1, b - 1, c)).collect(),
+        });
+    }
+    Ok(out)
+}
+
 pub fn write(dir: &Path, sample: &str, amplicons: &[AmpliconReads]) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut bin = Vec::new();

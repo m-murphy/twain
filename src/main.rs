@@ -1,5 +1,6 @@
 mod align;
 mod annotate;
+mod call;
 mod demux;
 mod derep;
 mod fastq;
@@ -112,10 +113,39 @@ enum Command {
         #[arg(long)]
         intermediates: Option<PathBuf>,
     },
+    /// Call alleles from the demultiplexed store (replaces DADA2; work in progress).
+    ///
+    /// Pass 1 merges each read pair into one haplotype and dereplicates per sample and locus.
+    /// Pass 2 is currently a placeholder read-count and share threshold. Writes
+    /// dada2.clusters.txt in the v1.0 layout.
+    Call {
+        /// Directory with <sample>.derep.{tsv,bin} from `teaparty demux --derep-dir`.
+        #[arg(long)]
+        derep_dir: PathBuf,
+        /// Amplicon table with a target_name column.
+        #[arg(long)]
+        amplicon_info: PathBuf,
+        #[arg(short = 'o', long, default_value = "dada2.clusters.txt")]
+        out: PathBuf,
+        /// Also write each sample's evidence table (<sample>.evidence.tsv) here.
+        #[arg(long)]
+        evidence_dir: Option<PathBuf>,
+        /// Placeholder rule: minimum read pairs for a haplotype.
+        #[arg(long, default_value_t = 10)]
+        min_reads: u64,
+        /// Placeholder rule: minimum share of the locus's read pairs.
+        #[arg(long, default_value_t = 0.01)]
+        min_share: f64,
+        #[arg(short = 't', long, default_value_t = 1)]
+        threads: usize,
+    },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Call { derep_dir, amplicon_info, out, evidence_dir, min_reads, min_share, threads } => {
+            call::run(&call::Options { derep_dir, amplicon_info, out, evidence_dir, min_reads, min_share, threads })
+        }
         Command::Demux {
             r1,
             r2,

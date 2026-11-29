@@ -209,6 +209,26 @@ What this means for the error model:
    bounds the smallest real share (about 1/N), the size of one-template errors (about 1/(2N)),
    and whether a missing minor means absent or undetectable.
 
+## 7. Caller milestones
+
+**M0, skeleton** (`teaparty call`, `bench/run_caller.sh`, label `tp-m0`). Pass 1 merges each
+read pair into one haplotype. The overlap comes from the most common read pair, which needs
+≥ 12 bases, exact below 30. Where the two reads disagree, the higher-quality base wins.
+Pass 2 is a placeholder: ≥ 10 read pairs and ≥ 1% of the locus.
+
+- 1–10 s per run, against 2–6 min for DADA2. The major haplotype matches DADA2's at 98.4–99.4%
+  of sample–loci in all four runs.
+- Even with the placeholder rule, ENV two-strain recovery at 5% and 10% minor is 61% and 62%,
+  against 42% for DADA2 `pool=false` 1e-40. The sensitivity is there without a plate prior.
+- False alleles are the expected noise, not yet modelled: 17–27 novel alleles per ENV
+  mixture, 217 per ISGlobal mixture. In a pure sample they are mostly ±1-base homopolymer
+  stutter (up to 11% at `Pf3D7_01_v3-0162888`), then single substitutions. The ENV scorer
+  collapses masked repeats, so it hides most stutter; the ISGlobal scorer compares exact
+  sequences.
+- Other-strain contamination drops to zero in most ENV mixtures (≥ 10 reads and ≥ 1%).
+- `annotate` runs with `--no-collapse` for caller runs. v1.0's collapse of N-joined reads can
+  produce a sequence that isn't one of its inputs and stop.
+
 ## Open questions and next measurements
 
 1. Merge rejections when a minor allele's SNP is in the forward/reverse overlap.
