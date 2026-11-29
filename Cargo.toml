@@ -1,0 +1,15 @@
+[package]
+name = "teaparty"
+version = "0.1.0"
+edition = "2021"
+description = "Amplicon allele calling for the MAD4HatTeR panel"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

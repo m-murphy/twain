@@ -1,0 +1,51 @@
+Minor-allele recovery, SNP loci (hits/total):
+ minor          rewrite          omega40          catalog
+    1%    358/762 (47%)    357/762 (47%)    359/762 (47%)
+    2%    457/640 (71%)    457/640 (71%)    457/640 (71%)
+    5%    521/640 (81%)    521/640 (81%)    522/640 (82%)
+   10%    739/762 (97%)    739/762 (97%)    739/762 (97%)
+   25%    749/762 (98%)    749/762 (98%)    749/762 (98%)
+   40%    753/762 (99%)    753/762 (99%)    753/762 (99%)
+   50%    379/381 (99%)    379/381 (99%)    379/381 (99%)
+
+Minor-allele recovery, indel-only loci, all fractions pooled:
+  rewrite          86/133 (65%)
+  omega40          86/133 (65%)
+  catalog          85/133 (64%)
+
+False alleles per mixture (median, max; at >=1% share median, max):
+  rewrite          all   9.0   27   >=1%:   5.0   25   total 307
+  omega40          all  35.0   84   >=1%:  28.0   63   total 1235
+  catalog          all  15.0   37   >=1%:   7.0   26   total 573
+
+Negative controls (calls, of which strain alleles, reads, max reads in one call):
+  rewrite          482 calls in 9 negatives, 260 are 3D7/Dd2/HB3 alleles, max reads per call 10
+      BOH22:NNega1_S8            17 calls (9 strain), 18 reads
+      BOH22:NNega2_S55           18 calls (8 strain), 21 reads
+      BOH22:NNegd1_S194           1 calls (1 strain), 1 reads
+      HFS22:NNeg1a_S8            72 calls (35 strain), 98 reads
+      HFS22:NNeg1b_S104          53 calls (24 strain), 70 reads
+      HFS22:NNeg1c_S200         183 calls (116 strain), 388 reads
+      HFS22:NNeg2a_S55           72 calls (38 strain), 87 reads
+      HFS22:NNeg2b_S151          10 calls (4 strain), 10 reads
+      HFS22:NNeg2c_S247          56 calls (25 strain), 79 reads
+  omega40          483 calls in 9 negatives, 261 are 3D7/Dd2/HB3 alleles, max reads per call 10
+      BOH22:NNega1_S8            17 calls (9 strain), 18 reads
+      BOH22:NNega2_S55           18 calls (8 strain), 21 reads
+      BOH22:NNegd1_S194           1 calls (1 strain), 1 reads
+      HFS22:NNeg1a_S8            72 calls (35 strain), 98 reads
+      HFS22:NNeg1b_S104          53 calls (24 strain), 70 reads
+      HFS22:NNeg1c_S200         184 calls (117 strain), 389 reads
+      HFS22:NNeg2a_S55           72 calls (38 strain), 87 reads
+      HFS22:NNeg2b_S151          10 calls (4 strain), 10 reads
+      HFS22:NNeg2c_S247          56 calls (25 strain), 79 reads
+  catalog          499 calls in 9 negatives, 268 are 3D7/Dd2/HB3 alleles, max reads per call 10
+      BOH22:NNega1_S8            17 calls (9 strain), 18 reads
+      BOH22:NNega2_S55           18 calls (8 strain), 21 reads
+      BOH22:NNegd1_S194           1 calls (1 strain), 1 reads
+      HFS22:NNeg1a_S8            73 calls (36 strain), 100 reads
+      HFS22:NNeg1b_S104          53 calls (24 strain), 70 reads
+      HFS22:NNeg1c_S200         197 calls (121 strain), 398 reads
+      HFS22:NNeg2a_S55           72 calls (38 strain), 87 reads
+      HFS22:NNeg2b_S151          10 calls (4 strain), 10 reads
+      HFS22:NNeg2c_S247          58 calls (27 strain), 81 reads

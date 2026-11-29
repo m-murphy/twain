@@ -1,0 +1,15 @@
+false alleles by class (count, median share, n >=1%):
+  1 edit from a true allele     149  med 0.034  >=1%: 142
+  chimera of 3D7+other           89  med 0.002  >=1%: 9
+  2-3 edits                      55  med 0.025  >=1%: 44
+  >3 edits                       14  med 0.609  >=1%: 13
+
+recurrence: false alleles seen in how many mixtures: [(1, 143), (3, 5), (2, 4), (7, 3), (11, 3), (6, 2), (5, 2), (25, 1), (10, 1), (9, 1), (13, 1), (8, 1)]
+  25 mixtures  Pf3D7_06_v3-0176138-0176305  cig=36D=GAT  in pure 3D7 samples? True
+  13 mixtures  Pf3D7_13_v3-0748286-0748477  cig=72I=TA  in pure 3D7 samples? False
+  11 mixtures  Pf3D7_13_v3-0146724-0146904  cig=170C  in pure 3D7 samples? False
+  11 mixtures  Pf3D7_13_v3-1725403-1725620  cig=34T43G46G55T57T70T  in pure 3D7 samples? False
+  11 mixtures  Pf3D7_14_v3-1038326-1038505  cig=50C  in pure 3D7 samples? False
+  10 mixtures  Pf3D7_08_v3-1314743-1314953  cig=138A  in pure 3D7 samples? False
+   9 mixtures  Pf3D7_09_v3-0163845-0164021  cig=28T  in pure 3D7 samples? False
+   8 mixtures  Pf3D7_10_v3-0992362-0992570  cig=127A  in pure 3D7 samples? True

@@ -1,0 +1,2 @@
+#!/bin/bash
+R_LIBS_USER=$HOME/data/mad4hatter_bench/native/Rlib R_ENVIRON_USER=/dev/null exec /Library/Frameworks/R.framework/Versions/4.3-arm64/Resources/bin/Rscript "$@"

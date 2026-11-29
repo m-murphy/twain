@@ -1,0 +1,12 @@
+[package]
+name = "mix"
+version = "0.1.0"
+edition = "2021"
+description = "Build in-silico mixtures of two samples' read pairs (benchmark tooling)"
+
+[dependencies]
+anyhow = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[profile.release]
+codegen-units = 1

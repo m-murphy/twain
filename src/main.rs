@@ -1,0 +1,182 @@
+mod align;
+mod annotate;
+mod demux;
+mod derep;
+mod fastq;
+mod filter;
+mod pwalign;
+mod store;
+mod trim;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "teaparty", version, about = "Amplicon allele calling for the MAD4HatTeR panel")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Remove adapter dimers, demultiplex by primer pair and trim one sample's read pairs.
+    ///
+    /// Replaces the cutadapt-based bin/cutadapt_process.sh of mad4hatter v1.0. Writes
+    /// <out>/<amplicon>_<sample>_trimmed_R{1,2}.fastq.gz plus <sample>.SAMPLEsummary.txt and
+    /// <sample>.AMPLICONsummary.txt in the working directory.
+    Demux {
+        #[arg(short = '1', long)]
+        r1: PathBuf,
+        #[arg(short = '2', long)]
+        r2: PathBuf,
+        /// Amplicon table with target_name, fwd_primer and rev_primer columns.
+        #[arg(short = 'a', long)]
+        amplicon_info: PathBuf,
+        #[arg(short = 'o', long, default_value = "demultiplexed_fastqs")]
+        out_dir: PathBuf,
+        /// Discard pairs where either read is shorter than this after trimming.
+        #[arg(short = 'm', long, default_value_t = 100)]
+        min_len: usize,
+        /// Quality cutoff for 3' trimming.
+        #[arg(short = 'q', long, default_value_t = 20)]
+        quality: i32,
+        /// Use two-colour (NextSeq/NovaSeq) quality trimming, which also trims poly-G tails.
+        #[arg(short = 'g', long)]
+        nextseq: bool,
+        /// Maximum primer/adapter errors (cutadapt -e): a rate below 1, a count from 1 up.
+        /// Mismatches only.
+        #[arg(short = 'e', long, default_value_t = 0.0)]
+        errors: f64,
+        /// Also filter (as DADA2's filterAndTrim) and dereplicate each amplicon's pairs, writing
+        /// <sample>.derep.bin and its index <sample>.derep.tsv to this directory.
+        #[arg(long)]
+        derep_dir: Option<PathBuf>,
+        /// Don't write the per-amplicon FASTQs (the summaries and --derep-dir output still are).
+        #[arg(long)]
+        no_fastq: bool,
+        /// filterAndTrim trimLeft: bases removed from the start of each read.
+        #[arg(long, default_value_t = 1)]
+        trim_left: usize,
+        /// filterAndTrim truncQ: truncate each read at its first base with quality <= this.
+        #[arg(long, default_value_t = 5)]
+        trunc_q: u8,
+        /// filterAndTrim minLen: discard pairs with a read shorter than this after trimming.
+        #[arg(long, default_value_t = 75)]
+        filter_min_len: usize,
+        /// filterAndTrim maxEE: discard pairs with a read above this many expected errors.
+        #[arg(long, default_value_t = 3.0)]
+        max_ee: f64,
+        /// Keep reads that match the phiX genome (filterAndTrim rm.phix = FALSE).
+        #[arg(long)]
+        keep_phix: bool,
+    },
+    /// Align denoised ASVs to their references, mask low-complexity regions, build
+    /// pseudo-CIGARs and write the allele tables.
+    ///
+    /// Replaces mad4hatter v1.0's postprocessing chain (collapse concatenated reads, align,
+    /// filter, homopolymer + tandem-repeat masking, pseudo-CIGARs, allele table). Writes
+    /// allele_data.txt, allele_data_collapsed.txt and the aligned table the resistance marker
+    /// module reads (masked.alignments.txt, or filtered.alignments.txt without masking).
+    Annotate {
+        /// DADA2 clusters (dada2.clusters.txt).
+        #[arg(long)]
+        clusters: PathBuf,
+        /// Targeted reference FASTA (one record per target_name).
+        #[arg(long)]
+        reference: PathBuf,
+        /// Amplicon table with target_name and pool columns.
+        #[arg(long)]
+        amplicon_info: PathBuf,
+        /// Tandem-repeat mask from `trf ... -m` (a FASTA with repeats as N).
+        #[arg(long)]
+        trf_mask: Option<PathBuf>,
+        /// Mask homopolymers longer than this many bases.
+        #[arg(long, default_value_t = 5)]
+        homopolymer_threshold: i64,
+        #[arg(long)]
+        no_homopolymer_mask: bool,
+        /// Skip masking entirely (v1.0: --masked_fasta set, or both mask types disabled).
+        #[arg(long)]
+        no_masking: bool,
+        /// Keep ASVs whose alignment score is strictly above this.
+        #[arg(long, default_value_t = 60.0)]
+        alignment_threshold: f64,
+        /// Don't collapse concatenated (unmerged, 10 N) reads first (v1.0 --just_concatenate false).
+        #[arg(long)]
+        no_collapse: bool,
+        #[arg(short = 'o', long, default_value = ".")]
+        out_dir: PathBuf,
+        /// Also write v1.0's intermediate files here (for comparison).
+        #[arg(long)]
+        intermediates: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Demux {
+            r1,
+            r2,
+            amplicon_info,
+            out_dir,
+            min_len,
+            quality,
+            nextseq,
+            errors,
+            derep_dir,
+            no_fastq,
+            trim_left,
+            trunc_q,
+            filter_min_len,
+            max_ee,
+            keep_phix,
+        } => demux::run(&demux::Options {
+            r1,
+            r2,
+            amplicon_info,
+            out_dir,
+            min_len,
+            quality,
+            nextseq,
+            errors,
+            derep_dir,
+            write_fastq: !no_fastq,
+            filter: filter::FilterParams {
+                trim_left,
+                trunc_q,
+                min_len: filter_min_len,
+                max_ee,
+                rm_phix: !keep_phix,
+            },
+        }),
+        Command::Annotate {
+            clusters,
+            reference,
+            amplicon_info,
+            trf_mask,
+            homopolymer_threshold,
+            no_homopolymer_mask,
+            no_masking,
+            alignment_threshold,
+            no_collapse,
+            out_dir,
+            intermediates,
+        } => {
+            let homopolymer_threshold = (!no_homopolymer_mask).then_some(homopolymer_threshold);
+            annotate::run(&annotate::Options {
+                masking: !no_masking && (trf_mask.is_some() || homopolymer_threshold.is_some()),
+                clusters,
+                reference,
+                amplicon_info,
+                trf_mask,
+                homopolymer_threshold,
+                alignment_threshold,
+                collapse: !no_collapse,
+                out_dir,
+                intermediates,
+            })
+        }
+    }
+}
