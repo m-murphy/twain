@@ -102,7 +102,6 @@ have zero raw reads at 46–58 loci per sample, so no caller can call them.
 
 1. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
    something to remember.
-
 2. A common runner. Each set has its own scoring script. M0 should give them one entry point
    that takes a caller and a set of runs and writes one report.
 3. The batch-invariance check: call one sample alone and compare with its in-run calls.
