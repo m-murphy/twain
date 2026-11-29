@@ -32,6 +32,8 @@ are the regression reference.
 - `docs/spec/`: specifications for reproducing cutadapt 4.4, DADA2 1.28, Biostrings and the
   v1.0 postprocessing, plus a walkthrough of how DADA2 calls alleles
 - `docs/RESEARCH.md`: benchmark results and open questions
+- `docs/design/`: the design for the new allele caller (`caller.md`) and how it is evaluated
+  (`evaluation.md`)
 - `bench/`: benchmark harness (in-silico strain mixtures, ISGlobal lab mixtures, controls) and
   the `mix` tool that builds in-silico mixtures
 
