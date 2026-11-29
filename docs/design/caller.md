@@ -244,9 +244,57 @@ records it in the output. Updating the database writes a new snapshot. Given a s
 calls are deterministic and batch-invariant (R6), and old runs can be reproduced
 exactly. Recalling old runs against a newer snapshot is a deliberate step.
 
-**Format.** A single SQLite file to start with, versioned alongside its build log. Sharing
-it between labs is a later decision. It holds allele sequences and counts per run, not
-sample identifiers.
+**Keys.** Alleles are keyed by genomic interval plus haplotype sequence, not by amplicon
+name. Names change between panel versions: v4 `Pf3D7_01_v3-145388-145662-1A` is now
+`Pf3D7_01_v3-0145420-0145630`. The panel version is kept as metadata.
+
+#### Running it centrally in a lab
+
+The shared database is a store of evidence that only grows, plus snapshots built from it.
+Calling never touches it directly.
+
+```text
+run ─► teaparty call ─► calls
+                  └──► evidence bundle ─► lab bundle store ─► teaparty db build ─► snapshot.sqlite
+                                          (append-only)        (chosen bundles)      + manifest
+                                                                                         │
+             teaparty call --db snapshot.sqlite ◄────────────────────────────────────────┘
+```
+
+- **Evidence bundle.** One file per run, written by `teaparty call`. It holds, per locus
+  and allele, the counts of calls that passed with a neutral prior, as major and as minor,
+  and the artifact statistics. Run metadata goes in a header: lab, region, platform, date,
+  panel version, caller version, snapshot used, and which samples were controls. It holds no
+  sample identifiers. The file is named by the hash of its contents.
+- **Bundle store.** A directory, for example on the lab share. Files are added, never
+  edited. A run is withdrawn by adding a withdrawal record for its hash, so withdrawals are
+  themselves on record.
+- **Acceptance.** A bundle joins the lab's accepted set by a curator's decision or an
+  automatic gate: clean negative controls, a low contamination rate, a caller version the
+  builder accepts. A run with heavy damage, like BOH22, can stay out of the database without
+  being deleted.
+- **`teaparty db build`.** Turns a list of bundles into one read-only SQLite snapshot plus a
+  manifest: the bundle hashes, builder version and parameters. The same inputs always
+  give the same snapshot. Leaving runs out for evaluation is just a shorter list. Withdrawing
+  a bad run is a rebuild.
+- **Snapshots are read from a path or a URL.** Calls stay reproducible and work offline.
+
+Why not a shared database server or one shared SQLite file:
+
+- SQLite with several writers corrupts on NFS and CIFS, and both lab share mounts are
+  network storage. Write-once bundles and read-only snapshots are safe there.
+- One lab needs no server, only a directory and the CLI. A small HTTP service that serves
+  snapshots can come later, if several labs pull from one place.
+- With one bundle per run, a bad run is easy to find and remove. Its contribution can't
+  blur into shared counts.
+
+**Several labs.** Each lab keeps its own bundle store. Sharing means copying bundles, which
+hold allele sequences and counts per run, nothing about samples. A snapshot can combine
+bundles from several labs, with a weight per lab.
+
+**When the caller changes.** Bundles record the caller version, and the builder accepts a
+configured set of versions. The archived demux stores are the source of truth. After a
+caller change that affects calls, the lab re-calls the stores and regenerates the bundles.
 
 **Bootstrapping.** The first snapshot comes from field runs called with a neutral prior: AE_RND3
 and the other runs on the lab share. The truth tables for the lab strains are loaded with
