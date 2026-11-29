@@ -58,9 +58,16 @@ Settings comparison (`isglobal/run_settings.sh`, `isglobal/compare_settings.py`,
 
 | Setting | SNP recovery 1% / 2% / 5% / ≥10% | False alleles per mixture, median (≥1% share) |
 |---|---|---|
-| Default (1e-120, pseudo) | 47 / 71 / 81 / 97–99% | 9 (5) |
-| OMEGA_A 1e-40 | identical | 35 (28) |
-| Catalog priors | identical (+1 call at 5%) | 15 (7) |
+| Default (1e-120, pseudo) | 47 / 72 / 82 / 97–99% | 10 (6) |
+| OMEGA_A 1e-40 | identical | 37 (29) |
+| Catalog priors | identical (+1 call at 1%) | 16 (7) |
+
+Scoring (2026-11-29): truth is set per run; Dd2 truth is the k13-edited line (pure Dd2 plus
+S118's kelch13 allele); a minor allele counts only where the major is called (major dropouts:
+1–7 loci per fraction, reported separately). Loci whose read pairs don't overlap (9 per run,
+ASVs joined with Ns) are scored separately: 52% minor recovery, vs 66% for indel-only loci.
+At those loci the "allele" depends on the run's read length and trimming (BOH22 and HFS22 call
+different 3D7 and HB3 alleles at 5 of them), which is why the two pure HB3 samples disagreed.
 
 - Neither setting recovers a single extra minor allele. Pseudo-pooling already gives these
   alleles the prior test, because the same strains sit at high fractions elsewhere in the run.

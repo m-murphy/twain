@@ -1,6 +1,6 @@
 import sys,re,difflib
 from collections import Counter,defaultdict
-sys.path.insert(0,"/Users/mmurphy/data/mad4hatter_bench/isglobal")
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 import score_isglobal as S
 d,cig=S.load(); samples=sorted(d)
 p3=[s for s in samples if re.search(r":N3D7_?(100[ab]|1K[ab])_|:N3D7(100K|10k)[abc]_", s)]

@@ -65,6 +65,40 @@ def strain_truth(d, samples, min_reads=50, purity=0.9):
     return truth
 
 
+PURE = {
+    "3D7": r":N3D7_?(100[ab]|1K[ab])_|:N3D7(100K|10k)[abc]_",
+    "Dd2": r":NDd2_",
+    "HB3": r"HB3_?(k13)?100i_",
+}
+DD2_K13 = "BOH22:N3D7_PLUS_Dd2_k13_100i_Lowdil1_10_S118"
+
+
+def truths(d):
+    """-> {run: {strain: {locus: allele}}}, one truth per run.
+
+    Per run, because the alleles at Ns-joined loci depend on the run's read length and
+    trimming, and both 3D7 and HB3 change between BOH22 and HFS22 at those loci.
+    Dd2 (BOH22 only) is the k13-edited line: the pure Dd2 alleles, replaced by S118's
+    (the pure Dd2_k13 sample) wherever S118 has a different pure allele (the kelch13 locus).
+    """
+    out = {}
+    for run in RUNS:
+        samples = [s for s in d if s.startswith(run + ":")]
+        out[run] = {}
+        for strain, pat in PURE.items():
+            pure = [s for s in samples if re.search(pat, s)]
+            if pure:
+                out[run][strain] = strain_truth(d, pure)
+        if DD2_K13 in d and "Dd2" in out[run]:
+            out[run]["Dd2"].update(strain_truth(d, [DD2_K13]))
+    return out
+
+
+def joined_loci(d):
+    """Loci whose read pairs don't overlap: their ASVs are the two reads joined with Ns."""
+    return {t for al in d.values() for t, asvs in al.items() for a in asvs if "N" in a}
+
+
 def kind(cigar_a, cigar_b):
     """Variant kind separating two alleles, from their pseudocigars vs the reference."""
     ops = lambda c: set(re.findall(r"\d+[ACGTN]|\d+[ID]=?[ACGTN]*", c or ""))

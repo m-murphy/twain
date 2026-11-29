@@ -4,14 +4,20 @@
 Usage: compare_settings.py label [label ...]   e.g. rewrite omega40 catalog
 
 Truth for every label comes from the default ("rewrite") run's pure samples, so all
-settings are scored against the same alleles. HFS22 k135_95 (3k reads) is excluded.
+settings are scored against the same alleles. Truth is per run (score_isglobal.truths).
+HFS22 k135_95 (3k reads) is excluded.
+
+A minor allele counts as recovered only where the major allele is called too; loci where
+the major allele is missing are counted separately as dropouts. Loci whose read pairs don't
+overlap (Ns-joined ASVs) are reported as their own kind, not as SNP or indel loci.
 """
+import os
 import re
 import sys
 from collections import defaultdict
 from statistics import median
 
-sys.path.insert(0, "/Users/mmurphy/data/mad4hatter_bench/isglobal")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import score_isglobal as S
 
 FRACS = [1, 2, 5, 10, 25]
@@ -22,31 +28,31 @@ def load(label):
     return S.load()
 
 
-def truths(d):
-    samples = sorted(d)
-    p3 = [s for s in samples if re.search(r":N3D7_?(100[ab]|1K[ab])_|:N3D7(100K|10k)[abc]_", s)]
-    t3 = S.strain_truth(d, p3)
-    td = S.strain_truth(d, [s for s in samples if ":NDd2_" in s])
-    th = S.strain_truth(d, [s for s in samples if "100i" in s and "HB3" in s])
-    return t3, {"Dd2": td, "HB3": th}
-
-
-def score(d, cig, t3, to_all):
+def score(d, cig, truth, joined):
     rec = defaultdict(lambda: defaultdict(lambda: [0, 0]))   # frac -> kind -> [hit, n]
+    dropout = defaultdict(int)                                # frac -> loci with major missing
     false_all, false_1 = [], []
     for s in sorted(d):
         p = S.parse(s)
         if not p or p[1] in (0, 100) or "k135_95" in s:
             continue
         other, a, b = p
-        to = to_all[other]
+        tr = truth[s.split(":")[0]]
+        t3, to = tr["3D7"], tr[other]
         frac = min(a, b)
         for t in t3:
             if t in to and t3[t] != to[t]:
-                minor = to[t] if b <= a else t3[t]
-                k = "indel" if S.kind(cig.get((t, t3[t])), cig.get((t, to[t]))) == "indel-only" else "snp"
+                minor, major = (to[t], t3[t]) if b <= a else (t3[t], to[t])
+                al = d[s].get(t, {})
+                if major not in al:
+                    dropout[frac] += 1
+                    continue
+                if t in joined:
+                    k = "joined"
+                else:
+                    k = "indel" if S.kind(cig.get((t, t3[t])), cig.get((t, to[t]))) == "indel-only" else "snp"
                 rec[frac][k][1] += 1
-                rec[frac][k][0] += minor in d[s].get(t, {})
+                rec[frac][k][0] += minor in al
         nf = n1 = 0
         for t, al in d[s].items():
             if t not in t3 or t not in to:
@@ -58,18 +64,18 @@ def score(d, cig, t3, to_all):
                     n1 += n / tot >= 0.01
         false_all.append(nf)
         false_1.append(n1)
-    return rec, false_all, false_1
+    return rec, dropout, false_all, false_1
 
 
-def negatives(d, t3, to_all):
-    known = defaultdict(set)
-    for tr in [t3, *to_all.values()]:
-        for t, x in tr.items():
-            known[t].add(x)
+def negatives(d, truth):
     out = []
     for s in sorted(d):
         if "Neg" not in s:
             continue
+        known = defaultdict(set)
+        for tr in truth[s.split(":")[0]].values():
+            for t, x in tr.items():
+                known[t].add(x)
         calls = [(t, x, n) for t, al in d[s].items() for x, n in al.items()]
         strain = sum(1 for t, x, _ in calls if x in known.get(t, ()))
         out.append((s, len(calls), strain, sum(n for *_, n in calls), max((n for *_, n in calls), default=0)))
@@ -78,14 +84,15 @@ def negatives(d, t3, to_all):
 
 def main(labels):
     base_d, base_cig = load("rewrite")
-    t3, to_all = truths(base_d)
+    truth = S.truths(base_d)
+    joined = S.joined_loci(base_d)
     res = {}
     for lab in labels:
         d, cig = load(lab)
         cig = {**base_cig, **cig}
-        res[lab] = (score(d, cig, t3, to_all), negatives(d, t3, to_all))
+        res[lab] = (score(d, cig, truth, joined), negatives(d, truth))
 
-    print("Minor-allele recovery, SNP loci (hits/total):")
+    print("Minor-allele recovery, SNP loci where the major allele is called (hits/total):")
     print(f"{'minor':>6s} " + " ".join(f"{lab:>16s}" for lab in labels))
     for f in FRACS + [40, 50]:
         cells = []
@@ -93,14 +100,19 @@ def main(labels):
             h, n = res[lab][0][0][f]["snp"]
             cells.append(f"{h}/{n} ({h / n:.0%})" if n else "-")
         print(f"{f:5d}% " + " ".join(f"{c:>16s}" for c in cells))
-    print("\nMinor-allele recovery, indel-only loci, all fractions pooled:")
+    for k in ("indel", "joined"):
+        print(f"\nMinor-allele recovery, {k} loci, all fractions pooled:")
+        for lab in labels:
+            h = sum(v[k][0] for v in res[lab][0][0].values())
+            n = sum(v[k][1] for v in res[lab][0][0].values())
+            print(f"  {lab:16s} {h}/{n} ({h / n:.0%})" if n else f"  {lab:16s} -")
+    print("\nInformative loci with the major allele missing (dropouts), by minor fraction:")
     for lab in labels:
-        h = sum(v["indel"][0] for v in res[lab][0][0].values())
-        n = sum(v["indel"][1] for v in res[lab][0][0].values())
-        print(f"  {lab:16s} {h}/{n} ({h / n:.0%})")
+        dr = res[lab][0][1]
+        print(f"  {lab:16s} " + "  ".join(f"{f}%: {dr[f]}" for f in FRACS + [40, 50]))
     print("\nFalse alleles per mixture (median, max; at >=1% share median, max):")
     for lab in labels:
-        fa, f1 = res[lab][0][1], res[lab][0][2]
+        fa, f1 = res[lab][0][2], res[lab][0][3]
         print(f"  {lab:16s} all {median(fa):5.1f} {max(fa):4d}   >=1%: {median(f1):5.1f} {max(f1):4d}   total {sum(fa)}")
     print("\nNegative controls (calls, of which strain alleles, reads, max reads in one call):")
     for lab in labels:

@@ -8,7 +8,7 @@ Usage: raw_minor_share.py sample_key ...   (e.g. BOH22:N3D7_PLUS_HB3_99_1_S90)
 import gzip, re, sys
 from collections import defaultdict
 from statistics import median
-sys.path.insert(0, "/Users/mmurphy/data/mad4hatter_bench/isglobal")
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 import score_isglobal as S
 K = 25
 FQ = "/Users/mmurphy/data/mad4hatter_bench/isglobal/fastq"
