@@ -27,6 +27,8 @@ data, and against which baselines.
 6. **Score every caller with a neutral prior first.** That number is R1. The database's
    contribution is the difference, reported with how many recovered alleles and how many
    false alleles had `needs_prior = true`.
+7. **Fit shared inputs on training runs only.** The locus error model and the factor that
+   turns qPCR density into input genomes are fitted on training runs, like any threshold.
 
 ## Data
 
@@ -65,6 +67,8 @@ dropouts are reported separately.
 | Novel false alleles per mixture | run, number of strains, density; all, and ≥1% share | alleles that belong to no strain |
 | Other-strain alleles per mixture | run | contamination; scored apart from novel alleles |
 | False alleles by flag | flag | how much of the noise each artifact flag explains |
+| Misses by detectability | run, density, minor fraction | missed minors split into undetectable (expected minor genomes at the locus below 1, given *N*) and detectable; only detectable misses count against the caller |
+| *N* estimates | sample | qPCR prior against the estimate from the reads; the gap is a QC signal |
 | Negative controls | run | calls, reads, largest call; unflagged calls should be zero |
 | Batch invariance | run | each sample called alone and in its run, with the same snapshot; differing calls should be zero outside the contamination step |
 | Database contribution | run, minor fraction | recovery and false alleles with a neutral prior vs with the snapshot; calls with `needs_prior = true` split into true and false |
@@ -100,12 +104,15 @@ have zero raw reads at 46–58 loci per sample, so no caller can call them.
 
 ## Still to build
 
-1. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
+1. qPCR densities for every benchmark sample. The ENV mixtures carry density in their names
+   (1,000 and 10,000 parasites/µL), and so do the pure ISGlobal samples. The ISGlobal mixtures
+   (`Lowdil1_10`) and the AE_RND3 field samples need theirs from the lab's records.
+2. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
    something to remember.
-2. A common runner. Each set has its own scoring script. M0 should give them one entry point
+3. A common runner. Each set has its own scoring script. M0 should give them one entry point
    that takes a caller and a set of runs and writes one report.
-3. The batch-invariance check: call one sample alone and compare with its in-run calls.
-4. Variant-kind splits in the ENV scorer. ISGlobal already splits SNP, indel-only and
+4. The batch-invariance check: call one sample alone and compare with its in-run calls.
+5. Variant-kind splits in the ENV scorer. ISGlobal already splits SNP, indel-only and
    non-overlapping loci.
-5. Truth beyond D1. The paper truth covers D1 only. R1 and R2 strain alleles come from pure
+6. Truth beyond D1. The paper truth covers D1 only. Strain alleles in pools R1 and R2 come from pure
    samples, so they inherit DADA2's blind spots.
