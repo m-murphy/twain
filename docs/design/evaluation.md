@@ -29,6 +29,9 @@ data, and against which baselines.
    false alleles had `needs_prior = true`.
 7. **Fit shared inputs on training runs only.** The locus error model and the factor that
    turns qPCR density into input genomes are fitted on training runs, like any threshold.
+8. **Compare against baselines from the same platform.** DADA2 1.28 gives slightly different
+   calls on Linux x86 (CoreHPC) and macOS arm64: 3 of 17,158 calls on SEQ_051520_SA. On one
+   platform it is deterministic across core counts. `teaparty call` is identical on both.
 
 ## Data
 

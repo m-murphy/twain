@@ -226,6 +226,11 @@ Pass 2 is a placeholder: ≥ 10 read pairs and ≥ 1% of the locus.
   collapses masked repeats, so it hides most stutter; the ISGlobal scorer compares exact
   sequences.
 - Other-strain contamination drops to zero in most ENV mixtures (≥ 10 reads and ≥ 1%).
+- CoreHPC: `bench/chpc/benchmark_run.sh` runs one sequencing run end to end (demux, DADA2 in
+  the mad4hatter v1.0.0 image, `teaparty call`, annotate), reading FASTQs from the lab share.
+  SEQ_051520_SA (80 samples) took 4 min on 16 cores: demux 49 s, DADA2 3 min, call 7 s. DADA2's
+  peak memory was 28 GB at 16 cores and 11 GB at 6. `teaparty call` output is identical to
+  the Mac's; DADA2's differs in 3 of 17,158 calls (platform, not core count).
 - `annotate` runs with `--no-collapse` for caller runs. v1.0's collapse of N-joined reads can
   produce a sequence that isn't one of its inputs and stop.
 
