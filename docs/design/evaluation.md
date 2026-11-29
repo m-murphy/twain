@@ -100,13 +100,13 @@ have zero raw reads at 46–58 loci per sample, so no caller can call them.
 
 ## Still to build
 
-0. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
+1. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
    something to remember.
 
-1. A common runner. Each set has its own scoring script. M0 should give them one entry point
+2. A common runner. Each set has its own scoring script. M0 should give them one entry point
    that takes a caller and a set of runs and writes one report.
-2. The batch-invariance check: call one sample alone and compare with its in-run calls.
-3. Variant-kind splits in the ENV scorer. ISGlobal already splits SNP, indel-only and
+3. The batch-invariance check: call one sample alone and compare with its in-run calls.
+4. Variant-kind splits in the ENV scorer. ISGlobal already splits SNP, indel-only and
    non-overlapping loci.
-4. Truth beyond D1. The paper truth covers D1 only. R1 and R2 strain alleles come from pure
+5. Truth beyond D1. The paper truth covers D1 only. R1 and R2 strain alleles come from pure
    samples, so they inherit DADA2's blind spots.
