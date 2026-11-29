@@ -234,6 +234,32 @@ Pass 2 is a placeholder: ≥ 10 read pairs and ≥ 1% of the locus.
 - `annotate` runs with `--no-collapse` for caller runs. v1.0's collapse of N-joined reads can
   produce a sequence that isn't one of its inputs and stop.
 
+**M1 prototype, pass 2 v1** (`bench/caller_proto/pass2.py`, Python, on M0's evidence tables;
+label `tp-m1p`):
+
+- Per-run error model: each one-edit change from a sample's major gets a rate equal to the 75th
+  percentile of its share across samples. Edits reaching 30% anywhere are variants and are left
+  out. Rates are floored at a class rate (substitution type, or homopolymer length), computed over
+  every place the class can occur. Haplotypes more than one edit away are aligned (banded).
+- Test: haplotypes in order of reads. A candidate is called when its reads are improbable
+  (negative binomial, φ = 0.25, p < 10⁻⁶) as errors from every more abundant haplotype,
+  called or not, and it is ≥ 0.5% of the locus.
+- Sensitivity without a plate prior matches DADA2 with pseudo-pooling. ENV two-strain, 5%
+  minor: 72%, against 42% for DADA2 `pool=false` 1e-40 and 81% for DADA2 default. ENV
+  seven-strain, 5% minor: 85%, against 77% for DADA2 default. ISGlobal SNP minors at 2/5/10%:
+  67/76/93%, against 72/82/97% for DADA2 default.
+- False alleles are 10–20× too many: a median of 43–97 novel alleles per ENV mixture. They are
+  single substitutions, homopolymer deletions and two-edit variants, at a median of 4–13 reads
+  and 2–4% share. They sit at low-depth loci, where one-template errors grow large. That is
+  the sample-level effect the per-position rates can't see.
+- A per-sample empirical floor doesn't fix it. A high quantile of the sample's one- and
+  two-edit variant shares, by depth, cuts false alleles to DADA2's level at the 99th
+  percentile (1–5 per mixture), but halves minor recovery. The minor strain's own alleles fall
+  in the null, so the floor rises to the minor's share.
+- So the next step is the sample-level clone structure (M2), moved ahead of tuning M1. A
+  real minor matches the clone proportions shared across the sample's loci; one-template
+  errors scatter. *N* (from qPCR or from the data) sets how far a share may stray.
+
 ## Open questions and next measurements
 
 1. Merge rejections when a minor allele's SNP is in the forward/reverse overlap.
