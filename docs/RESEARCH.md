@@ -152,6 +152,31 @@ read is a sequencing error.
 - Some false alleles sit at 25–50% share. They are at loci where truth and call differ in
   representation (non-overlapping loci in ISGlobal), not real false alleles; to check.
 
+**Effective input genomes** (`effective_n.py`; qPCR density is always available, so the caller
+can take it as an input).
+
+- ENV two-strain mixtures sequenced at 1,000 and 10,000 parasites/µL with the same
+  composition: the difference in minor share at each locus between the two densities cancels
+  amplification bias. Its variance gives about 20–45 effective template genomes per locus at
+  1,000/µL (median 28, assuming tenfold more at 10,000/µL). On its own, 10,000/µL is
+  1.3–7× tighter than 1,000/µL.
+- Pure 3D7: the largest sample-specific molecule-error share implies about 10–17 genomes at
+  100/µL and 44–57 at 1,000/µL. Above that the estimate levels off at 30–70, so error
+  shares stop tracking density beyond 1,000/µL.
+- Minor recovery (DADA2 default, ENV two-strain, loci where the major is called) against the
+  share of loci expected to hold at least one minor template (1 − e^(−N·f)):
+
+  | Minor | 1,000/µL recovered | expected at N = 28 | 10,000/µL recovered | expected at N = 280 |
+  |---|---|---|---|---|
+  | 1% | 30% | 24% | 49% | 94% |
+  | 2% | 50% | 43% | 88% | 100% |
+  | 5% | 70% | 75% | 94% | 100% |
+  | 10% | 73% | 94% | 89% | 100% |
+
+  At 1,000/µL, recovery at 1–5% is what template sampling allows. No caller can do better.
+  At 10,000/µL the templates are there and DADA2 misses them. That is where a better caller
+  gains. The density from qPCR tells the caller which regime a sample is in.
+
 What this means for the error model:
 1. Compare both reads of a pair. That removes about two thirds of all errors outright.
 2. Learn molecule error rates per locus and position, across runs. Most errors at ≥ 0.5%
@@ -160,6 +185,9 @@ What this means for the error model:
    sample-specific errors appear only at low density, which is also where damage shows up.
 4. A sample-level clone prior is worth having for minors at ≥ 5% and in clean runs. At 1–2% in
    low-template samples it can't separate errors from minors.
+5. Take qPCR density as an input. It sets the expected number of input genomes, which
+   bounds the smallest real share (about 1/N), the size of one-template errors (about 1/(2N)),
+   and whether a missing minor means absent or undetectable.
 
 ## Open questions and next measurements
 
