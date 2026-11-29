@@ -57,8 +57,9 @@ problems the benchmarks measured:
 ## Requirements
 
 **R1. Sensitivity without help from the plate.** A sample's calls must come from that
-sample's reads, plus models learned per run. A minor allele at 5% must be called whether or
-not another sample on the plate carries it. The baseline to beat is DADA2 `pool=false`
+sample's reads, models learned per run, and the pinned allele database (R9). A minor
+allele at 5% must be called whether or not another sample on the plate carries it. R1 is
+measured with a neutral prior, so the database can only add to it. The baseline to beat is DADA2 `pool=false`
 1e-40: 26%, 42% and 42% recovery at 2%, 5% and 10% minor in two-strain lab mixtures.
 
 **R2. Fewer and explained false alleles.** Each call carries the evidence for it: reads,
@@ -76,9 +77,18 @@ so there's no separate merge step that can reject a real allele.
 forward and reverse, with the unsequenced gap left out of comparisons. It doesn't depend on
 read length.
 
-**R6. Batch invariance by default.** Running a sample alone or inside a run of 384 gives the
-same calls. The one exception is the contamination step, which is plate-aware by design.
-It is a separate, named step that only flags calls and never adds them.
+**R6. Batch invariance by default.** Given the same allele-database snapshot, running a
+sample alone or inside a run of 384 gives the same calls. The one exception is the
+contamination step, which is plate-aware by design. It is a separate, named step that only
+flags calls and never adds them.
+
+**R9. Priors come from across runs, not from within one.** An allele database built from
+every run we have sequenced supplies prior evidence. Pseudo-pooling is dropped. A
+within-run prior helps only alleles common on that plate, and it amplifies contamination.
+A cross-run database knows the population's alleles. On in-silico mixtures of AE_RND3 field
+samples, catalog priors lifted recovery above 5% minor from 70–78% to 92–97%. That catalog
+came from the same run, with the mixed samples excluded. The database has to avoid the
+catalog's failure: recurring errors in it passed an easy test, and false alleles rose.
 
 **R7. Deterministic and fast.** Same input, same output, in any thread count. Per-amplicon
 work runs in parallel. A NovaSeq run of 384 samples should denoise in minutes on one node,
@@ -93,9 +103,14 @@ in extra columns or a sidecar file.
 The caller is a new subcommand, `teaparty call`. It reads the demux store and writes calls.
 
 ```text
+                                    allele database snapshot (pinned) ──┐
+                                                                        ▼
 demux store ─► 1. pair haplotypes ─► 2. error model ─► 3. call ─► 4. artifact flags ─► calls
-                                          ▲                            │
-                                          └── per run, all samples ────┘  5. contamination (plate-aware, flags only)
+                                          ▲                            │                 │
+                                          └── per run, all samples ────┘                 │
+                                                       5. contamination (plate-aware, flags only)
+                                                                                         ▼
+                                                  6. database update (prior-independent evidence only)
 ```
 
 ### 1. Haplotypes from read pairs
@@ -155,9 +170,17 @@ Two floors apply on top of the test, both reported in the output and both adjust
   10 reads is too low)
 - a minimum share of the sample's reads at that locus, default 0.5%
 
-There are no run-level priors. A catalog of known alleles may become an option later. It
-would add prior odds into the same test rather than switch to a different one, and it would
-stay off in the benchmarks.
+Priors enter the same test as odds, not as a switch to an easier test. The test compares
+the read count with the error expectation and gives a likelihood ratio for "real allele"
+against "error". The allele database (step 6) supplies prior odds for each candidate
+sequence. The candidate is called when the posterior odds pass the threshold. A known allele
+needs fewer reads, but it still has to beat the error model. An allele the database marks
+as a recurring artifact needs more. With no database, every prior is neutral and the test
+works on the sample's reads alone, which is how R1 is measured.
+
+Every call records whether it would also have passed with a neutral prior
+(`needs_prior`). Users can filter on it, and the benchmark uses it to measure what the
+database contributes.
 
 ### 4. Artifact flags
 
@@ -186,6 +209,49 @@ This is the explicit version of what pseudo-pooling does by accident. The step i
 because it needs the whole run. It is the only part of the caller that breaks batch
 invariance, and it only affects flags.
 
+### 6. Allele database
+
+A versioned database of alleles per locus, built from every run we sequence, supplies the
+priors in step 3. It replaces pseudo-pooling: it knows the population's alleles rather than
+the plate's, and a contaminant on today's plate gets no help from it.
+
+**What it stores, per locus and allele:**
+
+- the haplotype, keyed the way step 1 builds it
+- independent evidence: runs, labs and samples where the allele was called without a prior,
+  as a major allele (≥ 20% share) and as a minor
+- artifact evidence: how often the sequence appears at low share, one edit or one repeat
+  unit from a common allele, and never as a major
+- tags: `lab_strain` for alleles of the control strains (3D7, Dd2, HB3, W2, D10, D6, FCR3,
+  V1S, U659, 7G8 and others), and the region of each contributing run
+- provenance: the snapshot and caller version that first recorded it
+
+**Prior odds.** They grow with independent evidence, mostly with the number of distinct runs
+and labs where the allele was called as a major allele, and they are capped. Recurring
+artifacts get odds below 1. Lab-strain alleles get no extra odds from control samples. A
+contaminant from the lab's control strains is the single most common false allele, and it
+mustn't get help.
+
+**Stopping errors from reinforcing themselves.** Only evidence that didn't depend on the
+database counts towards an allele's odds: calls that pass with a neutral prior (`needs_prior
+= false`). A call that needed the prior is stored but never raises the odds. Otherwise one
+artifact that slipped in would pass more easily in every later run and be counted again
+each time. Major-allele calls weigh most, because an error can't make up 20% of a sample's
+reads at a locus.
+
+**Snapshots.** Calling reads one immutable snapshot, identified by a content hash, and
+records it in the output. Updating the database writes a new snapshot. Given a snapshot,
+calls are deterministic and batch-invariant (R6), and old runs can be reproduced
+exactly. Recalling old runs against a newer snapshot is a deliberate step.
+
+**Format.** A single SQLite file to start with, versioned alongside its build log. Sharing
+it between labs is a later decision. It holds allele sequences and counts per run, not
+sample identifiers.
+
+**Bootstrapping.** The first snapshot comes from field runs called with a neutral prior: AE_RND3
+and the other runs on the lab share. The truth tables for the lab strains are loaded with
+the `lab_strain` tag.
+
 ### Output
 
 `dada2.clusters.txt` keeps the v1.0 columns. Added columns per call:
@@ -195,7 +261,11 @@ invariance, and it only affects flags.
 | `expected_error_reads` | `Σ_p n_p × P(s | p)` at the time the allele was called |
 | `log10_p` | Log10 of the calling test's p-value |
 | `share` | Reads ÷ the sample's reads at the locus |
+| `prior_log10_odds` | Log10 prior odds from the database (0 without one) |
+| `needs_prior` | `true` if the call fails with a neutral prior |
 | `flags` | Comma-separated: `chimera`, `stutter`, `damage`, `contamination`, `low_confidence` |
+
+Each output also records the database snapshot hash and the caller version.
 
 For non-overlapping amplicons the sequence column keeps the v1.0 N-joined form for
 compatibility. The two segments are also written to a separate column.
@@ -206,14 +276,16 @@ compatibility. The two segments are also written to a separate column.
 |---|---|---|
 | M0 | `teaparty call` skeleton that reproduces DADA2 `pool=false`'s calls closely enough to plug into the benchmark; a CoreHPC environment for the benchmark runs | the benchmark runs end to end with the new subcommand |
 | M1 | Merged pairs (R3, R4) plus the per-run, per-locus error model and the calling rule (R1) | beats DADA2 `pool=false` 1e-40 at 2–10% minor on the training runs, without more novel false alleles |
-| M2 | Artifact flags: chimera, stutter, damage (R2) | flagged calls account for most of the remaining novel false alleles |
-| M3 | Non-overlapping amplicons (R5) | the same strain gets the same allele in BOH22 and HFS22 |
-| M4 | Contamination step | most other-strain alleles in the lab mixtures are flagged, negatives have no unflagged calls |
-| M5 | Hold-out evaluation | reported on runs never used for tuning; see [evaluation.md](evaluation.md) |
+| M2 | Allele database (R9): schema, build from runs called with a neutral prior, snapshots, prior odds in the test | on field-sample mixtures, a snapshot built without the test runs beats M1 at 2–10% minor without more novel false alleles; recurring artifacts get odds below 1 |
+| M3 | Artifact flags: chimera, stutter, damage (R2) | flagged calls account for most of the remaining novel false alleles |
+| M4 | Non-overlapping amplicons (R5) | the same strain gets the same allele in BOH22 and HFS22 |
+| M5 | Contamination step | most other-strain alleles in the lab mixtures are flagged, negatives have no unflagged calls |
+| M6 | Hold-out evaluation | reported on runs never used for tuning; see [evaluation.md](evaluation.md) |
 
-M1 is the step that decides whether this design works. If a per-locus error model can't
-beat DADA2 without priors, the rest doesn't matter. Its result goes into this document
-before M2 starts.
+M1 decides whether the error model works without any priors. M2 decides how much the
+database adds on top. Both results go into this document before the next step starts. The
+database comes second on purpose. Its evidence must come from calls that didn't need a prior,
+so M1's caller has to exist first.
 
 ## Open questions
 
@@ -230,6 +302,12 @@ before M2 starts.
    should be absolute or scaled to run depth.
 4. **What downstream tools need.** moire and the lab's other tools read
    `allele_data.txt`. Do they want flagged calls removed, kept with flags, or both?
-5. **Catalog priors.** The AE_RND3 catalog changed nothing on lab mixtures, because
-   pseudo-pooling already gave every strain allele a prior. Without pseudo-pooling, a
-   catalog might matter for field samples. Revisit after M1.
+5. **How strong can a prior get?** The cap on prior odds sets how few reads a well-known
+   allele needs. Set it too high and a known allele passes on 2–3 reads, the range of
+   index hopping. M2 should report recovery and false alleles across a range of caps.
+6. **Regional priors.** An allele common in East Africa may be absent in Southeast Asia.
+   Should the odds come only from runs in the same region, or from all runs, with region as
+   a weight? It depends on how much of the data has region recorded.
+7. **Sharing the database.** Collaborators' runs (ISGlobal, NICD) would make the database
+   much broader. That needs agreement on what leaves each lab. The design keeps sample
+   identifiers out of it, so only allele sequences and counts per run would be shared.

@@ -19,6 +19,14 @@ data, and against which baselines.
 4. **Check QC first.** Samples with < 10,000 reads at the scored pool, or whose observed
    strain shares contradict their label by more than 25 points, are excluded and listed. The
    exclusion list is decided once, on DADA2 default calls, and applied to every caller.
+5. **No run sees itself in the allele database.** A database snapshot used to score a run is
+   built without that run. For test runs it is built from training runs and field runs only.
+   For training runs it is built leaving the scored run out. Lab mixtures add one more
+   rule: the snapshot carries no evidence from any control sample, so lab-strain alleles get
+   neutral odds. Otherwise the database becomes pseudo-pooling's oracle again.
+6. **Score every caller with a neutral prior first.** That number is R1. The database's
+   contribution is the difference, reported with how many recovered alleles and how many
+   false alleles had `needs_prior = true`.
 
 ## Data
 
@@ -28,6 +36,7 @@ data, and against which baselines.
 | ENV coded mixtures | train | ENV_MixtureCTRL, SEQ_051520_SA (MiSeq) | 2-, 3- and 7-strain mixtures, unrelated strains, blank DBS |
 | In-silico pairs | train | AE_RND3 read pairs mixed at 0.5–20% (NovaSeq) | field-sample noise, depth, known truth by construction |
 | AAD1017ZANZ | test | 67 coded mixtures plus field samples and water negatives | a real field plate: mixtures without a plate-wide oracle |
+| Field runs for the database | database only | AE_RND3 and other field runs on the lab share | builds snapshots; never scored |
 | NICD 230131_VH00728 | test | DS4-DC2 series from 10 to 10,000 parasites/µL | another lab, parasite density |
 | MedGenome `mixedctrl` | test | NovaSeq, same chemistry as AE_RND3 | the production chemistry; composition still unknown |
 
@@ -57,7 +66,9 @@ dropouts are reported separately.
 | Other-strain alleles per mixture | run | contamination; scored apart from novel alleles |
 | False alleles by flag | flag | how much of the noise each artifact flag explains |
 | Negative controls | run | calls, reads, largest call; unflagged calls should be zero |
-| Batch invariance | run | each sample called alone and in its run; differing calls should be zero outside the contamination step |
+| Batch invariance | run | each sample called alone and in its run, with the same snapshot; differing calls should be zero outside the contamination step |
+| Database contribution | run, minor fraction | recovery and false alleles with a neutral prior vs with the snapshot; calls with `needs_prior = true` split into true and false |
+| Database self-reinforcement | snapshot | rebuild the database run by run in date order; count false alleles whose odds rise over time (should be zero) |
 | Same-strain consistency | strain, run pair | the same strain should get the same allele in every run (fails for v1.0 at non-overlapping loci) |
 | Runtime | run | wall time and peak memory on CoreHPC, 6 cores |
 
@@ -88,6 +99,9 @@ have zero raw reads at 46–58 loci per sample, so no caller can call them.
 | Results so far | `docs/RESEARCH.md` §2, §4, §5 |
 
 ## Still to build
+
+0. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
+   something to remember.
 
 1. A common runner. Each set has its own scoring script. M0 should give them one entry point
    that takes a caller and a set of runs and writes one report.
