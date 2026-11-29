@@ -6,12 +6,13 @@ Usage: pass2.py <evidence dir> <out dada2.clusters.txt> [--log10p 6] [--min-shar
 Version 1: per-run, per-locus error model plus a greedy Poisson test; no N, no clone prior,
 no database.
 
-Error model. For each sample and locus whose major haplotype has >= 50% of reads and >= 500
-reads, every haplotype one edit from the major contributes its share at that edit. Edits that
-reach 20% of the major in any sample are variants and are left out. An edit's rate is its mean
-share across those samples; rates are floored at the run-wide rate of the edit's class
-(substitution type, or indel by homopolymer length), computed over every place the class can
-occur.
+Error model. A locus's alleles are the haplotypes that are the most abundant at that locus in
+some sample with >= 500 reads. In every sample, each allele present with >= 500 reads is a
+parent; every other haplotype one edit from a parent contributes its share of that parent
+(the most abundant such parent) at (locus, parent, edit). The rate of an edit is the 0.75
+quantile of its share over the samples where its parent is a parent, zeros included. Rates
+are floored at the run-wide rate of the edit's class (substitution type, or indel by
+homopolymer length), computed over every place the class can occur in the parents.
 
 Calling. Haplotypes in order of reads. The first is called. A later one is called when its
 reads are improbable as errors from all called haplotypes combined: Poisson upper tail with
@@ -40,7 +41,15 @@ def edits(parent, s):
     Edit: ("S", pos, ref, alt) | ("D", pos, seq) | ("I", pos, seq), positions in parent."""
     if len(parent) == len(s):
         diff = [(i, parent[i], s[i]) for i in range(len(s)) if parent[i] != s[i]]
-        return None if len(diff) > 6 else [("S", i, a, b) for i, a, b in diff]
+        if len(diff) <= 2:
+            return [("S", i, a, b) for i, a, b in diff]
+        # A deletion and an insertion of the same length look like a run of substitutions.
+        p = diff[0][0]
+        q = len(s) - 1 - diff[-1][0]
+        al = align_edits(parent, s, p, parent[p:len(parent) - q], s[p:len(s) - q])
+        subs = None if len(diff) > 6 else [("S", i, a, b) for i, a, b in diff]
+        cands = [x for x in (al, subs) if x is not None]
+        return min(cands, key=len) if cands else None
     p = lcp(parent, s)
     q = lcp(parent[::-1], s[::-1])
     q = min(q, len(parent) - p, len(s) - p)
@@ -148,7 +157,8 @@ def load(evdir):
 
 
 def opportunities(major):
-    """-> {class: number of places in the major where an edit of that class can occur}."""
+    """-> {class: number of places in the major where an edit of that class can occur}.
+    The N spacer of joined reads is not sequence: no edits are counted in or next to it."""
     out = defaultdict(int)
     for b in major:
         for alt in "ACGT":
@@ -159,53 +169,72 @@ def opportunities(major):
         j = i
         while j < len(major) and major[j] == major[i]:
             j += 1
-        run = min(j - i, 12)
-        out[("D", "hp", run)] += 1
-        out[("I", "hp", min(run + 1, 12))] += 1
+        if major[i] in "ACGT":
+            run = min(j - i, 12)
+            out[("D", "hp", run)] += 1
+            out[("I", "hp", min(run + 1, 12))] += 1
         i = j
+    # Inserting a base equal to neither neighbour makes a new run of one.
+    for i in range(len(major) + 1):
+        nb = {major[i - 1] if i > 0 else "", major[i] if i < len(major) else ""}
+        if "N" not in nb:
+            out[("I", "hp", 1)] += sum(1 for b in "ACGT" if b not in nb)
+    n = sum(1 for b in major if b in "ACGT")
     for k in range(2, 9):
-        out[("D", "len", k)] += len(major)
-        out[("I", "len", k)] += len(major)
+        out[("D", "len", k)] += n
+        out[("I", "len", k)] += n
     return out
 
 
-def fit(data, min_major=500, variant_share=0.3, quantile=0.75):
-    """-> (rate per (locus, edit), rate per class).
+def alleles(data, min_major):
+    """-> {locus: haplotypes that are the most abundant at the locus in some sample with
+    >= min_major reads}. In a mixture run each strain is the major somewhere; in field runs
+    real minors that never lead stay out, and the rate quantile keeps them from mattering."""
+    out = defaultdict(set)
+    for loci in data.values():
+        for locus, haps in loci.items():
+            if haps and haps[0][1] >= min_major:
+                out[locus].add(haps[0][0])
+    return out
 
-    Uses sample-loci whose major has >= min_major reads and >= 50% of the locus. An edit that
-    reaches variant_share of the major's reads in any of them is a real variant, not an error,
-    and is left out. A position's rate is the edit's share at the given quantile over the eligible samples; a
-    class's rate is the sum over its positions divided by its opportunities."""
-    shares = defaultdict(lambda: defaultdict(float))   # (locus, edit) -> sample -> share
-    eligible = defaultdict(set)
-    majors = {}
+
+def fit(data, min_major=500, quantile=0.75):
+    """-> (rate per (locus, parent, edit), rate per class).
+
+    Fits against every allele present in a sample with >= min_major reads, so mixtures whose
+    major is below 50% count, and so does each strain of a mixture. Haplotypes that are alleles
+    themselves are never errors. An error haplotype is charged to its most abundant one-edit
+    parent. A rate is the edit's share of its parent at the given quantile over the samples
+    where that parent is a parent; a class's rate is the sum of its rates over its
+    opportunities in those parents."""
+    real = alleles(data, min_major)
+    shares = defaultdict(lambda: defaultdict(float))   # (locus, parent, edit) -> sample -> share
+    eligible = defaultdict(set)                         # (locus, parent) -> samples
     for sample, loci in data.items():
         for locus, haps in loci.items():
-            tot = sum(n for _, n in haps)
-            major, nm = haps[0]
-            if nm < min_major or nm < 0.5 * tot:
+            parents = [(s, n) for s, n in haps if n >= min_major and s in real[locus]]
+            for p, _ in parents:
+                eligible[(locus, p)].add(sample)
+            if not parents:
                 continue
-            majors.setdefault(locus, major)
-            if major != majors[locus]:
-                continue      # another strain's allele is the major here: keep one reference
-            eligible[locus].add(sample)
-            for s, n in haps[1:]:
-                e = edits(major, s)
-                if e is None or len(e) != 1:
+            for s, n in haps:
+                if s in real[locus]:
                     continue
-                shares[(locus, e[0])][sample] += n / nm
+                for p, n_p in parents:
+                    e = edits(p, s)
+                    if e is not None and len(e) == 1:
+                        shares[(locus, p, e[0])][sample] += n / n_p
+                        break
     rates = {}
     cls_sum = defaultdict(float)
-    for (locus, e), by_sample in shares.items():
-        if max(by_sample.values()) >= variant_share:
-            continue
-        xs = sorted(by_sample.get(x, 0.0) for x in eligible[locus])
+    for (locus, p, e), by_sample in shares.items():
+        xs = sorted(by_sample.get(x, 0.0) for x in eligible[(locus, p)])
         r = xs[min(len(xs) - 1, int(quantile * len(xs)))]
-        rates[(locus, e)] = r
-        cls_sum[edit_class(majors[locus], e)] += r
+        rates[(locus, p, e)] = r
+        cls_sum[edit_class(p, e)] += r
     opp = defaultdict(int)
-    for locus in eligible:
-        for k, v in opportunities(majors[locus]).items():
+    for locus, p in eligible:
+        for k, v in opportunities(p).items():
             opp[k] += v
     cls = {k: cls_sum[k] / opp[k] for k in cls_sum if opp.get(k)}
     return rates, cls
@@ -219,7 +248,7 @@ def rate(locus, parent, s, rates, cls):
     r = 1.0
     for x in e:
         floor = cls.get(edit_class(parent, x), DEFAULT_RATE)
-        r *= max(rates.get((locus, x), 0.0), floor)
+        r *= max(rates.get((locus, parent, x), 0.0), floor)
     return r
 
 
