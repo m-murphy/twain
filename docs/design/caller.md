@@ -53,8 +53,10 @@ problems the benchmarks measured:
    - Sample-specific molecule errors, which reach high shares only at low input density.
      They include damage (C→T, G→A). Above 1% share there are 37–45 per sample at 100
      parasites/µL, and none at 100,000.
-   - Repeat-length stutter, such as the GAT repeat at `Pf3D7_06_v3-0176138` (25 mixtures
-     and pure 3D7). Not yet measured.
+   - Indel errors: 5–11×10⁻⁵ per base, nearly all in the molecule, about 90% in
+     homopolymers. Homopolymer stutter grows steeply with run length: 0.1% at 6 bases,
+     0.7% at 7, 4–8% at 8–9, at the same repeats in every sample. Left unmodelled, each long
+     homopolymer is a false minor.
    - Chimeras: rare in two-strain mixtures (about 0.5 per mixture). Untested with three or
      more strains, where a real minor allele can be a mosaic of two more abundant ones.
 7. **It treats reads as independent evidence.** A reaction at 1,000 parasites/µL holds
@@ -193,7 +195,7 @@ measured parts:
 | Molecule errors, systematic | every position | rate per locus, position and substitution, learned across runs; shrunk towards the substitution type's overall rate where data is thin |
 | Molecule errors, sample-specific | every position | spread set by *N*: an error from one template in an early cycle reaches about 1/(2*N*) of reads |
 | Damage | C→T and G→A | a per-sample rate, estimated from the sample's excess of these changes over other transitions |
-| Stutter | inside repeats | rate per repeat unit and length; to be measured |
+| Stutter | inside repeats | rate per repeat, learned across runs, with a prior by unit and run length (homopolymers: about 0.1% at 6 bases, 0.7% at 7, 4–8% at 8–9) |
 | Chimeras | between called haplotypes | flagged in pass 2, not part of the error rate |
 
 Per-position rates are fitted from the molecule-error counts in the evidence tables of
@@ -407,9 +409,9 @@ need it.
 
 ## Open questions
 
-1. **Indel errors and stutter.** The error measurements skipped read pairs with an indel,
-   so indel and stutter rates are unmeasured. That measurement comes before M1's indel
-   model.
+1. **Stutter beyond homopolymers.** Homopolymer stutter is measured. Stutter in repeats with
+   longer units was small where measured (3-base units, ≤ 0.02%), but few such repeats fall
+   in the overlap. The GAT repeat at `Pf3D7_06_v3-0176138` still needs a check.
 2. **Quality scores.** In the overlap, comparing the two reads replaces quality scores.
    Outside it, are binned NextSeq and NovaSeq qualities worth using, or do per-position
    rates do as well? M1 compares both.
@@ -417,10 +419,10 @@ need it.
    from one lab's protocol, assuming *N* scales tenfold from 1,000 to 10,000. Does the factor
    hold across labs and punch sizes? Each protocol needs control mixtures at two densities
    to fit it.
-4. **Masking.** v1.0 masks tandem repeats and homopolymers in the pseudo-CIGAR after
-   calling. That hides stutter but also hides real variation: the paper reports 14 targets
-   lose more than 0.1 heterozygosity. If the stutter model works, can masking be dropped or
-   narrowed?
+4. **Masking.** v1.0 masks tandem repeats and homopolymers of ≥ 5 bases in the pseudo-CIGAR
+   after calling. That hides stutter but also hides real variation: the paper reports 14
+   targets lose more than 0.1 heterozygosity. Measured stutter is negligible below 6 bases,
+   so masking could be dropped there. Above that, the stutter model should take its place.
 5. **Overlap with moire.** The clone structure in pass 2 and moire's complexity-of-infection
    model use the same cross-locus signal. Should teaparty pass moire its calls only, or its
    clone estimates too, and how do we avoid counting the evidence twice?

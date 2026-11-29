@@ -177,6 +177,24 @@ can take it as an input).
   At 10,000/µL the templates are there and DADA2 misses them. That is where a better caller
   gains. The density from qPCR tells the caller which regime a sample is in.
 
+**Indel errors and stutter** (`indels.py`; reads with one indel of up to 8 bases and no
+other difference, inside the overlap, in the 10 pure 3D7 samples).
+
+- Indel errors are rare and almost all in the molecule: 5–11×10⁻⁵ per base, against
+  0–3×10⁻⁶ seen in one read only. They are 10–20× rarer than substitution errors.
+- About 90% are in homopolymers. Tandem repeats with longer units add little: one-unit
+  deletions of a 3-base repeat stay ≤ 0.02%.
+- Homopolymer stutter grows steeply with run length. Median share of one-base deletions:
+  0 up to 5 bases, 0.1% at 6, 0.7% at 7, 4–6% at 8–9 (max 9%). One-base insertions are
+  lower: 2% at 9.
+- The same repeats give similar shares in every sample and both runs. T×8 at
+  `Pf3D7_04_v3-0115483` is 8% in BOH22 and 5% in HFS22. T×9 at `Pf3D7_04_v3-1113421` and
+  `Pf3D7_03_v3-0221327` is 3–5% for deletions and 1.5–2% for insertions. A per-locus model
+  can learn them. Left unmodelled, each would be a false 2–8% minor.
+- v1.0 masks homopolymers of ≥ 5 bases. Stutter matters from about 7 bases up.
+- Not covered: reads with an indel and a substitution, indels over 8 bases, and loci whose
+  reads don't overlap.
+
 What this means for the error model:
 1. Compare both reads of a pair. That removes about two thirds of all errors outright.
 2. Learn molecule error rates per locus and position, across runs. Most errors at ≥ 0.5%
@@ -185,7 +203,9 @@ What this means for the error model:
    sample-specific errors appear only at low density, which is also where damage shows up.
 4. A sample-level clone prior is worth having for minors at ≥ 5% and in clean runs. At 1–2% in
    low-template samples it can't separate errors from minors.
-5. Take qPCR density as an input. It sets the expected number of input genomes, which
+5. Model stutter per homopolymer, by run length. It is predictable and reaches minor-allele
+   shares at 8 bases and up.
+6. Take qPCR density as an input. It sets the expected number of input genomes, which
    bounds the smallest real share (about 1/N), the size of one-template errors (about 1/(2N)),
    and whether a missing minor means absent or undetectable.
 

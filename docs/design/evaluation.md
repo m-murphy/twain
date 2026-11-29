@@ -104,9 +104,11 @@ have zero raw reads at 46–58 loci per sample, so no caller can call them.
 
 ## Still to build
 
-1. qPCR densities for every benchmark sample. The ENV mixtures carry density in their names
-   (1,000 and 10,000 parasites/µL), and so do the pure ISGlobal samples. The ISGlobal mixtures
-   (`Lowdil1_10`) and the AE_RND3 field samples need theirs from the lab's records.
+1. qPCR densities where we can get them. The ENV mixtures and the pure ISGlobal samples carry
+   density in their names. They fit the density-to-*N* calibration and test the qPCR prior.
+   The ISGlobal mixtures (`Lowdil1_10`) and the AE_RND3 field samples have no density yet.
+   They are scored with *N* estimated from the reads alone, which tests that fallback.
+   Production runs always have qPCR.
 2. A database builder that can leave chosen runs out, so rule 5 is automatic rather than
    something to remember.
 3. A common runner. Each set has its own scoring script. M0 should give them one entry point
