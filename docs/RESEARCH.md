@@ -81,6 +81,37 @@ different 3D7 and HB3 alleles at 5 of them), which is why the two pure HB3 sampl
   (cross-contamination). All have ≤10 reads, which pseudo-pooling priors let through.
   A minimum-read filter would remove all of them.
 
+## 5. Coded lab-control mixtures (2-, 3- and 7-strain, MAD4HAT D1)
+
+Runs `20230313_Seq_04_ENV_MixtureCTRL` and `20230320_SEQ_051520_SA` (MiSeq, 1,000 and
+10,000 parasites/µL), scored at D1 against the paper's strain truth (`bench/truth/`,
+`bench/envmix/score_envmix.py`, results in `~/data/mad4hatter_bench/envmix/scores*.txt`).
+20 of 82 mixtures fail QC: 18 with < 10,000 D1 reads, two TS5-TC2 with 1 read, and
+DS2-DC5-10000, which is labelled 40% V1S but is 100% V1S.
+
+Minor-allele recovery (loci where the major allele is called):
+
+| Mixture, minor fraction | Default (pseudo, 1e-120) | pool=false, 1e-120 | pool=false, 1e-40 | pseudo, 1e-40 |
+|---|---|---|---|---|
+| 2-strain, ≤1% | 40% | 2% | 9% | 40% |
+| 2-strain, 2% | 66% | 9% | 26% | 66% |
+| 2-strain, 5% | 81% | 18% | 42% | 81% |
+| 2-strain, 10% | 80% | 20% | 42% | 80% |
+| 3-strain, 10% | 75% | 21% | 46% | 80% |
+| 7-strain, 5% | 77% | 26% | 56% | 85% |
+| 7-strain, 10% | 97% | 50% | 85% | 97% |
+
+- Without pseudo-pooling DADA2 calls few minor alleles: at 1e-120, 2–26% below 10%. Nearly
+  all of the default's sensitivity comes from priors. On these plates every strain is the major
+  strain in some other sample, so the priors are a perfect oracle, as on the ISGlobal runs.
+  A field run sits somewhere between the pool=false and default columns.
+- Even at 1e-40 without priors, recovery at 2–10% is 26–56%. That is the baseline a new
+  caller has to beat on real data.
+- With pseudo-pooling, 1e-40 helps only the 3- and 7-strain mixtures (+5–8 points) and about
+  doubles novel false alleles. Catalog priors change nothing here (AE_RND3 catalog).
+- False alleles per mixture (default): median 2–4 alleles of other strains (contamination,
+  up to 55) and 3–10 novel alleles (1.5–4 at ≥ 1% share).
+
 ## Open questions and next measurements
 
 1. Merge rejections when a minor allele's SNP is in the forward/reverse overlap.

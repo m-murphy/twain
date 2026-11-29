@@ -13,6 +13,10 @@ Per mixture, each strain allele's expected fraction is the sum of the percentage
 carrying it. A locus counts only when its most abundant expected allele is called (otherwise it
 is a dropout). False alleles are split into "other strain" (an allele of one of the 9 strains not
 in this mixture: contamination) and "novel".
+
+QC: a mixture is excluded (and listed) if it has < MIN_READS D1 reads, or if any strain's
+observed share (median over loci where its allele is private in the mixture and >= 20 reads
+are called) is more than MAX_DEV percentage points off its label: a failed or mislabelled sample.
 """
 import csv
 import os
@@ -28,6 +32,8 @@ PANEL = os.path.join(HERE, "..", "..", "panel")
 RUNS = ["ENV_MixtureCTRL", "SEQ_051520_SA"]
 csv.field_size_limit(1 << 30)
 NAME = re.compile(r"((?:DS|TS|QS|7S)\d)-((?:DC|TC|QC|7C)\d+)-(\d+)-parasitedensity")
+MIN_READS = 10_000
+MAX_DEV = 25
 BUCKETS = [(0, 1.5, "≤1%"), (1.5, 3, "2%"), (3, 7.5, "5%"), (7.5, 12.5, "10%"),
            (12.5, 35, "15–30%"), (35, 101, "≥40%")]
 
@@ -97,10 +103,33 @@ def bucket(f):
     return next(name for lo, hi, name in BUCKETS if lo <= f < hi)
 
 
-def score(d, truth, strains, pcts):
+def qc(calls, mixture, truth):
+    """-> None if the sample passes, else the reason."""
+    reads = sum(sum(al.values()) for al in calls.values())
+    if reads < MIN_READS:
+        return f"{reads} D1 reads"
+    for st, p in mixture.items():
+        shares = []
+        for loc, by_strain in truth.items():
+            if not all(x in by_strain for x in mixture):
+                continue
+            mine = by_strain[st]
+            if any(by_strain[o] == mine for o in mixture if o != st):
+                continue
+            al = calls.get(loc, {})
+            tot = sum(n for a, n in al.items() if a in {by_strain[o] for o in mixture})
+            if tot >= 20:
+                shares.append(100 * al.get(mine, 0) / tot)
+        if len(shares) >= 5 and abs(median(shares) - p) > MAX_DEV:
+            return f"{st} labelled {p:g}%, observed {median(shares):.0f}%"
+    return None
+
+
+def score(d, truth, strains, pcts, skip=None):
     rec = defaultdict(lambda: defaultdict(lambda: [0, 0]))   # mixture size -> bucket -> [hit, n]
     dropouts = defaultdict(int)
     false_rows = []   # (sample, n_strains, density, other-strain, novel, novel >= 1%)
+    excluded = []
     for s in sorted(d):
         m = NAME.search(s)
         if not m:
@@ -110,6 +139,10 @@ def score(d, truth, strains, pcts):
             continue
         k = len(strains[mix])
         mixture = dict(zip(strains[mix], pcts[comp]))
+        why = qc(d[s], mixture, truth) if skip is None else skip.get(s)
+        if why:
+            excluded.append((s, why))
+            continue
         n_other = n_novel = n_novel1 = 0
         for loc, by_strain in truth.items():
             if not all(st in by_strain for st in mixture):
@@ -138,7 +171,7 @@ def score(d, truth, strains, pcts):
                     n_novel += 1
                     n_novel1 += n / tot >= 0.01
         false_rows.append((s, k, int(dens), n_other, n_novel, n_novel1))
-    return rec, dropouts, false_rows
+    return rec, dropouts, false_rows, excluded
 
 
 def negatives(d, truth):
@@ -156,9 +189,15 @@ def main(labels):
     truth, masks = load_truth()
     strains, pcts = load_key()
     res = {lab: None for lab in labels}
+    skip = None   # QC is decided on the first label's calls and applied to every label
     for lab in labels:
         d = load_calls(lab, masks)
-        res[lab] = (score(d, truth, strains, pcts), negatives(d, truth))
+        res[lab] = (score(d, truth, strains, pcts, skip), negatives(d, truth))
+        if skip is None:
+            skip = dict(res[lab][0][3])
+    print(f"Excluded by QC (decided on {labels[0]} calls, applied to every setting):")
+    for s, why in res[labels[0]][0][3]:
+        print(f"  {s:80s} {why}")
     sizes = sorted({k for lab in labels for k in res[lab][0][0]})
     for k in sizes:
         print(f"\nExpected-allele recovery, {k}-strain mixtures (loci where the major allele is called):")
