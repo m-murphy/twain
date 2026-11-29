@@ -9,10 +9,14 @@ Truth: bench/truth/paper_truth_D1.csv (9 strains, 166 D1 loci, masked pseudo-CIG
 allele is its unmasked pseudo-CIGAR with variants inside the paper's masked regions removed, so
 calls that differ only in masked repeats count as one allele (their reads are summed).
 
+Masks are 1-based [start, end) ranges; at each locus the union of every strain's masks is
+applied to truth and calls alike.
+
 Per mixture, each strain allele's expected fraction is the sum of the percentages of the strains
-carrying it. A locus counts only when its most abundant expected allele is called (otherwise it
-is a dropout). False alleles are split into "other strain" (an allele of one of the 9 strains not
-in this mixture: contamination) and "novel".
+carrying it. Recovery counts a locus only when its most abundant expected allele is called
+(otherwise it is a dropout). False alleles are counted at every locus, dropouts included, and are
+split into "other strain" (an allele of one of the 9 strains not in this mixture: contamination)
+and "novel". Novel alleles are also split by how they differ from the closest expected allele.
 
 QC: a mixture is excluded (and listed) if it has < MIN_READS D1 reads, or if any strain's
 observed share (median over loci where its allele is private in the mixture and >= 20 reads
@@ -66,9 +70,28 @@ def load_truth():
                 continue
             o, mk = ops(r["pseudo_cigar"])
             loc = conv[old]
-            truth[loc][r["Strain"].replace("DD2", "Dd2")] = frozenset(o)
-            masks.setdefault(loc, mk)
+            truth[loc][r["Strain"].replace("DD2", "Dd2")] = o
+            masks.setdefault(loc, set()).update(mk)
+    # One locus (Pf3D7_07_v3-1028330) has strain-specific masks. Use the union of every
+    # strain's masks at a locus, for truth and calls alike.
+    for loc, by_strain in truth.items():
+        for st, o in by_strain.items():
+            by_strain[st] = unmasked(o, masks[loc])
     return truth, masks
+
+
+def unmasked(o, mk):
+    """Drop variants inside masked [start, end) ranges (1-based, as in the pseudo-CIGAR)."""
+    return frozenset(x for x in o if not any(a <= x[0] < b for a, b in mk))
+
+
+def edit_class(a, expected):
+    """Novel allele -> how it differs from the closest expected allele: '1 indel', '1 SNP', '2+ edits'."""
+    diff = min((a ^ e for e in expected), key=len)
+    if len(diff) > 2 or (len(diff) == 2 and {x[0] for x in diff} != {next(iter(diff))[0]}):
+        return "2+ edits"
+    # One edit shows as 1 op (added/removed) or 2 ops at one position (base changed).
+    return "1 indel" if any(x[1] in "ID" for x in diff) else "1 SNP"
 
 
 def load_key():
@@ -93,8 +116,7 @@ def load_calls(label, masks):
                 if loc not in masks:
                     continue
                 o, _ = ops(r["pseudocigar_unmasked"])
-                mk = masks[loc]
-                o = frozenset(x for x in o if not any(a <= x[0] < b + 1 for a, b in mk))
+                o = unmasked(o, masks[loc])
                 d[f"{run}:{r['sample_name']}"][loc][o] += int(r["reads"])
     return d
 
@@ -129,6 +151,7 @@ def score(d, truth, strains, pcts, skip=None):
     rec = defaultdict(lambda: defaultdict(lambda: [0, 0]))   # mixture size -> bucket -> [hit, n]
     dropouts = defaultdict(int)
     false_rows = []   # (sample, n_strains, density, other-strain, novel, novel >= 1%)
+    false_kinds = defaultdict(lambda: defaultdict(int))   # n_strains -> edit class -> novel alleles
     excluded = []
     for s in sorted(d):
         m = NAME.search(s)
@@ -152,11 +175,10 @@ def score(d, truth, strains, pcts, skip=None):
                 exp[by_strain[st]] += p
             called = d[s].get(loc, {})
             major = max(exp, key=exp.get)
-            if major not in called:
-                dropouts[k] += 1
-                continue
+            dropped = major not in called
+            dropouts[k] += dropped
             for a, f in exp.items():
-                if f < 100:
+                if f < 100 and not dropped:
                     b = rec[k][bucket(f)]
                     b[1] += 1
                     b[0] += a in called
@@ -170,8 +192,9 @@ def score(d, truth, strains, pcts, skip=None):
                 else:
                     n_novel += 1
                     n_novel1 += n / tot >= 0.01
+                    false_kinds[k][edit_class(a, exp)] += 1
         false_rows.append((s, k, int(dens), n_other, n_novel, n_novel1))
-    return rec, dropouts, false_rows, excluded
+    return rec, dropouts, false_rows, excluded, false_kinds
 
 
 def negatives(d, truth):
@@ -217,6 +240,11 @@ def main(labels):
                 sub = [r for r in rows if r[1] == k and r[2] == dens]
                 f = lambda i: f"{median(r[i] for r in sub):5.1f} ({max(r[i] for r in sub):3d})"
                 print(f"  {lab:12s} {k}-strain {dens:>6d}/µL n={len(sub):3d}   {f(3)} | {f(4)} | {f(5)}")
+    print("\nNovel false alleles by how they differ from the closest expected allele (all mixtures):")
+    for lab in labels:
+        fk = res[lab][0][4]
+        for k in sizes:
+            print(f"  {lab:12s} {k}-strain  " + "  ".join(f"{c}: {fk[k][c]}" for c in ("1 SNP", "1 indel", "2+ edits")))
     print("\nNegative controls (calls, of which strain alleles, reads, max reads in one call):")
     for lab in labels:
         for s, n, st, reads, mx in res[lab][1]:

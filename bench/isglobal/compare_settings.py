@@ -32,6 +32,7 @@ def score(d, cig, truth, joined):
     rec = defaultdict(lambda: defaultdict(lambda: [0, 0]))   # frac -> kind -> [hit, n]
     dropout = defaultdict(int)                                # frac -> loci with major missing
     false_all, false_1 = [], []
+    kinds = defaultdict(int)                                  # edit class -> false alleles
     for s in sorted(d):
         p = S.parse(s)
         if not p or p[1] in (0, 100) or "k135_95" in s:
@@ -62,9 +63,21 @@ def score(d, cig, truth, joined):
                 if x not in (t3[t], to[t]):
                     nf += 1
                     n1 += n / tot >= 0.01
+                    kinds[edit_class(cig.get((t, x)), [cig.get((t, t3[t])), cig.get((t, to[t]))])] += 1
         false_all.append(nf)
         false_1.append(n1)
-    return rec, dropout, false_all, false_1
+    return rec, dropout, false_all, false_1, kinds
+
+
+def edit_class(cigar, expected):
+    """False allele -> how it differs from the closest expected allele: '1 SNP', '1 indel', '2+ edits'."""
+    ops = lambda c: {(int(m[0]), m[1]) for m in re.findall(r"(\d+)([ACGTN]|[ID]=?[ACGTN]*)", c or "") }
+    if cigar is None or any(e is None for e in expected):
+        return "unknown"
+    diff = min((ops(cigar) ^ ops(e) for e in expected), key=len)
+    if len(diff) > 2 or len({p for p, _ in diff}) > 1:
+        return "2+ edits"
+    return "1 indel" if any(k[0] in "ID" for _, k in diff) else "1 SNP"
 
 
 def negatives(d, truth):
@@ -114,13 +127,17 @@ def main(labels):
     for lab in labels:
         fa, f1 = res[lab][0][2], res[lab][0][3]
         print(f"  {lab:16s} all {median(fa):5.1f} {max(fa):4d}   >=1%: {median(f1):5.1f} {max(f1):4d}   total {sum(fa)}")
+    print("\nFalse alleles by how they differ from the closest expected allele (all mixtures):")
+    for lab in labels:
+        kinds = res[lab][0][4]
+        print(f"  {lab:16s} " + "  ".join(f"{c}: {kinds[c]}" for c in ("1 SNP", "1 indel", "2+ edits", "unknown")))
     print("\nNegative controls (calls, of which strain alleles, reads, max reads in one call):")
     for lab in labels:
         negs = res[lab][1]
         tot = sum(x[1] for x in negs)
         strain = sum(x[2] for x in negs)
         print(f"  {lab:16s} {tot} calls in {len(negs)} negatives, {strain} are 3D7/Dd2/HB3 alleles, "
-              f"max reads per call {max(x[4] for x in negs)}")
+              f"max reads per call {max((x[4] for x in negs), default=0)}")
         for s, n, st, reads, mx in negs:
             if n:
                 print(f"      {s:24s} {n:4d} calls ({st} strain), {reads} reads")

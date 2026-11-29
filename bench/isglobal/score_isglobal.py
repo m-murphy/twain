@@ -33,8 +33,12 @@ def load():
             for r in csv.DictReader(fh, delimiter="\t"):
                 if not r["target_name"].startswith("Pf3D7"):
                     continue
-                d[f"{run}:{r['sample_name']}"][r["target_name"]][r["asv"]] = int(r["reads"])
-                cig[(r["target_name"], r["asv"])] = r["pseudocigar_unmasked"]
+                # Joined (non-overlapping) ASVs: DADA2 joins the reads with one N, teaparty
+                # with ten. Score them as the same allele.
+                asv = re.sub("N+", "N", r["asv"])
+                al = d[f"{run}:{r['sample_name']}"][r["target_name"]]
+                al[asv] = al.get(asv, 0) + int(r["reads"])
+                cig[(r["target_name"], asv)] = r["pseudocigar_unmasked"]
     return d, cig
 
 
