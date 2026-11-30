@@ -123,16 +123,24 @@ read is a sequencing error.
 
 - Read errors: 2.0–2.2×10⁻³ per base in every sample. Comparing the two reads removes them.
 - Molecule errors: 0.8–1.3×10⁻³ per base. 11–15% are C→T or G→A, with no difference between
-  the low-density BOH22 samples and HFS22.
+  the low-density BOH22 samples and HFS22. *Correction (2026-11-29 review):* among the errors
+  that reach a high share, damage is 56–83% in BOH22's low-density samples and absent in
+  HFS22. Pooling over all errors hid that.
 - Molecule errors that reach ≥ 1% of the reads at a position (positions with ≥ 500 pairs)
   depend on input density: 37–45 per sample at 100/µL, 3–5 at 1,000/µL, 2–23 at 10,000/µL,
   0 at 100,000/µL. At ≥ 2%: 9–11 at 100/µL, none above.
 - 63% of molecule errors at ≥ 0.5% recur: the same change appears at ≥ 0.1% in at least half
   of the other pure samples, across both runs. They are almost all A→G and T→C. The
   sample-specific ones add C→T and G→A (80 of 364).
-- Across a run's pure samples, error counts are close to Poisson given each position's rate:
-  median dispersion index 1.1–1.3. Excess spread is concentrated in BOH22, the low-density
-  run (9% of events above 5, against 3% in HFS22).
+- Across a run's pure samples, the median dispersion index of error counts is 1.1–1.3.
+  *Correction:* this is not "close to Poisson". With 4–6 samples a Poisson's median index is
+  about 0.8–0.9, so there is excess spread, and BOH22's tail is heavy (9% of events above 5,
+  against 3% in HFS22).
+- Single-read errors are not all scattered. Some recur at fixed positions outside the
+  overlap: in pure 3D7 at 100,000/µL (HFS22), T→A at `Pf3D7_13_v3-1146788` position 135
+  (reverse read only) holds 9.2% and 8.5% of reads in two replicates, and A→T at
+  `Pf3D7_05_v3-0395919` position 62 (forward read only) 8.9% and 8.2%. Comparing reads can't
+  remove these; they need per-run site rates.
 - Not covered: indel errors and stutter (read pairs with an indel were skipped), and the 9–10
   loci per sample whose reads don't overlap.
 
@@ -146,6 +154,9 @@ read is a sequencing error.
 | ENV 2-strain | 0.46–2.06 (5%), 0.42–1.73 (10%) | 34 of 50 / 15 of 65 |
 | ENV 3- and 7-strain | 0.40–1.70 (3-strain, 10%), 0.43–1.90 (7-strain, 5%) | / 15 of 49 |
 
+- *Caveat:* bands and false alleles here come from DADA2 calls, so missed minors are absent
+  and the bands are truncated. The caller no longer uses clone structure (caller.md R9), so
+  this is not being redone.
 - In a clean run the clone structure is tight, and false alleles fall outside it.
 - In low-template or noisier runs, a strain's share varies about twofold across loci. At
   1–2% minor most false alleles sit inside the band. At 5–10% most fall outside.
@@ -159,7 +170,9 @@ can take it as an input).
   composition: the difference in minor share at each locus between the two densities cancels
   amplification bias. Its variance gives about 20–45 effective template genomes per locus at
   1,000/µL (median 28, assuming tenfold more at 10,000/µL). On its own, 10,000/µL is
-  1.3–7× tighter than 1,000/µL.
+  1.3–7× tighter than 1,000/µL. *Correction:* this uses DADA2 calls, where a missed minor
+  becomes a zero share. The design review's estimate from raw evidence is about 32 (54 with
+  minors ≥ 5% only); to reproduce in M1c.
 - Pure 3D7: the largest sample-specific molecule-error share implies about 10–17 genomes at
   100/µL and 44–57 at 1,000/µL. Above that the estimate levels off at 30–70, so error
   shares stop tracking density beyond 1,000/µL.
@@ -201,8 +214,8 @@ What this means for the error model:
    are recurring polymerase errors (A→G and T→C) at fixed positions.
 3. Model what's left per sample, with a spread that grows as input density falls. High-share
    sample-specific errors appear only at low density, which is also where damage shows up.
-4. A sample-level clone prior is worth having for minors at ≥ 5% and in clean runs. At 1–2% in
-   low-template samples it can't separate errors from minors.
+4. No sample-level clone prior (caller.md R9): COI is estimated downstream, and it helped only
+   as a tie-breaker in the review's ablation.
 5. Model stutter per homopolymer, by run length. It is predictable and reaches minor-allele
    shares at 8 bases and up.
 6. Take qPCR density as an input. It sets the expected number of input genomes, which
@@ -256,9 +269,35 @@ label `tp-m1p`):
   two-edit variant shares, by depth, cuts false alleles to DADA2's level at the 99th
   percentile (1–5 per mixture), but halves minor recovery. The minor strain's own alleles fall
   in the null, so the floor rises to the minor's share.
-- So the next step is the sample-level clone structure (M2), moved ahead of tuning M1. A
-  real minor matches the clone proportions shared across the sample's loci; one-template
-  errors scatter. *N* (from qPCR or from the data) sets how far a share may stray.
+- ~~So the next step is the sample-level clone structure.~~ Superseded: a review found that
+  most false alleles came from bugs in the prototype's fit and from unmodelled mechanisms
+  (jackpots, damage, single-read sites), and that a clone prior helps only as a tie-breaker.
+  The user then ruled out clone structure in the caller (R9).
+
+**Scorer fixes** (2026-11-29). ISGlobal: DADA2 joins non-overlapping reads with one N,
+teaparty with ten, and the scorer counted each joined locus as a miss plus a false allele.
+ENV: masks are [start, end) and the test dropped the base after each mask (33 fake dropouts
+for DADA2 default); one locus has strain-specific masks, now unioned; false alleles are now
+counted at dropout loci too. Numbers above this line predate the fixes.
+
+**M1a, pass 1** (label `tp-m0b`). Indels up to 40 bases (was 8, which dropped 7–10% of pairs
+at the two 9-base ISGlobal loci); read disagreements resolved against agreeing pairs. At the
+M0 placeholder thresholds, ISGlobal indel-locus recovery went from 48/127 to 98/129 (DADA2
+default 82/124).
+
+**Prototype with a fixed fit** (label `tp-m1q`, against `tp-m1p0`: the old fit on the same
+evidence). The fit now uses every allele present in a sample as a parent, not only a ≥ 50%
+major, and drops the 30% variant rule that removed long-homopolymer stutter.
+
+| | DADA2 default | DADA2 `pool=false` 1e-40 | old fit | new fit |
+|---|---|---|---|---|
+| ENV 2-strain recovery at 2 / 5 / 10% | 66 / 81 / 81% | 26 / 42 / 42% | 50 / 73 / 75% | 53 / 76 / 78% |
+| ENV novel false alleles per 2-strain mixture, 1,000 / 10,000/µL | 4 / 5 | 6 / 9 | 89 / 42 | 53 / 9 |
+| ISGlobal SNP recovery at 2 / 5 / 10% | 72 / 82 / 97% | | 67 / 76 / 93% | 70 / 82 / 99% |
+| ISGlobal false alleles per mixture | 10 | | 101 | 88 |
+
+What's left is what the three-stage model in caller.md targets: jackpots at 1,000/µL and,
+on NextSeq, recurring single-read errors.
 
 ## Open questions and next measurements
 

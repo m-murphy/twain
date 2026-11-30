@@ -1,19 +1,21 @@
 # Allele caller design
 
-Status: draft, 2026-11-29. Replaces DADA2 1.28 in `R/dada_overlaps.R`.
+Status: draft, 2026-11-29 (third revision). Replaces DADA2 1.28 in `R/dada_overlaps.R`.
 
-This document says what the new caller must do, based on what the benchmarks showed DADA2
-getting wrong and on measurements of where errors come from, and proposes a design. How the
-caller is judged is in [evaluation.md](evaluation.md). The evidence behind each point is in
-`docs/RESEARCH.md` (§4–6) and `docs/spec/dada2-algorithm-walkthrough.md`.
+This document says what the new caller must do and how it is built. The requirements come
+from what the benchmarks showed DADA2 getting wrong and from measurements of where errors
+come from. The model comes from those measurements, from what the M1 prototype got wrong,
+and from a design review. How the caller is judged is in [evaluation.md](evaluation.md). The
+evidence is in `docs/RESEARCH.md` (§4–7) and `docs/spec/dada2-algorithm-walkthrough.md`.
 
 ## Problem
 
 For each sample and amplicon, teaparty must report the true alleles and their read counts.
-MAD4HAT is used to measure complexity of infection and allele frequencies, so the alleles
-that matter most are minority clones at 1–10% of a sample's parasites. A false allele at 2%
-is as damaging as a missed one: it adds a clone that isn't there. A minor that was never in
-the reaction is a third case. The caller should say so, rather than report it as absent.
+MAD4HAT is used to measure complexity of infection (COI) and allele frequencies, so the
+alleles that matter most are minority clones at 1–10% of a sample's parasites. A false
+allele at 2% is as damaging as a missed one: it adds a clone that isn't there. A minor that
+was never in the reaction is a third case. The caller should say so, rather than report it as
+absent.
 
 ## What's wrong with DADA2 for this panel
 
@@ -21,64 +23,63 @@ DADA2 was built for 16S communities with hundreds of taxa. It works on MAD4HAT, 
 problems the benchmarks measured:
 
 1. **Its sensitivity is borrowed from the rest of the plate.** Without pseudo-pooling, DADA2
-   recovers 9% of 2% minors and 42% of 10% minors in two-strain lab mixtures, even at
-   OMEGA_A 1e-40. Pseudo-pooling lifts that to 66% and 80%, because a sequence called in two
+   recovers 26% of 2% minors and 42% of 10% minors in two-strain lab mixtures, even at
+   OMEGA_A 1e-40. Pseudo-pooling lifts that to 66% and 81%, because a sequence called in two
    samples on the plate gets a test that is more than 100 orders of magnitude easier. On
    control plates every strain is the major strain somewhere, so the prior acts as an
    oracle. On a field plate the same prior helps only alleles that are common on that plate.
 2. **The same mechanism carries contamination.** An allele that is real in one sample earns
    the easy test in every other sample. Lab mixtures carry a median of 2–4 alleles from
-   strains that aren't in them, up to 55 in one sample. Blank DBS controls have up to 97
+   strains that aren't in them, up to 56 in one sample. Blank DBS controls have up to 97
    calls.
 3. **It is blind to some indel-only alleles.** DADA2 compares sequences by counting
-   substitutions only. Two sequences that differ by an indel alone look identical unless the
-   end-free alignment turns the indel into substitutions near a read end. At
-   `Pf3D7_08_v3-1375056` the minor allele was called 0 of 24 times. Across all ISGlobal
-   mixtures, indel-only minors are recovered at 66%.
+   substitutions only. At `Pf3D7_08_v3-1375056` the minor allele was called 0 of 24 times.
+   Across all ISGlobal mixtures, indel-only minors are recovered at 66%.
 4. **It denoises the forward and reverse reads separately, then requires an exact merge.**
    A minor allele with a SNP in the overlap has to be called in both directions, or
-   `mergePairs(maxMismatch = 0)` drops its pairs. It also never compares the two reads, and
-   that comparison alone removes two thirds of all errors (problem 6).
+   `mergePairs(maxMismatch = 0)` drops its pairs. It never compares the two reads, and that
+   comparison alone removes two thirds of all errors.
 5. **Amplicons longer than the read pair get a run-dependent fake allele.** For about 9 D1
    loci the reads don't overlap, so v1.0 joins them with Ns. The joined sequence depends on
    read length and trimming, so the same strain calls a different allele in BOH22 than in
-   HFS22. Minors at these loci are recovered at 52%.
+   HFS22.
 6. **Its error model has the wrong shape.** DADA2 fits one error rate per substitution type
-   and quality score, for the whole run. The measured errors in pure 3D7 have different
-   parts:
-   - Sequencing errors seen in one read of a pair: 2×10⁻³ per base in every sample.
+   and quality score, for the whole run. The measured errors have several parts, each with
+   its own behaviour (RESEARCH.md §6):
+   - Sequencing errors seen in one read of a pair: about 2×10⁻³ per base. Most are
+     scattered, but some recur at fixed positions. In pure 3D7 at 100,000 parasites/µL on
+     NextSeq, a T→A at `Pf3D7_13_v3-1146788` position 135 holds 9.2% and 8.5% of the reads
+     in two replicates, and an A→T at `Pf3D7_05_v3-0395919` position 62 holds 8.9% and 8.2%.
+     Both positions are read by one read only, so comparing the reads can't remove them.
    - Errors in the molecule, seen in both reads: about 1×10⁻³ per base. Most that reach
      0.5% of the reads at a position (63%) recur at the same position in other samples and
-     runs. They are polymerase hotspots, almost all A→G and T→C.
+     runs: polymerase hotspots, almost all A→G and T→C.
    - Sample-specific molecule errors, which reach high shares only at low input density.
-     They include damage (C→T, G→A). Above 1% share there are 37–45 per sample at 100
-     parasites/µL, and none at 100,000.
+     Among those that reach a high share, damage (C→T, G→A) is 56–83% in BOH22's
+     low-density samples and absent in HFS22.
    - Indel errors: 5–11×10⁻⁵ per base, nearly all in the molecule, about 90% in
-     homopolymers. Homopolymer stutter grows steeply with run length: 0.1% at 6 bases,
-     0.7% at 7, 4–8% at 8–9, at the same repeats in every sample. Left unmodelled, each long
-     homopolymer is a false minor.
-   - Chimeras: rare in two-strain mixtures (about 0.5 per mixture). Untested with three or
-     more strains, where a real minor allele can be a mosaic of two more abundant ones.
+     homopolymers. Homopolymer stutter grows steeply with run length (0.1% at 6 bases, 0.7%
+     at 7, 4–8% at 8–9) and differs between runs (8.0% against 4.9% at the same T×8).
+   - Chimeras: rare in two-strain mixtures (about 0.5 per mixture). In mixtures of three or
+     more strains a real minor can be a mosaic of two more abundant alleles.
 7. **It treats reads as independent evidence.** A reaction at 1,000 parasites/µL holds
-   about 28 effective genomes per locus. Its 100,000 reads carry about 28 genomes' worth of
-   information about which alleles are present. DADA2's test uses the read count. At that
-   density, minor recovery at 1–5% matches the share of loci expected to hold any
-   minor-strain genome (30% against 24% expected at 1% minor, 70% against 75% at 5%). At
-   10,000 parasites/µL the genomes are there, and DADA2 misses many of them (49% against 94%
-   at 1% minor).
+   roughly 30–55 effective genomes per locus (a design-review estimate from the raw
+   evidence, still to reproduce; from DADA2 calls we got 28, biased low by missed minors). Its reads carry about that many genomes' worth of information. One template error
+   in an early PCR cycle reaches about 1/(2*N*) of the reads: a jackpot that a read-count
+   test calls real.
 
 ## Requirements
 
 **R1. Sensitivity without help from the plate.** A sample's calls come from its own reads,
-models learned across runs, the sample's qPCR density, and the pinned allele database
-(R8). A 5% minor must be called whether or not another sample on the plate carries it. R1 is
-measured with a neutral database prior, so the database can only add to it. The baseline is
-DADA2 `pool=false` 1e-40: 26%, 42% and 42% recovery at 2%, 5% and 10% minor in two-strain lab
-mixtures.
+models learned across runs, the run calibration, the sample's qPCR density, and the pinned
+allele database. A 5% minor must be called whether or not another sample on the plate
+carries it. R1 is measured with a neutral database prior. The baseline is DADA2 `pool=false`
+1e-40: 26%, 42% and 42% recovery at 2%, 5% and 10% minor in two-strain lab mixtures.
 
-**R2. Evidence and mechanism on every call.** Each call carries its posterior probability,
-the error expectation it beat, and the priors that applied. Each likely artifact carries a
-flag naming its mechanism: `chimera`, `stutter`, `damage`, `contamination`.
+**R2. Evidence on every call.** Each call carries its posterior probability, the error
+expectation it beat, the priors that applied, and flags naming likely artifact mechanisms
+(`chimera`, `stutter`, `damage`, `single_read_site`, `contamination`, `low_confidence`).
+Calls are flagged, not removed.
 
 **R3. Indels are first-class.** Differences are measured by alignment over the full
 sequence, so an indel-only allele is tested like a SNP allele.
@@ -92,200 +93,312 @@ segments, forward and reverse, with the unsequenced gap left out. It doesn't dep
 length.
 
 **R6. Evidence is capped by input genomes.** The caller takes each sample's qPCR density as
-a required input, turns it into an expected number of input genomes per locus, *N*, and
-refines *N* from the sample's reads. Every test treats the reads as at most *N* independent
-observations. Where a clone's expected genome count at a locus is too low to be sampled
-reliably, the caller reports that locus as undetectable for that clone, not as absent.
+a required input and turns it into an expected number of input genomes per locus, *N*. Every
+test models template sampling and PCR amplification, so the reads count as at most about *N*
+independent observations. Where an allele at share *f* would have fewer than one expected
+genome (*N·f* < 1), the caller reports the locus as unable to detect it, not as evidence of
+absence.
 
-**R7. Batch invariance by default.** Given the same database snapshot and calibration, a
-sample called alone or inside a run of 384 gives the same calls. The one exception is the
-contamination step. It is plate-aware by design, runs as a separate named step, and only
+**R7. Calls are reproducible from named inputs.** A sample's calls depend only on its own
+level-1 evidence, its qPCR density, the run calibration, the locus error model and the
+database snapshot. Called alone or inside a run of 384, with the same inputs, it gets the
+same calls. Fitting the run calibration is a separate, explicit step
+(`teaparty calibrate-run`). The contamination step is the one plate-aware step, and it only
 adds flags.
 
 **R8. Priors come from across runs, not from within one.** An allele database built from
-every run we have sequenced supplies prior evidence, and pseudo-pooling is dropped. A
-within-run prior helps only alleles common on that plate, and it amplifies contamination. On
-in-silico mixtures of AE_RND3 field samples, catalog priors lifted recovery above 5% minor
-from 70–78% to 92–97%. That catalog came from the same run, with the mixed samples excluded.
-The database must avoid the catalog's failure, where recurring errors in it passed an easy
-test and false alleles rose.
+every run we have sequenced supplies prior odds, and pseudo-pooling is dropped. Recurring
+errors must not be able to build up odds in it.
 
-**R9. Deterministic and fast.** Same input, same output, in any thread count. A NovaSeq run of
-384 samples should be called in minutes on one node.
+**R9. No complexity of infection in the caller.** The caller decides each locus on its own,
+given *N*, the damage rate and the database. It doesn't use clone structure or COI across
+loci to decide which haplotypes are real. COI and clone proportions are estimated downstream
+(moire, pfaser) from these calls, and using the same cross-locus signal in both places would
+count it twice and make downstream estimates look more certain than they are. Downstream
+tools get calibrated per-call evidence instead (R2), so they can model caller error.
 
-**R10. Downstream compatibility.** The caller writes `dada2.clusters.txt` in the v1.0
+**R10. Deterministic and fast.** Same input, same output, in any thread count. A NovaSeq run
+of 384 samples should be called in minutes on one node.
+
+**R11. Downstream compatibility.** The caller writes `dada2.clusters.txt` in the v1.0
 layout, so `teaparty annotate` and v1.0 consumers keep working. The new evidence and flags go
-in extra columns.
+in extra columns and side tables.
 
 ## Design overview
 
-`teaparty call` works in two passes.
+The caller is a layered store. Level 1 is what the reads say, written once. Everything else
+is a fit over it, and each fit is versioned and pinned.
 
-- **Pass 1** reads one sample's demux store and writes an evidence table: every distinct
-  haplotype at each locus, with its counts and its relationships to more abundant haplotypes.
-  It uses nothing but that sample's reads and the locus error model. It runs once per sample,
-  and its output is kept.
-- **Pass 2** decides which haplotypes are real, from the evidence table plus information
-  shared at three levels. It never re-reads reads, so it takes seconds per run and can be
-  rerun whenever a shared input changes.
-
-| Level | Learned from | Feeds into pass 2 as |
-|---|---|---|
-| Locus | all samples of all accepted runs | the error model: molecule error rates per position, stutter rates per repeat |
-| Sample | the sample's qPCR density and all its loci | *N* (input genomes), the clone structure, the damage rate |
-| Population | the allele database | prior odds per haplotype |
+| Layer | Built from | Holds | Changes when |
+|---|---|---|---|
+| Level 1: evidence | one sample's demux store (pass 1) | haplotypes per locus with read support, which bases were read twice, read disagreements | pass 1 changes; then regenerated from the archived demux stores |
+| Locus error model | level 1 of all accepted runs | per-locus, per-edit molecule error rates; stutter per repeat | refit as runs are accepted |
+| Run calibration | level 1 of one run, shrunk toward the locus model | run-level rate scales, single-read error sites, amplification noise, contamination rate | `teaparty calibrate-run` |
+| Sample | the sample's qPCR density and its own evidence | *N*, damage rate | every call |
+| Population | the allele database | prior odds per haplotype | new snapshot |
 
 ```text
-demux store ─► pass 1 (per sample) ─► evidence table ─┐
-                    ▲                                 ├─► pass 2 (per sample) ─► calls ─► contamination flags (per run, optional)
-   locus error model (pinned)       qPCR density ─────┤
-                                    database snapshot ┘
-evidence tables of accepted runs ─► locus error model fit, database bundles
+demux store ─► pass 1 ─► level 1 (immutable, per sample) ──┬─► calibrate-run ─► run calibration ─┐
+                                                           │                                    │
+                    locus error model (pinned) ────────────┼────────────────────────────────────┤
+                    database snapshot (pinned) ────────────┤                                    │
+                    qPCR density ──────────────────────────┴─► pass 2 (per sample) ◄────────────┘
+                                                                     │
+                                                                     ▼
+                                                    calls ─► contamination flags (per run)
+level 1 of accepted runs ─► locus error model fit, database build
 ```
 
-Pass 2 is a per-amplicon mixture model, an idea taken from VILOCA: reads come from a few
-true haplotypes with frequencies, and errors from each of them. The three levels enter as
-its error process, its frequency prior and its haplotype prior. The error model is our own.
-VILOCA, like DADA2, draws errors independently per base from quality scores, which doesn't
-fit what we measured.
+Pass 2 never re-reads reads. It takes seconds per run and can be rerun whenever a pinned
+input changes.
 
-## Pass 1: the evidence table
+## Level 1: evidence from one sample
 
-### Haplotypes from read pairs
+### Pass 1: haplotypes from read pairs
 
-The demux store keeps, per amplicon, a table of (forward unique, reverse unique, count) and
-summed qualities per position for each unique.
+Built in `src/call.rs`. Per amplicon, the demux store holds a table of (forward unique,
+reverse unique, count) and mean qualities per position for each unique.
 
-- **Overlapping amplicons.** Merge each unique pair into one insert sequence. In the
-  overlap, a base where both reads agree is taken as observed. A base where they disagree is
-  a sequencing error in one read: take the reference-consistent or higher-quality base, and
-  count the disagreement for the read-error model. Disagreements never drop the pair.
-- **Non-overlapping amplicons.** The haplotype is the tuple (forward segment, reverse
-  segment). Both segments are trimmed to a fixed length per locus, set by the panel, so the
-  allele doesn't change with read length.
-- Dereplicate the merged haplotypes per sample and locus.
+- **Overlap.** Each locus's overlap interval comes from the panel reference and the run's
+  read lengths. The current code takes it from the sample's most common read pair, which
+  misclassifies loci with few reads (a 4-pair locus was marked non-overlapping) and must
+  change.
+- **Merging.** Each read pair is placed at the reference overlap, shifted by up to ±40 bases
+  for indels. Shifts beyond 8 bases need a 30-base overlap, because short overlaps at large
+  shifts match by chance in AT-rich repeats. Pairs whose overlap disagrees at more than 20%
+  of positions are dropped and counted (0.1–0.2% of pairs on ISGlobal).
+- **Disagreements.** Where the reads disagree, one of them is wrong, so the molecule is one
+  of 2^*k* candidate sequences. Each candidate is scored by the number of fully agreeing
+  pairs that support it (plus 0.5) and by the probability, from both reads' qualities, that
+  the chosen read is right and the other wrong. The best candidate wins. Quality alone picks
+  the wrong base about 40% of the time.
+- **Non-overlapping amplicons.** The haplotype is the pair (forward segment, reverse
+  segment), each trimmed to a fixed length per locus set by the panel (R5). The current code
+  joins them with ten Ns, as an interim form.
 
-### What the table holds
+### What level 1 holds
 
-Per sample and locus:
+Write-once Parquet, partitioned by pass-1 version and run, queried with DuckDB. No server,
+safe on the lab share.
 
-- every distinct haplotype with at least 2 read pairs, with its read-pair count and a
-  quality summary. Singletons are kept only as counts per likely parent.
-- for each haplotype, links to more abundant haplotypes within a small edit distance. Each
-  link lists the events (substitutions with their type, indels, repeat-unit changes) and
-  their positions.
-- per-position counts of differences from the major haplotype, split into molecule
-  (both reads) and read (one read). These are what the locus error model is fitted from.
+| Table | One row per | Columns |
+|---|---|---|
+| `run` | run | platform, read lengths, panel version, pass-1 version, date, lab |
+| `sample` | sample | run, qPCR density, sample type (field, control, negative), batch key, total read pairs |
+| `locus` | sample × locus | overlap interval, pairs in, pairs dropped |
+| `haplotype` | sample × locus × haplotype | sequence, read pairs, pairs that needed disagreement resolution, mean quality |
+| `position_error` | sample × locus × position × change | read-pair counts by evidence kind: in both reads, in the forward read only, in the reverse read only, resolved disagreement |
+| `link` | sample × locus × haplotype × parent | the edits from each more abundant haplotype within a small edit distance |
 
-Per sample: total read pairs, qPCR density, and the panel and caller versions.
-
-The table is small, tens of haplotypes per locus, and stored next to the demux store in a
-versioned format. Pass 2, the error-model fit and the database all read it. None of them
-reads reads.
+`position_error` is what separates molecule errors (both reads) from read errors (one
+read), and what lets the run calibration find recurring single-read errors. Singletons are
+kept as counts per likely parent, not as rows.
 
 ## The error model
 
-The probability that a molecule of true haplotype *p* is read as haplotype *s* combines the
-measured parts:
+### Three stages
 
-| Part | Where it applies | How it is set |
+Reads at one locus in one sample come from a few true alleles through three stages, each
+with its own error process.
+
+```text
+Sample s, locus l, true alleles h_1..h_K with shares w_1..w_K (free per locus; no clone structure)
+
+1. Templates
+   n_k ~ Poisson(N_s · w_k)                               N_s from qPCR (below)
+   an allele with n_k = 0 is absent from the reaction: P = exp(-N_s · w_k)
+   post-PCR share of allele k: proportional to n_k, times amplification noise Gamma(α, α)
+   and a locus amplification bias
+
+2. Molecule errors, from each allele k and each edit e
+   damage, before PCR:        M_0 ~ Poisson(2 n_k δ_s,e)        each reaches ≈ p_k / (2 n_k)
+   polymerase, PCR cycle c:   M_c ~ Poisson(2 n_k (1+η)^(c-1) μ_r,l,e)
+                                                                each reaches ≈ p_k / (2 n_k (1+η)^c)
+   cycles after c_max merge into a smooth background share ≈ (C - c_max) μ / (1+η)
+
+3. Reads
+   read-pair counts ~ Multinomial(R_s,l, molecule shares)
+   plus read errors at rate ε_r,l,e, only at bases one read covers
+```
+
+For a candidate haplotype one edit from allele *k*, integrating out the early-cycle error
+counts and the amplification noise gives a closed form: a mixture of *c*_max + 2 negative
+binomials. Component *c* has weight 1 − exp(−λ_c), where λ_c is the expected number of error
+molecules from cycle *c*, and mean *R*·(background + *p_k* / (2 *n_k* (1+η)^*c*)). The last
+component is the background alone. For high-rate edits (long homopolymer stutter, λ_c ≳ 0.3)
+it switches to a moment-matched negative binomial. Edits further away use products of
+one-edit rates. Chimeras enter as a rate proportional to the product of their parents'
+shares.
+
+What the stages explain:
+
+- **Jackpots.** The prototype's read-count negative binomial, with variance λ + φλ², turns
+  into a Poisson when λ ≪ 1, so it cannot produce a one-template error at 2%. Here the 2%
+  comes from component *c* = 1 at *N* ≈ 25.
+- **Why damage matters more than its rate.** Damage happens before cycle 1, so every damage
+  event is a full 1/(2*N*) jackpot. Per unit of mean rate it makes 25–30 times more
+  high-share errors than polymerase errors (estimated). That fits damage being 11–15% of all
+  molecule errors but most of the high-share ones in low-density samples.
+- **Why single-read errors need their own rates.** They arise after PCR, so they never
+  jackpot, but some are systematic at fixed positions. They are fitted per run and apply
+  only where one read covers the base.
+
+### Parameters by level
+
+| Level | Parameter | Meaning |
 |---|---|---|
-| Sequencing errors | positions covered by one read only | per-base rates from quality scores, checked against the overlap's read-error counts |
-| Sequencing errors | overlap | removed by comparing the two reads |
-| Molecule errors, systematic | every position | rate per locus, position and substitution, learned across runs; shrunk towards the substitution type's overall rate where data is thin |
-| Molecule errors, sample-specific | every position | spread set by *N*: an error from one template in an early cycle reaches about 1/(2*N*) of reads |
-| Damage | C→T and G→A | a per-sample rate, estimated from the sample's excess of these changes over other transitions |
-| Stutter | inside repeats | rate per repeat, learned across runs, with a prior by unit and run length (homopolymers: about 0.1% at 6 bases, 0.7% at 7, 4–8% at 8–9) |
-| Chimeras | between called haplotypes | flagged in pass 2, not part of the error rate |
+| Global | *C*, η, α | PCR cycles, efficiency, amplification noise; from the protocol, then fitted to pure samples |
+| Global | μ_class | prior molecule error rate per edit class (12 substitutions; stutter by repeat unit and length) |
+| Global | κ_lab | input genomes per locus per parasite/µL, per lab protocol |
+| Locus | μ_l,e | molecule error rate per locus and edit, fitted across runs, shrunk toward μ_class |
+| Run | τ_r,class | run scale on the locus rates (stutter, A→G hotspots) |
+| Run | ε_r,l,e | single-read error rate per site |
+| Run | α_r, κ_r | amplification noise and density-to-*N* factor, when the run informs them |
+| Run | contamination rate | from negatives and misplaced strain alleles; used only for flags |
+| Sample | *N_s* | input genomes per locus: log *N_s* ~ Normal(log κ·density, σ_N²), refined from the sample's evidence |
+| Sample | δ_s | damage rate on C→T and G→A, from the sample's excess of these changes |
+| Population | ω_l,h | database prior odds per haplotype, capped |
 
-Per-position rates are fitted from the molecule-error counts in the evidence tables of
-accepted runs. A position where any sample shows the alternative at ≥ 20% is a variant, not
-an error, and is left out. The fitted model is pinned and versioned like the database, so
-calls stay reproducible.
+### Fitting the rates
+
+Locus and run rates are empirical-Bayes estimates, as in deepSNV and Shearwater: the
+observed error count at an edit, summed over samples, plus a pseudo-count at the class rate,
+divided by the parent's reads plus the pseudo-count. Real minors must stay out of the rates,
+which is what broke the prototype:
+
+- A haplotype that is the most abundant at its locus in any sample, or a major allele in the
+  database, is never an error.
+- Each allele present in a sample is a parent, not only the top one. Mixtures are fitted
+  as well as pure samples.
+- The parent floor is 50 reads, not 500, so low-depth loci get fitted rates. In
+  ENV_MixtureCTRL several loci never reach 500 reads, fell back to class rates, and had their
+  1.5–8% recurring errors called as alleles.
+- A two-component fit across samples down-weights samples where an edit's share is an
+  outlier. Errors recur at similar shares in most samples, while a real minor is absent from
+  most samples and present at 2–10% in a few.
+- Molecule rates are fitted from both-read evidence, and read rates from single-read
+  evidence.
+
+## Run calibration: `teaparty calibrate-run`
+
+Fits the run-level parameters once per run and writes them to a pinned file, so pass 2 can
+call each sample independently (R7).
+
+**Inputs.** The run's level 1, the locus error model, the samples' qPCR densities and sample
+types.
+
+**Fits**, each shrunk toward the cross-run value so a run with little information stays
+close to it:
+
+1. Molecule error rate scales per class, for example stutter by homopolymer length.
+2. Single-read error sites: positions where a single-read change recurs across the run's
+   samples.
+3. Amplification noise α, from pure or high-density samples.
+4. The density-to-*N* factor, when the run has a density series or enough samples.
+5. The run's contamination and index-hopping rate, from negatives and from strain alleles
+   in samples that shouldn't carry them. This only feeds the contamination flags.
+
+When a sample is called, its own contribution can be left out of the rates, so a real minor
+never sets its own error rate.
+
+**Output.** About one row per locus and edit, plus run-level scalars. Identified by a content
+hash and recorded with the pass-1 version, the locus-model version and the samples used.
+Stored in the run level of the store.
+
+**Small runs.** A top-up of five samples, or a run with no pure or high-density samples, gets
+a calibration close to the cross-run model and is reported as weakly fitted. A run can reuse
+another run's calibration from the same flow cell.
+
+**Controls.** Pure controls are the best source of error rates and are used for them. They
+never contribute allele priors. Per-batch calibration within a run (plate, PCR batch) is
+added only if residuals show batch effects.
 
 ## Pass 2: deciding what's real
 
-### Per locus: a mixture model
+### Per sample: *N* and damage
 
-For one sample and locus, the reads come from a set of true haplotypes *H* with frequencies
-*w*. Each true haplotype also produces error haplotypes at the rates of the error model.
-Pass 2 chooses *H* and *w* to maximise the posterior:
+- ***N*.** The prior is the qPCR density × κ. In the ENV mixtures, the raw evidence gives
+  about 32 genomes per locus at 1,000 parasites/µL, or 54 counting only minors of 5% or more
+  (design-review estimate, to reproduce in M1c). The
+  sample's own evidence refines it, mostly from how high its sample-specific errors reach.
+  Reads alone identify *N* only up to about 50–70, so at 10,000/µL and above the qPCR prior
+  carries the information. The reads may pull *N* down, for example after poor extraction,
+  and a large gap from the prior is a QC flag.
+- **Damage.** δ_s is the sample's excess of C→T and G→A one-edit errors over the run's
+  other transitions.
 
-- **Likelihood.** Read-pair counts given *H*, *w* and the error model, with variance capped
-  by *N*. The reads are treated as an over-sample of about *N* genomes, not as independent
-  observations.
-- **Frequency prior (sample level).** *w* should match the sample's clone structure (next
-  section).
-- **Haplotype prior (population level).** Database odds for each haplotype in *H*. Neutral
-  without a database.
+### Per locus: stepwise Bayes factors
 
-Inference starts from the most abundant haplotype and adds candidates in order of
-abundance, as DADA2 does, refitting *w* after each step. A candidate joins *H* when its
-posterior probability of being real passes a threshold. Each call records that posterior,
-and whether it would pass with a neutral database prior (`needs_prior`).
+1. Haplotypes in order of reads; the most abundant is called.
+2. Each candidate with at least *y*_min reads gets a Bayes factor: the probability of its
+   count if it is a real allele (its share fitted) against the probability under the
+   three-stage null from the called alleles. The prior odds are a neutral one-edit prior
+   (about 600 single-SNP neighbours at a 200-base locus, so roughly 2×10⁻⁴), times the
+   database odds.
+3. A candidate is called when its posterior passes *P*_call. Shares are refit after each
+   addition.
+4. A backward pass re-tests each call given all the others and drops those that no longer
+   pass, which fixes order effects of the greedy forward pass.
 
-### Per sample: input genomes and clone structure
+Each call records its posterior, the expected error reads, whether it passes with a neutral
+database prior (`needs_prior`), and its flags.
 
-- ***N*.** The prior is qPCR density × a calibration factor per lab protocol, fitted from
-  control mixtures. In the ENV mixtures it is about 28 genomes per locus at 1,000
-  parasites/µL. *N* is refined per sample from two signals: how much each clone's share
-  varies across loci beyond amplification bias, and how high its sample-specific errors
-  reach. A large gap between the qPCR prior and the estimate is reported as a QC flag.
-- **Clone structure.** A small set of clone proportions shared by every locus in the sample.
-  A locus's frequency for an allele should be the sum of the proportions of the clones that
-  carry it. The spread allowed around that sum comes from *N* (binomial sampling) plus
-  amplification bias. Bias is measured about twofold across loci in noisier runs, and
-  ±15–35% in a clean run. Pass 2 alternates between fitting each locus with the current
-  proportions and re-estimating the proportions from all loci.
-- **Detectability.** A clone at proportion *f* has *N·f* expected genomes at a locus. It is
-  missing from the reaction with probability e^(−*N·f*). Where that probability is high, the
-  locus is reported as undetectable for that clone, not as evidence of absence.
+### What separates a real minor from an error
 
-Measured limits of the sample level: it separates errors from minors at 5% and above in
-every run, and at all fractions in a clean run. At 1–2% minor in low-input samples it
-can't, because a real single-genome minor and a one-template error reach the same share
-(about 1/*N* against 1/(2*N*)). There, *N* doesn't fix the call. It flags it as
-`low_confidence` and says why.
+Estimated Bayes factors for a haplotype at 2% of 1,000 reads, from the three-stage model with
+assumed PCR constants (*C* = 30, η = 0.9, α = 8). These are illustrations until the constants
+are fitted:
 
-The clone structure here and complexity-of-infection estimation downstream (moire) must not
-both use the same evidence. Otherwise downstream estimates look more certain than they are.
-Open question 5.
+| Haplotype | log₁₀ BF, *N* = 40 (1,000/µL) | log₁₀ BF, *N* = 300 (10,000/µL) |
+|---|---|---|
+| one-SNP transversion in the overlap | +4.1 | +11.5 |
+| A→G/T→C at a 0.5% hotspot | +1.5 | +2.1 |
+| C→T/G→A in a damaged sample | +2.2 | +9.4 |
+| one-SNP at a single-read base | +3.8 | +7.0 |
+| two edits from the nearest allele | +8.8 | +19.5 |
+
+Against prior odds of about 10⁻³·⁷ for a one-SNP neighbour:
+
+- At 10,000/µL, *N* alone separates real 2% minors from errors by several orders of
+  magnitude.
+- At 1,000/µL, two-edit minors pass. A one-SNP minor at 2% is at the boundary. The
+  database can settle it: restricting the alternatives to the alleles seen in the population
+  adds about 2 log₁₀ units. Otherwise the call carries `low_confidence`. Under R9, clone
+  structure is not used to settle it.
+- Recurring hotspots stay hard at any density. The database's artifact evidence and the
+  hotspot's fitted rate are what keep them out.
+
+### Detectability
+
+An allele at share *f* has *N·f* expected genomes at a locus, and is missing from the
+reaction with probability exp(−*N·f*). The per-sample output gives the share below which a
+locus can't detect an allele, so downstream tools can treat those loci as uninformative.
 
 ### Artifact flags
 
-Each flag compares a call with one mechanism. Calls are flagged, not removed, so filtering
-stays a reporting choice.
-
 - **`chimera`.** The allele equals the left part of one called allele joined to the right
-  part of another, both more abundant, at a count chimera formation could produce. In
-  mixtures of three or more strains a real minor can be such a mosaic, so the flag only states
-  the possibility.
-- **`stutter`.** One repeat unit added to or removed from a more abundant allele, inside a
-  known repeat, at a count consistent with the stutter rate.
-- **`damage`.** One C→T or G→A edit from a more abundant allele, in a sample whose damage
-  rate is high.
+  part of another, both more abundant. In mixtures of three or more strains a real minor can
+  be such a mosaic, so a hard filter cost 16 points of recovery in the 7-strain mixtures.
+- **`stutter`.** One repeat unit from a more abundant allele, at a count consistent with the
+  stutter rate.
+- **`damage`.** One C→T or G→A from a more abundant allele, in a sample with a high damage
+  rate.
+- **`single_read_site`.** The edit is at a run-calibrated single-read error site.
 - **`low_confidence`.** The posterior passed, but the call sits where real minors and
   one-template errors overlap, given *N*.
 
 ### Contamination (per run, optional)
 
-This step runs after every sample has been called. It flags and never adds:
-
-- It estimates a per-run contamination rate from blank controls, plus allele shares that
-  only make sense as contamination.
-- An allele gets `contamination` when it is a major allele in another sample on the plate
-  and its share is within what that rate predicts.
-
-With the clone structure, contamination often shows up as an extra low clone whose alleles
-match another sample on the plate at nearly every locus. That's easier to see across loci
-than one locus at a time. This is the one step that breaks batch invariance, and it only
-affects flags.
+Runs after every sample has been called, and only adds flags. An allele gets
+`contamination` when it is a major allele in another sample on the plate and its share is
+within what the run's contamination rate predicts. Lab-strain alleles in field samples are
+checked first.
 
 ## The allele database
 
 A versioned database of alleles per locus, built from every run we sequence, supplies the
-haplotype prior. It replaces pseudo-pooling: it knows the population's alleles rather than
-the plate's, and a contaminant on today's plate gets no help from it.
+haplotype prior (R8). It replaces pseudo-pooling: it knows the population's alleles rather
+than the plate's, and a contaminant on today's plate gets no help from it.
 
 **What it stores, per locus and allele:**
 
@@ -300,73 +413,48 @@ the plate's, and a contaminant on today's plate gets no help from it.
   V1S, U659, 7G8 and others), and the region of each contributing run
 
 **Prior odds** grow with independent evidence, mostly with the number of distinct runs and
-labs where the allele was a major, and they are capped. Recurring artifacts get odds below
-1. Lab-strain alleles get no extra odds from control samples, because a contaminant from the
-lab's own control strains is the most common false allele.
+labs where the allele was a major, and they are capped (ω_max) so a known allele can't pass
+on 2–3 reads, the range of index hopping. Recurring artifacts get odds below 1. Lab-strain
+alleles get no odds from control samples.
 
-**Errors can't reinforce themselves.** Only calls that pass with a neutral prior
-(`needs_prior = false`) count towards an allele's odds. A call that needed the prior is
-stored but never raises them. Otherwise an artifact that slipped in once would pass more
-easily in every later run and be counted again each time.
+**Errors can't reinforce themselves.** Only calls that pass with a neutral prior count
+toward an allele's odds. A call that needed the prior is stored but never raises them.
 
 **Snapshots.** Calling reads one immutable snapshot, identified by a content hash, and
-records it in the output. Given a snapshot, calls are deterministic and batch-invariant.
-Because pass 2 is cheap, recalling a run against a new snapshot takes seconds, but it stays a
-deliberate step.
+records it in the output.
 
 ### Running it centrally in a lab
 
-The shared database is a store of evidence that only grows, plus snapshots built from it.
-Calling never touches the store directly.
+The database is level 3 of the store: a fit over the level-1 evidence and the calls of
+accepted runs.
 
 ```text
-run ─► teaparty call ─► calls
-                  └──► evidence bundle ─► lab bundle store ─► teaparty db build ─► snapshot.sqlite
-                                          (append-only)        (chosen bundles)      + manifest
-                                                                                         │
-             teaparty call --db snapshot.sqlite ◄────────────────────────────────────────┘
+run ─► level 1 + calls ─► evidence bundle ─► lab bundle store ─► teaparty db build ─► snapshot
+                                             (append-only)       (chosen bundles)     + manifest
 ```
 
-- **Evidence bundle.** One file per run, written by `teaparty call`. Per locus and allele it
-  holds the counts of calls that passed with a neutral prior, as major and as minor, and the
-  artifact statistics. A header holds the run metadata: lab, region, platform, date, panel
-  and caller versions, snapshot used, and which samples were controls. It holds no sample
-  identifiers, and it is named by the hash of its contents.
+- **Evidence bundle.** One file per run. Per locus and allele, the counts of calls that
+  passed with a neutral prior, as major and as minor, and the artifact statistics. A header
+  holds run metadata (lab, region, platform, date, panel and caller versions, snapshot used,
+  which samples were controls). No sample identifiers. Named by the hash of its contents.
 - **Bundle store.** A directory, for example on the lab share. Files are added, never
   edited. A run is withdrawn by adding a withdrawal record for its hash.
-- **Acceptance.** A bundle joins the lab's accepted set by a curator's decision or an
-  automatic gate: clean negative controls, a low contamination rate, an accepted caller
-  version. A run with heavy damage, like BOH22, can stay out of the database without being
-  deleted.
-- **`teaparty db build`.** Turns a list of bundles into one read-only SQLite snapshot plus a
-  manifest of the bundle hashes, builder version and parameters. The same inputs always give
-  the same snapshot. Leaving runs out for evaluation is a shorter list, and withdrawing a bad
-  run is a rebuild.
-- Snapshots are read from a path or a URL, so calls work offline.
+- **Acceptance.** A bundle joins the accepted set by a curator's decision or an automatic
+  gate: clean negative controls, a low contamination rate, an accepted caller version.
+- **`teaparty db build`.** Turns a list of bundles into one read-only snapshot plus a
+  manifest. The same inputs always give the same snapshot. Leaving runs out for evaluation is
+  a shorter list.
 
-Why not a shared database server or one shared SQLite file:
+Write-once files suit the lab share: SQLite with several writers corrupts on NFS and CIFS,
+and both share mounts are network storage. Several labs share by copying bundles, which hold
+allele sequences and counts per run, nothing about samples.
 
-- SQLite with several writers corrupts on NFS and CIFS, and both lab share mounts are
-  network storage. Write-once bundles and read-only snapshots are safe there.
-- One lab needs a directory and the CLI, not a server. An HTTP service that serves snapshots
-  can come later, if several labs pull from one place.
-- With one bundle per run, a bad run is easy to find and remove.
-
-**Several labs.** Each lab keeps its own bundle store. Sharing means copying bundles, which
-hold allele sequences and counts per run, nothing about samples. A snapshot can combine
-bundles from several labs, with a weight per lab.
-
-**When the caller changes.** Bundles record the caller version, and the builder accepts a
-configured set of versions. The archived demux stores are the source of truth. After a
-change to pass 1, the lab regenerates the evidence tables and bundles. After a change to
-pass 2 alone, the evidence tables stay valid.
+**When the caller changes.** The archived demux stores are the source of truth. A change to
+pass 1 regenerates level 1 and the bundles. A change to pass 2 alone reuses level 1.
 
 **Bootstrapping.** The first snapshot comes from field runs called with a neutral prior,
-starting with AE_RND3 and the other runs on the lab share. The truth tables for the lab
-strains are loaded with the `lab_strain` tag.
-
-The locus error model is built the same way: fitted from the evidence tables of accepted
-runs, versioned, and pinned in each call's output.
+starting with AE_RND3 and the other runs on the lab share. The lab-strain truth tables are
+loaded with the `lab_strain` tag.
 
 ## Output
 
@@ -374,65 +462,94 @@ runs, versioned, and pinned in each call's output.
 
 | Column | Meaning |
 |---|---|
-| `posterior` | Posterior probability that the haplotype is real |
-| `expected_error_reads` | Reads expected as errors from the other haplotypes in *H* |
-| `share` | Reads ÷ the sample's reads at the locus |
-| `prior_log10_odds` | Database prior (0 when neutral) |
+| `posterior` | probability that the haplotype is real |
+| `log10_bf` | log₁₀ Bayes factor against the error null, before priors |
+| `expected_error_reads` | reads expected as errors at this haplotype under the null |
+| `share` | reads ÷ the sample's reads at the locus |
+| `prior_log10_odds` | database prior (0 when neutral) |
 | `needs_prior` | `true` if the call fails with a neutral prior |
-| `flags` | `chimera`, `stutter`, `damage`, `contamination`, `low_confidence` |
+| `flags` | `chimera`, `stutter`, `damage`, `single_read_site`, `contamination`, `low_confidence` |
 
-A per-sample table adds *N* (qPCR prior and estimate), the clone proportions, the damage rate,
-and the share below which a clone is undetectable. A per-locus table gives, for each
-sample's clones, the probability that the locus was undetectable for it. Each output records
-the caller version, error-model version, database snapshot and calibration.
+A per-sample table gives *N* (qPCR prior and estimate), the damage rate, and the share below
+which a locus can't detect an allele. A per-locus table gives each locus's detection limit
+for the sample. Each output records the caller version, pass-1 version, locus-model version,
+run calibration and database snapshot.
+
+These are what downstream COI and phasing tools need to model caller error (R9): a
+probability per call, and which loci could have seen a minor at all.
 
 For non-overlapping amplicons the sequence column keeps the v1.0 N-joined form for
 compatibility. The two segments are written to a separate column.
+
+## What the prototype showed
+
+The M1 prototype (`bench/caller_proto/pass2.py`) fitted per-edit rates as a quantile of
+shares across samples and tested each haplotype with a read-count negative binomial. On the
+same pass-1 evidence (RESEARCH.md §7):
+
+| | DADA2 default | DADA2 `pool=false` 1e-40 | prototype |
+|---|---|---|---|
+| ENV 2-strain recovery at 2 / 5 / 10% | 66 / 81 / 81% | 26 / 42 / 42% | 53 / 76 / 78% |
+| ENV novel false alleles per mixture, 1,000 / 10,000/µL | 4 / 5 | 6 / 9 | 53 / 9 |
+| ISGlobal SNP recovery at 2 / 5 / 10% | 72 / 82 / 97% | | 70 / 82 / 99% |
+| ISGlobal indel-locus recovery | 66% | | 77% |
+| ISGlobal false alleles per mixture | 10 | | 88 |
+
+Without help from the plate it is far more sensitive than DADA2 `pool=false`, and as clean
+at 10,000/µL. It fails where the model above says it should: jackpots at 1,000/µL, and
+recurring single-read errors on NextSeq that it can't tell from molecule errors. Its
+constants (rate quantile, φ, thresholds) are replaced by the parameters above.
 
 ## Plan
 
 | Step | Delivers | Done when |
 |---|---|---|
-| M0 | `teaparty call` skeleton reading the demux store and writing `dada2.clusters.txt`; CoreHPC environment for benchmark runs | the benchmark runs end to end with the new subcommand |
-| M1 | Pass 1 (merged pairs, R3, R4; evidence table), the locus error model, pass 2 per locus with *N* from qPCR and a neutral database prior | beats DADA2 `pool=false` 1e-40 at 2–10% minor on the training runs, without more novel false alleles |
-| M2 | Sample level: clone structure, *N* refined from data, detectability (R6) | false alleles at ≥ 5% minor fall, and undetectable loci explain most misses at 1,000/µL |
-| M3 | Allele database (R8): bundles, snapshots, prior odds | on field-sample mixtures, a snapshot built without the test runs beats M2 at 2–10% minor without more novel false alleles; recurring artifacts get odds below 1 |
-| M4 | Artifact flags: chimera, stutter, damage, low confidence | flagged calls account for most of the remaining novel false alleles |
-| M5 | Non-overlapping amplicons (R5) | the same strain gets the same allele in BOH22 and HFS22 |
-| M6 | Contamination step | most other-strain alleles in the lab mixtures are flagged; negatives have no unflagged calls |
-| M7 | Hold-out evaluation | reported on runs never used for tuning; see [evaluation.md](evaluation.md) |
+| M0 | `teaparty call` skeleton; CoreHPC benchmark environment | done |
+| M1a | Pass-1 fixes: indels up to 40 bases, disagreement resolution, fixed scorers | done; indel-locus recovery 38% → 76% at placeholder thresholds |
+| M1b | Level-1 writer: overlap from the panel reference, `position_error` by evidence kind, Parquet tables | the store reproduces the current evidence tables and splits single-read from both-read changes |
+| M1c | Fit the three-stage constants (*C*, η, α, κ) on pure samples and the density series | predicted and observed error-share tails agree in pure 3D7 at 100–100,000/µL |
+| M1d | Locus error model, `calibrate-run`, pass 2 with stepwise Bayes factors, *N* and damage, neutral database | beats DADA2 `pool=false` 1e-40 at 2–10% minor on the training runs without more novel false alleles |
+| M2 | Detectability and flags (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) | flagged calls account for most of the remaining novel false alleles; undetectable loci explain most misses at 1,000/µL |
+| M3 | Allele database: bundles, snapshots, prior odds | a snapshot built without the test runs beats M2 at 2–10% minor without more novel false alleles; recurring artifacts get odds below 1 |
+| M4 | Non-overlapping amplicons (R5) | the same strain gets the same allele in BOH22 and HFS22 |
+| M5 | Contamination step | most other-strain alleles in the lab mixtures are flagged; negatives have no unflagged calls |
+| M6 | Hold-out evaluation | reported on runs never used for tuning; see [evaluation.md](evaluation.md) |
 
-M1 decides whether the error model works on its own. M2 and M3 measure what the sample and
-population levels add on top. Each result goes into this document before the next step. The
-database comes after M1 and M2 on purpose: its evidence must come from calls that didn't
+The database comes after M1–M2 on purpose: its evidence must come from calls that didn't
 need it.
+
+## Constants that remain
+
+| Constant | Meaning | Set from |
+|---|---|---|
+| κ_lab | input genomes per locus per parasite/µL | control series at two or more densities |
+| *C*, η, α | PCR cycles, efficiency, amplification noise | protocol, then pure-sample error tails |
+| σ_N | spread of *N* around the qPCR prior | control mixtures |
+| pseudo-count | strength of shrinkage toward class rates | cross-validation on training runs |
+| ω_max | cap on database prior odds | index-hopping range; blank controls |
+| *P*_call, *y*_min | posterior threshold, minimum reads | training-run ROC and blank controls |
+| *c*_max | early cycles modelled as jackpots | numerical; results stop changing at 4 |
 
 ## Open questions
 
-1. **Stutter beyond homopolymers.** Homopolymer stutter is measured. Stutter in repeats with
-   longer units was small where measured (3-base units, ≤ 0.02%), but few such repeats fall
-   in the overlap. The GAT repeat at `Pf3D7_06_v3-0176138` still needs a check.
-2. **Quality scores.** In the overlap, comparing the two reads replaces quality scores.
-   Outside it, are binned NextSeq and NovaSeq qualities worth using, or do per-position
-   rates do as well? M1 compares both.
-3. **Calibrating density to *N*.** About 28 genomes per locus at 1,000 parasites/µL comes
-   from one lab's protocol, assuming *N* scales tenfold from 1,000 to 10,000. Does the factor
-   hold across labs and punch sizes? Each protocol needs control mixtures at two densities
-   to fit it.
-4. **Masking.** v1.0 masks tandem repeats and homopolymers of ≥ 5 bases in the pseudo-CIGAR
-   after calling. That hides stutter but also hides real variation: the paper reports 14
-   targets lose more than 0.1 heterozygosity. Measured stutter is negligible below 6 bases,
-   so masking could be dropped there. Above that, the stutter model should take its place.
-5. **Overlap with moire.** The clone structure in pass 2 and moire's complexity-of-infection
-   model use the same cross-locus signal. Should teaparty pass moire its calls only, or its
-   clone estimates too, and how do we avoid counting the evidence twice?
-6. **Minimum read floor.** Blank 3 in ENV_MixtureCTRL has a 101-read call. Is it bench
-   contamination or index hopping? Should the floor be absolute, scaled to run depth, or
-   replaced by the contamination step?
-7. **What downstream tools need.** Do moire and the lab's other tools want flagged calls
-   removed, kept with flags, or both?
-8. **Database prior strength and scope.** How high can prior odds go before a known allele
-   passes on 2–3 reads, the range of index hopping? Should the odds come from runs in the same
-   region only?
+1. **Per-locus capture.** Do low-depth loci capture fewer templates (*N* at the locus below
+   the sample's *N*) or only amplify less efficiently? A scalar *N* underpredicts jackpots in
+   the first case. Testable on the ENV 1,000 and 10,000/µL series before M1d.
+2. **Stutter beyond homopolymers.** Stutter in repeats with longer units was small where
+   measured (≤ 0.02% for 3-base units). The GAT repeat at `Pf3D7_06_v3-0176138` still needs a
+   check.
+3. **Quality scores at single-read bases.** Are binned NextSeq and NovaSeq qualities worth
+   using there, on top of run-calibrated site rates? M1d compares both.
+4. **Calibrating density to *N* across labs.** Does κ hold across labs and punch sizes? Each
+   protocol needs control mixtures at two densities to fit it.
+5. **Masking.** v1.0 masks tandem repeats and homopolymers of ≥ 5 bases after calling. That
+   hides stutter but also real variation (14 targets lose more than 0.1 heterozygosity).
+   Stutter is negligible below 6 bases, so masking could be dropped there and replaced by the
+   stutter model above.
+6. **Minimum read floor.** Blank 3 in ENV_MixtureCTRL has a 101-read call. Bench
+   contamination or index hopping? The contamination step should answer this.
+7. **Flagged calls downstream.** Do moire, pfaser and the lab's other tools want flagged
+   calls kept with flags, removed, or both outputs?
+8. **Database scope.** Should prior odds come from runs in the same region only?
 9. **Sharing the database.** Collaborators' runs (ISGlobal, NICD) would broaden it, which
-   needs agreement on what leaves each lab. The design keeps sample identifiers out.
+   needs agreement on what leaves each lab.
