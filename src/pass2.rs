@@ -51,6 +51,8 @@ pub struct Params {
     pub pseudo: f64,
     pub phi: f64,
     pub jackpot: Option<Jackpot>,
+    /// Model two-error lineages (two-edit children) as jackpots too.
+    pub double_jackpots: bool,
 }
 
 /// Stage-2 settings (caller.md, "Three stages").
@@ -64,8 +66,13 @@ pub struct Jackpot {
     pub alpha: f64,
     /// Early cycles modelled as jackpots; later ones are background.
     pub cmax: usize,
-    /// A locus's templates scale with its depth over the sample's median, capped at this.
+    /// A locus's templates scale with its depth over the sample's median, clamped to
+    /// [min_depth_ratio, max_depth_ratio]. Both 1 = every locus gets the sample's N.
     pub max_depth_ratio: f64,
+    pub min_depth_ratio: f64,
+    /// With a qPCR density, refine N from the sample's own error tail with prior
+    /// log N ~ Normal(log(kappa x density), sigma_n^2). None = N is kappa x density.
+    pub sigma_n: Option<f64>,
     /// qPCR density (parasites/µL) per sample name; samples without one get N from their reads.
     pub densities: HashMap<String, f64>,
 }
@@ -398,7 +405,7 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
             continue;
         }
         let depth: u64 = hs.iter().map(|h| h.pairs).sum();
-        let ratio = p.jackpot.as_ref().map_or(1.0, |j| (depth as f64 / m.median_depth[si]).min(j.max_depth_ratio));
+        let ratio = p.jackpot.as_ref().map_or(1.0, |j| (depth as f64 / m.median_depth[si]).clamp(j.min_depth_ratio, j.max_depth_ratio));
         for (h, id) in &parents {
             c.n.push(((l.locus.clone(), *id), h.pairs));
             opportunities(h.seq, h.span, &mut c.cls_opp, h.pairs as f64);
@@ -531,9 +538,10 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
                         (t..names.len())
                             .step_by(threads)
                             .map(|si| {
-                                let n = match j.densities.get(&names[si]) {
-                                    Some(&d) => (j.kappa * d).max(1.0),
-                                    None => estimate_genomes(&tails[si], si as u32, m_ref, j),
+                                let prior = j.densities.get(&names[si]).map(|&d| (j.kappa * d).max(1.0));
+                                let n = match (prior, j.sigma_n) {
+                                    (Some(n0), None) => n0,
+                                    (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma)),
                                 };
                                 (si, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
                             })
@@ -688,15 +696,19 @@ fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
     gamma_q(j.alpha, j.alpha * x * m)
 }
 
-/// Input genomes N for a sample without a qPCR density: the N that best explains how many of its
-/// non-recurrent transition errors seen by both reads reach 1-2% and 2-20% of their parent,
-/// given the run's rates (Poisson likelihood over a grid of N). Few large errors give a large N
-/// (jackpots then barely matter); many give a small one.
-fn estimate_genomes(t: &Tail, si: u32, m: &Model, j: &Jackpot) -> f64 {
-    let (observed, units) = tail_counts(t, si, m, j, &[0, 1, 2, 3]);
+/// Input genomes N from the sample's own error tail: the N that best explains how many of its
+/// non-recurrent A>G/T>C errors seen by both reads reach 1-2% and 2-20% of their parent, given
+/// the run's rates (Poisson likelihood over a grid of N). C>T/G>A are left out so damage can't
+/// pose as a small N. With `prior` = (kappa x density, sigma), the qPCR prior
+/// log N ~ Normal(log(kappa x density), sigma^2) is added (MAP); without, maximum likelihood.
+fn estimate_genomes(t: &Tail, si: u32, m: &Model, j: &Jackpot, prior: Option<(f64, f64)>) -> f64 {
+    let (observed, units) = tail_counts(t, si, m, j, &[0, 3]);
     let grid: Vec<f64> = (0..=60).map(|k| 2.0 * 10f64.powf(k as f64 / 15.0)).collect(); // 2 .. 20,000
     grid.into_iter()
-        .map(|n| (poisson_loglik(&observed, &expected_tail(&units, n, 0.0, j)), n))
+        .map(|n| {
+            let lp = prior.map_or(0.0, |(n0, sd)| -0.5 * ((n.ln() - n0.ln()) / sd).powi(2));
+            (poisson_loglik(&observed, &expected_tail(&units, n, 0.0, j)) + lp, n)
+        })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map_or(f64::INFINITY, |x| x.1)
 }
@@ -781,29 +793,32 @@ fn log10_tail_nb(n: u64, mean: f64, phi: f64) -> f64 {
 impl Model {
     /// Templates of a parent with `pairs` of the locus's `tot` read pairs in sample `sample`.
     fn templates(&self, sample: u32, tot: u64, pairs: u64, j: &Jackpot) -> f64 {
-        let ratio = (tot as f64 / self.median_depth[sample as usize]).min(j.max_depth_ratio);
+        let ratio = (tot as f64 / self.median_depth[sample as usize]).clamp(j.min_depth_ratio, j.max_depth_ratio);
         (self.n_genomes[sample as usize] * ratio * pairs as f64 / tot as f64).max(1.0)
     }
 }
 
 /// log10 P(Y >= n) under the jackpot null: background mean `bg` pairs (sequencing errors, other
-/// parents, late cycles) plus, from the main parent (`np` pairs, molecule rate `mol`, `t`
-/// templates), a jackpot from early cycle c with probability 1 - exp(-lambda_c).
+/// parents, late cycles: `late`) plus, from the main parent (`np` pairs, `t` templates), a
+/// jackpot from early cycle c with probability 1 - exp(-lambda_c), where lambda_c =
+/// 2T (1+eta)^(c-1) mus[c-1] and the jackpot reaches 1/(2T (1+eta)^c) of the parent.
 /// `delta` > 0 adds damage: a cycle-0 jackpot (lesions before PCR) reaching 1/(2T).
-fn log10_tail_jackpot(n: u64, bg: f64, np: f64, mol: f64, t: f64, delta: f64, phi: f64, j: &Jackpot) -> f64 {
-    let mu = mol * (1.0 + j.eta) / j.cycles;
-    let late = np * mol * (j.cycles - j.cmax as f64).max(0.0) / j.cycles;
+#[allow(clippy::too_many_arguments)]
+fn log10_tail_jackpot(n: u64, bg: f64, np: f64, t: f64, mus: &[f64], late: f64, delta: f64, phi: f64, j: &Jackpot) -> f64 {
     let base = bg + late;
-    let mut comps: Vec<(f64, f64)> = (1..=j.cmax)
-        .map(|c| {
-            let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu;
-            (lam, 2.0 * t * (1.0 + j.eta).powi(c as i32))
+    let mut comps: Vec<(f64, f64)> = mus
+        .iter()
+        .enumerate()
+        .map(|(i, mu)| {
+            let c = i as i32 + 1;
+            (2.0 * t * (1.0 + j.eta).powi(c - 1) * mu, 2.0 * t * (1.0 + j.eta).powi(c))
         })
         .collect();
     if delta > 0.0 {
         comps.push((2.0 * t * delta, 2.0 * t));
     }
-    if comps.iter().any(|(lam, _)| *lam > 0.3) {
+    let total_w: f64 = comps.iter().map(|(lam, _)| -(-lam).exp_m1()).sum();
+    if comps.iter().any(|(lam, _)| *lam > 0.3) || total_w > 0.5 {
         // many early mutants (high-rate edits such as long-homopolymer stutter): moment-matched
         let mean = base + np * comps.iter().map(|(l, m)| l / m).sum::<f64>();
         let var_extra = np * np * comps.iter().map(|(l, m)| l * (1.0 + 1.0 / j.alpha) / (m * m)).sum::<f64>();
@@ -811,21 +826,32 @@ fn log10_tail_jackpot(n: u64, bg: f64, np: f64, mol: f64, t: f64, delta: f64, ph
     }
     let ln10 = std::f64::consts::LN_10;
     let mut terms = Vec::with_capacity(comps.len() + 1);
-    let mut rest = 1.0;
     for (lam, m) in &comps {
         let w = -(-lam).exp_m1();
-        rest -= w;
         if w > 0.0 {
             terms.push(w.ln() + ln10 * log10_tail_nb(n, base + np / m, 1.0 / j.alpha));
         }
     }
-    terms.push(rest.max(0.0).ln() + ln10 * log10_tail_nb(n, base, phi));
+    terms.push((1.0 - total_w).ln() + ln10 * log10_tail_nb(n, base, phi));
     let mx = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     if mx == f64::NEG_INFINITY {
         return f64::NEG_INFINITY;
     }
     let lse = mx + terms.iter().map(|t| (t - mx).exp()).sum::<f64>().ln();
     (lse / ln10).min(0.0)
+}
+
+/// The jackpot-eligible part of a candidate's null from one parent.
+struct JackpotTerm {
+    np: f64,
+    t: f64,
+    /// per-cycle rate of making the candidate from the parent, cycles 1..cmax
+    mus: Vec<f64>,
+    /// mean pairs from late cycles
+    late: f64,
+    delta: f64,
+    /// expected pairs from this parent (for choosing the main parent)
+    weight: f64,
 }
 
 fn complex_rate(p: &[u8], s: &[u8]) -> f64 {
@@ -846,11 +872,10 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         if s.pairs < p.min_reads || (s.pairs as f64) < p.min_share * tot as f64 {
             break;
         }
-        // Expected error pairs from every more abundant haplotype; for one-edit children, the
-        // molecule part of the rate is kept apart for the jackpot model.
+        // Expected error pairs from every more abundant haplotype; for one- and two-edit
+        // children the molecule part is kept apart for the jackpot model (main parent only).
         let mut lam = 0.0;
-        // (parent pairs, molecule rate, parent templates, damage rate if the edit is C>T/G>A)
-        let mut best: Option<(f64, f64, f64, f64)> = None;
+        let mut best: Option<JackpotTerm> = None;
         for par in &hs {
             if par.pairs < s.pairs || par.seq == s.seq {
                 continue;
@@ -859,43 +884,74 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                 lam += par.pairs as f64 * complex_rate(par.seq, s.seq);
                 continue;
             }
-            match edits(par.seq, s.seq) {
-                None => lam += par.pairs as f64 * complex_rate(par.seq, s.seq),
-                Some(es) => {
-                    let r: f64 = es.iter().map(|e| m.rate(&l.locus, par.seq, par.span, e, sample)).product();
-                    if let (Some(_), [e]) = (&p.jackpot, es.as_slice()) {
-                        // molecule part: at single-read bases, at most the both-read rate of the class
-                        let mol = match region(par.span, e.pos()) {
-                            Region::Both => r,
-                            Region::One => {
-                                let both = (par.span.0.min(e.pos() as u32), (e.pos() + 1) as u32);
-                                r.min(*m.cls.get(&edit_class(par.seq, both, e)).unwrap_or(&0.0))
-                            }
-                        };
-                        lam += par.pairs as f64 * (r - mol);
-                        let w = par.pairs as f64 * mol;
-                        if best.map_or(true, |b| w > b.0 * b.1) {
-                            if let Some(b) = best {
-                                lam += b.0 * b.1;
-                            }
-                            let t = m.templates(sample, tot, par.pairs, p.jackpot.as_ref().unwrap());
-                            let dmg = match e {
-                                Edit::Sub { from, to, .. } if is_damage(*from, *to) => m.damage[sample as usize],
-                                _ => 0.0,
-                            };
-                            best = Some((par.pairs as f64, mol, t, dmg));
-                        } else {
-                            lam += w;
-                        }
-                    } else {
-                        lam += par.pairs as f64 * r;
+            let Some(es) = edits(par.seq, s.seq) else {
+                lam += par.pairs as f64 * complex_rate(par.seq, s.seq);
+                continue;
+            };
+            let rates: Vec<f64> = es.iter().map(|e| m.rate(&l.locus, par.seq, par.span, e, sample)).collect();
+            let r: f64 = rates.iter().product();
+            let Some(j) = &p.jackpot else {
+                lam += par.pairs as f64 * r;
+                continue;
+            };
+            if es.len() > 2 || (es.len() == 2 && !p.double_jackpots) {
+                lam += par.pairs as f64 * r;
+                continue;
+            }
+            // molecule part: at single-read bases, at most the both-read rate of the class
+            let mol: Vec<f64> = es
+                .iter()
+                .zip(&rates)
+                .map(|(e, &re)| match region(par.span, e.pos()) {
+                    Region::Both => re,
+                    Region::One => {
+                        let both = (par.span.0.min(e.pos() as u32), (e.pos() + 1) as u32);
+                        re.min(*m.cls.get(&edit_class(par.seq, both, e)).unwrap_or(&0.0))
                     }
+                })
+                .collect();
+            let np = par.pairs as f64;
+            let per_cycle = |x: f64| x * (1.0 + j.eta) / j.cycles;
+            let term = if let ([e], [mo]) = (es.as_slice(), mol.as_slice()) {
+                lam += np * (r - mo);
+                let delta = match e {
+                    Edit::Sub { from, to, .. } if is_damage(*from, *to) => m.damage[sample as usize],
+                    _ => 0.0,
+                };
+                JackpotTerm {
+                    np,
+                    t: m.templates(sample, tot, par.pairs, j),
+                    mus: vec![per_cycle(*mo); j.cmax],
+                    late: np * mo * (j.cycles - j.cmax as f64).max(0.0) / j.cycles,
+                    delta,
+                    weight: np * mo,
+                }
+            } else {
+                // Two errors on one lineage: the first at any cycle up to c, the second at c (either
+                // order), so 2c mu1 mu2 per strand at cycle c. The rest is background.
+                let (m1, m2) = (per_cycle(mol[0]), per_cycle(mol[1]));
+                JackpotTerm {
+                    np,
+                    t: m.templates(sample, tot, par.pairs, j),
+                    mus: (1..=j.cmax).map(|c| 2.0 * c as f64 * m1 * m2).collect(),
+                    late: np * r,
+                    delta: 0.0,
+                    weight: np * r,
+                }
+            };
+            match &best {
+                Some(b) if b.weight >= term.weight => lam += term.weight,
+                _ => {
+                    if let Some(b) = best.take() {
+                        lam += b.weight;
+                    }
+                    best = Some(term);
                 }
             }
         }
         let tail = match (&p.jackpot, best) {
-            (Some(j), Some((np, mol, t, dmg))) => log10_tail_jackpot(s.pairs, lam, np, mol, t, dmg, p.phi, j),
-            (_, Some((np, mol, ..))) => log10_tail_nb(s.pairs, lam + np * mol, p.phi),
+            (Some(j), Some(b)) => log10_tail_jackpot(s.pairs, lam, b.np, b.t, &b.mus, b.late, b.delta, p.phi, j),
+            (_, Some(b)) => log10_tail_nb(s.pairs, lam + b.weight, p.phi),
             _ => log10_tail_nb(s.pairs, lam, p.phi),
         };
         if tail < -p.log10p {
@@ -949,12 +1005,24 @@ mod tests {
 
     #[test]
     fn jackpot_null_is_heavier_at_few_templates() {
-        let j = Jackpot { kappa: 0.15, eta: 0.9, cycles: 30.0, alpha: 8.0, cmax: 8, max_depth_ratio: 3.0, densities: HashMap::new() };
+        let j = Jackpot {
+            kappa: 0.15,
+            eta: 0.9,
+            cycles: 30.0,
+            alpha: 8.0,
+            cmax: 8,
+            max_depth_ratio: 1.0,
+            min_depth_ratio: 0.0,
+            sigma_n: None,
+            densities: HashMap::new(),
+        };
         // a 2% child of a 1,000-pair parent at a 3e-4 molecule rate
-        let few = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 20.0, 0.0, 0.1, &j);
-        let many = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 2000.0, 0.0, 0.1, &j);
+        let mu = vec![3e-4 * 1.9 / 30.0; 8];
+        let late = 1000.0 * 3e-4 * 22.0 / 30.0;
+        let few = log10_tail_jackpot(20, 0.0, 1000.0, 20.0, &mu, late, 0.0, 0.1, &j);
+        let many = log10_tail_jackpot(20, 0.0, 1000.0, 2000.0, &mu, late, 0.0, 0.1, &j);
         // damage at 1e-3 per strand makes a 2.5% (1/(2T)) C>T unremarkable at T = 20
-        let damaged = log10_tail_jackpot(25, 0.0, 1000.0, 3e-4, 20.0, 1e-3, 0.1, &j);
+        let damaged = log10_tail_jackpot(25, 0.0, 1000.0, 20.0, &mu, late, 1e-3, 0.1, &j);
         assert!(damaged > -2.0, "damaged: {damaged}");
         // with few templates a 2% error is plausible (not called at 10^-6); with many it is not
         assert!(few > -6.0, "few templates: {few}");

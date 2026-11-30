@@ -180,6 +180,20 @@ enum Command {
         /// Jackpots: amplification noise shape (a lineage's share varies as Gamma(alpha, 1/alpha)).
         #[arg(long, default_value_t = 8.0)]
         alpha: f64,
+        /// Jackpots: a locus's templates scale with its depth over the sample median, clamped to
+        /// [--min-depth-ratio, --max-depth-ratio]. The default 1 and 1 gives every locus the
+        /// sample's N: deep loci amplify faster but don't hold more genomes (RESEARCH.md §7).
+        #[arg(long, default_value_t = 1.0)]
+        max_depth_ratio: f64,
+        #[arg(long, default_value_t = 1.0)]
+        min_depth_ratio: f64,
+        /// Jackpots: refine N from the sample's own errors, with the qPCR density as a log-normal
+        /// prior of this SD (natural log). Without it, N is kappa x density.
+        #[arg(long)]
+        sigma_n: Option<f64>,
+        /// Jackpots: don't model two-error lineages (two-edit children) as jackpots.
+        #[arg(long)]
+        no_double_jackpots: bool,
         /// Jackpots: early cycles modelled explicitly.
         #[arg(long, default_value_t = 8)]
         cmax: usize,
@@ -216,6 +230,10 @@ fn main() -> Result<()> {
             cycles,
             alpha,
             cmax,
+            max_depth_ratio,
+            min_depth_ratio,
+            sigma_n,
+            no_double_jackpots,
             min_reads,
             min_share,
             threads,
@@ -234,7 +252,17 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                Some(pass2::Jackpot { kappa, eta, cycles, alpha, cmax, max_depth_ratio: 3.0, densities: dens })
+                Some(pass2::Jackpot {
+                    kappa,
+                    eta,
+                    cycles,
+                    alpha,
+                    cmax,
+                    max_depth_ratio,
+                    min_depth_ratio,
+                    sigma_n,
+                    densities: dens,
+                })
             } else {
                 None
             };
@@ -250,7 +278,7 @@ fn main() -> Result<()> {
                 min_reads,
                 min_share,
                 threads,
-                model: model.then_some(pass2::Params { log10p, min_share, min_reads, min_parent, pseudo, phi, jackpot }),
+                model: model.then_some(pass2::Params { log10p, min_share, min_reads, min_parent, pseudo, phi, jackpot, double_jackpots: !no_double_jackpots }),
             })
         }
         Command::Demux {

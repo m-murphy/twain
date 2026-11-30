@@ -403,3 +403,30 @@ Remaining ENV false alleles at 1,000/µL (κ 0.03 + damage):
   fewer than κ × density, or this is another mechanism (carry-over between samples). Open.
 - 2+ edit alleles (309): 3–12 pairs at 0.5–1.6%, almost never recurring; only 5 are chimeras of
   the sample's top haplotypes. Several are two A→G/T→C changes or edits at read starts.
+
+**Neon review 2 and the ablation** (2026-11-29). The same libraries sequenced in both ENV runs
+carry the same minor calls at the same shares (29–84 shared per library), so the remaining
+artifacts are in the amplified DNA: template jackpots, not sequencing errors or carry-over.
+Neon also measured *N* flat across relative locus depth (deep loci amplify faster, they don't
+hold more genomes), found two-error lineages unmodelled, and estimated α ≈ 1–2 and
+κ ≈ 0.035–0.045 for ENV from minor dropouts in the density pairs. Ablation, ENV two-strain,
+recovery 2 / 5 / 10% and median false per mixture:
+
+| | 1,000/µL | false | 10,000/µL | false |
+|---|---|---|---|---|
+| DADA2 `pool=false` | 13 / 22 / 29% | 6 | 45 / 68 / 57% | 9 |
+| κ 0.03 + damage (before) | 28 / 48 / 61% | 24 | 76 / 94 / 87% | 5 |
+| + flat *N* across loci | 28 / 48 / 62% | 21 | 74 / 94 / 88% | 5 |
+| + two-error lineages (now default) | 27 / 48 / 62% | 13 | 74 / 94 / 88% | 5 |
+| + per-sample *N* around qPCR (σ 0.7) | 32 / 53 / 59% | 20 | 67 / 90 / 82% | 3 |
+| + α 2 | 31 / 45 / 57% | 20 | 60 / 85 / 77% | 2 |
+| + κ 0.04 | 31 / 46 / 58% | 20 | 60 / 85 / 77% | 2 |
+
+Flat *N* and two-error lineages are now the defaults. Per-sample *N*, α 2 and κ 0.04 cost
+recovery without a consistent gain and stay off. ISGlobal (no densities for the mixtures, so
+*N* from reads, now from A→G/T→C only): 1% recovery 30 → 36%, 10% 96 → 99%, but BOH22 false
+alleles 72 → 89 per mixture (damage now under-explained there).
+
+Disk note: the caller runs had written ~1.2 GB of evidence TSVs per label and filled the Mac's
+disk; they were deleted (except `tp-m0`, `tp-m0b`) and `run_caller.sh` now writes them only with
+`EVIDENCE=1`.
