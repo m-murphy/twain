@@ -76,6 +76,8 @@ pub struct Jackpot {
     /// With a qPCR density, refine N from the sample's own error tail with prior
     /// log N ~ Normal(log(kappa x density), sigma_n^2). None = N is kappa x density.
     pub sigma_n: Option<f64>,
+    /// Estimate N with site-specific rates, keeping recurring (hotspot) sites in.
+    pub site_rates: bool,
     /// qPCR density (parasites/µL) per sample name; samples without one get N from their reads.
     pub densities: HashMap<String, f64>,
 }
@@ -353,6 +355,15 @@ fn own(v: &(u64, Vec<(u32, u64)>), sample: u32) -> u64 {
 }
 
 impl Model {
+    /// Leave-one-out empirical-Bayes rate of edit `e` from allele `id` at `locus`.
+    fn rate_by_id(&self, locus: &str, id: u32, e: &Edit, floor: f64, sample: u32) -> f64 {
+        let Some(nv) = self.n.get(&(locus.to_string(), id)) else { return floor };
+        let yv = self.y.get(&(locus.to_string(), id, e.clone()));
+        let y = yv.map_or(0, |v| v.0 - own(v, sample)) as f64;
+        let n = (nv.0 - own(nv, sample)) as f64;
+        (y + self.pseudo * floor) / (n + self.pseudo)
+    }
+
     fn rate(&self, locus: &str, parent: &[u8], span: (u32, u32), e: &Edit, sample: u32) -> f64 {
         let floor = *self.cls.get(&edit_class(parent, span, e)).unwrap_or(&DEFAULT_RATE);
         let Some(&id) = self.alleles.get(locus).and_then(|a| a.get(parent)) else {
@@ -373,8 +384,9 @@ impl Model {
 /// edit search runs once.
 #[derive(Default)]
 struct Tail {
-    /// Per parent: templates per unit N, and its both-read transition sites (A>G, G>A, C>T, T>C).
-    units: Vec<(f64, [f64; 4])>,
+    /// Per parent: templates per unit N, its both-read transition sites (A>G, G>A, C>T, T>C),
+    /// and its locus, allele id and overlap span (for site-specific rates).
+    units: Vec<(f64, [f64; 4], String, u32, (u32, u32))>,
     /// One-substitution transition children seen by both reads at 1-20% of their parent:
     /// (transition index, share, key for the recurrence check).
     obs: Vec<(usize, f64, (String, u32, Edit))>,
@@ -421,7 +433,7 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
                         }
                     }
                 }
-                c.tail.units.push((ratio * h.pairs as f64 / depth as f64, opp));
+                c.tail.units.push((ratio * h.pairs as f64 / depth as f64, opp, l.locus.clone(), *id, h.span));
             }
         }
         for s in &hs {
@@ -532,6 +544,14 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
     }
     m.cls = cls_y.into_iter().filter_map(|(c, y)| cls_opp.get(&c).map(|&o| (c, y / o))).collect();
     if let Some(j) = &p.jackpot {
+        let site_edits: Option<HashMap<(String, u32), Vec<Edit>>> = j.site_rates.then(|| {
+            let mut idx: HashMap<(String, u32), Vec<Edit>> = HashMap::new();
+            for (locus, id, e) in m.y.keys() {
+                idx.entry((locus.clone(), *id)).or_default().push(e.clone());
+            }
+            idx
+        });
+        let site_edits = &site_edits;
         let m_ref = &m;
         let mut est: Vec<(usize, f64, f64)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..threads)
@@ -544,7 +564,7 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
                                 let prior = j.densities.get(&names[si]).map(|&d| (j.kappa * d).max(1.0));
                                 let n = match (prior, j.sigma_n) {
                                     (Some(n0), None) => n0,
-                                    (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma)),
+                                    (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma), site_edits.as_ref()),
                                 };
                                 (si, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
                             })
@@ -570,10 +590,22 @@ fn is_damage(from: u8, to: u8) -> bool {
 /// Observed counts in [1%, 2%) and [2%, 20%) of the sample's non-recurrent transition errors of
 /// the selected kinds, and per parent (templates per unit N, per-cycle polymerase rate x sites,
 /// damage-eligible sites).
-fn tail_counts(t: &Tail, si: u32, m: &Model, j: &Jackpot, kinds: &[usize]) -> ([f64; 2], Vec<(f64, f64, f64)>) {
+fn tail_counts(
+    t: &Tail,
+    si: u32,
+    m: &Model,
+    j: &Jackpot,
+    kinds: &[usize],
+    site_edits: Option<&HashMap<(String, u32), Vec<Edit>>>,
+) -> ([f64; 2], Vec<(f64, f64, f64)>) {
     let mut observed = [0.0f64; 2];
     for (k, x, key) in &t.obs {
         if !kinds.contains(k) {
+            continue;
+        }
+        if site_edits.is_some() {
+            // site-specific rates: hotspot sites stay in, with their own (higher) rates
+            observed[(*x >= 0.02) as usize] += 1.0;
             continue;
         }
         // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
@@ -592,8 +624,23 @@ fn tail_counts(t: &Tail, si: u32, m: &Model, j: &Jackpot, kinds: &[usize]) -> ([
     let units = t
         .units
         .iter()
-        .map(|(per_n, opp)| {
-            let mu_opp: f64 = kinds.iter().map(|&k| mu[k] * opp[k]).sum();
+        .map(|(per_n, opp, locus, id, span)| {
+            let mut mu_opp: f64 = kinds.iter().map(|&k| mu[k] * opp[k]).sum();
+            if let Some(idx) = site_edits {
+                // add each observed site's rate above its class rate (expected jackpots are
+                // linear in the per-site rate)
+                for e in idx.get(&(locus.clone(), *id)).map_or(&[][..], |v| v.as_slice()) {
+                    if let Edit::Sub { pos, from, to } = e {
+                        if let (Some(k), Region::Both) = (transition_index(*from, *to), region(*span, *pos as usize)) {
+                            if kinds.contains(&k) {
+                                let floor = m.cls.get(&Class::Sub(Region::Both, *from, *to)).copied().unwrap_or(DEFAULT_RATE);
+                                let r = m.rate_by_id(locus, *id, e, floor, si);
+                                mu_opp += (r - floor).max(0.0) * (1.0 + j.eta) / j.cycles;
+                            }
+                        }
+                    }
+                }
+            }
             let dmg: f64 = kinds.iter().filter(|&&k| is_damage(TRANSITIONS[k].0, TRANSITIONS[k].1)).map(|&k| opp[k]).sum();
             (*per_n, mu_opp, dmg)
         })
@@ -639,7 +686,7 @@ fn estimate_damage(t: &Tail, si: u32, n: f64, m: &Model, j: &Jackpot) -> f64 {
     if !n.is_finite() {
         return 0.0;
     }
-    let (observed, units) = tail_counts(t, si, m, j, &[1, 2]);
+    let (observed, units) = tail_counts(t, si, m, j, &[1, 2], None);
     std::iter::once(0.0)
         .chain((0..=45).map(|k| 10f64.powf(-7.0 + k as f64 / 10.0))) // 1e-7 .. 3e-3
         .map(|d| (poisson_loglik(&observed, &expected_tail(&units, n, d, j)), d))
@@ -704,8 +751,15 @@ fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
 /// the run's rates (Poisson likelihood over a grid of N). C>T/G>A are left out so damage can't
 /// pose as a small N. With `prior` = (kappa x density, sigma), the qPCR prior
 /// log N ~ Normal(log(kappa x density), sigma^2) is added (MAP); without, maximum likelihood.
-fn estimate_genomes(t: &Tail, si: u32, m: &Model, j: &Jackpot, prior: Option<(f64, f64)>) -> f64 {
-    let (observed, units) = tail_counts(t, si, m, j, &[0, 3]);
+fn estimate_genomes(
+    t: &Tail,
+    si: u32,
+    m: &Model,
+    j: &Jackpot,
+    prior: Option<(f64, f64)>,
+    site_edits: Option<&HashMap<(String, u32), Vec<Edit>>>,
+) -> f64 {
+    let (observed, units) = tail_counts(t, si, m, j, &[0, 3], site_edits);
     let grid: Vec<f64> = (0..=60).map(|k| 2.0 * 10f64.powf(k as f64 / 15.0)).collect(); // 2 .. 20,000
     grid.into_iter()
         .map(|n| {
@@ -1018,6 +1072,7 @@ mod tests {
             max_depth_ratio: 1.0,
             min_depth_ratio: 0.0,
             sigma_n: None,
+            site_rates: false,
             densities: HashMap::new(),
         };
         // a 2% child of a 1,000-pair parent at a 3e-4 molecule rate

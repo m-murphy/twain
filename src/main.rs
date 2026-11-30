@@ -230,6 +230,9 @@ enum Command {
         /// prior of this SD (natural log). Without it, N is kappa x density.
         #[arg(long)]
         sigma_n: Option<f64>,
+        /// Jackpots: estimate N with site-specific rates, keeping recurring hotspot sites in.
+        #[arg(long)]
+        n_site_rates: bool,
         /// Model: allele-database snapshot (`db-build`); a haplotype's log10 prior odds move its
         /// call threshold.
         #[arg(long)]
@@ -305,6 +308,7 @@ fn main() -> Result<()> {
             max_depth_ratio,
             min_depth_ratio,
             sigma_n,
+            n_site_rates,
             no_double_jackpots,
             db,
             min_reads,
@@ -334,6 +338,7 @@ fn main() -> Result<()> {
                     max_depth_ratio,
                     min_depth_ratio,
                     sigma_n,
+                    site_rates: n_site_rates,
                     densities: dens,
                 })
             } else {

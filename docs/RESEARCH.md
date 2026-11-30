@@ -467,3 +467,10 @@ that blow up in individual samples, which means those samples have far fewer gen
 which is exactly where these jackpots happen. Next: estimate per-sample *N* from all sites with
 site-specific rates (expected jackpot counts are linear in the per-site rate, so a parent's
 sum of site rates is enough), and anchor it to qPCR.
+
+**Per-sample *N* with site-specific rates** (`--sigma-n 0.7 --n-site-rates`, with the field
+database). Keeps hotspot sites in the *N* estimate with their own rates. BOH22 false alleles
+67.5 → 11 per mixture (DADA2 default: 11), ENV 1,000/µL 13 → 9, 10,000/µL 4 → 2; but recovery
+falls: ISGlobal 5% minor 82 → 70%, ENV 10,000/µL 2/5% 76/96 → 59/86%. Another point on a
+trade-off curve, so the next comparison sweeps the threshold per model and compares recovery
+at matched false-allele rates.
