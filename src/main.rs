@@ -1,6 +1,7 @@
 mod align;
 mod annotate;
 mod call;
+mod db;
 mod demux;
 mod derep;
 mod fastq;
@@ -24,6 +25,44 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Build an allele-database snapshot (prior odds per haplotype) from level-1 evidence.
+    DbBuild {
+        /// Level-1 directory (the one given to `call --level1-dir`).
+        #[arg(long)]
+        level1_dir: PathBuf,
+        /// Runs to include, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        runs: Vec<String>,
+        /// Keep only samples whose names start with one of these, comma-separated (e.g. field
+        /// samples, leaving controls out). Default: all.
+        #[arg(long, value_delimiter = ',')]
+        include: Vec<String>,
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.2)]
+        major_share: f64,
+        #[arg(long, default_value_t = 50)]
+        major_pairs: u64,
+        #[arg(long, default_value_t = 0.001)]
+        low_share: f64,
+        /// A never-major haplotype seen at low share in this many samples is an artifact.
+        #[arg(long, default_value_t = 3)]
+        min_artifact_samples: u64,
+        /// ... and in at least this fraction of the samples covering its locus.
+        #[arg(long, default_value_t = 0.0)]
+        min_artifact_fraction: f64,
+        /// Cap on |log10 prior odds|.
+        #[arg(long, default_value_t = 2.0)]
+        max_log10: f64,
+        /// Cap on the artifact penalty (negative log10 odds).
+        #[arg(long, default_value_t = 2.0)]
+        max_neg_log10: f64,
+        /// Read pairs a low-share sighting needs to count as artifact evidence.
+        #[arg(long, default_value_t = 2)]
+        low_min_pairs: u64,
+        #[arg(long, default_value_t = 100)]
+        min_locus_pairs: u64,
+    },
     /// Remove adapter dimers, demultiplex by primer pair and trim one sample's read pairs.
     ///
     /// Replaces the cutadapt-based bin/cutadapt_process.sh of mad4hatter v1.0. Writes
@@ -191,6 +230,10 @@ enum Command {
         /// prior of this SD (natural log). Without it, N is kappa x density.
         #[arg(long)]
         sigma_n: Option<f64>,
+        /// Model: allele-database snapshot (`db-build`); a haplotype's log10 prior odds move its
+        /// call threshold.
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Jackpots: don't model two-error lineages (two-edit children) as jackpots.
         #[arg(long)]
         no_double_jackpots: bool,
@@ -210,6 +253,35 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::DbBuild {
+            level1_dir,
+            runs,
+            include,
+            out,
+            major_share,
+            major_pairs,
+            low_share,
+            min_artifact_samples,
+            min_artifact_fraction,
+            max_log10,
+            max_neg_log10,
+            low_min_pairs,
+            min_locus_pairs,
+        } => db::build(&db::BuildOptions {
+            level1_dir,
+            runs,
+            include_prefixes: include,
+            out,
+            major_share,
+            major_pairs,
+            low_share,
+            min_artifact_samples,
+            min_artifact_fraction,
+            max_log10,
+            max_neg_log10,
+            low_min_pairs,
+            min_locus_pairs,
+        }),
         Command::Call {
             derep_dir,
             amplicon_info,
@@ -234,6 +306,7 @@ fn main() -> Result<()> {
             min_depth_ratio,
             sigma_n,
             no_double_jackpots,
+            db,
             min_reads,
             min_share,
             threads,
@@ -278,7 +351,20 @@ fn main() -> Result<()> {
                 min_reads,
                 min_share,
                 threads,
-                model: model.then_some(pass2::Params { log10p, min_share, min_reads, min_parent, pseudo, phi, jackpot, double_jackpots: !no_double_jackpots }),
+                model: model.then_some(pass2::Params {
+                    log10p,
+                    min_share,
+                    min_reads,
+                    min_parent,
+                    pseudo,
+                    phi,
+                    jackpot,
+                    double_jackpots: !no_double_jackpots,
+                    db: match &db {
+                        Some(p) => db::load(p)?,
+                        None => Default::default(),
+                    },
+                }),
             })
         }
         Command::Demux {

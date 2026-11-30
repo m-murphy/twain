@@ -53,6 +53,9 @@ pub struct Params {
     pub jackpot: Option<Jackpot>,
     /// Model two-error lineages (two-edit children) as jackpots too.
     pub double_jackpots: bool,
+    /// Allele-database prior: (locus, haplotype) -> log10 odds. A haplotype is called when its
+    /// null tail is below 10^-(log10p - odds). Empty = neutral.
+    pub db: HashMap<(String, Vec<u8>), f64>,
 }
 
 /// Stage-2 settings (caller.md, "Three stages").
@@ -954,7 +957,8 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
             (_, Some(b)) => log10_tail_nb(s.pairs, lam + b.weight, p.phi),
             _ => log10_tail_nb(s.pairs, lam, p.phi),
         };
-        if tail < -p.log10p {
+        let odds = p.db.get(&(l.locus.clone(), s.seq.to_vec())).copied().unwrap_or(0.0);
+        if tail < -p.log10p + odds {
             called.push(k);
         }
     }

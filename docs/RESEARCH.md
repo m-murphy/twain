@@ -430,3 +430,29 @@ alleles 72 → 89 per mixture (damage now under-explained there).
 Disk note: the caller runs had written ~1.2 GB of evidence TSVs per label and filled the Mac's
 disk; they were deleted (except `tp-m0`, `tp-m0b`) and `run_caller.sh` now writes them only with
 `EVIDENCE=1`.
+
+**Allele database, first version** (`teaparty db-build`, `call --db`; `src/db.rs`). Built from
+level 1, not from calls: odds rise only with major-allele evidence (≥ 20% share, ≥ 50 pairs;
+log10 odds = log10(1 + major samples), capped at 2), and fall for haplotypes never major but
+seen at low share in ≥ 3 samples (−1 to −2). The snapshot used for scoring comes from
+AAD1017ZANZ's 579 field samples only (`ZANZ22*`, `SOUTHAFRICA22*`; its PARAV3 lab controls left
+out), so no lab mixture sees itself: 2,376 alleles with positive odds, 200,623 artifacts.
+Built in 23 s. A call is made when the null tail is below 10^−(6 − log10 odds).
+
+| ENV two-strain | 1,000/µL recovery 2 / 5 / 10% | false | 10,000/µL | false |
+|---|---|---|---|---|
+| DADA2 default (pseudo-pooling) | 50 / 71 / 73% | 4 | 89 / 94 / 89% | 5 |
+| DADA2 `pool=false` | 13 / 22 / 29% | 6 | 45 / 68 / 57% | 9 |
+| teaparty, neutral prior | 27 / 48 / 62% | 13 | 74 / 94 / 88% | 5 |
+| teaparty + field database | 39 / 62 / 70% | 13 | 76 / 96 / 88% | 3 |
+
+ISGlobal with the database: SNP recovery 1% 36 → 41%, 2% 62 → 68%; BOH22 false 89 → 68 per
+mixture, HFS22 6.
+
+The database lifts sensitivity at low input (what it was designed for) but barely touches the
+remaining false alleles: penalties down to 10⁻⁴ and counting single-pair sightings changed
+nothing at 1,000/µL. Of the remaining false alleles there, 230 of 253 multi-edit ones never
+occur in the field run (sample-specific two-error lineages), and the single SNPs that do recur
+have null tails far below 10⁻¹⁰: at κ × density = 30 genomes a 4% template error is essentially
+impossible, so they come from samples whose real *N* is much smaller (Neon measured 4–12 in the
+worst ENV libraries).
