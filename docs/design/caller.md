@@ -544,7 +544,7 @@ water negatives (hundreds of calls for every caller: contamination, M5).
 | M2 | Detectability and flags (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) | flagged calls account for most of the remaining novel false alleles; undetectable loci explain most misses at 1,000/µL |
 | M3 | Allele database | first version done (`db-build`, `call --db`): +12–14 points of 2–5% recovery at 1,000/µL with flat false alleles |
 | M4 | Non-overlapping amplicons (R5) | the same strain gets the same allele in BOH22 and HFS22 |
-| M5 | Contamination step | most other-strain alleles in the lab mixtures are flagged; negatives have no unflagged calls |
+| M5 | Contamination step | first version (`call --contamination`): cross_talk flags 53–57% of negative calls with ≤ 2% of real minors flagged; well-level contamination (≥ 10% share) not flagged; plate matching opt-in for field plates |
 | M6 | Hold-out evaluation | NICD done (table above); AAD1017ZANZ mixtures need a database built without that run |
 
 The database comes after M1–M2 on purpose: its evidence must come from calls that didn't
