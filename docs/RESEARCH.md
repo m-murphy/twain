@@ -365,3 +365,27 @@ ENV sample-loci have under 300 pairs. Within a sample, weakly amplified loci beh
 captured fewer genomes, which answers caller.md open question 1 in favour of per-locus
 capture: *N* has to be per sample and locus, scaled by the locus's depth relative to the
 sample's, not one number per sample.
+
+**Jackpots in pass 2** (`call --model --jackpot`, `046c44b`). ENV two-strain, by density
+(`bench/envmix/by_density.py`), recovery at 2 / 5 / 10% and median novel false alleles per
+mixture. *N* = κ × density, scaled by locus depth:
+
+| | 1,000/µL recovery | false | 10,000/µL recovery | false |
+|---|---|---|---|---|
+| DADA2 default (pseudo-pooling) | 50 / 71 / 73% | 4 | 89 / 94 / 89% | 5 |
+| DADA2 `pool=false` 1e-40 | 13 / 22 / 29% | 6 | 45 / 68 / 57% | 9 |
+| no jackpots | 45 / 67 / 74% | 87 | 81 / 97 / 89% | 10 |
+| κ 0.15 | 43 / 65 / 70% | 62 | 81 / 96 / 89% | 10 |
+| κ 0.03 | 30 / 50 / 64% | 24 | 79 / 96 / 88% | 9 |
+| κ 0.01 | 23 / 38 / 49% | 13 | 68 / 92 / 85% | 4 |
+| *N* from reads | 35 / 50 / 57% | 22 | 66 / 90 / 77% | 3 |
+
+- At 10,000/µL, κ 0.01 beats DADA2 `pool=false` on both axes (more recovery at every fraction,
+  4 false alleles against 9) and is close to DADA2 with pseudo-pooling except at 2%.
+- At 1,000/µL lowering κ trades recovery for false alleles along a steep curve; every setting
+  recovers more than `pool=false`, at 2–4× its false alleles. This is the regime where a
+  one-genome minor and a one-template error overlap (caller.md), so the database prior (M3)
+  is what should separate them.
+- ISGlobal's culture samples fit κ ≈ 0.15 (100/µL pure samples); ENV's DBS samples behave like
+  κ ≈ 0.01–0.03. κ is per protocol, as the design assumed, and has to be fitted per lab from
+  control series. *N* estimated from reads is too noisy, and real minors pull it down.
