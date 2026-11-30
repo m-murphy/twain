@@ -316,3 +316,28 @@ cd slides
 .venv/bin/python build_deck.py deck_src.html minority_clones_deck.html
 .venv/bin/python build_deck.py dada2_deck_src.html dada2_walkthrough_deck.html
 ```
+
+**M1b, level 1** (`teaparty call --level1-dir`). Pass-1 evidence as Parquet: 8–73 MB per run,
+60–150× smaller than the gzipped FASTQs. Placeholder scores unchanged.
+
+**M1c, first fit of the jackpot model** (`bench/model/errors_from_level1.py`,
+`fit_jackpots.py`; pure 3D7, ISGlobal). Errors one substitution from the major, split by
+whether both reads saw them (molecule) or one (read):
+
+- Molecule errors at ≥ 1% share, after removing sites that recur in ≥ 3 other samples, exist
+  only at 100 parasites/µL. There the model fits with *N* ≈ 10–20 genomes per locus
+  (0.1–0.2 per parasite/µL), amplification noise α ≈ 7–9, A→G/T→C ≈ 3×10⁻⁵ per site per
+  cycle, other substitutions ≈ 1×10⁻⁶. At ≥ 1,000/µL there are none, so pure samples only
+  bound *N* below (≳ 40 at 1,000/µL). Without removing recurrent sites the fit gave *N* ≈ 35
+  at 1,000/µL: hotspots posing as jackpots. PCR efficiency is not identifiable from these
+  data (fits at η = 0.7, 0.9, 1.0 are equally good); it is fixed from the protocol.
+- So the earlier estimates of 28–55 genomes at 1,000/µL are lower bounds at best, and the
+  jackpot share at 1,000/µL is likely below 1%.
+
+**What ENV's false alleles actually are** (`bench/model/false_alleles_by_origin.py`,
+prototype `tp-m1q`). Of 2,702 novel false alleles, single-SNP ones have a median share of
+3.6–4.0% at both densities, too high for template jackpots at *N* ≥ 40. 46–62% recur at
+≥ 0.1% in ≥ 3 other samples. Of the single-SNP ones, **75% are at bases only one read
+covered**, and 70–85% are at loci with < 1,000 read pairs. They are MiSeq sequencing errors
+outside the overlap, mostly at low-depth loci, not jackpots. The run calibration of
+single-read error sites (caller.md, stage 3) is therefore the main lever, ahead of *N*.
