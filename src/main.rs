@@ -186,13 +186,15 @@ enum Command {
         /// Run name for the level-1 partition (default: the parent of --derep-dir).
         #[arg(long)]
         run_name: Option<String>,
-        /// Pass 2 with the run-level error model (work in progress) instead of the placeholder
-        /// read and share thresholds.
+        /// Pass 2 with the error model (docs/design/caller.md) instead of the placeholder read and
+        /// share thresholds. Defaults are the settings chosen on the training runs and checked on
+        /// the NICD hold-out (RESEARCH.md §7): PCR jackpots and two-error lineages, per-sample N
+        /// from site-specific rates around the qPCR prior, threshold 10^-4.
         #[arg(long)]
         model: bool,
         /// Model: a haplotype is called when its read pairs are this improbable as errors
-        /// (log10 of the tail probability, negated).
-        #[arg(long, default_value_t = 6.0)]
+        /// (log10 of the tail probability, negated), shifted by its database prior odds.
+        #[arg(long, default_value_t = 4.0)]
         log10p: f64,
         /// Model: minimum read pairs for an allele to serve as a parent in the rate fit.
         #[arg(long, default_value_t = 50)]
@@ -203,15 +205,16 @@ enum Command {
         /// Model: negative-binomial overdispersion of error counts.
         #[arg(long, default_value_t = 0.25)]
         phi: f64,
-        /// Model: add PCR jackpots (stage 2): early-cycle errors scaled by the input genomes.
+        /// Model: leave out PCR jackpots (stage 2) and everything built on them (N, damage).
         #[arg(long)]
-        jackpot: bool,
+        no_jackpot: bool,
         /// Jackpots: TSV with columns sample, density (qPCR parasites/µL). Samples not listed get
         /// their input genomes from their own reads.
         #[arg(long)]
         densities: Option<PathBuf>,
-        /// Jackpots: input genomes per locus per parasite/µL.
-        #[arg(long, default_value_t = 0.15)]
+        /// Jackpots: input genomes per locus per parasite/µL (the qPCR prior's centre; per lab
+        /// protocol: ~0.03 for ENV DBS, ~0.15 for ISGlobal culture DNA).
+        #[arg(long, default_value_t = 0.03)]
         kappa: f64,
         /// Jackpots: PCR efficiency per cycle.
         #[arg(long, default_value_t = 0.9)]
@@ -230,12 +233,12 @@ enum Command {
         #[arg(long, default_value_t = 1.0)]
         min_depth_ratio: f64,
         /// Jackpots: refine N from the sample's own errors, with the qPCR density as a log-normal
-        /// prior of this SD (natural log). Without it, N is kappa x density.
+        /// prior of this SD (natural log). 0 = N is kappa x density.
+        #[arg(long, default_value_t = 0.7)]
+        sigma_n: f64,
+        /// Jackpots: estimate N with class rates only, leaving recurring hotspot sites out.
         #[arg(long)]
-        sigma_n: Option<f64>,
-        /// Jackpots: estimate N with site-specific rates, keeping recurring hotspot sites in.
-        #[arg(long)]
-        n_site_rates: bool,
+        no_site_rates: bool,
         /// Model: allele-database snapshot (`db-build`); a haplotype's log10 prior odds move its
         /// call threshold.
         #[arg(long)]
@@ -302,7 +305,7 @@ fn main() -> Result<()> {
             min_parent,
             pseudo,
             phi,
-            jackpot,
+            no_jackpot,
             densities,
             kappa,
             eta,
@@ -312,7 +315,7 @@ fn main() -> Result<()> {
             max_depth_ratio,
             min_depth_ratio,
             sigma_n,
-            n_site_rates,
+            no_site_rates,
             no_double_jackpots,
             db,
             min_reads,
@@ -320,7 +323,7 @@ fn main() -> Result<()> {
             threads,
         } => {
             let min_reads = min_reads.unwrap_or(if model { 3 } else { 10 });
-            let jackpot = if jackpot {
+            let jackpot = if !no_jackpot {
                 let mut dens = std::collections::HashMap::new();
                 if let Some(path) = &densities {
                     for (i, line) in std::fs::read_to_string(path)?.lines().enumerate() {
@@ -341,8 +344,8 @@ fn main() -> Result<()> {
                     cmax,
                     max_depth_ratio,
                     min_depth_ratio,
-                    sigma_n,
-                    site_rates: n_site_rates,
+                    sigma_n: (sigma_n > 0.0).then_some(sigma_n),
+                    site_rates: !no_site_rates,
                     densities: dens,
                 })
             } else {
