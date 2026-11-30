@@ -1,6 +1,6 @@
 # Allele caller design
 
-Status: draft, 2026-11-29 (third revision). Replaces DADA2 1.28 in `R/dada_overlaps.R`.
+Status: draft, 2026-11-29 (third revision; "As built" section added the same day). Replaces DADA2 1.28 in `R/dada_overlaps.R`.
 
 This document says what the new caller must do and how it is built. The requirements come
 from what the benchmarks showed DADA2 getting wrong and from measurements of where errors
@@ -484,24 +484,53 @@ probability per call, and which loci could have seen a minor at all.
 For non-overlapping amplicons the sequence column keeps the v1.0 N-joined form for
 compatibility. The two segments are written to a separate column.
 
-## What the prototype showed
+## As built (2026-11-29)
 
-The M1 prototype (`bench/caller_proto/pass2.py`) fitted per-edit rates as a quantile of
-shares across samples and tested each haplotype with a read-count negative binomial. On the
-same pass-1 evidence (RESEARCH.md §7):
+`teaparty call --model` implements most of the design; where it differs, the measurements
+below decided it (details and every number in RESEARCH.md §7).
 
-| | DADA2 default | DADA2 `pool=false` 1e-40 | prototype |
+**Pass 1 / level 1** (`src/call.rs`, `src/level1.rs`, level-1 version 2). Overlap is decided
+per locus by the majority of pairs; short pairs at an overlapping locus are dropped (joining
+them made spacer haplotypes at ~1% on NextSeq 2000). Each haplotype records its overlap spans
+and resolved read disagreements. `call --from-level1` runs pass 2 on stored level 1.
+
+**Pass 2** (`src/pass2.rs`):
+- Error rates per (locus, parent allele, edit), empirical Bayes with leave-one-out, split by
+  whether both reads or one saw the base. Alleles (top haplotype of some sample, ≥ 50 pairs)
+  are never errors. Fitted per run inside `call`; `calibrate-run` as a separate pinned step is
+  not built yet.
+- Stage 2 jackpots for one- and two-edit children: early-cycle errors (and two errors on one
+  lineage) reaching 1/(2T(1+η)^c) of the parent; damage as a cycle-0 jackpot with a per-sample
+  rate. T = the sample's *N* × the parent's share. *N* is the same at every locus (deep loci
+  amplify faster; they don't hold more genomes).
+- *N* per sample: estimated from the sample's own A→G/T→C errors with site-specific rates
+  (hotspot sites included at their own rates), around a log-normal qPCR prior
+  (κ × density, σ 0.7). This catches bottlenecked libraries that κ × density alone misses.
+- Calling: greedy by abundance, null tail < 10^−(4 − log10 prior odds). No backward pruning,
+  no calibrated posterior yet.
+
+**Allele database** (`src/db.rs`, `teaparty db-build`). Built from level 1, not calls: odds rise
+only with major-allele evidence (≥ 20%, ≥ 50 pairs), fall for never-major haplotypes seen at
+low share in ≥ 3 samples. A field-only snapshot (AAD1017ZANZ, controls left out) is the prior
+for every scored run.
+
+**What didn't work, and why it's not in:** a uniform per-sample error scale (no effect);
+estimating *N* without site rates (misses hotspot jackpots); heavier amplification noise
+(α 2) and κ 0.04 (cost recovery); stronger database penalties (the remaining artifacts sit far
+below any reasonable prior).
+
+**Results.** Training runs, at matched false-allele rates, beat DADA2 `pool=false` everywhere
+and approach DADA2 with pseudo-pooling at 10,000/µL (81/95/89% recovery at 2/5/10% with 2 false
+alleles per mixture, against 89/94/89% with 5). On the held-out NICD run (never tuned on):
+
+| | W2 2% recovery, 10 / 100 / 1K / 10K per µL | false alleles per mixture | per pure 3D7 sample, 10 / 100 / 1K / 10K |
 |---|---|---|---|
-| ENV 2-strain recovery at 2 / 5 / 10% | 66 / 81 / 81% | 26 / 42 / 42% | 53 / 76 / 78% |
-| ENV novel false alleles per mixture, 1,000 / 10,000/µL | 4 / 5 | 6 / 9 | 53 / 9 |
-| ISGlobal SNP recovery at 2 / 5 / 10% | 72 / 82 / 97% | | 70 / 82 / 99% |
-| ISGlobal indel-locus recovery | 66% | | 77% |
-| ISGlobal false alleles per mixture | 10 | | 88 |
+| DADA2 default | 18 / 86 / 99 / 97% | 10.5 / 73 / 64 / 43 | 31 / 59 / 35 / 60 |
+| teaparty `--model` | 16 / 78 / 93 / 96% | 21 / 3.5 / 0.5 / 2 | 17.5 / 6.5 / 1 / 0 |
 
-Without help from the plate it is far more sensitive than DADA2 `pool=false`, and as clean
-at 10,000/µL. It fails where the model above says it should: jackpots at 1,000/µL, and
-recurring single-read errors on NextSeq that it can't tell from molecule errors. Its
-constants (rate quantile, φ, thresholds) are replaced by the parameters above.
+Nearly DADA2's sensitivity to a 2% minor, without the plate, with 20–100× fewer false alleles.
+Weak spots: 1–10/µL samples, ENV at 1,000/µL (DADA2's plate oracle still recovers more), and
+water negatives (hundreds of calls for every caller: contamination, M5).
 
 ## Plan
 
@@ -510,13 +539,13 @@ constants (rate quantile, φ, thresholds) are replaced by the parameters above.
 | M0 | `teaparty call` skeleton; CoreHPC benchmark environment | done |
 | M1a | Pass-1 fixes: indels up to 40 bases, disagreement resolution, fixed scorers | done; indel-locus recovery 38% → 76% at placeholder thresholds |
 | M1b | Level-1 writer (`src/level1.rs`, `call --level1-dir`): overlap from the panel reference, per-haplotype overlap spans and resolved disagreements, Parquet tables | done; 99.2–99.98% of reads in identical haplotypes, placeholder scores unchanged; the NextSeq hotspots are correctly read-once |
-| M1c | Fit the three-stage constants (*C*, η, α, κ) on pure samples and the density series | predicted and observed error-share tails agree in pure 3D7 at 100–100,000/µL |
-| M1d | Locus error model, `calibrate-run`, pass 2 with stepwise Bayes factors, *N* and damage, neutral database | beats DADA2 `pool=false` 1e-40 at 2–10% minor on the training runs without more novel false alleles |
+| M1c | Fit the three-stage constants (*C*, η, α, κ) on pure samples and the density series | partly: *N* ≈ 10–20 at 100/µL from pure 3D7; η not identifiable; κ per protocol (culture ≈ 0.15, DBS ≈ 0.03); α kept at 8 |
+| M1d | Error model and pass 2 with jackpots, *N* and damage, in Rust | done (`call --model`); `calibrate-run` as a separate step and backward pruning still to do |
 | M2 | Detectability and flags (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) | flagged calls account for most of the remaining novel false alleles; undetectable loci explain most misses at 1,000/µL |
-| M3 | Allele database: bundles, snapshots, prior odds | a snapshot built without the test runs beats M2 at 2–10% minor without more novel false alleles; recurring artifacts get odds below 1 |
+| M3 | Allele database | first version done (`db-build`, `call --db`): +12–14 points of 2–5% recovery at 1,000/µL with flat false alleles |
 | M4 | Non-overlapping amplicons (R5) | the same strain gets the same allele in BOH22 and HFS22 |
 | M5 | Contamination step | most other-strain alleles in the lab mixtures are flagged; negatives have no unflagged calls |
-| M6 | Hold-out evaluation | reported on runs never used for tuning; see [evaluation.md](evaluation.md) |
+| M6 | Hold-out evaluation | NICD done (table above); AAD1017ZANZ mixtures need a database built without that run |
 
 The database comes after M1–M2 on purpose: its evidence must come from calls that didn't
 need it.
@@ -535,9 +564,8 @@ need it.
 
 ## Open questions
 
-1. **Per-locus capture.** Do low-depth loci capture fewer templates (*N* at the locus below
-   the sample's *N*) or only amplify less efficiently? A scalar *N* underpredicts jackpots in
-   the first case. Testable on the ENV 1,000 and 10,000/µL series before M1d.
+1. **Per-locus capture.** Answered: *N* is flat across relative locus depth on the ENV density
+   pairs, so low-depth loci amplify less efficiently rather than capturing fewer genomes.
 2. **Stutter beyond homopolymers.** Stutter in repeats with longer units was small where
    measured (≤ 0.02% for 3-base units). The GAT repeat at `Pf3D7_06_v3-0176138` still needs a
    check.
