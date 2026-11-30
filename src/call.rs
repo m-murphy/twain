@@ -2,9 +2,10 @@
 //!
 //! Pass 1 merges each read pair into one haplotype and dereplicates per sample and locus. It
 //! records, per haplotype, where the two reads overlapped (bases read twice) and the resolved read
-//! disagreements: the level-1 evidence (`level1.rs`, docs/design/caller.md). Pass 2 is still a
-//! placeholder: a read-count and share threshold. Output is `dada2.clusters.txt` in the v1.0
-//! layout, so `teaparty annotate` runs unchanged.
+//! disagreements: the level-1 evidence (`level1.rs`, docs/design/caller.md). With `--model`, pass 2
+//! (`pass2.rs`) fits the run-level error model (or loads a pinned `--calibration`) and calls
+//! haplotypes against the jackpot + damage null, writing `calls.tsv`, `samples.tsv`,
+//! `candidates.tsv`, and `dada2.clusters.txt` (v1.0 layout, so `teaparty annotate` runs unchanged).
 
 use crate::store::{self, StoredAmplicon};
 use anyhow::{Context, Result};
@@ -703,8 +704,8 @@ pub fn run(opts: &Options) -> Result<()> {
                     let exp_tpl = if n.is_finite() { format!("{:.2}", share * n) } else { "NA".to_string() };
                     let (xtalk_s, pm_s) = match &contam_scores {
                         Some((xp, pm)) => (
-                            format!("{:.2e}", xp.get(&(i, li, k)).copied().unwrap_or(0.0)),
-                            format!("{:.3}", pm.get(&(i, li, k)).copied().unwrap_or(0.0)),
+                            xp.get(&(i, li, k)).map_or_else(|| "NA".to_string(), |v| format!("{v:.2e}")),
+                            pm.get(&(i, li, k)).map_or_else(|| "NA".to_string(), |v| format!("{v:.3}")),
                         ),
                         None => ("NA".to_string(), "NA".to_string()),
                     };

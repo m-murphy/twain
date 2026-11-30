@@ -250,7 +250,7 @@ enum Command {
         no_site_rates: bool,
         /// Contamination step after calling: flags cross-talk and plate-sample matches in
         /// flags.tsv and contamination.tsv, and populates crosstalk_p and plate_match_frac in
-        /// calls.tsv (NA without this flag; calls are never removed).
+        /// calls.tsv (NA when disabled or not applicable; calls are never removed).
         #[arg(long)]
         contamination: bool,
         /// Contamination: case-insensitive substrings marking negative controls, comma-separated.

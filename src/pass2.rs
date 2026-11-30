@@ -1067,6 +1067,7 @@ fn tail_counts(
 }
 
 /// P(Y >= k) for Y ~ NegativeBinomial(mean, shape = r), i.e. Poisson(S) with S ~ Gamma(r, r/mean).
+/// Exact identity: P(Y >= k) = I_q(k, r) where q = mean / (r + mean) and p = 1 - q = r / (r + mean).
 fn nb_upper(k: u64, mean: f64, r: f64) -> f64 {
     if k == 0 {
         return 1.0;
@@ -1074,21 +1075,11 @@ fn nb_upper(k: u64, mean: f64, r: f64) -> f64 {
     if mean <= 0.0 {
         return 0.0;
     }
-    if k <= 40 {
-        let p = r / (r + mean);
-        let q = 1.0 - p;
-        let mut term = (r * p.ln()).exp();
-        let mut cdf = term;
-        for j in 1..k {
-            term *= (r + j as f64 - 1.0) / j as f64 * q;
-            cdf += term;
-        }
-        (1.0 - cdf).clamp(0.0, 1.0)
-    } else {
-        // Moment-matched Gamma approximation (variance = mean + mean^2/r) with continuity correction.
-        let r_eff = r * mean / (mean + r);
-        gamma_q(r_eff, r_eff * (k as f64 - 0.5) / mean)
+    if !mean.is_finite() {
+        return 1.0;
     }
+    let denom = r + mean;
+    reg_inc_beta(k as f64, r, mean / denom, r / denom)
 }
 
 /// Expected errors in [1%, 2%) and [2%, 20%) (with >= TAIL_MIN_READS pairs) for N genomes and
@@ -1148,48 +1139,70 @@ fn estimate_damage(t: &Tail, si: u32, n: f64, m: &Model, j: &Jackpot) -> f64 {
         .1
 }
 
-/// Regularised upper incomplete gamma Q(a, x) = P(X > x), X ~ Gamma(a, 1).
-fn gamma_q(a: f64, x: f64) -> f64 {
+/// Continued fraction for the regularised incomplete beta function (modified Lentz, NR §6.4).
+fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    const MAX_ITER: usize = 500;
+    const EPS: f64 = 3e-15;
+    const FPMIN: f64 = 1e-300;
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=MAX_ITER {
+        let mf = m as f64;
+        let m2 = 2.0 * mf;
+        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+        let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < EPS {
+            break;
+        }
+    }
+    h
+}
+
+/// Regularised incomplete beta function I_x(a, b) = P(Beta(a, b) <= x), given x and omx = 1 - x.
+fn reg_inc_beta(a: f64, b: f64, x: f64, omx: f64) -> f64 {
     if x <= 0.0 {
+        return 0.0;
+    }
+    if omx <= 0.0 {
         return 1.0;
     }
-    let lead = -x + a * x.ln() - lgamma(a);
-    if x < a + 1.0 {
-        let (mut sum, mut del, mut ap) = (1.0 / a, 1.0 / a, a);
-        for _ in 0..500 {
-            ap += 1.0;
-            del *= x / ap;
-            sum += del;
-            if del.abs() < sum.abs() * 1e-14 {
-                break;
-            }
-        }
-        (1.0 - sum * lead.exp()).clamp(0.0, 1.0)
+    let log_x = if x <= 0.5 { x.ln() } else { (-omx).ln_1p() };
+    let log_omx = if omx <= 0.5 { omx.ln() } else { (-x).ln_1p() };
+    let log_bt = lgamma(a + b) - lgamma(a) - lgamma(b) + a * log_x + b * log_omx;
+    let bt = log_bt.exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (bt * betacf(a, b, x) / a).clamp(0.0, 1.0)
     } else {
-        let tiny = 1e-300;
-        let mut b = x + 1.0 - a;
-        let mut c = 1.0 / tiny;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for i in 1..500 {
-            let an = -(i as f64) * (i as f64 - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < tiny {
-                d = tiny;
-            }
-            c = b + an / c;
-            if c.abs() < tiny {
-                c = tiny;
-            }
-            d = 1.0 / d;
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() < 1e-14 {
-                break;
-            }
-        }
-        (lead.exp() * h).clamp(0.0, 1.0)
+        (1.0 - bt * betacf(b, a, omx) / b).clamp(0.0, 1.0)
     }
 }
 
@@ -1617,19 +1630,44 @@ mod tests {
     }
 
     #[test]
-    fn gamma_tail() {
-        // Q(1, x) = exp(-x); Q(3, 2) = 5 exp(-2) = 0.676676
-        assert!((gamma_q(1.0, 0.7) - (-0.7f64).exp()).abs() < 1e-12);
-        assert!((gamma_q(3.0, 2.0) - 0.676_676_416).abs() < 1e-8);
-        assert!((gamma_q(8.0, 20.0) - 0.000_779_4).abs() < 1e-6);
-    }
+    fn reg_inc_beta_and_nb_upper() {
+        // Known closed forms: I_x(1, b) = 1 - (1 - x)^b, I_x(a, 1) = x^a, I_0.5(a, a) = 0.5
+        assert!((reg_inc_beta(1.0, 4.0, 0.3, 0.7) - (1.0 - 0.7f64.powi(4))).abs() < 1e-14);
+        assert!((reg_inc_beta(5.0, 1.0, 0.4, 0.6) - 0.4f64.powi(5)).abs() < 1e-14);
+        assert!((reg_inc_beta(3.5, 3.5, 0.5, 0.5) - 0.5).abs() < 1e-14);
+        // Symmetry: I_x(a, b) + I_{1-x}(b, a) = 1
+        assert!((reg_inc_beta(2.5, 7.5, 0.2, 0.8) + reg_inc_beta(7.5, 2.5, 0.8, 0.2) - 1.0).abs() < 1e-13);
 
-    #[test]
-    fn nb_upper_and_empty_tail_guard() {
         // NB(mean=2, r=1) is Geometric(p=1/3): P(Y >= k) = (2/3)^k
         assert!((nb_upper(0, 2.0, 1.0) - 1.0).abs() < 1e-12);
         assert!((nb_upper(1, 2.0, 1.0) - 2.0 / 3.0).abs() < 1e-12);
         assert!((nb_upper(4, 2.0, 1.0) - (2.0f64 / 3.0).powi(4)).abs() < 1e-12);
+        // Deep upper tail: (2/3)^100 ~ 2.46e-18 (previously lost precision in 1 - cdf)
+        let exact_100 = (2.0f64 / 3.0).powi(100);
+        assert!((nb_upper(100, 2.0, 1.0) - exact_100).abs() / exact_100 < 1e-12);
+
+        // Cross-check exact NB upper tail against direct PMF summation across k <= 40 and k > 40
+        for &(mean, r, k) in &[(15.0f64, 8.0f64, 20u64), (50.0, 8.0, 60), (200.0, 8.0, 400), (12.0, 2.5, 50)] {
+            let p = r / (r + mean);
+            let q = mean / (r + mean);
+            let mut term = (r * p.ln()).exp();
+            let mut cdf = term;
+            for j in 1..k {
+                term *= (r + j as f64 - 1.0) / j as f64 * q;
+                cdf += term;
+            }
+            let direct = (1.0 - cdf).max(0.0);
+            let got = nb_upper(k, mean, r);
+            assert!((got - direct).abs() < 1e-11, "mean={mean} r={r} k={k}: got={got} direct={direct}");
+        }
+        // Extreme large-k stability (no NaN, monotone decreasing)
+        let p_hi = nb_upper(10_000, 15_000.0, 8.0);
+        let p_lo = nb_upper(20_000, 15_000.0, 8.0);
+        assert!(p_hi.is_finite() && p_lo.is_finite() && p_hi > 0.5 && p_lo < 0.5 && p_hi > p_lo);
+    }
+
+    #[test]
+    fn empty_tail_guard() {
         // Empty tail must not drift to the 20,000 grid ceiling
         let m = Model {
             pseudo: 2000.0,
