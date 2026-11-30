@@ -474,3 +474,34 @@ database). Keeps hotspot sites in the *N* estimate with their own rates. BOH22 f
 falls: ISGlobal 5% minor 82 → 70%, ENV 10,000/µL 2/5% 76/96 → 59/86%. Another point on a
 trade-off curve, so the next comparison sweeps the threshold per model and compares recovery
 at matched false-allele rates.
+
+**Threshold sweep: models compared at matched false-allele rates** (`bench/sweep_table.py`).
+Recovery at 2/5/10% (ENV two-strain) and 1/2/5% (ISGlobal SNP), median false per mixture.
+jk = jackpots (flat *N*, two-error lineages); db = + field database; sr = db + per-sample *N*
+with site rates around the qPCR prior (σ 0.7).
+
+| model | −log10p | ENV 1K | false | ENV 10K | false | ISG SNP | HFS22 | BOH22 |
+|---|---|---|---|---|---|---|---|---|
+| DADA2 pseudo | | 50/71/73 | 4 | 89/94/89 | 5 | 47/72/82 | 3 | 11 |
+| DADA2 pool=false 1e-40 | | 13/22/29 | 6 | 45/68/57 | 9 | | | |
+| jk | 4 | 41/64/71 | 47 | 76/96/89 | 11 | 41/68/83 | 11 | 159 |
+| jk | 6 | 27/48/62 | 13 | 74/94/88 | 5 | 36/62/81 | 6 | 89 |
+| jk | 8 | 18/36/49 | 3 | 71/92/85 | 2 | 32/53/78 | 4 | 56.5 |
+| jk | 11 | 13/23/38 | 2 | 64/88/82 | 1 | 27/42/72 | 3 | 29 |
+| db | 4 | 45/68/73 | 40 | 80/97/90 | 7 | 45/72/83 | 11 | 118.5 |
+| db | 6 | 39/62/70 | 13 | 76/96/88 | 4 | 41/68/82 | 6 | 67.5 |
+| db | 8 | 25/46/61 | 3 | 74/94/88 | 2 | 35/61/80 | 4 | 45 |
+| db | 11 | 15/30/44 | 2 | 69/90/84 | 1 | 31/47/75 | 3 | 22 |
+| sr | 4 | 45/66/72 | 23 | 81/95/89 | 2 | 44/71/81 | 9 | 22.5 |
+| sr | 6 | 36/52/62 | 9 | 59/86/86 | 2 | 31/60/70 | 6 | 11 |
+| sr | 8 | 22/30/39 | 2 | 39/61/69 | 1 | 20/45/49 | 4 | 6.5 |
+| sr | 11 | 13/20/27 | 2 | 24/36/51 | 1 | 11/26/30 | 2 | 2 |
+
+- The database dominates jackpots alone at every threshold.
+- sr at 10⁻⁴ is the best training-run point at 10,000/µL and on ISGlobal: 81/95/89% with 2
+  false alleles (DADA2 with plate pseudo-pooling: 89/94/89% with 5), ISGlobal 44/71/81% with
+  BOH22 at 22.5 false.
+- At 1,000/µL, at or below DADA2 `pool=false`'s false-allele level, recovery is about double
+  (db at 10⁻⁸: 25/46/61% with 3 false, against 13/22/29% with 6). DADA2 with pseudo-pooling
+  stays ahead there.
+- These are training runs (evaluation rule 1); the held-out NICD run decides.
