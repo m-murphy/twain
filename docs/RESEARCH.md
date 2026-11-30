@@ -505,3 +505,20 @@ with site rates around the qPCR prior (σ 0.7).
   (db at 10⁻⁸: 25/46/61% with 3 false, against 13/22/29% with 6). DADA2 with pseudo-pooling
   stays ahead there.
 - These are training runs (evaluation rule 1); the held-out NICD run decides.
+
+**Hold-out run NICD 230131_VH00728, first pass** (`bench/nicd/score_nicd.py`; pass 2 read from
+level 1 with `call --from-level1`; field database from AAD1017ZANZ; the sr configuration at
+10⁻⁴ chosen on training runs, κ 0.03). W2 at 2% in D10 (DS4-DC2), recovery by density:
+
+| | 10/µL | 100/µL | 1,000/µL | 10,000/µL |
+|---|---|---|---|---|
+| DADA2 default | 12% | 40% | 78% | 93% |
+| teaparty sr 10⁻⁴ | 16% | 78% | 93% | 96% |
+
+But teaparty made ~73 novel calls per pure 3D7 control (DADA2 ~27, at ~0.1% share; ours at
+~1%). 91% were length changes: read pairs joined with the 10-N spacer at loci whose reads
+normally overlap. On this NextSeq 2000 run some reads are trimmed short (poly-G trimming), and
+pass 1 decided overlap per pair. Fixed in pass 1 (level 1 version 2): overlap is decided per
+locus by the majority of pairs, and short pairs at overlapping loci are dropped. The training
+runs are unchanged by the fix (identical scores). NICD has to be regenerated on CoreHPC before
+it can be rescored.
