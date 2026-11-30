@@ -341,3 +341,27 @@ prototype `tp-m1q`). Of 2,702 novel false alleles, single-SNP ones have a median
 covered**, and 70–85% are at loci with < 1,000 read pairs. They are MiSeq sequencing errors
 outside the overlap, mostly at low-depth loci, not jackpots. The run calibration of
 single-read error sites (caller.md, stage 3) is therefore the main lever, ahead of *N*.
+
+**Pass 2 in Rust** (`teaparty call --model`, `src/pass2.rs`; label `tp-m1rs`). Port of the
+level-1 prototype: rates split by whether one read or both saw the base, empirical-Bayes
+per-edit rates with leave-one-out, parents from 50 pairs. Identical calls to the Python
+reference; 11–216 s per run including pass 1 and annotate (Python: 3–30+ min).
+
+| | DADA2 default | DADA2 `pool=false` | prototype v1 (`tp-m1q`) | Rust pass 2 |
+|---|---|---|---|---|
+| ENV 2-strain recovery 2 / 5 / 10% | 66 / 81 / 81% | 26 / 42 / 42% | 53 / 76 / 78% | 60 / 80 / 81% |
+| ENV false per mixture, 1,000 / 10,000/µL | 4 / 5 | 6 / 9 | 53 / 9 | 87 / 10 |
+| ISGlobal false per mixture, HFS22 / BOH22 | 3 / 11 | | 17 / 104 | 10 / 136 |
+
+Splitting single-read from both-read rates helps where read errors dominate (HFS22) and lifts
+sensitivity, but run-mean rates are too low where errors are sample-specific: BOH22 (damage,
+low template) and ENV at 1,000/µL. A per-sample error scale (median over loci of observed over
+expected) changed nothing (87 → 83) and was dropped.
+
+**Jackpots follow locus depth, not just density** (`bench/model/jackpot_by_depth.py`, ENV).
+Non-recurrent molecule errors at ≥ 1% of the parent, per locus: 0.27 at loci with 300–1,000
+pairs, 0.07 at 1,000–3,000 and 0 at ≥ 3,000 (1,000/µL); 0.18, 0.005 and 0 at 10,000/µL. Most
+ENV sample-loci have under 300 pairs. Within a sample, weakly amplified loci behave as if they
+captured fewer genomes, which answers caller.md open question 1 in favour of per-locus
+capture: *N* has to be per sample and locus, scaled by the locus's depth relative to the
+sample's, not one number per sample.
