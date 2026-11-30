@@ -389,3 +389,17 @@ mixture. *N* = κ × density, scaled by locus depth:
 - ISGlobal's culture samples fit κ ≈ 0.15 (100/µL pure samples); ENV's DBS samples behave like
   κ ≈ 0.01–0.03. κ is per protocol, as the design assumed, and has to be fitted per lab from
   control series. *N* estimated from reads is too noisy, and real minors pull it down.
+
+**Damage, and what is left** (`a780a96`). Per-sample damage as a cycle-0 jackpot: BOH22 92 → 72
+false alleles per mixture, ENV 10,000/µL 9 → 4 (κ 0.03; DADA2 default 5, `pool=false` 9);
+ENV 1,000/µL unchanged at 24; recovery −1 to −3 points. Full runs now take 8–43 s with the
+fit parallel per sample (calls identical at any thread count).
+
+Remaining ENV false alleles at 1,000/µL (κ 0.03 + damage):
+- Single SNPs (412): mostly A→G/T→C, 2/3 at single-read bases, ~4% share (about 10 pairs),
+  62% recurring at the same site in a median of 4 other samples. At κ 0.03 a first-cycle
+  template error reaches ~0.6%, so 4% is not a jackpot of these templates; letting single-read
+  site rates jackpot in full changed nothing (24 → 26). Either the genomes at these loci are far
+  fewer than κ × density, or this is another mechanism (carry-over between samples). Open.
+- 2+ edit alleles (309): 3–12 pairs at 0.5–1.6%, almost never recurring; only 5 are chimeras of
+  the sample's top haplotypes. Several are two A→G/T→C changes or edits at read starts.
