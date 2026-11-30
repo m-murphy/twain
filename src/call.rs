@@ -467,9 +467,9 @@ pub fn run(opts: &Options) -> Result<()> {
         Some(params) => {
             let model = crate::pass2::fit(&results, &names, params);
             if params.jackpot.is_some() {
-                let mut log = String::from("sample\tgenomes\n");
+                let mut log = String::from("sample\tgenomes\tdamage\n");
                 for (i, n) in names.iter().enumerate() {
-                    writeln!(log, "{n}\t{:.1}", model.genomes(i as u32))?;
+                    writeln!(log, "{n}\t{:.1}\t{:.2e}", model.genomes(i as u32), model.damage(i as u32))?;
                 }
                 let path = opts.out.with_file_name("genomes.tsv");
                 fs::write(path, log)?;

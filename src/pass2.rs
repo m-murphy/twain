@@ -24,7 +24,11 @@
 //!   sample's median locus (weakly amplified loci capture fewer genomes; RESEARCH.md §7), times
 //!   the parent's share of the locus.
 //!
-//! Not yet: damage, the allele database.
+//! - Damage (with jackpots): C>T and G>A lesions made before PCR. A damaged strand reaches
+//!   1 / (2T) of its parent, so damage is a cycle-0 jackpot, at a per-sample rate delta per C/G
+//!   site and strand, fitted from the sample's own C>T/G>A error tail given its N.
+//!
+//! Not yet: the allele database.
 
 use crate::call::LocusEvidence;
 use std::collections::HashMap;
@@ -322,6 +326,8 @@ pub struct Model {
     /// Per sample: input genomes N, and the median depth of its loci.
     n_genomes: Vec<f64>,
     median_depth: Vec<f64>,
+    /// Per sample: damage rate (C>T/G>A lesions per C/G site and strand, before PCR).
+    damage: Vec<f64>,
 }
 
 fn add(v: &mut (u64, Vec<(u32, u64)>), sample: u32, x: u64) {
@@ -373,6 +379,7 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params) -> Mod
         n: HashMap::new(),
         cls: HashMap::new(),
         n_genomes: vec![f64::INFINITY; evidence.len()],
+        damage: vec![0.0; evidence.len()],
         median_depth: evidence
             .iter()
             .map(|ev| {
@@ -428,9 +435,120 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params) -> Mod
                 Some(&d) => (j.kappa * d).max(1.0),
                 None => estimate_genomes(&evidence[si], si as u32, &m, p, j),
             };
+            m.damage[si] = estimate_damage(&evidence[si], si as u32, &m, p, j);
         }
     }
     m
+}
+
+fn is_damage(from: u8, to: u8) -> bool {
+    matches!((from, to), (b'C', b'T') | (b'G', b'A'))
+}
+
+/// The sample's error tail at one class group: how many non-recurrent one-substitution errors
+/// seen by both reads, of the classes `keep` selects, reach [1%, 2%) and [2%, 20%) of their
+/// parent; and per parent and class the units for the expected count: (parent templates per
+/// unit N, per-cycle polymerase rate x opportunities, damage-eligible opportunities).
+fn error_tail(
+    ev: &[LocusEvidence],
+    si: u32,
+    m: &Model,
+    p: &Params,
+    j: &Jackpot,
+    keep: fn(u8, u8) -> bool,
+) -> ([f64; 2], Vec<(f64, f64, f64)>) {
+    let mut observed = [0.0f64; 2];
+    let mut units = Vec::new();
+    for l in ev {
+        let Some(real) = m.alleles.get(&l.locus) else { continue };
+        let hs = haps(l);
+        let depth: u64 = hs.iter().map(|h| h.pairs).sum();
+        let ratio = (depth as f64 / m.median_depth[si as usize]).min(j.max_depth_ratio);
+        for par in hs.iter().filter(|h| h.pairs >= p.min_parent && real.contains_key(h.seq)) {
+            let per_n = ratio * par.pairs as f64 / depth as f64;
+            let id = real[par.seq];
+            let mut opp = HashMap::new();
+            opportunities(par.seq, par.span, &mut opp, 1.0);
+            for (c, o) in opp {
+                if let Class::Sub(Region::Both, f, t) = c {
+                    if keep(f, t) {
+                        let mu = m.cls.get(&c).copied().unwrap_or(0.0) * (1.0 + j.eta) / j.cycles;
+                        units.push((per_n, mu * o, if is_damage(f, t) { o } else { 0.0 }));
+                    }
+                }
+            }
+            for s in &hs {
+                if real.contains_key(s.seq) || s.seq.len() != par.seq.len() {
+                    continue;
+                }
+                let Some(e) = edits(par.seq, s.seq) else { continue };
+                let [Edit::Sub { pos, from, to }] = e.as_slice() else { continue };
+                if region(par.span, *pos as usize) != Region::Both || !keep(*from, *to) {
+                    continue;
+                }
+                let x = s.pairs as f64 / par.pairs as f64;
+                if !(0.01..0.2).contains(&x) {
+                    continue;
+                }
+                // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
+                let key = (l.locus.clone(), id, e[0].clone());
+                let others = m.y.get(&key).map_or(0, |v| {
+                    let nv = &m.n[&(l.locus.clone(), id)];
+                    v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
+                });
+                if others >= 3 {
+                    continue;
+                }
+                observed[(x >= 0.02) as usize] += 1.0;
+            }
+        }
+    }
+    (observed, units)
+}
+
+/// Expected errors in [1%, 2%) and [2%, 20%) for N genomes and damage rate delta.
+fn expected_tail(units: &[(f64, f64, f64)], n: f64, delta: f64, j: &Jackpot) -> [f64; 2] {
+    let mut e = [0.0f64; 2];
+    let bins = |t: f64, c: usize| {
+        let (p1, p2, p3) = (p_reach(0.01, t, c, j), p_reach(0.02, t, c, j), p_reach(0.2, t, c, j));
+        [p1 - p2, p2 - p3]
+    };
+    for &(per_n, mu_opp, dmg_opp) in units {
+        let t = (n * per_n).max(1.0);
+        for c in 1..=j.cmax {
+            let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu_opp;
+            let b = bins(t, c);
+            e[0] += lam * b[0];
+            e[1] += lam * b[1];
+        }
+        if delta > 0.0 && dmg_opp > 0.0 {
+            let lam = 2.0 * t * delta * dmg_opp;
+            let b = bins(t, 0);
+            e[0] += lam * b[0];
+            e[1] += lam * b[1];
+        }
+    }
+    e
+}
+
+fn poisson_loglik(observed: &[f64; 2], e: &[f64; 2]) -> f64 {
+    (0..2).map(|b| observed[b] * (e[b] + 1e-12).ln() - e[b]).sum()
+}
+
+/// The sample's damage rate: the delta that best explains its non-recurrent C>T/G>A errors at
+/// 1-2% and 2-20%, given its N and the run's polymerase rates (grid ML; 0 when polymerase
+/// errors explain them).
+fn estimate_damage(ev: &[LocusEvidence], si: u32, m: &Model, p: &Params, j: &Jackpot) -> f64 {
+    let n = m.n_genomes[si as usize];
+    if !n.is_finite() {
+        return 0.0;
+    }
+    let (observed, units) = error_tail(ev, si, m, p, j, is_damage);
+    std::iter::once(0.0)
+        .chain((0..=45).map(|k| 10f64.powf(-7.0 + k as f64 / 10.0))) // 1e-7 .. 3e-3
+        .map(|d| (poisson_loglik(&observed, &expected_tail(&units, n, d, j)), d))
+        .fold((f64::NEG_INFINITY, 0.0), |a, b| if b.0 > a.0 + 1e-9 { b } else { a })
+        .1
 }
 
 /// Regularised upper incomplete gamma Q(a, x) = P(X > x), X ~ Gamma(a, 1).
@@ -495,75 +613,23 @@ fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
 /// given the run's rates (Poisson likelihood over a grid of N). Few large errors give a large N
 /// (jackpots then barely matter); many give a small one.
 fn estimate_genomes(ev: &[LocusEvidence], si: u32, m: &Model, p: &Params, j: &Jackpot) -> f64 {
-    const BINS: [f64; 3] = [0.01, 0.02, 0.2];
-    let mut observed = [0.0f64; 2];
-    // (templates per unit N, per-cycle mutation rate x opportunities) per parent and class
-    let mut units: Vec<(f64, f64)> = Vec::new();
-    for l in ev {
-        let Some(real) = m.alleles.get(&l.locus) else { continue };
-        let hs = haps(l);
-        let depth: u64 = hs.iter().map(|h| h.pairs).sum();
-        let ratio = (depth as f64 / m.median_depth[si as usize]).min(j.max_depth_ratio);
-        for par in hs.iter().filter(|h| h.pairs >= p.min_parent && real.contains_key(h.seq)) {
-            let per_n = ratio * par.pairs as f64 / depth as f64;
-            let id = real[par.seq];
-            let mut opp = HashMap::new();
-            opportunities(par.seq, par.span, &mut opp, 1.0);
-            for (c, o) in opp {
-                if let Class::Sub(Region::Both, f, t) = c {
-                    if is_transition(f, t) {
-                        let mu = m.cls.get(&c).copied().unwrap_or(0.0) * (1.0 + j.eta) / j.cycles;
-                        units.push((per_n, mu * o));
-                    }
-                }
-            }
-            for s in &hs {
-                if real.contains_key(s.seq) || s.seq.len() != par.seq.len() {
-                    continue;
-                }
-                let Some(e) = edits(par.seq, s.seq) else { continue };
-                let [Edit::Sub { pos, from, to }] = e.as_slice() else { continue };
-                if region(par.span, *pos as usize) != Region::Both || !is_transition(*from, *to) {
-                    continue;
-                }
-                let x = s.pairs as f64 / par.pairs as f64;
-                if x < BINS[0] || x >= BINS[2] {
-                    continue;
-                }
-                // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
-                let key = (l.locus.clone(), id, e[0].clone());
-                let others = m.y.get(&key).map_or(0, |v| {
-                    let nv = &m.n[&(l.locus.clone(), id)];
-                    v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
-                });
-                if others >= 3 {
-                    continue;
-                }
-                observed[(x >= BINS[1]) as usize] += 1.0;
-            }
-        }
-    }
-    let loglik = |n: f64| -> f64 {
-        let mut e = [0.0f64; 2];
-        for &(per_n, mu_opp) in &units {
-            let t = (n * per_n).max(1.0);
-            for c in 1..=j.cmax {
-                let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu_opp;
-                let (p1, p2, p3) = (p_reach(BINS[0], t, c, j), p_reach(BINS[1], t, c, j), p_reach(BINS[2], t, c, j));
-                e[0] += lam * (p1 - p2);
-                e[1] += lam * (p2 - p3);
-            }
-        }
-        (0..2).map(|b| observed[b] * (e[b] + 1e-12).ln() - e[b]).sum()
-    };
+    let (observed, units) = error_tail(ev, si, m, p, j, is_transition);
     let grid: Vec<f64> = (0..=60).map(|k| 2.0 * 10f64.powf(k as f64 / 15.0)).collect(); // 2 .. 20,000
-    grid.into_iter().map(|n| (loglik(n), n)).max_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::INFINITY, |x| x.1)
+    grid.into_iter()
+        .map(|n| (poisson_loglik(&observed, &expected_tail(&units, n, 0.0, j)), n))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(f64::INFINITY, |x| x.1)
 }
 
 impl Model {
     /// The sample's input genomes (for the run log).
     pub fn genomes(&self, sample: u32) -> f64 {
         self.n_genomes[sample as usize]
+    }
+
+    /// The sample's damage rate (for the run log).
+    pub fn damage(&self, sample: u32) -> f64 {
+        self.damage[sample as usize]
     }
 }
 
@@ -643,16 +709,20 @@ impl Model {
 /// log10 P(Y >= n) under the jackpot null: background mean `bg` pairs (sequencing errors, other
 /// parents, late cycles) plus, from the main parent (`np` pairs, molecule rate `mol`, `t`
 /// templates), a jackpot from early cycle c with probability 1 - exp(-lambda_c).
-fn log10_tail_jackpot(n: u64, bg: f64, np: f64, mol: f64, t: f64, phi: f64, j: &Jackpot) -> f64 {
+/// `delta` > 0 adds damage: a cycle-0 jackpot (lesions before PCR) reaching 1/(2T).
+fn log10_tail_jackpot(n: u64, bg: f64, np: f64, mol: f64, t: f64, delta: f64, phi: f64, j: &Jackpot) -> f64 {
     let mu = mol * (1.0 + j.eta) / j.cycles;
     let late = np * mol * (j.cycles - j.cmax as f64).max(0.0) / j.cycles;
     let base = bg + late;
-    let comps: Vec<(f64, f64)> = (1..=j.cmax)
+    let mut comps: Vec<(f64, f64)> = (1..=j.cmax)
         .map(|c| {
             let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu;
             (lam, 2.0 * t * (1.0 + j.eta).powi(c as i32))
         })
         .collect();
+    if delta > 0.0 {
+        comps.push((2.0 * t * delta, 2.0 * t));
+    }
     if comps.iter().any(|(lam, _)| *lam > 0.3) {
         // many early mutants (high-rate edits such as long-homopolymer stutter): moment-matched
         let mean = base + np * comps.iter().map(|(l, m)| l / m).sum::<f64>();
@@ -699,7 +769,8 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         // Expected error pairs from every more abundant haplotype; for one-edit children, the
         // molecule part of the rate is kept apart for the jackpot model.
         let mut lam = 0.0;
-        let mut best: Option<(f64, f64, f64)> = None; // (parent pairs, molecule rate, parent templates)
+        // (parent pairs, molecule rate, parent templates, damage rate if the edit is C>T/G>A)
+        let mut best: Option<(f64, f64, f64, f64)> = None;
         for par in &hs {
             if par.pairs < s.pairs || par.seq == s.seq {
                 continue;
@@ -728,7 +799,11 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                                 lam += b.0 * b.1;
                             }
                             let t = m.templates(sample, tot, par.pairs, p.jackpot.as_ref().unwrap());
-                            best = Some((par.pairs as f64, mol, t));
+                            let dmg = match e {
+                                Edit::Sub { from, to, .. } if is_damage(*from, *to) => m.damage[sample as usize],
+                                _ => 0.0,
+                            };
+                            best = Some((par.pairs as f64, mol, t, dmg));
                         } else {
                             lam += w;
                         }
@@ -739,8 +814,8 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
             }
         }
         let tail = match (&p.jackpot, best) {
-            (Some(j), Some((np, mol, t))) => log10_tail_jackpot(s.pairs, lam, np, mol, t, p.phi, j),
-            (_, Some((np, mol, _))) => log10_tail_nb(s.pairs, lam + np * mol, p.phi),
+            (Some(j), Some((np, mol, t, dmg))) => log10_tail_jackpot(s.pairs, lam, np, mol, t, dmg, p.phi, j),
+            (_, Some((np, mol, ..))) => log10_tail_nb(s.pairs, lam + np * mol, p.phi),
             _ => log10_tail_nb(s.pairs, lam, p.phi),
         };
         if tail < -p.log10p {
@@ -796,8 +871,11 @@ mod tests {
     fn jackpot_null_is_heavier_at_few_templates() {
         let j = Jackpot { kappa: 0.15, eta: 0.9, cycles: 30.0, alpha: 8.0, cmax: 8, max_depth_ratio: 3.0, densities: HashMap::new() };
         // a 2% child of a 1,000-pair parent at a 3e-4 molecule rate
-        let few = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 20.0, 0.1, &j);
-        let many = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 2000.0, 0.1, &j);
+        let few = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 20.0, 0.0, 0.1, &j);
+        let many = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 2000.0, 0.0, 0.1, &j);
+        // damage at 1e-3 per strand makes a 2.5% (1/(2T)) C>T unremarkable at T = 20
+        let damaged = log10_tail_jackpot(25, 0.0, 1000.0, 3e-4, 20.0, 1e-3, 0.1, &j);
+        assert!(damaged > -2.0, "damaged: {damaged}");
         // with few templates a 2% error is plausible (not called at 10^-6); with many it is not
         assert!(few > -6.0, "few templates: {few}");
         assert!(many < -8.0, "many templates: {many}");
