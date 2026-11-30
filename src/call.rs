@@ -31,6 +31,11 @@ const MAX_RESOLVE: usize = 4;
 const MAX_DISAGREE: f64 = 0.2;
 /// v1.0's spacer between non-overlapping reads.
 const SPACER: &[u8] = b"NNNNNNNNNN";
+/// At non-overlapping loci each read contributes a fixed-length segment from its primer end, so
+/// a strain's allele doesn't depend on the run's read length or trimming (caller.md R5). 100
+/// bases is below the 10th-percentile read length at every joined locus on every run measured
+/// (NextSeq 550/2000, MiSeq, NovaSeq); pairs with a shorter read are dropped and counted.
+const SEGMENT: usize = 100;
 
 pub struct Options {
     /// Demux store to run pass 1 on; or None with `from_level1`.
@@ -291,8 +296,17 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
                 }
             }
         } else {
+            if f.len() < SEGMENT || r.len() < SEGMENT {
+                ev.pairs_dropped += c;
+                continue;
+            }
             ev.pairs_joined += c;
-            Merged { seq: [f.as_slice(), SPACER, r.as_slice()].concat(), dz: Vec::new(), start: f.len(), overlap: 0 }
+            Merged {
+                seq: [&f[..SEGMENT], SPACER, &r[r.len() - SEGMENT..]].concat(),
+                dz: Vec::new(),
+                start: SEGMENT,
+                overlap: 0,
+            }
         };
         if m.dz.is_empty() {
             *agreeing.entry(m.seq.clone()).or_insert(0) += c;

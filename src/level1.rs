@@ -32,7 +32,8 @@ use std::sync::Arc;
 
 /// Bumped whenever pass 1 changes what it writes; level 1 is regenerated from the demux stores.
 /// 2: overlap decided per locus (majority of pairs); short pairs at overlapping loci dropped.
-pub const PASS1_VERSION: &str = "2";
+/// 3: non-overlapping loci joined from fixed 100-base segments (caller.md R5).
+pub const PASS1_VERSION: &str = "3";
 
 enum Col {
     Str(Vec<String>),
