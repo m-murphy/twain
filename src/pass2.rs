@@ -14,7 +14,17 @@
 //!   when its pairs are improbable as errors from every more abundant haplotype (negative
 //!   binomial upper tail below 10^-log10p) and it holds at least `min_share` of the locus.
 //!
-//! Not yet: template sampling and PCR jackpots (stage 2), damage, the allele database.
+//! - Jackpots (stage 2, optional): a molecule error made in an early PCR cycle is copied into a
+//!   large share of the molecules. With T templates of the parent, a cycle-c error reaches about
+//!   1 / (2T (1+eta)^c) of the parent, times amplification noise A ~ Gamma(alpha, 1/alpha). The
+//!   null for a one-edit child is then a mixture: background (late cycles, sequencing errors)
+//!   plus, with probability 1 - exp(-lambda_c), a jackpot from cycle c = 1..cmax. T comes from
+//!   the sample's input genomes N (qPCR density x kappa, or estimated from the sample's own
+//!   molecule-error tail when no density is given), scaled by the locus's depth relative to the
+//!   sample's median locus (weakly amplified loci capture fewer genomes; RESEARCH.md §7), times
+//!   the parent's share of the locus.
+//!
+//! Not yet: damage, the allele database.
 
 use crate::call::LocusEvidence;
 use std::collections::HashMap;
@@ -36,6 +46,24 @@ pub struct Params {
     pub min_parent: u64,
     pub pseudo: f64,
     pub phi: f64,
+    pub jackpot: Option<Jackpot>,
+}
+
+/// Stage-2 settings (caller.md, "Three stages").
+pub struct Jackpot {
+    /// Input genomes per locus per parasite/µL.
+    pub kappa: f64,
+    /// PCR efficiency and cycles.
+    pub eta: f64,
+    pub cycles: f64,
+    /// Amplification noise: a lineage's share varies as Gamma(alpha, 1/alpha).
+    pub alpha: f64,
+    /// Early cycles modelled as jackpots; later ones are background.
+    pub cmax: usize,
+    /// A locus's templates scale with its depth over the sample's median, capped at this.
+    pub max_depth_ratio: f64,
+    /// qPCR density (parasites/µL) per sample name; samples without one get N from their reads.
+    pub densities: HashMap<String, f64>,
 }
 
 /// One edit turning a parent into a child; positions are 0-based in the parent, indels
@@ -291,6 +319,9 @@ pub struct Model {
     /// (locus, allele id) -> (total parent pairs, per-sample parent pairs)
     n: HashMap<(String, u32), (u64, Vec<(u32, u64)>)>,
     cls: HashMap<Class, f64>,
+    /// Per sample: input genomes N, and the median depth of its loci.
+    n_genomes: Vec<f64>,
+    median_depth: Vec<f64>,
 }
 
 fn add(v: &mut (u64, Vec<(u32, u64)>), sample: u32, x: u64) {
@@ -322,7 +353,7 @@ impl Model {
 }
 
 /// Fits the run-level model. `evidence[i]` is sample i's.
-pub fn fit(evidence: &[Vec<LocusEvidence>], p: &Params) -> Model {
+pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params) -> Model {
     let mut alleles: HashMap<String, HashMap<Vec<u8>, u32>> = HashMap::new();
     for ev in evidence {
         for l in ev {
@@ -335,7 +366,22 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], p: &Params) -> Model {
             }
         }
     }
-    let mut m = Model { pseudo: p.pseudo, alleles, y: HashMap::new(), n: HashMap::new(), cls: HashMap::new() };
+    let mut m = Model {
+        pseudo: p.pseudo,
+        alleles,
+        y: HashMap::new(),
+        n: HashMap::new(),
+        cls: HashMap::new(),
+        n_genomes: vec![f64::INFINITY; evidence.len()],
+        median_depth: evidence
+            .iter()
+            .map(|ev| {
+                let mut d: Vec<u64> = ev.iter().map(|l| l.haplotypes.iter().map(|h| h.reads).sum()).filter(|&x| x > 0).collect();
+                d.sort();
+                d.get(d.len() / 2).copied().unwrap_or(1) as f64
+            })
+            .collect(),
+    };
     let mut cls_y: HashMap<Class, f64> = HashMap::new();
     let mut cls_opp: HashMap<Class, f64> = HashMap::new();
     for (si, ev) in evidence.iter().enumerate() {
@@ -376,7 +422,149 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], p: &Params) -> Model {
         }
     }
     m.cls = cls_y.into_iter().filter_map(|(c, y)| cls_opp.get(&c).map(|&o| (c, y / o))).collect();
+    if let Some(j) = &p.jackpot {
+        for (si, name) in names.iter().enumerate() {
+            m.n_genomes[si] = match j.densities.get(name) {
+                Some(&d) => (j.kappa * d).max(1.0),
+                None => estimate_genomes(&evidence[si], si as u32, &m, p, j),
+            };
+        }
+    }
     m
+}
+
+/// Regularised upper incomplete gamma Q(a, x) = P(X > x), X ~ Gamma(a, 1).
+fn gamma_q(a: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    let lead = -x + a * x.ln() - lgamma(a);
+    if x < a + 1.0 {
+        let (mut sum, mut del, mut ap) = (1.0 / a, 1.0 / a, a);
+        for _ in 0..500 {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() < sum.abs() * 1e-14 {
+                break;
+            }
+        }
+        (1.0 - sum * lead.exp()).clamp(0.0, 1.0)
+    } else {
+        let tiny = 1e-300;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / tiny;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..500 {
+            let an = -(i as f64) * (i as f64 - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < tiny {
+                d = tiny;
+            }
+            c = b + an / c;
+            if c.abs() < tiny {
+                c = tiny;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < 1e-14 {
+                break;
+            }
+        }
+        (lead.exp() * h).clamp(0.0, 1.0)
+    }
+}
+
+/// Transitions: the substitutions polymerase errors make most, and the ones the jackpot
+/// estimate of N uses.
+fn is_transition(from: u8, to: u8) -> bool {
+    matches!((from, to), (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C'))
+}
+
+/// Probability that one cycle-c mutant lineage reaches share >= x of its parent, with T templates.
+fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
+    let m = 2.0 * t * (1.0 + j.eta).powi(c as i32);
+    gamma_q(j.alpha, j.alpha * x * m)
+}
+
+/// Input genomes N for a sample without a qPCR density: the N that best explains how many of its
+/// non-recurrent transition errors seen by both reads reach 1-2% and >= 2% of their parent,
+/// given the run's rates (Poisson likelihood over a grid of N). Few large errors give a large N
+/// (jackpots then barely matter); many give a small one.
+fn estimate_genomes(ev: &[LocusEvidence], si: u32, m: &Model, p: &Params, j: &Jackpot) -> f64 {
+    const BINS: [f64; 3] = [0.01, 0.02, 0.2];
+    let mut observed = [0.0f64; 2];
+    // (templates per unit N, per-cycle mutation rate x opportunities) per parent and class
+    let mut units: Vec<(f64, f64)> = Vec::new();
+    for l in ev {
+        let Some(real) = m.alleles.get(&l.locus) else { continue };
+        let hs = haps(l);
+        let depth: u64 = hs.iter().map(|h| h.pairs).sum();
+        let ratio = (depth as f64 / m.median_depth[si as usize]).min(j.max_depth_ratio);
+        for par in hs.iter().filter(|h| h.pairs >= p.min_parent && real.contains_key(h.seq)) {
+            let per_n = ratio * par.pairs as f64 / depth as f64;
+            let id = real[par.seq];
+            let mut opp = HashMap::new();
+            opportunities(par.seq, par.span, &mut opp, 1.0);
+            for (c, o) in opp {
+                if let Class::Sub(Region::Both, f, t) = c {
+                    if is_transition(f, t) {
+                        let mu = m.cls.get(&c).copied().unwrap_or(0.0) * (1.0 + j.eta) / j.cycles;
+                        units.push((per_n, mu * o));
+                    }
+                }
+            }
+            for s in &hs {
+                if real.contains_key(s.seq) || s.seq.len() != par.seq.len() {
+                    continue;
+                }
+                let Some(e) = edits(par.seq, s.seq) else { continue };
+                let [Edit::Sub { pos, from, to }] = e.as_slice() else { continue };
+                if region(par.span, *pos as usize) != Region::Both || !is_transition(*from, *to) {
+                    continue;
+                }
+                let x = s.pairs as f64 / par.pairs as f64;
+                if x < BINS[0] || x >= BINS[2] {
+                    continue;
+                }
+                // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
+                let key = (l.locus.clone(), id, e[0].clone());
+                let others = m.y.get(&key).map_or(0, |v| {
+                    let nv = &m.n[&(l.locus.clone(), id)];
+                    v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
+                });
+                if others >= 3 {
+                    continue;
+                }
+                observed[(x >= BINS[1]) as usize] += 1.0;
+            }
+        }
+    }
+    let loglik = |n: f64| -> f64 {
+        let mut e = [0.0f64; 2];
+        for &(per_n, mu_opp) in &units {
+            let t = (n * per_n).max(1.0);
+            for c in 1..=j.cmax {
+                let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu_opp;
+                let (p1, p2, p3) = (p_reach(BINS[0], t, c, j), p_reach(BINS[1], t, c, j), p_reach(BINS[2], t, c, j));
+                e[0] += lam * (p1 - p2);
+                e[1] += lam * (p2 - p3);
+            }
+        }
+        (0..2).map(|b| observed[b] * (e[b] + 1e-12).ln() - e[b]).sum()
+    };
+    let grid: Vec<f64> = (0..=60).map(|k| 2.0 * 10f64.powf(k as f64 / 15.0)).collect(); // 2 .. 20,000
+    grid.into_iter().map(|n| (loglik(n), n)).max_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::INFINITY, |x| x.1)
+}
+
+impl Model {
+    /// The sample's input genomes (for the run log).
+    pub fn genomes(&self, sample: u32) -> f64 {
+        self.n_genomes[sample as usize]
+    }
 }
 
 fn lgamma(x: f64) -> f64 {
@@ -444,6 +632,52 @@ fn log10_tail_nb(n: u64, mean: f64, phi: f64) -> f64 {
     ((logpmf + total.ln()) / std::f64::consts::LN_10).min(0.0)
 }
 
+impl Model {
+    /// Templates of a parent with `pairs` of the locus's `tot` read pairs in sample `sample`.
+    fn templates(&self, sample: u32, tot: u64, pairs: u64, j: &Jackpot) -> f64 {
+        let ratio = (tot as f64 / self.median_depth[sample as usize]).min(j.max_depth_ratio);
+        (self.n_genomes[sample as usize] * ratio * pairs as f64 / tot as f64).max(1.0)
+    }
+}
+
+/// log10 P(Y >= n) under the jackpot null: background mean `bg` pairs (sequencing errors, other
+/// parents, late cycles) plus, from the main parent (`np` pairs, molecule rate `mol`, `t`
+/// templates), a jackpot from early cycle c with probability 1 - exp(-lambda_c).
+fn log10_tail_jackpot(n: u64, bg: f64, np: f64, mol: f64, t: f64, phi: f64, j: &Jackpot) -> f64 {
+    let mu = mol * (1.0 + j.eta) / j.cycles;
+    let late = np * mol * (j.cycles - j.cmax as f64).max(0.0) / j.cycles;
+    let base = bg + late;
+    let comps: Vec<(f64, f64)> = (1..=j.cmax)
+        .map(|c| {
+            let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu;
+            (lam, 2.0 * t * (1.0 + j.eta).powi(c as i32))
+        })
+        .collect();
+    if comps.iter().any(|(lam, _)| *lam > 0.3) {
+        // many early mutants (high-rate edits such as long-homopolymer stutter): moment-matched
+        let mean = base + np * comps.iter().map(|(l, m)| l / m).sum::<f64>();
+        let var_extra = np * np * comps.iter().map(|(l, m)| l * (1.0 + 1.0 / j.alpha) / (m * m)).sum::<f64>();
+        return log10_tail_nb(n, mean, (var_extra / (mean * mean)).max(phi));
+    }
+    let ln10 = std::f64::consts::LN_10;
+    let mut terms = Vec::with_capacity(comps.len() + 1);
+    let mut rest = 1.0;
+    for (lam, m) in &comps {
+        let w = -(-lam).exp_m1();
+        rest -= w;
+        if w > 0.0 {
+            terms.push(w.ln() + ln10 * log10_tail_nb(n, base + np / m, 1.0 / j.alpha));
+        }
+    }
+    terms.push(rest.max(0.0).ln() + ln10 * log10_tail_nb(n, base, phi));
+    let mx = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if mx == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    let lse = mx + terms.iter().map(|t| (t - mx).exp()).sum::<f64>().ln();
+    (lse / ln10).min(0.0)
+}
+
 fn complex_rate(p: &[u8], s: &[u8]) -> f64 {
     let d = p.iter().zip(s).filter(|(a, b)| a != b).count() + p.len().abs_diff(s.len());
     COMPLEX_RATE_PER_BASE.powi(d.max(1) as i32)
@@ -462,7 +696,10 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         if s.pairs < p.min_reads || (s.pairs as f64) < p.min_share * tot as f64 {
             break;
         }
+        // Expected error pairs from every more abundant haplotype; for one-edit children, the
+        // molecule part of the rate is kept apart for the jackpot model.
         let mut lam = 0.0;
+        let mut best: Option<(f64, f64, f64)> = None; // (parent pairs, molecule rate, parent templates)
         for par in &hs {
             if par.pairs < s.pairs || par.seq == s.seq {
                 continue;
@@ -475,11 +712,38 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                 None => lam += par.pairs as f64 * complex_rate(par.seq, s.seq),
                 Some(es) => {
                     let r: f64 = es.iter().map(|e| m.rate(&l.locus, par.seq, par.span, e, sample)).product();
-                    lam += par.pairs as f64 * r;
+                    if let (Some(_), [e]) = (&p.jackpot, es.as_slice()) {
+                        // molecule part: at single-read bases, at most the both-read rate of the class
+                        let mol = match region(par.span, e.pos()) {
+                            Region::Both => r,
+                            Region::One => {
+                                let both = (par.span.0.min(e.pos() as u32), (e.pos() + 1) as u32);
+                                r.min(*m.cls.get(&edit_class(par.seq, both, e)).unwrap_or(&0.0))
+                            }
+                        };
+                        lam += par.pairs as f64 * (r - mol);
+                        let w = par.pairs as f64 * mol;
+                        if best.map_or(true, |b| w > b.0 * b.1) {
+                            if let Some(b) = best {
+                                lam += b.0 * b.1;
+                            }
+                            let t = m.templates(sample, tot, par.pairs, p.jackpot.as_ref().unwrap());
+                            best = Some((par.pairs as f64, mol, t));
+                        } else {
+                            lam += w;
+                        }
+                    } else {
+                        lam += par.pairs as f64 * r;
+                    }
                 }
             }
         }
-        if log10_tail_nb(s.pairs, lam, p.phi) < -p.log10p {
+        let tail = match (&p.jackpot, best) {
+            (Some(j), Some((np, mol, t))) => log10_tail_jackpot(s.pairs, lam, np, mol, t, p.phi, j),
+            (_, Some((np, mol, _))) => log10_tail_nb(s.pairs, lam + np * mol, p.phi),
+            _ => log10_tail_nb(s.pairs, lam, p.phi),
+        };
+        if tail < -p.log10p {
             called.push(k);
         }
     }
@@ -518,5 +782,24 @@ mod tests {
         assert!((log10_tail_poisson(5, 1.0) - 0.00366f64.log10()).abs() < 0.05);
         assert!((lgamma(10.0) - 362880f64.ln()).abs() < 1e-9);
         assert!(log10_tail_nb(50, 5.0, 0.25) > log10_tail_poisson(50, 5.0));
+    }
+
+    #[test]
+    fn gamma_tail() {
+        // Q(1, x) = exp(-x); Q(3, 2) = 5 exp(-2) = 0.676676
+        assert!((gamma_q(1.0, 0.7) - (-0.7f64).exp()).abs() < 1e-12);
+        assert!((gamma_q(3.0, 2.0) - 0.676_676_416).abs() < 1e-8);
+        assert!((gamma_q(8.0, 20.0) - 0.000_779_4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn jackpot_null_is_heavier_at_few_templates() {
+        let j = Jackpot { kappa: 0.15, eta: 0.9, cycles: 30.0, alpha: 8.0, cmax: 8, max_depth_ratio: 3.0, densities: HashMap::new() };
+        // a 2% child of a 1,000-pair parent at a 3e-4 molecule rate
+        let few = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 20.0, 0.1, &j);
+        let many = log10_tail_jackpot(20, 0.0, 1000.0, 3e-4, 2000.0, 0.1, &j);
+        // with few templates a 2% error is plausible (not called at 10^-6); with many it is not
+        assert!(few > -6.0, "few templates: {few}");
+        assert!(many < -8.0, "many templates: {many}");
     }
 }

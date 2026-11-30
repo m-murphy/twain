@@ -161,6 +161,28 @@ enum Command {
         /// Model: negative-binomial overdispersion of error counts.
         #[arg(long, default_value_t = 0.25)]
         phi: f64,
+        /// Model: add PCR jackpots (stage 2): early-cycle errors scaled by the input genomes.
+        #[arg(long)]
+        jackpot: bool,
+        /// Jackpots: TSV with columns sample, density (qPCR parasites/µL). Samples not listed get
+        /// their input genomes from their own reads.
+        #[arg(long)]
+        densities: Option<PathBuf>,
+        /// Jackpots: input genomes per locus per parasite/µL.
+        #[arg(long, default_value_t = 0.15)]
+        kappa: f64,
+        /// Jackpots: PCR efficiency per cycle.
+        #[arg(long, default_value_t = 0.9)]
+        eta: f64,
+        /// Jackpots: PCR cycles in total.
+        #[arg(long, default_value_t = 30.0)]
+        cycles: f64,
+        /// Jackpots: amplification noise shape (a lineage's share varies as Gamma(alpha, 1/alpha)).
+        #[arg(long, default_value_t = 8.0)]
+        alpha: f64,
+        /// Jackpots: early cycles modelled explicitly.
+        #[arg(long, default_value_t = 8)]
+        cmax: usize,
         /// Minimum read pairs for a call (placeholder default 10; the model uses 3 unless set).
         #[arg(long)]
         min_reads: Option<u64>,
@@ -187,11 +209,35 @@ fn main() -> Result<()> {
             min_parent,
             pseudo,
             phi,
+            jackpot,
+            densities,
+            kappa,
+            eta,
+            cycles,
+            alpha,
+            cmax,
             min_reads,
             min_share,
             threads,
         } => {
             let min_reads = min_reads.unwrap_or(if model { 3 } else { 10 });
+            let jackpot = if jackpot {
+                let mut dens = std::collections::HashMap::new();
+                if let Some(path) = &densities {
+                    for (i, line) in std::fs::read_to_string(path)?.lines().enumerate() {
+                        let f: Vec<&str> = line.split('\t').collect();
+                        if i == 0 && f.first() == Some(&"sample") {
+                            continue;
+                        }
+                        if let [name, d, ..] = f.as_slice() {
+                            dens.insert(name.to_string(), d.parse::<f64>()?);
+                        }
+                    }
+                }
+                Some(pass2::Jackpot { kappa, eta, cycles, alpha, cmax, max_depth_ratio: 3.0, densities: dens })
+            } else {
+                None
+            };
             let min_share = min_share.unwrap_or(if model { 0.005 } else { 0.01 });
             call::run(&call::Options {
                 derep_dir,
@@ -204,7 +250,7 @@ fn main() -> Result<()> {
                 min_reads,
                 min_share,
                 threads,
-                model: model.then_some(pass2::Params { log10p, min_share, min_reads, min_parent, pseudo, phi }),
+                model: model.then_some(pass2::Params { log10p, min_share, min_reads, min_parent, pseudo, phi, jackpot }),
             })
         }
         Command::Demux {

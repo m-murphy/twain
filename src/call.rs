@@ -465,7 +465,15 @@ pub fn run(opts: &Options) -> Result<()> {
             .map(|ev| ev.iter().map(|l| decide(l, opts)).collect())
             .collect(),
         Some(params) => {
-            let model = crate::pass2::fit(&results, params);
+            let model = crate::pass2::fit(&results, &names, params);
+            if params.jackpot.is_some() {
+                let mut log = String::from("sample\tgenomes\n");
+                for (i, n) in names.iter().enumerate() {
+                    writeln!(log, "{n}\t{:.1}", model.genomes(i as u32))?;
+                }
+                let path = opts.out.with_file_name("genomes.tsv");
+                fs::write(path, log)?;
+            }
             let threads = opts.threads.max(1);
             let mut out: Vec<(usize, Vec<Vec<usize>>)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..threads)
