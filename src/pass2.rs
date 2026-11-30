@@ -113,9 +113,11 @@ fn lcs(a: &[u8], b: &[u8]) -> usize {
     a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
 }
 
-/// True if `seq` is an exact prefix of one more-abundant allele joined to a suffix of another.
-fn is_chimera(seq: &[u8], parents: &[&Hap]) -> bool {
+/// Max parent-to-child read ratio min(reads_A, reads_B) / reads across exact chimeric parent pairs
+/// among more-abundant alleles; 0.0 when `seq` is not structurally chimeric.
+fn chimera_score(seq: &[u8], reads: u64, parents: &[&Hap]) -> f64 {
     let len = seq.len();
+    let mut best = 0.0f64;
     for (i, a) in parents.iter().enumerate() {
         if a.seq == seq {
             continue;
@@ -130,11 +132,12 @@ fn is_chimera(seq: &[u8], parents: &[&Hap]) -> bool {
             }
             let q = lcs(seq, b.seq);
             if q > 0 && q < len && p + q >= len {
-                return true;
+                let ratio = a.pairs.min(b.pairs) as f64 / reads.max(1) as f64;
+                best = best.max(ratio);
             }
         }
     }
-    false
+    best
 }
 
 /// True if `e` is a single homopolymer (length >= 5) or short tandem-repeat-unit (<= 6 bp) indel.
@@ -1372,6 +1375,22 @@ fn complex_rate(p: &[u8], s: &[u8]) -> f64 {
     COMPLEX_RATE_PER_BASE.powi(d.max(1) as i32)
 }
 
+/// Per-mechanism continuous artifact scores emitted as dedicated columns in `calls.tsv`.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct MechanismScores {
+    /// Max parent-to-child ratio min(reads_A, reads_B) / reads across exact chimeric parent pairs
+    /// among already-called alleles (0 when not structurally chimeric).
+    pub chimera_score: f64,
+    /// Max calibrated per-read error rate across 1-edit homopolymer/STR stutter parents (0 when
+    /// not a stutter edit).
+    pub stutter_rate: f64,
+    /// log10 null-tail shift attributable to the sample's fitted DNA damage delta (0 when none).
+    pub damage_delta: f64,
+    /// Max site_rate / class_rate across edits when all 1-2 edits lie outside R1∩R2 overlap (0
+    /// when any edit is confirmed in the overlap or >2 edits away).
+    pub single_read_ratio: f64,
+}
+
 /// One haplotype pass 2 tested (or the locus major, which is always called).
 pub struct Candidate {
     /// Index into the locus's haplotypes.
@@ -1386,6 +1405,8 @@ pub struct Candidate {
     /// Artifact mechanism flags (M2, caller.md): chimera, stutter, damage, single_read_site,
     /// low_confidence. Populated for called minor alleles; calls are flagged, not removed.
     pub flags: Vec<&'static str>,
+    /// Continuous scores backing each M2 artifact mechanism.
+    pub scores: MechanismScores,
 }
 
 /// Calls one locus of sample `sample`: every haplotype tested, with its evidence and decision.
@@ -1396,7 +1417,15 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         return Vec::new();
     }
     let tot: u64 = hs.iter().map(|h| h.pairs).sum();
-    let mut called = vec![Candidate { hap: 0, log10_tail: f64::NAN, log10_odds: 0.0, edits: 0, called: true, flags: Vec::new() }];
+    let mut called = vec![Candidate {
+        hap: 0,
+        log10_tail: f64::NAN,
+        log10_odds: 0.0,
+        edits: 0,
+        called: true,
+        flags: Vec::new(),
+        scores: MechanismScores::default(),
+    }];
     let mut called_haps: Vec<&Hap> = vec![first];
     for (k, s) in hs.iter().enumerate().skip(1) {
         if s.pairs < p.min_reads || (s.pairs as f64) < p.min_share * tot as f64 {
@@ -1489,9 +1518,11 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         let odds = p.db_weight * p.db.get(&(l.locus.clone(), s.seq.to_vec())).copied().unwrap_or(0.0);
         let is_called = tail < -p.log10p + odds;
         let mut flags = Vec::new();
+        let mut scores = MechanismScores::default();
         if is_called {
             let share = s.pairs as f64 / tot as f64;
-            if is_chimera(s.seq, &called_haps) {
+            scores.chimera_score = chimera_score(s.seq, s.pairs, &called_haps);
+            if scores.chimera_score > 0.0 {
                 flags.push("chimera");
             }
             let (mut stutter, mut single_read) = (false, false);
@@ -1500,28 +1531,38 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                     continue;
                 }
                 let Some(es) = edits(par.seq, s.seq) else { continue };
-                if es.len() == 1 && share < 0.25 && is_stutter_edit(par.seq, &es[0]) {
-                    stutter = true;
+                if es.len() == 1 && is_stutter_edit(par.seq, &es[0]) {
+                    scores.stutter_rate = scores.stutter_rate.max(m.rate(&l.locus, par.seq, par.span, &es[0], sample));
+                    if share < 0.25 {
+                        stutter = true;
+                    }
                 }
-                if tail > -(p.log10p + 4.0)
-                    && !es.is_empty()
-                    && es.len() <= 2
-                    && es.iter().all(|e| region(par.span, e.pos()) == Region::One)
-                    && es.iter().any(|e| {
-                        let floor = *m.cls.get(&edit_class(par.seq, par.span, e)).unwrap_or(&DEFAULT_RATE);
-                        m.rate(&l.locus, par.seq, par.span, e, sample) > 2.0 * floor
-                    })
-                {
-                    single_read = true;
+                if !es.is_empty() && es.len() <= 2 && es.iter().all(|e| region(par.span, e.pos()) == Region::One) {
+                    let ratio = es
+                        .iter()
+                        .map(|e| {
+                            let floor = *m.cls.get(&edit_class(par.seq, par.span, e)).unwrap_or(&DEFAULT_RATE);
+                            if floor > 0.0 {
+                                m.rate(&l.locus, par.seq, par.span, e, sample) / floor
+                            } else {
+                                0.0
+                            }
+                        })
+                        .fold(0.0f64, f64::max);
+                    scores.single_read_ratio = scores.single_read_ratio.max(ratio);
+                    if tail > -(p.log10p + 4.0) && ratio > 2.0 {
+                        single_read = true;
+                    }
                 }
             }
             if stutter {
                 flags.push("stutter");
             }
             if let (Some(j), Some(b)) = (&p.jackpot, &best) {
-                if b.delta > 0.0 && tail > -(p.log10p + 4.0) {
+                if b.delta > 0.0 {
                     let nodmg = log10_tail_jackpot(s.pairs, lam, b.np, b.t, &b.mus, b.late, 0.0, p.phi, j);
-                    if tail - nodmg >= 0.5 {
+                    scores.damage_delta = (tail - nodmg).max(0.0);
+                    if tail > -(p.log10p + 4.0) && scores.damage_delta >= 0.5 {
                         flags.push("damage");
                     }
                 }
@@ -1535,7 +1576,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
             }
             called_haps.push(s);
         }
-        called.push(Candidate { hap: k, log10_tail: tail, log10_odds: odds, edits: fewest, called: is_called, flags });
+        called.push(Candidate { hap: k, log10_tail: tail, log10_odds: odds, edits: fewest, called: is_called, flags, scores });
     }
     called
 }
@@ -1649,8 +1690,8 @@ mod tests {
     fn artifact_flag_helpers() {
         let a = Hap { seq: b"AAAAACCCCCGGGGG", pairs: 500, span: (0, 15) };
         let b = Hap { seq: b"TTTTTCCCCCAAAAA", pairs: 400, span: (0, 15) };
-        assert!(is_chimera(b"AAAAACCCCCAAAAA", &[&a, &b]));
-        assert!(!is_chimera(b"AAAAACCCCCGGGGT", &[&a, &b]));
+        assert_eq!(chimera_score(b"AAAAACCCCCAAAAA", 20, &[&a, &b]), 20.0);
+        assert_eq!(chimera_score(b"AAAAACCCCCGGGGT", 20, &[&a, &b]), 0.0);
         // homopolymer stutter (run length >= 5)
         let hp = b"CGAAAAATT";
         let del = edits(hp, b"CGAAAATT").unwrap();

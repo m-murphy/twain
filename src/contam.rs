@@ -43,6 +43,10 @@ pub struct Report {
     pub flags: Vec<(usize, usize, usize, String)>,
     /// per sample: best matching other sample and the fraction of loci matched
     pub best_match: Vec<Option<(usize, f64, usize)>>,
+    /// per call (sample, locus, hap): P(Poisson(rho x T_elsewhere) >= reads) for alleles major elsewhere
+    pub crosstalk_p: HashMap<(usize, usize, usize), f64>,
+    /// per minor call (sample, locus, hap): best_match fraction when matching that sample's top allele
+    pub plate_match_frac: HashMap<(usize, usize, usize), f64>,
 }
 
 fn poisson_upper(n: u64, lam: f64) -> f64 {
@@ -100,6 +104,8 @@ pub fn run(names: &[String], evidence: &[Vec<LocusEvidence>], chosen: &[Vec<Vec<
     }
 
     let mut flags = Vec::new();
+    let mut crosstalk_p: HashMap<(usize, usize, usize), f64> = HashMap::new();
+    let mut plate_match_frac: HashMap<(usize, usize, usize), f64> = HashMap::new();
     for (s, ev) in evidence.iter().enumerate() {
         for (li, l) in ev.iter().enumerate() {
             for &k in &chosen[s][li] {
@@ -111,6 +117,7 @@ pub fn run(names: &[String], evidence: &[Vec<LocusEvidence>], chosen: &[Vec<Vec<
                 let elsewhere = total[&key] - h.reads;
                 let lam = rate * elsewhere as f64;
                 let pval = poisson_upper(h.reads, lam);
+                crosstalk_p.insert((s, li, k), pval);
                 if pval > 1e-3 {
                     flags.push((s, li, k, format!("cross_talk(expected {lam:.2} pairs)")));
                 }
@@ -152,11 +159,12 @@ pub fn run(names: &[String], evidence: &[Vec<LocusEvidence>], chosen: &[Vec<Vec<
         }
         best_match[s] = best;
         if let Some((t, f, _)) = best {
-            if p.plate_match && f >= p.match_fraction {
-                for (li, l) in ev.iter().enumerate() {
-                    if let Some(seq_t) = top[t].get(l.locus.as_str()) {
-                        for &k in chosen[s][li].iter().skip(1) {
-                            if l.haplotypes[k].seq.as_slice() == *seq_t {
+            for (li, l) in ev.iter().enumerate() {
+                if let Some(seq_t) = top[t].get(l.locus.as_str()) {
+                    for &k in chosen[s][li].iter().skip(1) {
+                        if l.haplotypes[k].seq.as_slice() == *seq_t {
+                            plate_match_frac.insert((s, li, k), f);
+                            if p.plate_match && f >= p.match_fraction {
                                 flags.push((s, li, k, format!("matches_plate_sample({}, {:.0}% of loci)", names[t], 100.0 * f)));
                             }
                         }
@@ -165,7 +173,7 @@ pub fn run(names: &[String], evidence: &[Vec<LocusEvidence>], chosen: &[Vec<Vec<
             }
         }
     }
-    Report { rate, negatives: neg.len(), flags, best_match }
+    Report { rate, negatives: neg.len(), flags, best_match, crosstalk_p, plate_match_frac }
 }
 
 #[cfg(test)]

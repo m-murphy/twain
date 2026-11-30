@@ -567,8 +567,9 @@ pub fn run(opts: &Options) -> Result<()> {
     // With the model: per called haplotype (sample, locus, hap) its null tail and prior odds, and
     // per sample its qPCR prior genomes, fitted input genomes and damage rate (for calls.tsv and
     // samples.tsv).
-    let mut evidence_of: HashMap<(usize, usize, usize), (f64, f64)> = HashMap::new();
+    let mut evidence_of: HashMap<(usize, usize, usize), (f64, f64, crate::pass2::MechanismScores)> = HashMap::new();
     let mut flags_of: HashMap<(usize, usize, usize), Vec<String>> = HashMap::new();
+    let mut contam_scores: Option<(HashMap<(usize, usize, usize), f64>, HashMap<(usize, usize, usize), f64>)> = None;
     let mut per_sample: Vec<(Option<f64>, f64, f64)> = Vec::new();
     let chosen: Vec<Vec<Vec<usize>>> = match &opts.model {
         None => results
@@ -639,7 +640,7 @@ pub fn run(opts: &Options) -> Result<()> {
             for (i, per_locus) in &out {
                 for (li, cs) in per_locus.iter().enumerate() {
                     for c in cs.iter().filter(|c| c.called) {
-                        evidence_of.insert((*i, li, c.hap), (c.log10_tail, c.log10_odds));
+                        evidence_of.insert((*i, li, c.hap), (c.log10_tail, c.log10_odds, c.scores));
                         if !c.flags.is_empty() {
                             flags_of.entry((*i, li, c.hap)).or_default().extend(c.flags.iter().map(|&f| f.to_string()));
                         }
@@ -676,40 +677,57 @@ pub fn run(opts: &Options) -> Result<()> {
             }
         }
         fs::write(opts.out.with_file_name("contamination.tsv"), c)?;
+        contam_scores = Some((rep.crosstalk_p, rep.plate_match_frac));
     }
     if let Some(params) = &opts.model {
-        // calls.tsv: every call with its evidence and flags (caller.md, Output).
+        // calls.tsv: every call with its evidence, per-mechanism numeric scores, and flags.
         let mut c = String::from(
-            "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\tflags\n",
+            "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\texpected_templates\tchimera_score\tstutter_rate\tdamage_delta\tsingle_read_ratio\tcrosstalk_p\tplate_match_frac\tflags\n",
         );
         // samples.tsv: what each sample could have detected.
         let mut sm = String::from("sample\tpairs\tloci_called\tprior_genomes\tgenomes\tdamage\tdetection_share\n");
         for (i, (ev, ch)) in results.iter().zip(&chosen).enumerate() {
+            let (prior, n, dmg) = per_sample.get(i).copied().unwrap_or((None, f64::NAN, f64::NAN));
             let mut loci = 0;
             for (li, (l, idx)) in ev.iter().zip(ch).enumerate() {
                 let tot: u64 = l.haplotypes.iter().map(|h| h.reads).sum();
                 loci += !idx.is_empty() as usize;
                 for &k in idx {
                     let h = &l.haplotypes[k];
-                    let (tail, odds) = evidence_of.get(&(i, li, k)).copied().unwrap_or((f64::NAN, 0.0));
+                    let share = h.reads as f64 / tot as f64;
+                    let (tail, odds, sc) = evidence_of
+                        .get(&(i, li, k))
+                        .copied()
+                        .unwrap_or((f64::NAN, 0.0, crate::pass2::MechanismScores::default()));
                     let needs_prior = !tail.is_nan() && tail >= -params.log10p;
+                    let exp_tpl = if n.is_finite() { format!("{:.2}", share * n) } else { "NA".to_string() };
+                    let (xtalk_s, pm_s) = match &contam_scores {
+                        Some((xp, pm)) => (
+                            format!("{:.2e}", xp.get(&(i, li, k)).copied().unwrap_or(0.0)),
+                            format!("{:.3}", pm.get(&(i, li, k)).copied().unwrap_or(0.0)),
+                        ),
+                        None => ("NA".to_string(), "NA".to_string()),
+                    };
                     let fl = flags_of.get(&(i, li, k)).map(|v| v.join(";")).unwrap_or_default();
                     writeln!(
                         c,
-                        "{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.3}\t{}\t{fl}",
+                        "{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.3}\t{}\t{exp_tpl}\t{:.2}\t{:.2e}\t{:.3}\t{:.2}\t{xtalk_s}\t{pm_s}\t{fl}",
                         names[i],
                         l.locus,
                         String::from_utf8_lossy(&h.seq),
                         h.reads,
-                        h.reads as f64 / tot as f64,
+                        share,
                         if tail.is_nan() { "major".to_string() } else { format!("{tail:.3}") },
                         odds,
-                        needs_prior
+                        needs_prior,
+                        sc.chimera_score,
+                        sc.stutter_rate,
+                        sc.damage_delta,
+                        sc.single_read_ratio,
                     )?;
                 }
             }
             let pairs: u64 = ev.iter().flat_map(|l| &l.haplotypes).map(|h| h.reads).sum();
-            let (prior, n, dmg) = per_sample.get(i).copied().unwrap_or((None, f64::NAN, f64::NAN));
             let prior_s = prior.map_or_else(|| "NA".to_string(), |p| format!("{p:.1}"));
             // an allele below 1/N of the locus has under one expected genome: undetectable
             let det = if n.is_finite() { (1.0 / n).min(1.0) } else { f64::NAN };
