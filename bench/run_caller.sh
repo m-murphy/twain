@@ -24,7 +24,7 @@ for run in "$@"; do
   start=$(date +%s)
   l1=(); [[ -n ${LEVEL1:-} ]] && l1=(--level1-dir "$LEVEL1" --run-name "$run")
   nice -n 15 $T/target/release/teaparty call --derep-dir "$dada/derep" --amplicon-info "$dada/amplicon_info.tsv" \
-    --reference "$ann/reference.fasta" --evidence-dir evidence --threads 6 ${l1[@]+"${l1[@]}"} \
+    --reference "$ann/reference.fasta" --evidence-dir evidence --threads ${THREADS:-6} ${l1[@]+"${l1[@]}"} \
     ${opts[@]+"${opts[@]}"} > call.log 2>&1
   nice -n 15 $T/target/release/teaparty annotate --clusters dada2.clusters.txt \
     --reference "$ann/reference.fasta" --amplicon-info "$ann/amplicon_info.tsv" \

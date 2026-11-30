@@ -47,6 +47,8 @@ pub struct Options {
     pub min_reads: u64,
     pub min_share: f64,
     pub threads: usize,
+    /// Pass 2 with the run-level error model (`pass2.rs`) instead of the read/share thresholds.
+    pub model: Option<crate::pass2::Params>,
 }
 
 /// One distinct haplotype at one locus in one sample.
@@ -310,11 +312,13 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
 
 /// Pass 2 placeholder: keep haplotypes with at least `min_reads` read pairs and `min_share` of
 /// the locus. Not a caller; a baseline that shows what merging pairs alone does.
-fn decide<'a>(ev: &'a LocusEvidence, opts: &Options) -> Vec<&'a Haplotype> {
+fn decide(ev: &LocusEvidence, opts: &Options) -> Vec<usize> {
     let total: u64 = ev.haplotypes.iter().map(|h| h.reads).sum();
     ev.haplotypes
         .iter()
-        .filter(|h| h.reads >= opts.min_reads && h.reads as f64 >= opts.min_share * total as f64)
+        .enumerate()
+        .filter(|(_, h)| h.reads >= opts.min_reads && h.reads as f64 >= opts.min_share * total as f64)
+        .map(|(k, _)| k)
         .collect()
 }
 
@@ -454,12 +458,45 @@ pub fn run(opts: &Options) -> Result<()> {
         };
         crate::level1::write(dir, &run, &names, &results)?;
     }
-    for (sample, ev) in names.iter().zip(&results) {
+    // Pass 2: indices of the called haplotypes, per sample and locus.
+    let chosen: Vec<Vec<Vec<usize>>> = match &opts.model {
+        None => results
+            .iter()
+            .map(|ev| ev.iter().map(|l| decide(l, opts)).collect())
+            .collect(),
+        Some(params) => {
+            let model = crate::pass2::fit(&results, params);
+            let threads = opts.threads.max(1);
+            let mut out: Vec<(usize, Vec<Vec<usize>>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let (results, model) = (&results, &model);
+                        scope.spawn(move || {
+                            (t..results.len())
+                                .step_by(threads)
+                                .map(|i| {
+                                    let calls = results[i]
+                                        .iter()
+                                        .map(|l| crate::pass2::call_locus(l, i as u32, model, params))
+                                        .collect();
+                                    (i, calls)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            });
+            out.sort_by_key(|(i, _)| *i);
+            out.into_iter().map(|(_, c)| c).collect()
+        }
+    };
+    for ((sample, ev), chosen) in names.iter().zip(&results).zip(&chosen) {
         if let Some(dir) = &opts.evidence_dir {
             write_evidence(dir, sample, ev)?;
         }
-        for l in ev {
-            let calls = decide(l, opts);
+        for (l, idx) in ev.iter().zip(chosen) {
+            let calls: Vec<&Haplotype> = idx.iter().map(|&k| &l.haplotypes[k]).collect();
             let total: u64 = calls.iter().map(|h| h.reads).sum();
             for h in &calls {
                 let id = allele_ids

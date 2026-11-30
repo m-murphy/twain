@@ -5,6 +5,7 @@ mod demux;
 mod derep;
 mod fastq;
 mod level1;
+mod pass2;
 mod filter;
 mod pwalign;
 mod store;
@@ -143,12 +144,29 @@ enum Command {
         /// Run name for the level-1 partition (default: the parent of --derep-dir).
         #[arg(long)]
         run_name: Option<String>,
-        /// Placeholder rule: minimum read pairs for a haplotype.
-        #[arg(long, default_value_t = 10)]
-        min_reads: u64,
-        /// Placeholder rule: minimum share of the locus's read pairs.
-        #[arg(long, default_value_t = 0.01)]
-        min_share: f64,
+        /// Pass 2 with the run-level error model (work in progress) instead of the placeholder
+        /// read and share thresholds.
+        #[arg(long)]
+        model: bool,
+        /// Model: a haplotype is called when its read pairs are this improbable as errors
+        /// (log10 of the tail probability, negated).
+        #[arg(long, default_value_t = 6.0)]
+        log10p: f64,
+        /// Model: minimum read pairs for an allele to serve as a parent in the rate fit.
+        #[arg(long, default_value_t = 50)]
+        min_parent: u64,
+        /// Model: pseudo read pairs at the class rate in each per-edit rate.
+        #[arg(long, default_value_t = 2000.0)]
+        pseudo: f64,
+        /// Model: negative-binomial overdispersion of error counts.
+        #[arg(long, default_value_t = 0.25)]
+        phi: f64,
+        /// Minimum read pairs for a call (placeholder default 10; the model uses 3 unless set).
+        #[arg(long)]
+        min_reads: Option<u64>,
+        /// Minimum share of the locus's read pairs (placeholder default 0.01; model 0.005).
+        #[arg(long)]
+        min_share: Option<f64>,
         #[arg(short = 't', long, default_value_t = 1)]
         threads: usize,
     },
@@ -164,21 +182,31 @@ fn main() -> Result<()> {
             evidence_dir,
             level1_dir,
             run_name,
+            model,
+            log10p,
+            min_parent,
+            pseudo,
+            phi,
             min_reads,
             min_share,
             threads,
-        } => call::run(&call::Options {
-            derep_dir,
-            amplicon_info,
-            reference,
-            out,
-            evidence_dir,
-            level1_dir,
-            run_name,
-            min_reads,
-            min_share,
-            threads,
-        }),
+        } => {
+            let min_reads = min_reads.unwrap_or(if model { 3 } else { 10 });
+            let min_share = min_share.unwrap_or(if model { 0.005 } else { 0.01 });
+            call::run(&call::Options {
+                derep_dir,
+                amplicon_info,
+                reference,
+                out,
+                evidence_dir,
+                level1_dir,
+                run_name,
+                min_reads,
+                min_share,
+                threads,
+                model: model.then_some(pass2::Params { log10p, min_share, min_reads, min_parent, pseudo, phi }),
+            })
+        }
         Command::Demux {
             r1,
             r2,
