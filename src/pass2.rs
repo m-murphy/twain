@@ -359,7 +359,100 @@ impl Model {
 }
 
 /// Fits the run-level model. `evidence[i]` is sample i's.
-pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params) -> Model {
+/// What the N and damage estimates need from one sample, collected during the rate fit so the
+/// edit search runs once.
+#[derive(Default)]
+struct Tail {
+    /// Per parent: templates per unit N, and its both-read transition sites (A>G, G>A, C>T, T>C).
+    units: Vec<(f64, [f64; 4])>,
+    /// One-substitution transition children seen by both reads at 1-20% of their parent:
+    /// (transition index, share, key for the recurrence check).
+    obs: Vec<(usize, f64, (String, u32, Edit))>,
+}
+
+const TRANSITIONS: [(u8, u8); 4] = [(b'A', b'G'), (b'G', b'A'), (b'C', b'T'), (b'T', b'C')];
+
+fn transition_index(from: u8, to: u8) -> Option<usize> {
+    TRANSITIONS.iter().position(|&x| x == (from, to))
+}
+
+/// One sample's contribution to the run-level fit.
+struct SampleCounts {
+    n: Vec<((String, u32), u64)>,
+    y: Vec<((String, u32, Edit), u64)>,
+    cls_y: HashMap<Class, f64>,
+    cls_opp: HashMap<Class, f64>,
+    tail: Tail,
+}
+
+/// Parent pairs, one-edit error pairs (each charged to its most abundant one-edit parent), class
+/// opportunities and, with jackpots, the error tail, for one sample.
+fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect: bool) -> SampleCounts {
+    let mut c = SampleCounts { n: Vec::new(), y: Vec::new(), cls_y: HashMap::new(), cls_opp: HashMap::new(), tail: Tail::default() };
+    for l in ev {
+        let Some(real) = m.alleles.get(&l.locus) else { continue };
+        let hs = haps(l);
+        let parents: Vec<(&Hap, u32)> =
+            hs.iter().filter(|h| h.pairs >= p.min_parent).filter_map(|h| real.get(h.seq).map(|&id| (h, id))).collect();
+        if parents.is_empty() {
+            continue;
+        }
+        let depth: u64 = hs.iter().map(|h| h.pairs).sum();
+        let ratio = p.jackpot.as_ref().map_or(1.0, |j| (depth as f64 / m.median_depth[si]).min(j.max_depth_ratio));
+        for (h, id) in &parents {
+            c.n.push(((l.locus.clone(), *id), h.pairs));
+            opportunities(h.seq, h.span, &mut c.cls_opp, h.pairs as f64);
+            if collect {
+                let mut opp = [0.0f64; 4];
+                for (i, &b) in h.seq.iter().enumerate() {
+                    if region(h.span, i) == Region::Both {
+                        if let Some(k) = TRANSITIONS.iter().position(|t| t.0 == b) {
+                            opp[k] += 1.0;
+                        }
+                    }
+                }
+                c.tail.units.push((ratio * h.pairs as f64 / depth as f64, opp));
+            }
+        }
+        for s in &hs {
+            if real.contains_key(s.seq) {
+                continue;
+            }
+            let mut attributed = false;
+            for (par, id) in &parents {
+                if par.seq.len().abs_diff(s.seq.len()) > MAX_INDEL {
+                    continue;
+                }
+                let Some(e) = edits(par.seq, s.seq) else { continue };
+                if e.len() != 1 {
+                    continue;
+                }
+                let e = e.into_iter().next().unwrap();
+                if collect && par.seq.len() == s.seq.len() {
+                    if let Edit::Sub { pos, from, to } = e {
+                        let x = s.pairs as f64 / par.pairs as f64;
+                        if let (Region::Both, Some(k), true) =
+                            (region(par.span, pos as usize), transition_index(from, to), (0.01..0.2).contains(&x))
+                        {
+                            c.tail.obs.push((k, x, (l.locus.clone(), *id, e.clone())));
+                        }
+                    }
+                }
+                if !attributed {
+                    *c.cls_y.entry(edit_class(par.seq, par.span, &e)).or_insert(0.0) += s.pairs as f64;
+                    c.y.push(((l.locus.clone(), *id, e), s.pairs));
+                    attributed = true;
+                }
+                if !collect {
+                    break;
+                }
+            }
+        }
+    }
+    c
+}
+
+pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, threads: usize) -> Model {
     let mut alleles: HashMap<String, HashMap<Vec<u8>, u32>> = HashMap::new();
     for ev in evidence {
         for l in ev {
@@ -389,53 +482,71 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params) -> Mod
             })
             .collect(),
     };
+    // Counts per sample, in parallel; merged in sample order. Every count is a whole number of
+    // read pairs (or sites x pairs), so the sums are exact and don't depend on the thread count.
+    let collect = p.jackpot.is_some();
+    let threads = threads.max(1);
+    let m_ref = &m;
+    let mut per_sample: Vec<(usize, SampleCounts)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                scope.spawn(move || {
+                    (t..evidence.len())
+                        .step_by(threads)
+                        .map(|si| (si, sample_counts(&evidence[si], si, m_ref, p, collect)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    per_sample.sort_by_key(|x| x.0);
     let mut cls_y: HashMap<Class, f64> = HashMap::new();
     let mut cls_opp: HashMap<Class, f64> = HashMap::new();
-    for (si, ev) in evidence.iter().enumerate() {
+    let mut tails: Vec<Tail> = Vec::with_capacity(evidence.len());
+    for (si, c) in per_sample {
         let si = si as u32;
-        for l in ev {
-            let Some(real) = m.alleles.get(&l.locus) else { continue };
-            let hs = haps(l);
-            let parents: Vec<(&Hap, u32)> = hs
-                .iter()
-                .filter(|h| h.pairs >= p.min_parent)
-                .filter_map(|h| real.get(h.seq).map(|&id| (h, id)))
-                .collect();
-            if parents.is_empty() {
-                continue;
-            }
-            for (h, id) in &parents {
-                add(m.n.entry((l.locus.clone(), *id)).or_insert((0, Vec::new())), si, h.pairs);
-                opportunities(h.seq, h.span, &mut cls_opp, h.pairs as f64);
-            }
-            for s in &hs {
-                if real.contains_key(s.seq) {
-                    continue;
-                }
-                for (par, id) in &parents {
-                    if par.seq.len().abs_diff(s.seq.len()) > MAX_INDEL {
-                        continue;
-                    }
-                    if let Some(e) = edits(par.seq, s.seq) {
-                        if e.len() == 1 {
-                            let e = e.into_iter().next().unwrap();
-                            *cls_y.entry(edit_class(par.seq, par.span, &e)).or_insert(0.0) += s.pairs as f64;
-                            add(m.y.entry((l.locus.clone(), *id, e)).or_insert((0, Vec::new())), si, s.pairs);
-                            break;
-                        }
-                    }
-                }
-            }
+        for (k, x) in c.n {
+            add(m.n.entry(k).or_insert((0, Vec::new())), si, x);
         }
+        for (k, x) in c.y {
+            add(m.y.entry(k).or_insert((0, Vec::new())), si, x);
+        }
+        for (k, x) in c.cls_y {
+            *cls_y.entry(k).or_insert(0.0) += x;
+        }
+        for (k, x) in c.cls_opp {
+            *cls_opp.entry(k).or_insert(0.0) += x;
+        }
+        tails.push(c.tail);
     }
     m.cls = cls_y.into_iter().filter_map(|(c, y)| cls_opp.get(&c).map(|&o| (c, y / o))).collect();
     if let Some(j) = &p.jackpot {
-        for (si, name) in names.iter().enumerate() {
-            m.n_genomes[si] = match j.densities.get(name) {
-                Some(&d) => (j.kappa * d).max(1.0),
-                None => estimate_genomes(&evidence[si], si as u32, &m, p, j),
-            };
-            m.damage[si] = estimate_damage(&evidence[si], si as u32, &m, p, j);
+        let m_ref = &m;
+        let mut est: Vec<(usize, f64, f64)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let tails = &tails;
+                    scope.spawn(move || {
+                        (t..names.len())
+                            .step_by(threads)
+                            .map(|si| {
+                                let n = match j.densities.get(&names[si]) {
+                                    Some(&d) => (j.kappa * d).max(1.0),
+                                    None => estimate_genomes(&tails[si], si as u32, m_ref, j),
+                                };
+                                (si, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        est.sort_by_key(|x| x.0);
+        for (si, n, d) in est {
+            m.n_genomes[si] = n;
+            m.damage[si] = d;
         }
     }
     m
@@ -445,64 +556,37 @@ fn is_damage(from: u8, to: u8) -> bool {
     matches!((from, to), (b'C', b'T') | (b'G', b'A'))
 }
 
-/// The sample's error tail at one class group: how many non-recurrent one-substitution errors
-/// seen by both reads, of the classes `keep` selects, reach [1%, 2%) and [2%, 20%) of their
-/// parent; and per parent and class the units for the expected count: (parent templates per
-/// unit N, per-cycle polymerase rate x opportunities, damage-eligible opportunities).
-fn error_tail(
-    ev: &[LocusEvidence],
-    si: u32,
-    m: &Model,
-    p: &Params,
-    j: &Jackpot,
-    keep: fn(u8, u8) -> bool,
-) -> ([f64; 2], Vec<(f64, f64, f64)>) {
+/// Observed counts in [1%, 2%) and [2%, 20%) of the sample's non-recurrent transition errors of
+/// the selected kinds, and per parent (templates per unit N, per-cycle polymerase rate x sites,
+/// damage-eligible sites).
+fn tail_counts(t: &Tail, si: u32, m: &Model, j: &Jackpot, kinds: &[usize]) -> ([f64; 2], Vec<(f64, f64, f64)>) {
     let mut observed = [0.0f64; 2];
-    let mut units = Vec::new();
-    for l in ev {
-        let Some(real) = m.alleles.get(&l.locus) else { continue };
-        let hs = haps(l);
-        let depth: u64 = hs.iter().map(|h| h.pairs).sum();
-        let ratio = (depth as f64 / m.median_depth[si as usize]).min(j.max_depth_ratio);
-        for par in hs.iter().filter(|h| h.pairs >= p.min_parent && real.contains_key(h.seq)) {
-            let per_n = ratio * par.pairs as f64 / depth as f64;
-            let id = real[par.seq];
-            let mut opp = HashMap::new();
-            opportunities(par.seq, par.span, &mut opp, 1.0);
-            for (c, o) in opp {
-                if let Class::Sub(Region::Both, f, t) = c {
-                    if keep(f, t) {
-                        let mu = m.cls.get(&c).copied().unwrap_or(0.0) * (1.0 + j.eta) / j.cycles;
-                        units.push((per_n, mu * o, if is_damage(f, t) { o } else { 0.0 }));
-                    }
-                }
-            }
-            for s in &hs {
-                if real.contains_key(s.seq) || s.seq.len() != par.seq.len() {
-                    continue;
-                }
-                let Some(e) = edits(par.seq, s.seq) else { continue };
-                let [Edit::Sub { pos, from, to }] = e.as_slice() else { continue };
-                if region(par.span, *pos as usize) != Region::Both || !keep(*from, *to) {
-                    continue;
-                }
-                let x = s.pairs as f64 / par.pairs as f64;
-                if !(0.01..0.2).contains(&x) {
-                    continue;
-                }
-                // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
-                let key = (l.locus.clone(), id, e[0].clone());
-                let others = m.y.get(&key).map_or(0, |v| {
-                    let nv = &m.n[&(l.locus.clone(), id)];
-                    v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
-                });
-                if others >= 3 {
-                    continue;
-                }
-                observed[(x >= 0.02) as usize] += 1.0;
-            }
+    for (k, x, key) in &t.obs {
+        if !kinds.contains(k) {
+            continue;
+        }
+        // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
+        let others = m.y.get(key).map_or(0, |v| {
+            let nv = &m.n[&(key.0.clone(), key.1)];
+            v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
+        });
+        if others < 3 {
+            observed[(*x >= 0.02) as usize] += 1.0;
         }
     }
+    let mu: Vec<f64> = TRANSITIONS
+        .iter()
+        .map(|&(f, to)| m.cls.get(&Class::Sub(Region::Both, f, to)).copied().unwrap_or(0.0) * (1.0 + j.eta) / j.cycles)
+        .collect();
+    let units = t
+        .units
+        .iter()
+        .map(|(per_n, opp)| {
+            let mu_opp: f64 = kinds.iter().map(|&k| mu[k] * opp[k]).sum();
+            let dmg: f64 = kinds.iter().filter(|&&k| is_damage(TRANSITIONS[k].0, TRANSITIONS[k].1)).map(|&k| opp[k]).sum();
+            (*per_n, mu_opp, dmg)
+        })
+        .collect();
     (observed, units)
 }
 
@@ -515,11 +599,13 @@ fn expected_tail(units: &[(f64, f64, f64)], n: f64, delta: f64, j: &Jackpot) -> 
     };
     for &(per_n, mu_opp, dmg_opp) in units {
         let t = (n * per_n).max(1.0);
-        for c in 1..=j.cmax {
-            let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu_opp;
-            let b = bins(t, c);
-            e[0] += lam * b[0];
-            e[1] += lam * b[1];
+        if mu_opp > 0.0 {
+            for c in 1..=j.cmax {
+                let lam = 2.0 * t * (1.0 + j.eta).powi(c as i32 - 1) * mu_opp;
+                let b = bins(t, c);
+                e[0] += lam * b[0];
+                e[1] += lam * b[1];
+            }
         }
         if delta > 0.0 && dmg_opp > 0.0 {
             let lam = 2.0 * t * delta * dmg_opp;
@@ -538,12 +624,11 @@ fn poisson_loglik(observed: &[f64; 2], e: &[f64; 2]) -> f64 {
 /// The sample's damage rate: the delta that best explains its non-recurrent C>T/G>A errors at
 /// 1-2% and 2-20%, given its N and the run's polymerase rates (grid ML; 0 when polymerase
 /// errors explain them).
-fn estimate_damage(ev: &[LocusEvidence], si: u32, m: &Model, p: &Params, j: &Jackpot) -> f64 {
-    let n = m.n_genomes[si as usize];
+fn estimate_damage(t: &Tail, si: u32, n: f64, m: &Model, j: &Jackpot) -> f64 {
     if !n.is_finite() {
         return 0.0;
     }
-    let (observed, units) = error_tail(ev, si, m, p, j, is_damage);
+    let (observed, units) = tail_counts(t, si, m, j, &[1, 2]);
     std::iter::once(0.0)
         .chain((0..=45).map(|k| 10f64.powf(-7.0 + k as f64 / 10.0))) // 1e-7 .. 3e-3
         .map(|d| (poisson_loglik(&observed, &expected_tail(&units, n, d, j)), d))
@@ -596,11 +681,6 @@ fn gamma_q(a: f64, x: f64) -> f64 {
     }
 }
 
-/// Transitions: the substitutions polymerase errors make most, and the ones the jackpot
-/// estimate of N uses.
-fn is_transition(from: u8, to: u8) -> bool {
-    matches!((from, to), (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C'))
-}
 
 /// Probability that one cycle-c mutant lineage reaches share >= x of its parent, with T templates.
 fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
@@ -609,11 +689,11 @@ fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
 }
 
 /// Input genomes N for a sample without a qPCR density: the N that best explains how many of its
-/// non-recurrent transition errors seen by both reads reach 1-2% and >= 2% of their parent,
+/// non-recurrent transition errors seen by both reads reach 1-2% and 2-20% of their parent,
 /// given the run's rates (Poisson likelihood over a grid of N). Few large errors give a large N
 /// (jackpots then barely matter); many give a small one.
-fn estimate_genomes(ev: &[LocusEvidence], si: u32, m: &Model, p: &Params, j: &Jackpot) -> f64 {
-    let (observed, units) = error_tail(ev, si, m, p, j, is_transition);
+fn estimate_genomes(t: &Tail, si: u32, m: &Model, j: &Jackpot) -> f64 {
+    let (observed, units) = tail_counts(t, si, m, j, &[0, 1, 2, 3]);
     let grid: Vec<f64> = (0..=60).map(|k| 2.0 * 10f64.powf(k as f64 / 15.0)).collect(); // 2 .. 20,000
     grid.into_iter()
         .map(|n| (poisson_loglik(&observed, &expected_tail(&units, n, 0.0, j)), n))

@@ -465,7 +465,7 @@ pub fn run(opts: &Options) -> Result<()> {
             .map(|ev| ev.iter().map(|l| decide(l, opts)).collect())
             .collect(),
         Some(params) => {
-            let model = crate::pass2::fit(&results, &names, params);
+            let model = crate::pass2::fit(&results, &names, params, opts.threads);
             if params.jackpot.is_some() {
                 let mut log = String::from("sample\tgenomes\tdamage\n");
                 for (i, n) in names.iter().enumerate() {
