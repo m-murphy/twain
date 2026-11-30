@@ -31,7 +31,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Bumped whenever pass 1 changes what it writes; level 1 is regenerated from the demux stores.
-pub const PASS1_VERSION: &str = "1";
+/// 2: overlap decided per locus (majority of pairs); short pairs at overlapping loci dropped.
+pub const PASS1_VERSION: &str = "2";
 
 enum Col {
     Str(Vec<String>),

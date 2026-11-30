@@ -258,6 +258,16 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
     let rcs: Vec<Vec<u8>> = a.r_seqs.iter().map(|r| revcomp(r)).collect();
     let rqs: Vec<Vec<f32>> = a.r_quals.iter().map(|q| q.iter().rev().copied().collect()).collect();
 
+    // Whether the locus overlaps is decided once, by the majority of its read pairs: a pair
+    // trimmed too short to reach the overlap at an overlapping locus is dropped, not joined
+    // (joining made a spurious spacer haplotype at ~1% on NextSeq 2000, where poly-G trimming
+    // shortens some reads). At a non-overlapping locus every pair is joined.
+    let can = |fi: usize, ri: usize| end.is_some_and(|e| a.f_seqs[fi].len() + rcs[ri].len() >= e + MIN_OVERLAP);
+    let (n_can, n_all) = a.pairs.iter().fold((0u64, 0u64), |(x, y), &(fi, ri, c)| {
+        (x + if can(fi as usize, ri as usize) { c as u64 } else { 0 }, y + c as u64)
+    });
+    let locus_overlaps = 2 * n_can >= n_all && n_can > 0;
+
     // Merge every pair, then resolve disagreements against the pairs that agree throughout.
     let mut merged: Vec<(Merged, u64)> = Vec::with_capacity(a.pairs.len());
     let mut agreeing: HashMap<Vec<u8>, u64> = HashMap::new();
@@ -265,8 +275,11 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
         let (fi, ri, c) = (fi as usize, ri as usize, c as u64);
         ev.pairs_in += c;
         let (f, r) = (&a.f_seqs[fi], &rcs[ri]);
-        let can_overlap = end.is_some_and(|e| f.len() + r.len() >= e + MIN_OVERLAP);
-        let m = if can_overlap {
+        if locus_overlaps && !can(fi, ri) {
+            ev.pairs_dropped += c;
+            continue;
+        }
+        let m = if locus_overlaps {
             let start = end.unwrap() as isize - r.len() as isize;
             match merge_pair(f, &a.f_quals[fi], r, &rqs[ri], start) {
                 Some(m) => m,
