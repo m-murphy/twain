@@ -576,3 +576,27 @@ Well-level contamination (≥ 10% share) is real DNA in the well and isn't flagg
 loci) flags 59–77% of real minors on the lab-control ISGlobal plates, where mixtures reuse the
 same strains, so it is opt-in (`--plate-match`) for field plates; the best match is always
 reported in `contamination.tsv`.
+
+**Hold-out 2: AAD1017ZANZ** (`bench/aad/score_aad.py`; 653 samples: field samples, 63 coded
+lab mixtures at 10/100/1,000/µL, water negatives; never used for tuning). teaparty with the
+defaults, pass 2 from level 1, database from a different field run (AE_RND3, 178 field samples,
+controls excluded: 1,363 alleles, 41,213 artifacts), contamination step. DADA2 default
+(pseudo-pooling over this plate) for comparison. Recovery by expected fraction ≤1 / 2 / 5 / 10%,
+and novel / other-strain alleles per mixture:
+
+| | 10/µL | | 100/µL | | 1,000/µL | |
+|---|---|---|---|---|---|---|
+| DADA2 default | 1/2/24/38% | 6 / 3 | 15/22/43/63% | 14 / 4 | 68/76/94/97% | 10 / 5 |
+| teaparty | 1/0/19/34% | 3 / 0 | 13/22/44/63% | 17 / 1 | 63/76/93/98% | 5 / 0 |
+
+- On a field plate the two callers recover the same minors at 100–1,000/µL (DADA2 a few
+  points ahead at ≤1% and at 10/µL). teaparty makes half the novel alleles at 1,000/µL and
+  10/µL (17 vs 14 at 100/µL), and almost no other-strain alleles (0–1 vs 3–5 per mixture).
+- Negatives: 459 calls (DADA2 844), almost all in two contaminated wells (29,080 and 1,945
+  pairs); the cross-talk rate from the other negatives is 1.9×10⁻⁷, so only 3 are flagged.
+- Field samples: 236 calls per sample (DADA2 228). With `--plate-match`, 128 of 559 field
+  samples reproduce another sample's majors at ≥ 50% of informative loci (3,929 calls flagged).
+  Some are exact (two samples identical at all 20 informative loci); one sample is matched by
+  several others. In low-transmission Zanzibar related or identical infections are expected,
+  so these are candidates for review (contamination or shared clones), not verdicts.
+- Runtime: 134 s for 653 samples from level 1 on the Mac, 12 GB peak.
