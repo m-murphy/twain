@@ -600,3 +600,13 @@ and novel / other-strain alleles per mixture:
   several others. In low-transmission Zanzibar related or identical infections are expected,
   so these are candidates for review (contamination or shared clones), not verdicts.
 - Runtime: 134 s for 653 samples from level 1 on the Mac, 12 GB peak.
+
+**Non-overlapping loci from fixed segments (M4, R5; level 1 version 3).** At the 9 loci whose
+reads never overlap (inserts 232–249 bases), the joined allele is now the forward read's first 100
+bases, 10 Ns and the reverse read's last 100 bases (pairs with a shorter read dropped). 3D7's
+alleles at joined loci are identical in BOH22 and HFS22 at 6/6 loci (DADA2: 1/6; teaparty before:
+1/5), and at all 232 loci overall. Cost: joined-locus minor recovery 75% → 65% (informative loci
+135 → 123), because strain differences in the 33–49 unread middle bases can't be seen and pairs
+with a read under 100 bases are dropped. SNP, indel and ENV scores are unchanged. The ISGlobal
+scorer now takes joined-locus strain alleles from each label's own pure samples
+(`compare_settings.py`), since the joined form depends on the caller.

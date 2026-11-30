@@ -9,7 +9,8 @@ HFS22 k135_95 (3k reads) is excluded.
 
 A minor allele counts as recovered only where the major allele is called too; loci where
 the major allele is missing are counted separately as dropouts. Loci whose read pairs don't
-overlap (Ns-joined ASVs) are reported as their own kind, not as SNP or indel loci.
+overlap (Ns-joined ASVs) are reported as their own kind, not as SNP or indel loci; their strain
+alleles come from each label's own pure samples, since the joined form depends on the caller.
 """
 import os
 import re
@@ -103,7 +104,14 @@ def main(labels):
     for lab in labels:
         d, cig = load(lab)
         cig = {**base_cig, **cig}
-        res[lab] = (score(d, cig, truth, joined), negatives(d, truth))
+        # At Ns-joined loci the allele's form depends on the caller (teaparty joins fixed
+        # 100-base segments), so take those loci's strain alleles from this label's own pure
+        # samples; everywhere else the shared truth applies.
+        own = S.truths(d)
+        tr = {run: {st: {**t, **{l: a for l, a in own.get(run, {}).get(st, {}).items() if "N" in a}}
+                    for st, t in strains_t.items()} for run, strains_t in truth.items()}
+        jl = joined | S.joined_loci(d)
+        res[lab] = (score(d, cig, tr, jl), negatives(d, tr))
 
     print("Minor-allele recovery, SNP loci where the major allele is called (hits/total):")
     print(f"{'minor':>6s} " + " ".join(f"{lab:>16s}" for lab in labels))
