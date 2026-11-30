@@ -50,6 +50,25 @@ samples. Pseudo-pooling still sees each lab strain in other mixtures on that pla
 default keeps part of its oracle there. The fair comparisons are the `pool=false` baselines,
 and false alleles in the field samples. It is 47 GB, so it runs on CoreHPC.
 
+## Field data without truth
+
+Most of the model is fitted from field runs, which have no truth: error rates (errors sit one
+edit from a parent at a share proportional to it, in most samples, and never lead), single-read
+error sites, per-sample damage, and the qPCR-to-*N* relation (thousands of samples across
+densities). Truth is needed only to calibrate thresholds and check that posteriors mean what
+they say. Plan:
+
+1. Write level 1 for the field runs on the lab share (CoreHPC job, `--level1-dir`), holding
+   out runs for evaluation.
+2. Fit the locus error model from field runs alone, and compare with the rates fitted from
+   controls. Agreement means field data can replace controls for error rates.
+3. Calibrate posteriors on in-silico mixtures of field samples (`bench/pairs`): truth by
+   construction, with field noise, per platform and density.
+4. Truth-free checks at scale: predicted vs observed error shares in samples that look
+   single-strain; replicate and rerun concordance; depth subsampling; lone extra alleles in
+   samples that are single-strain at nearly every locus (an evaluation signal only, never used
+   in calling, R9); negatives; database odds that climb without major evidence.
+
 ## Baselines
 
 Every report includes these, run on the same demux stores:
