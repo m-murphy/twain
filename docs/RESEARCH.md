@@ -456,3 +456,14 @@ occur in the field run (sample-specific two-error lineages), and the single SNPs
 have null tails far below 10⁻¹⁰: at κ × density = 30 genomes a 4% template error is essentially
 impossible, so they come from samples whose real *N* is much smaller (Neon measured 4–12 in the
 worst ENV libraries).
+
+**The remaining 1,000/µL false SNPs are sporadic jackpots at hotspot sites**
+(`bench/model/stock_variants.py`). Not stock variants: of 357 distinct false single SNPs with a
+parent in ≥ 5 samples, 316 sit below 0.2% of their parent in most samples and reach 1% almost
+nowhere else; one is stable. Not concentrated in a few libraries (1–35 per mixture) and not
+tracking the read-based *N* estimate. They are early-cycle errors at polymerase hotspot sites
+that blow up in individual samples, which means those samples have far fewer genomes than
+κ × density. The read-based *N* estimate can't see this because it drops recurring sites,
+which is exactly where these jackpots happen. Next: estimate per-sample *N* from all sites with
+site-specific rates (expected jackpot counts are linear in the per-site rate, so a parent's
+sum of site rates is enough), and anchor it to qPCR.
