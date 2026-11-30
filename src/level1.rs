@@ -36,38 +36,60 @@ pub const PASS1_VERSION: &str = "1";
 enum Col {
     Str(Vec<String>),
     U32(Vec<u32>),
+    OptU32(Vec<Option<u32>>),
     U64(Vec<u64>),
 }
 
 impl Col {
-    fn array(self) -> (DataType, ArrayRef) {
+    fn data_type(&self) -> DataType {
         match self {
-            Col::Str(v) => (DataType::Utf8, Arc::new(StringArray::from(v))),
-            Col::U32(v) => (DataType::UInt32, Arc::new(UInt32Array::from(v))),
-            Col::U64(v) => (DataType::UInt64, Arc::new(UInt64Array::from(v))),
+            Col::Str(_) => DataType::Utf8,
+            Col::U32(_) | Col::OptU32(_) => DataType::UInt32,
+            Col::U64(_) => DataType::UInt64,
+        }
+    }
+    fn array(self) -> ArrayRef {
+        match self {
+            Col::Str(v) => Arc::new(StringArray::from(v)),
+            Col::U32(v) => Arc::new(UInt32Array::from(v)),
+            Col::OptU32(v) => Arc::new(UInt32Array::from(v)),
+            Col::U64(v) => Arc::new(UInt64Array::from(v)),
         }
     }
 }
 
-fn write_table(path: &Path, cols: Vec<(&str, Col, bool)>) -> Result<()> {
-    let mut fields = Vec::new();
-    let mut arrays = Vec::new();
-    for (name, col, nullable) in cols {
-        let (t, a) = col.array();
-        fields.push(Field::new(name, t, nullable));
-        arrays.push(a);
+/// One Parquet file, written a batch at a time (one batch per sample keeps every Arrow string
+/// array far below its 2 GB offset limit, and memory flat).
+struct Table {
+    schema: Arc<Schema>,
+    writer: ArrowWriter<File>,
+}
+
+impl Table {
+    fn create(path: &Path, cols: &[(&str, DataType, bool)]) -> Result<Table> {
+        let schema = Arc::new(Schema::new(
+            cols.iter().map(|(n, t, null)| Field::new(*n, t.clone(), *null)).collect::<Vec<_>>(),
+        ));
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+            .set_created_by(format!("teaparty {}", env!("CARGO_PKG_VERSION")))
+            .build();
+        let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        Ok(Table { schema: schema.clone(), writer: ArrowWriter::try_new(file, schema, Some(props))? })
     }
-    let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-        .set_created_by(format!("teaparty {}", env!("CARGO_PKG_VERSION")))
-        .build();
-    let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut w = ArrowWriter::try_new(file, schema, Some(props))?;
-    w.write(&batch)?;
-    w.close()?;
-    Ok(())
+    fn write(&mut self, cols: Vec<Col>) -> Result<()> {
+        debug_assert!(cols.iter().zip(self.schema.fields()).all(|(c, f)| &c.data_type() == f.data_type()));
+        let arrays: Vec<ArrayRef> = cols.into_iter().map(Col::array).collect();
+        if arrays.first().map_or(true, |a| a.len() == 0) {
+            return Ok(());
+        }
+        self.writer.write(&RecordBatch::try_new(self.schema.clone(), arrays)?)?;
+        Ok(())
+    }
+    fn close(self) -> Result<()> {
+        self.writer.close()?;
+        Ok(())
+    }
 }
 
 fn base(b: u8) -> String {
@@ -75,8 +97,10 @@ fn base(b: u8) -> String {
 }
 
 /// Writes one run's level 1. `samples[i]` owns `evidence[i]`. Refuses to overwrite an existing
-/// partition: level 1 is write-once.
+/// partition: level 1 is write-once. Files appear only when complete (written to a temporary
+/// directory, then renamed).
 pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvidence>]) -> Result<()> {
+    use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
     let part = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
     if part.exists() {
         anyhow::bail!("{} exists; level 1 is write-once (remove it to regenerate)", part.display());
@@ -87,22 +111,75 @@ pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvi
     }
     fs::create_dir_all(&tmp)?;
 
+    let mut run_t = Table::create(
+        &tmp.join("run.parquet"),
+        &[("run", Str, false), ("pass1_version", Str, false), ("teaparty_version", Str, false), ("samples", U32, false)],
+    )?;
+    run_t.write(vec![
+        Col::Str(vec![run.to_string()]),
+        Col::Str(vec![PASS1_VERSION.to_string()]),
+        Col::Str(vec![env!("CARGO_PKG_VERSION").to_string()]),
+        Col::U32(vec![samples.len() as u32]),
+    ])?;
+    run_t.close()?;
+    let mut locus_t = Table::create(
+        &tmp.join("locus.parquet"),
+        &[
+            ("sample", Str, false),
+            ("locus", Str, false),
+            ("ref_len", U32, true),
+            ("pairs_in", U64, false),
+            ("pairs_dropped", U64, false),
+            ("pairs_joined", U64, false),
+            ("haplotypes", U32, false),
+        ],
+    )?;
+    let mut hap_t = Table::create(
+        &tmp.join("haplotype.parquet"),
+        &[
+            ("sample", Str, false),
+            ("locus", Str, false),
+            ("hap", U32, false),
+            ("seq", Str, false),
+            ("pairs", U64, false),
+            ("pairs_resolved", U64, false),
+        ],
+    )?;
+    let mut span_t = Table::create(
+        &tmp.join("span.parquet"),
+        &[
+            ("sample", Str, false),
+            ("locus", Str, false),
+            ("hap", U32, false),
+            ("ov_start", U32, false),
+            ("ov_end", U32, false),
+            ("pairs", U64, false),
+        ],
+    )?;
+    let mut dis_t = Table::create(
+        &tmp.join("disagreement.parquet"),
+        &[
+            ("sample", Str, false),
+            ("locus", Str, false),
+            ("hap", U32, false),
+            ("pos", U32, false),
+            ("f_base", Str, false),
+            ("r_base", Str, false),
+            ("chosen", Str, false),
+            ("pairs", U64, false),
+        ],
+    )?;
+
     let mut order: Vec<usize> = (0..samples.len()).collect();
     order.sort_by(|&a, &b| samples[a].cmp(&samples[b]));
-
-    // locus
-    let (mut ls, mut ll, mut lref, mut lin, mut ldrop, mut ljoin, mut lhap) =
-        (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-    // haplotype
-    let (mut hs, mut hl, mut hh, mut hseq, mut hp, mut hr) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-    // span
-    let (mut ss, mut sl, mut sh, mut s0, mut s1, mut sp) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-    // disagreement
-    let (mut ds, mut dl, mut dh, mut dpos, mut df, mut dr, mut dc, mut dp) =
-        (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-
     for &i in &order {
         let s = &samples[i];
+        let (mut ls, mut ll, mut lref, mut lin, mut ldrop, mut ljoin, mut lhap) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut hs, mut hl, mut hh, mut hseq, mut hp, mut hr) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut ss, mut sl, mut sh, mut s0, mut s1, mut sp) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut ds, mut dl, mut dh, mut dpos, mut df, mut dr, mut dc, mut dp) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut loci: Vec<&LocusEvidence> = evidence[i].iter().collect();
         loci.sort_by(|a, b| a.locus.cmp(&b.locus));
         for l in loci {
@@ -146,84 +223,31 @@ pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvi
                 }
             }
         }
+        locus_t.write(vec![
+            Col::Str(ls),
+            Col::Str(ll),
+            Col::OptU32(lref),
+            Col::U64(lin),
+            Col::U64(ldrop),
+            Col::U64(ljoin),
+            Col::U32(lhap),
+        ])?;
+        hap_t.write(vec![Col::Str(hs), Col::Str(hl), Col::U32(hh), Col::Str(hseq), Col::U64(hp), Col::U64(hr)])?;
+        span_t.write(vec![Col::Str(ss), Col::Str(sl), Col::U32(sh), Col::U32(s0), Col::U32(s1), Col::U64(sp)])?;
+        dis_t.write(vec![
+            Col::Str(ds),
+            Col::Str(dl),
+            Col::U32(dh),
+            Col::U32(dpos),
+            Col::Str(df),
+            Col::Str(dr),
+            Col::Str(dc),
+            Col::U64(dp),
+        ])?;
     }
-
-    write_table(
-        &tmp.join("run.parquet"),
-        vec![
-            ("run", Col::Str(vec![run.to_string()]), false),
-            ("pass1_version", Col::Str(vec![PASS1_VERSION.to_string()]), false),
-            ("teaparty_version", Col::Str(vec![env!("CARGO_PKG_VERSION").to_string()]), false),
-            ("samples", Col::U32(vec![samples.len() as u32]), false),
-        ],
-    )?;
-    // ref_len is nullable: written as an Arrow UInt32 with nulls.
-    {
-        let path = tmp.join("locus.parquet");
-        let n = ls.len();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("sample", DataType::Utf8, false),
-            Field::new("locus", DataType::Utf8, false),
-            Field::new("ref_len", DataType::UInt32, true),
-            Field::new("pairs_in", DataType::UInt64, false),
-            Field::new("pairs_dropped", DataType::UInt64, false),
-            Field::new("pairs_joined", DataType::UInt64, false),
-            Field::new("haplotypes", DataType::UInt32, false),
-        ]));
-        let arrays: Vec<ArrayRef> = vec![
-            Arc::new(StringArray::from(ls)),
-            Arc::new(StringArray::from(ll)),
-            Arc::new(UInt32Array::from(lref)),
-            Arc::new(UInt64Array::from(lin)),
-            Arc::new(UInt64Array::from(ldrop)),
-            Arc::new(UInt64Array::from(ljoin)),
-            Arc::new(UInt32Array::from(lhap)),
-        ];
-        debug_assert!(arrays.iter().all(|a| a.len() == n));
-        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-        let props = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-            .set_created_by(format!("teaparty {}", env!("CARGO_PKG_VERSION")))
-            .build();
-        let mut w = ArrowWriter::try_new(File::create(&path)?, schema, Some(props))?;
-        w.write(&batch)?;
-        w.close()?;
+    for t in [locus_t, hap_t, span_t, dis_t] {
+        t.close()?;
     }
-    write_table(
-        &tmp.join("haplotype.parquet"),
-        vec![
-            ("sample", Col::Str(hs), false),
-            ("locus", Col::Str(hl), false),
-            ("hap", Col::U32(hh), false),
-            ("seq", Col::Str(hseq), false),
-            ("pairs", Col::U64(hp), false),
-            ("pairs_resolved", Col::U64(hr), false),
-        ],
-    )?;
-    write_table(
-        &tmp.join("span.parquet"),
-        vec![
-            ("sample", Col::Str(ss), false),
-            ("locus", Col::Str(sl), false),
-            ("hap", Col::U32(sh), false),
-            ("ov_start", Col::U32(s0), false),
-            ("ov_end", Col::U32(s1), false),
-            ("pairs", Col::U64(sp), false),
-        ],
-    )?;
-    write_table(
-        &tmp.join("disagreement.parquet"),
-        vec![
-            ("sample", Col::Str(ds), false),
-            ("locus", Col::Str(dl), false),
-            ("hap", Col::U32(dh), false),
-            ("pos", Col::U32(dpos), false),
-            ("f_base", Col::Str(df), false),
-            ("r_base", Col::Str(dr), false),
-            ("chosen", Col::Str(dc), false),
-            ("pairs", Col::U64(dp), false),
-        ],
-    )?;
     fs::create_dir_all(part.parent().unwrap())?;
     fs::rename(&tmp, &part).with_context(|| format!("moving level 1 into {}", part.display()))?;
     Ok(())
