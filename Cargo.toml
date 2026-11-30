@@ -7,8 +7,11 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+arrow-array = "53"
+arrow-schema = "53"
 clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+parquet = { version = "53", default-features = false, features = ["arrow", "zstd"] }
 
 [profile.release]
 lto = "thin"

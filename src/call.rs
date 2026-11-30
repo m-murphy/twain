@@ -1,9 +1,10 @@
 //! `teaparty call`: the allele caller (docs/design/caller.md).
 //!
-//! M0 skeleton. Pass 1 merges each read pair into one haplotype and dereplicates per sample and
-//! locus, writing an evidence table. Pass 2 is a placeholder: a read-count and share threshold,
-//! to be replaced in M1 by the mixture model. Output is `dada2.clusters.txt` in the v1.0 layout,
-//! so `teaparty annotate` runs unchanged.
+//! Pass 1 merges each read pair into one haplotype and dereplicates per sample and locus. It
+//! records, per haplotype, where the two reads overlapped (bases read twice) and the resolved read
+//! disagreements: the level-1 evidence (`level1.rs`, docs/design/caller.md). Pass 2 is still a
+//! placeholder: a read-count and share threshold. Output is `dada2.clusters.txt` in the v1.0
+//! layout, so `teaparty annotate` runs unchanged.
 
 use crate::store::{self, StoredAmplicon};
 use anyhow::{Context, Result};
@@ -34,8 +35,15 @@ const SPACER: &[u8] = b"NNNNNNNNNN";
 pub struct Options {
     pub derep_dir: PathBuf,
     pub amplicon_info: PathBuf,
+    /// Insert sequences per target (annotate's reference.fasta). Sets each locus's expected
+    /// merged length, so the overlap comes from the panel, not from the sample's reads.
+    pub reference: Option<PathBuf>,
     pub out: PathBuf,
     pub evidence_dir: Option<PathBuf>,
+    /// Write level-1 Parquet tables under this directory.
+    pub level1_dir: Option<PathBuf>,
+    /// Run name for the level-1 partition (default: the derep directory's parent's name).
+    pub run_name: Option<String>,
     pub min_reads: u64,
     pub min_share: f64,
     pub threads: usize,
@@ -47,13 +55,23 @@ pub struct Haplotype {
     pub reads: u64,
     /// Read pairs whose two reads disagreed somewhere in the overlap.
     pub pairs_with_disagreement: u64,
+    /// Read pairs by overlap interval [start, end) in this haplotype's coordinates: the bases
+    /// both reads covered. Joined (non-overlapping) pairs have an empty interval at the end of
+    /// the forward segment.
+    pub spans: HashMap<(u32, u32), u64>,
+    /// Read pairs by resolved disagreement: (position, forward base, reverse base, chosen base).
+    pub disagreements: HashMap<(u32, u8, u8, u8), u64>,
 }
 
 pub struct LocusEvidence {
     pub locus: String,
+    /// Expected merged length from the panel reference, when given.
+    pub ref_len: Option<usize>,
     pub overlapping: bool,
     pub pairs_in: u64,
     pub pairs_dropped: u64,
+    /// Pairs whose reads can't overlap at the reference length, joined with the spacer.
+    pub pairs_joined: u64,
     pub haplotypes: Vec<Haplotype>,
 }
 
@@ -103,18 +121,20 @@ struct Disagreement {
     r_qual: f32,
 }
 
+/// A merged read pair.
+struct Merged {
+    seq: Vec<u8>,
+    dz: Vec<Disagreement>,
+    /// Where the reverse read starts in `seq`, and how many bases both reads cover from there.
+    start: usize,
+    overlap: usize,
+}
+
 /// Merges one read pair. `r` and `rq` are the reverse read already reverse-complemented.
 /// `start` is where `r` is expected to begin in the merged sequence. Tries shifts for indels,
 /// smallest first, and keeps the one with the fewest disagreements. At disagreements the merged
-/// sequence takes the higher-quality base; `resolve` may change that choice later. Returns the
-/// merged sequence and the disagreements.
-fn merge_pair(
-    f: &[u8],
-    fq: &[f32],
-    r: &[u8],
-    rq: &[f32],
-    start: isize,
-) -> Option<(Vec<u8>, Vec<Disagreement>)> {
+/// sequence takes the higher-quality base; `resolve` may change that choice later.
+fn merge_pair(f: &[u8], fq: &[f32], r: &[u8], rq: &[f32], start: isize) -> Option<Merged> {
     let mut best: Option<(usize, usize, usize)> = None; // (disagreements, overlap, start)
     for d in std::iter::once(0).chain((1..=MAX_SHIFT).flat_map(|k| [k, -k])) {
         let s = start + d;
@@ -157,7 +177,7 @@ fn merge_pair(
     if s + ov < f.len() {
         m.extend_from_slice(&f[s + ov..]);
     }
-    Some((m, dz))
+    Some(Merged { seq: m, dz, start: s, overlap: ov })
 }
 
 fn error_prob(q: f32) -> f64 {
@@ -202,80 +222,89 @@ fn resolve(seq: &mut [u8], dz: &[Disagreement], agreeing: &HashMap<Vec<u8>, u64>
 }
 
 /// Pass 1 for one amplicon: merge pairs and dereplicate.
-pub fn evidence(locus: &str, a: &StoredAmplicon) -> LocusEvidence {
+///
+/// With `ref_len` (the panel's insert length), each pair is placed where its reverse read would
+/// start in an insert of that length, and pairs whose reads are too short to overlap there are
+/// joined with the spacer. Without it, the overlap comes from the sample's most common read pair.
+pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> LocusEvidence {
     let mut ev = LocusEvidence {
         locus: locus.to_string(),
+        ref_len,
         overlapping: false,
         pairs_in: 0,
         pairs_dropped: 0,
+        pairs_joined: 0,
         haplotypes: Vec::new(),
     };
-    // The overlap comes from the most common read pair: one molecule, so in a mixture both reads
-    // are from the same strain (the most common forward and reverse reads need not be).
-    let Some(&(pf, pr, _)) = a
-        .pairs
-        .iter()
-        .max_by_key(|&&(f, r, c)| (c, std::cmp::Reverse((f, r))))
-    else {
-        return ev;
+    // Where every reverse read ends in the merged sequence, or None if reads don't overlap.
+    let end: Option<usize> = match ref_len {
+        Some(l) => Some(l),
+        None => {
+            // The overlap comes from the most common read pair: one molecule, so in a mixture
+            // both reads are from the same strain (the most common forward and reverse reads
+            // need not be).
+            let Some(&(pf, pr, _)) = a.pairs.iter().max_by_key(|&&(f, r, c)| (c, std::cmp::Reverse((f, r)))) else {
+                return ev;
+            };
+            let rcm = revcomp(&a.r_seqs[pr as usize]);
+            find_overlap(&a.f_seqs[pf as usize], &rcm).map(|o| o + rcm.len())
+        }
     };
-    let fm = &a.f_seqs[pf as usize];
-    let rcm = revcomp(&a.r_seqs[pr as usize]);
-    let offset = find_overlap(fm, &rcm);
-    ev.overlapping = offset.is_some();
-    let end = offset.map(|o| o + rcm.len());
     let rcs: Vec<Vec<u8>> = a.r_seqs.iter().map(|r| revcomp(r)).collect();
-    let rqs: Vec<Vec<f32>> = a
-        .r_quals
-        .iter()
-        .map(|q| q.iter().rev().copied().collect())
-        .collect();
+    let rqs: Vec<Vec<f32>> = a.r_quals.iter().map(|q| q.iter().rev().copied().collect()).collect();
 
     // Merge every pair, then resolve disagreements against the pairs that agree throughout.
-    let mut merged: Vec<(Vec<u8>, Vec<Disagreement>, u64)> = Vec::with_capacity(a.pairs.len());
+    let mut merged: Vec<(Merged, u64)> = Vec::with_capacity(a.pairs.len());
     let mut agreeing: HashMap<Vec<u8>, u64> = HashMap::new();
     for &(fi, ri, c) in &a.pairs {
         let (fi, ri, c) = (fi as usize, ri as usize, c as u64);
         ev.pairs_in += c;
-        let (seq, dz) = match end {
-            Some(end) => {
-                let start = end as isize - rcs[ri].len() as isize;
-                match merge_pair(&a.f_seqs[fi], &a.f_quals[fi], &rcs[ri], &rqs[ri], start) {
-                    Some(x) => x,
-                    None => {
-                        ev.pairs_dropped += c;
-                        continue;
-                    }
+        let (f, r) = (&a.f_seqs[fi], &rcs[ri]);
+        let can_overlap = end.is_some_and(|e| f.len() + r.len() >= e + MIN_OVERLAP);
+        let m = if can_overlap {
+            let start = end.unwrap() as isize - r.len() as isize;
+            match merge_pair(f, &a.f_quals[fi], r, &rqs[ri], start) {
+                Some(m) => m,
+                None => {
+                    ev.pairs_dropped += c;
+                    continue;
                 }
             }
-            None => (
-                [a.f_seqs[fi].as_slice(), SPACER, rcs[ri].as_slice()].concat(),
-                Vec::new(),
-            ),
+        } else {
+            ev.pairs_joined += c;
+            Merged { seq: [f.as_slice(), SPACER, r.as_slice()].concat(), dz: Vec::new(), start: f.len(), overlap: 0 }
         };
-        if dz.is_empty() {
-            *agreeing.entry(seq.clone()).or_insert(0) += c;
+        if m.dz.is_empty() {
+            *agreeing.entry(m.seq.clone()).or_insert(0) += c;
         }
-        merged.push((seq, dz, c));
+        merged.push((m, c));
     }
+    ev.overlapping = ev.pairs_joined < ev.pairs_in - ev.pairs_dropped;
     let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
-    for (mut seq, dz, c) in merged {
-        resolve(&mut seq, &dz, &agreeing);
-        let k = *index.entry(seq.clone()).or_insert_with(|| {
+    for (mut m, c) in merged {
+        resolve(&mut m.seq, &m.dz, &agreeing);
+        let k = *index.entry(m.seq.clone()).or_insert_with(|| {
             ev.haplotypes.push(Haplotype {
-                seq,
+                seq: m.seq.clone(),
                 reads: 0,
                 pairs_with_disagreement: 0,
+                spans: HashMap::new(),
+                disagreements: HashMap::new(),
             });
             ev.haplotypes.len() - 1
         });
-        ev.haplotypes[k].reads += c;
-        if !dz.is_empty() {
-            ev.haplotypes[k].pairs_with_disagreement += c;
+        let h = &mut ev.haplotypes[k];
+        h.reads += c;
+        let span = if m.overlap == 0 { (m.start as u32, m.start as u32) } else { (m.start as u32, (m.start + m.overlap) as u32) };
+        *h.spans.entry(span).or_insert(0) += c;
+        if !m.dz.is_empty() {
+            h.pairs_with_disagreement += c;
+            for d in &m.dz {
+                *h.disagreements.entry((d.pos as u32, d.f_base, d.r_base, m.seq[d.pos])).or_insert(0) += c;
+            }
         }
     }
-    ev.haplotypes
-        .sort_by(|x, y| y.reads.cmp(&x.reads).then(x.seq.cmp(&y.seq)));
+    ev.haplotypes.sort_by(|x, y| y.reads.cmp(&x.reads).then(x.seq.cmp(&y.seq)));
     ev
 }
 
@@ -302,6 +331,17 @@ fn target_names(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The derep directory's parent's name (…/<run>/derep), else the directory's own name.
+fn default_run_name(derep_dir: &Path) -> String {
+    let abs = fs::canonicalize(derep_dir).unwrap_or_else(|_| derep_dir.to_path_buf());
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    match name(&abs).as_deref() {
+        Some("derep") => abs.parent().and_then(name).unwrap_or_else(|| "run".into()),
+        Some(n) => n.to_string(),
+        None => "run".into(),
+    }
+}
+
 fn samples(dir: &Path) -> Result<Vec<String>> {
     let mut out: Vec<String> = fs::read_dir(dir)?
         .filter_map(|e| {
@@ -316,7 +356,12 @@ fn samples(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn sample_evidence(dir: &Path, sample: &str, targets: &[String]) -> Result<Vec<LocusEvidence>> {
+fn sample_evidence(
+    dir: &Path,
+    sample: &str,
+    targets: &[String],
+    ref_lens: &HashMap<String, usize>,
+) -> Result<Vec<LocusEvidence>> {
     let suffix = format!("_{sample}_trimmed");
     let mut out = Vec::new();
     for a in store::read(dir, sample)? {
@@ -326,7 +371,7 @@ fn sample_evidence(dir: &Path, sample: &str, targets: &[String]) -> Result<Vec<L
         if !targets.iter().any(|t| t == locus) {
             continue;
         }
-        out.push(evidence(locus, &a));
+        out.push(evidence(locus, &a, ref_lens.get(locus).copied()));
     }
     out.sort_by(|x, y| x.locus.cmp(&y.locus));
     Ok(out)
@@ -358,6 +403,13 @@ fn write_evidence(dir: &Path, sample: &str, ev: &[LocusEvidence]) -> Result<()> 
 
 pub fn run(opts: &Options) -> Result<()> {
     let targets = target_names(&opts.amplicon_info)?;
+    let ref_lens: HashMap<String, usize> = match &opts.reference {
+        Some(p) => crate::annotate::read_fasta(p)?
+            .into_iter()
+            .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
+            .collect(),
+        None => HashMap::new(),
+    };
     let names = samples(&opts.derep_dir)?;
     let threads = opts.threads.max(1);
     let results: Vec<Result<Vec<LocusEvidence>>> = std::thread::scope(|scope| {
@@ -373,11 +425,11 @@ pub fn run(opts: &Options) -> Result<()> {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
-                let (dir, targets) = (&opts.derep_dir, &targets);
+                let (dir, targets, ref_lens) = (&opts.derep_dir, &targets, &ref_lens);
                 scope.spawn(move || {
                     chunk
                         .into_iter()
-                        .map(|(i, s)| (i, sample_evidence(dir, s, targets)))
+                        .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -394,12 +446,19 @@ pub fn run(opts: &Options) -> Result<()> {
     let mut per_locus: HashMap<String, usize> = HashMap::new();
     let mut out =
         String::from("sampleID\tlocus\tasv\treads\tallele\tnorm.reads.locus\tn.alleles\n");
-    for (sample, ev) in names.iter().zip(results) {
-        let ev = ev?;
+    let results: Vec<Vec<LocusEvidence>> = results.into_iter().collect::<Result<_>>()?;
+    if let Some(dir) = &opts.level1_dir {
+        let run = match &opts.run_name {
+            Some(r) => r.clone(),
+            None => default_run_name(&opts.derep_dir),
+        };
+        crate::level1::write(dir, &run, &names, &results)?;
+    }
+    for (sample, ev) in names.iter().zip(&results) {
         if let Some(dir) = &opts.evidence_dir {
-            write_evidence(dir, sample, &ev)?;
+            write_evidence(dir, sample, ev)?;
         }
-        for l in &ev {
+        for l in ev {
             let calls = decide(l, opts);
             let total: u64 = calls.iter().map(|h| h.reads).sum();
             for h in &calls {
@@ -440,7 +499,7 @@ mod tests {
     #[test]
     fn merges_exact_overlap() {
         let (f, r) = (&INSERT[..55], &INSERT[25..]);
-        let (m, d) = merge_pair(f, &q(f.len()), r, &q(r.len()), 25).unwrap();
+        let Merged { seq: m, dz: d, .. } = merge_pair(f, &q(f.len()), r, &q(r.len()), 25).unwrap();
         assert_eq!(m, INSERT.to_vec());
         assert!(d.is_empty());
     }
@@ -452,7 +511,7 @@ mod tests {
         r[10] = if INSERT[35] == b'T' { b'A' } else { b'T' }; // sequencing error, low quality
         let mut rq = q(r.len());
         rq[10] = 10.0;
-        let (m, d) = merge_pair(&f, &q(f.len()), &r, &rq, 25).unwrap();
+        let Merged { seq: m, dz: d, .. } = merge_pair(&f, &q(f.len()), &r, &rq, 25).unwrap();
         assert_eq!(m, INSERT.to_vec());
         assert_eq!(d.len(), 1);
     }
@@ -465,7 +524,7 @@ mod tests {
         let mut fe = f.clone();
         fe[35] = if INSERT[35] == b'T' { b'A' } else { b'T' }; // error in the forward read
         let r = INSERT[25..].to_vec();
-        let (mut m, d) = merge_pair(&fe, &q(fe.len()), &r, &q(r.len()), 25).unwrap();
+        let Merged { seq: mut m, dz: d, .. } = merge_pair(&fe, &q(fe.len()), &r, &q(r.len()), 25).unwrap();
         assert_eq!(d.len(), 1);
         assert_ne!(m, INSERT.to_vec()); // quality tie keeps the forward base
         let agreeing = HashMap::from([(INSERT.to_vec(), 100u64)]);
@@ -480,7 +539,7 @@ mod tests {
         del.drain(80..100); // 20-base deletion inside the overlap
         let (f, r) = (del[..110].to_vec(), del[24..].to_vec());
         // reference-length start: 164 - r.len() = 44; the deletion moves it to 24
-        let (m, d) = merge_pair(&f, &q(f.len()), &r, &q(r.len()), 44).unwrap();
+        let Merged { seq: m, dz: d, .. } = merge_pair(&f, &q(f.len()), &r, &q(r.len()), 44).unwrap();
         assert_eq!(m, del);
         assert!(d.is_empty());
     }
@@ -491,7 +550,7 @@ mod tests {
         del.remove(40);
         let (f, r) = (del[..55].to_vec(), del[24..].to_vec());
         // expected start from the reference length is 25; the deletion moves it to 24
-        let (m, d) = merge_pair(&f, &q(f.len()), &r, &q(r.len()), 25).unwrap();
+        let Merged { seq: m, dz: d, .. } = merge_pair(&f, &q(f.len()), &r, &q(r.len()), 25).unwrap();
         assert_eq!(m, del);
         assert!(d.is_empty());
     }

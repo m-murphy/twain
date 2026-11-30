@@ -73,7 +73,7 @@ fn column(header: &[String], name: &str, path: &Path) -> Result<usize> {
 }
 
 /// FASTA records in file order: (full header line after '>', uppercase sequence).
-fn read_fasta(path: &Path) -> Result<Vec<(String, String)>> {
+pub(crate) fn read_fasta(path: &Path) -> Result<Vec<(String, String)>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {

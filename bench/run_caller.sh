@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run `teaparty call` + annotate on runs the pipeline has already demultiplexed.
 #
-# Usage: run_caller.sh <dataset> <label> [teaparty call options] -- <run> [<run> ...]
+# Usage: [LEVEL1=<dir>] run_caller.sh <dataset> <label> [teaparty call options] -- <run> [<run> ...]
+#   LEVEL1: also write each run's level-1 Parquet tables under <dir>.
 #   e.g. run_caller.sh envmix/fastq tp-m0 -- ENV_MixtureCTRL SEQ_051520_SA
 #
 # Reads the demux store of the pipeline's DADA2 task under runs/<dataset>/<run>/rewrite/work and
@@ -21,8 +22,10 @@ for run in "$@"; do
   out=$B/runs/$dataset/$run/$label/results
   rm -rf "$out"; mkdir -p "$out"; cd "$out"
   start=$(date +%s)
+  l1=(); [[ -n ${LEVEL1:-} ]] && l1=(--level1-dir "$LEVEL1" --run-name "$run")
   nice -n 15 $T/target/release/teaparty call --derep-dir "$dada/derep" --amplicon-info "$dada/amplicon_info.tsv" \
-    --evidence-dir evidence --threads 6 ${opts[@]+"${opts[@]}"} > call.log 2>&1
+    --reference "$ann/reference.fasta" --evidence-dir evidence --threads 6 ${l1[@]+"${l1[@]}"} \
+    ${opts[@]+"${opts[@]}"} > call.log 2>&1
   nice -n 15 $T/target/release/teaparty annotate --clusters dada2.clusters.txt \
     --reference "$ann/reference.fasta" --amplicon-info "$ann/amplicon_info.tsv" \
     --trf-mask "$ann/trf/reference.fasta.2.7.7.80.10.25.3.mask" \

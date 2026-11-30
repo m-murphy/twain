@@ -4,6 +4,7 @@ mod call;
 mod demux;
 mod derep;
 mod fastq;
+mod level1;
 mod filter;
 mod pwalign;
 mod store;
@@ -125,11 +126,23 @@ enum Command {
         /// Amplicon table with a target_name column.
         #[arg(long)]
         amplicon_info: PathBuf,
+        /// Insert sequences per target (annotate's reference.fasta). Sets each locus's merged
+        /// length, so the read overlap comes from the panel; without it, from the sample's
+        /// most common read pair.
+        #[arg(long)]
+        reference: Option<PathBuf>,
         #[arg(short = 'o', long, default_value = "dada2.clusters.txt")]
         out: PathBuf,
         /// Also write each sample's evidence table (<sample>.evidence.tsv) here.
         #[arg(long)]
         evidence_dir: Option<PathBuf>,
+        /// Write the run's level-1 evidence as Parquet under this directory
+        /// (<dir>/pass1=<version>/run=<run>/). Write-once: an existing partition is an error.
+        #[arg(long)]
+        level1_dir: Option<PathBuf>,
+        /// Run name for the level-1 partition (default: the parent of --derep-dir).
+        #[arg(long)]
+        run_name: Option<String>,
         /// Placeholder rule: minimum read pairs for a haplotype.
         #[arg(long, default_value_t = 10)]
         min_reads: u64,
@@ -143,9 +156,29 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Call { derep_dir, amplicon_info, out, evidence_dir, min_reads, min_share, threads } => {
-            call::run(&call::Options { derep_dir, amplicon_info, out, evidence_dir, min_reads, min_share, threads })
-        }
+        Command::Call {
+            derep_dir,
+            amplicon_info,
+            reference,
+            out,
+            evidence_dir,
+            level1_dir,
+            run_name,
+            min_reads,
+            min_share,
+            threads,
+        } => call::run(&call::Options {
+            derep_dir,
+            amplicon_info,
+            reference,
+            out,
+            evidence_dir,
+            level1_dir,
+            run_name,
+            min_reads,
+            min_share,
+            threads,
+        }),
         Command::Demux {
             r1,
             r2,

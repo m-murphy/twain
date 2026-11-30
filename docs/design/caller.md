@@ -159,10 +159,11 @@ input changes.
 Built in `src/call.rs`. Per amplicon, the demux store holds a table of (forward unique,
 reverse unique, count) and mean qualities per position for each unique.
 
-- **Overlap.** Each locus's overlap interval comes from the panel reference and the run's
-  read lengths. The current code takes it from the sample's most common read pair, which
-  misclassifies loci with few reads (a 4-pair locus was marked non-overlapping) and must
-  change.
+- **Overlap.** With `--reference`, each pair's reverse read is placed where it would end in
+  an insert of the panel's length, so the overlap is decided per pair. Pairs too short to
+  overlap there are joined. (Without `--reference`, the sample's most common read pair sets
+  the overlap for the whole locus, which misclassified low-depth loci and, at the AT-rich
+  pfcrt-region loci, joined good pairs with garbage reverse reads into junk haplotypes.)
 - **Merging.** Each read pair is placed at the reference overlap, shifted by up to ±40 bases
   for indels. Shifts beyond 8 bases need a 30-base overlap, because short overlaps at large
   shifts match by chance in AT-rich repeats. Pairs whose overlap disagrees at more than 20%
@@ -183,16 +184,18 @@ safe on the lab share.
 
 | Table | One row per | Columns |
 |---|---|---|
-| `run` | run | platform, read lengths, panel version, pass-1 version, date, lab |
-| `sample` | sample | run, qPCR density, sample type (field, control, negative), batch key, total read pairs |
-| `locus` | sample × locus | overlap interval, pairs in, pairs dropped |
-| `haplotype` | sample × locus × haplotype | sequence, read pairs, pairs that needed disagreement resolution, mean quality |
-| `position_error` | sample × locus × position × change | read-pair counts by evidence kind: in both reads, in the forward read only, in the reverse read only, resolved disagreement |
-| `link` | sample × locus × haplotype × parent | the edits from each more abundant haplotype within a small edit distance |
+| `run` | run | run, pass-1 version, teaparty version, samples (platform, lab and date to come from a run sheet) |
+| `locus` | sample × locus | reference length, pairs in, pairs dropped, pairs joined, haplotypes |
+| `haplotype` | sample × locus × haplotype | rank, sequence, read pairs, pairs that needed disagreement resolution |
+| `span` | haplotype × overlap interval | read pairs whose two reads both covered [ov_start, ov_end) of the haplotype; an empty interval is a joined pair |
+| `disagreement` | haplotype × position × (forward base, reverse base, chosen base) | read pairs whose reads disagreed there, and which base pass 1 chose |
 
-`position_error` is what separates molecule errors (both reads) from read errors (one
-read), and what lets the run calibration find recurring single-read errors. Singletons are
-kept as counts per likely parent, not as rows.
+Implemented in `src/level1.rs` (pass-1 version 1). `span` is what separates molecule errors
+(a change inside the overlap was seen by both reads) from read errors (outside it, one read),
+and what lets the run calibration find recurring single-read errors. `disagreement` gives the
+read-error rate inside the overlap directly. Every haplotype is kept, singletons included;
+links to parents are computed by the fits, not stored. qPCR density and sample type join from
+a sample sheet when the fits run. A run's four benchmark runs take 8–71 MB.
 
 ## The error model
 
@@ -506,7 +509,7 @@ constants (rate quantile, φ, thresholds) are replaced by the parameters above.
 |---|---|---|
 | M0 | `teaparty call` skeleton; CoreHPC benchmark environment | done |
 | M1a | Pass-1 fixes: indels up to 40 bases, disagreement resolution, fixed scorers | done; indel-locus recovery 38% → 76% at placeholder thresholds |
-| M1b | Level-1 writer: overlap from the panel reference, `position_error` by evidence kind, Parquet tables | the store reproduces the current evidence tables and splits single-read from both-read changes |
+| M1b | Level-1 writer (`src/level1.rs`, `call --level1-dir`): overlap from the panel reference, per-haplotype overlap spans and resolved disagreements, Parquet tables | done; 99.2–99.98% of reads in identical haplotypes, placeholder scores unchanged; the NextSeq hotspots are correctly read-once |
 | M1c | Fit the three-stage constants (*C*, η, α, κ) on pure samples and the density series | predicted and observed error-share tails agree in pure 3D7 at 100–100,000/µL |
 | M1d | Locus error model, `calibrate-run`, pass 2 with stepwise Bayes factors, *N* and damage, neutral database | beats DADA2 `pool=false` 1e-40 at 2–10% minor on the training runs without more novel false alleles |
 | M2 | Detectability and flags (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) | flagged calls account for most of the remaining novel false alleles; undetectable loci explain most misses at 1,000/µL |

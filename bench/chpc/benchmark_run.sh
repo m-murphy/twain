@@ -64,7 +64,8 @@ if has call; then
   stamp "teaparty call ($CALL_LABEL)"
   mkdir -p "$CALL_LABEL/results"
   (cd "$CALL_LABEL/results" && "$TP" call --derep-dir "$OUT/derep" --amplicon-info "$IN/amplicon_info.tsv" \
-    --evidence-dir evidence --threads "$CPUS" ${CALL_OPTS:-} > call.log 2>&1)
+    --reference "$IN/reference.fasta" --evidence-dir evidence --level1-dir "$OUT/level1" --run-name "$NAME" \
+    --threads "$CPUS" ${CALL_OPTS:-} > call.log 2>&1)
   annotate "$CALL_LABEL/results" "--no-collapse"
   stamp "call done"
 fi
