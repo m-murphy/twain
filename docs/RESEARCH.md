@@ -678,3 +678,24 @@ called individually (`--sample`) match their rows in the full run with zero diff
   13/22/44/63% with 17/1; 1,000/µL 63/76/93/98% with 5/0; field median 234 calls/sample,
   negatives 458). M2 flags 79% of coded-mixture novel false alleles (478/605) vs 17% of real
   minors (663/3,823; `single_read_site` 11 vs 0%, `low_confidence` 75 vs 12%).
+
+**Discrete read-sampling $N$ estimator + `--log10p 5.0` default** (`src/pass2.rs`, `src/main.rs`).
+Inspecting $\hat{N}$ across 125 known-density controls revealed three bugs in `estimate_genomes`:
+(1) 1–3 read discrete-sampling hits at low-depth (`50–125` pair) loci entered the 1–20% tail while
+`expected_tail` modelled only continuous molecule share, compressing $\hat{N}$ by 5–10× on
+1K–100K/µL controls; (2) empty/uninformative tails (`O = [0, 0]`) drifted to the `20,000` grid
+ceiling on water blanks and low-depth samples; and (3) positive-odds `--db` alleles were not
+excluded from the error tail. Fixed all three (`TAIL_MIN_READS = 4`, exact per-parent NB bin
+thresholds via `nb_upper`, empty-tail guard + weak $\mathcal{N}(\log 30, 2.5^2)$ regulariser when
+no qPCR prior is given, and positive-odds DB exclusion). Removing the downward $\hat{N}$ bias
+revealed that `--log10p 5.0` is the better default on the four training runs:
+- **ENV+SEQ 2-strain:** 10K/µL `81/96/90%` with `2.0` novel false (was `81/95/89%` / `2.0`); 1K/µL
+  `53/72/71%` with `16.0` novel false (was `54/73/72%` / `24.0`, −33% false).
+- **ISGlobal (HFS22+BOH22):** SNP `44/68/81/99%`, indels `78%`, joined `67%` (was `65%`), false
+  median `16.0` max `46` (was `19.0` / `47`); HFS22 pure 3D7 total `107` (was `106`).
+- **Hold-outs re-verified once:**
+  - **NICD:** pure 3D7 novel `6.5 / 4 / 22 / 12 / 7 / 1 / 0` (down from `7 / 4.5 / 29.5 / 17.5 / 6.5 / 1 / 0`);
+    `DS4-DC2` 2% minor `16/74/95/97%` recovery with `14.5 / 3 / 1 / 3` novel false (was `16/78/93/96%`
+    with `21 / 3.5 / 0.5 / 2`).
+  - **AAD1017ZANZ:** `10/µL` `1/0/19/34%` (`2/0` novel/other, was `3/0`); `100/µL` `13/22/44/62%`
+    (`9/1`, was `17/1`); `1K/µL` `63/76/93/98%` (`10/0`, was `5/0`); field median `234` calls/sample.

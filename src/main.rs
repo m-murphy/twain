@@ -193,13 +193,14 @@ enum Command {
         run_name: Option<String>,
         /// Pass 2 with the error model (docs/design/caller.md) instead of the placeholder read and
         /// share thresholds. Defaults are the settings chosen on the training runs and checked on
-        /// the NICD hold-out (RESEARCH.md §7): PCR jackpots and two-error lineages, per-sample N
-        /// from site-specific rates around the qPCR prior, threshold 10^-4.
+        /// the NICD and AAD1017ZANZ hold-outs (RESEARCH.md §7): PCR jackpots and two-error
+        /// lineages, per-sample N from discrete NB read sampling around the qPCR prior, threshold
+        /// 10^-5.
         #[arg(long)]
         model: bool,
         /// Model: a haplotype is called when its read pairs are this improbable as errors
         /// (log10 of the tail probability, negated), shifted by its database prior odds.
-        #[arg(long, default_value_t = 4.0)]
+        #[arg(long, default_value_t = 5.0)]
         log10p: f64,
         /// Model: minimum read pairs for an allele to serve as a parent in the rate fit.
         #[arg(long, default_value_t = 50)]

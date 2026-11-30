@@ -457,16 +457,20 @@ impl Model {
     }
 }
 
+/// Minimum child read pairs to count an error in the 1-20% tail for N and damage estimation.
+/// Excludes 1-3 read discrete-sampling hits at low-depth loci (e.g. 1/70 = 1.4%).
+const TAIL_MIN_READS: u64 = 4;
+
 /// Fits the run-level model. `evidence[i]` is sample i's.
 /// What the N and damage estimates need from one sample, collected during the rate fit so the
 /// edit search runs once.
 #[derive(Default)]
 struct Tail {
-    /// Per parent: templates per unit N, its both-read transition sites (A>G, G>A, C>T, T>C),
-    /// and its locus, allele id and overlap span (for site-specific rates).
-    units: Vec<(f64, [f64; 4], String, u32, (u32, u32))>,
-    /// One-substitution transition children seen by both reads at 1-20% of their parent:
-    /// (transition index, share, key for the recurrence check).
+    /// Per parent: templates per unit N, parent read pairs, its both-read transition sites
+    /// (A>G, G>A, C>T, T>C), and its locus, allele id and overlap span (for site-specific rates).
+    units: Vec<(f64, u64, [f64; 4], String, u32, (u32, u32))>,
+    /// One-substitution transition children seen by both reads at 1-20% of their parent
+    /// (>= TAIL_MIN_READS pairs): (transition index, share, key for the recurrence check).
     obs: Vec<(usize, f64, (String, u32, Edit))>,
 }
 
@@ -511,7 +515,7 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
                         }
                     }
                 }
-                c.tail.units.push((ratio * h.pairs as f64 / depth as f64, opp, l.locus.clone(), *id, h.span));
+                c.tail.units.push((ratio * h.pairs as f64 / depth as f64, h.pairs, opp, l.locus.clone(), *id, h.span));
             }
         }
         for s in &hs {
@@ -528,13 +532,16 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
                     continue;
                 }
                 let e = e.into_iter().next().unwrap();
-                if collect && par.seq.len() == s.seq.len() {
+                if collect && par.seq.len() == s.seq.len() && s.pairs >= TAIL_MIN_READS {
                     if let Edit::Sub { pos, from, to } = e {
                         let x = s.pairs as f64 / par.pairs as f64;
                         if let (Region::Both, Some(k), true) =
                             (region(par.span, pos as usize), transition_index(from, to), (0.01..0.2).contains(&x))
                         {
-                            c.tail.obs.push((k, x, (l.locus.clone(), *id, e.clone())));
+                            let known_db = p.db.get(&(l.locus.clone(), s.seq.to_vec())).is_some_and(|&o| o > 0.0);
+                            if !known_db {
+                                c.tail.obs.push((k, x, (l.locus.clone(), *id, e.clone())));
+                            }
                         }
                     }
                 }
@@ -983,8 +990,8 @@ fn is_damage(from: u8, to: u8) -> bool {
 }
 
 /// Observed counts in [1%, 2%) and [2%, 20%) of the sample's non-recurrent transition errors of
-/// the selected kinds, and per parent (templates per unit N, per-cycle polymerase rate x sites,
-/// damage-eligible sites).
+/// the selected kinds (>= TAIL_MIN_READS), and per parent (templates per unit N, parent read pairs,
+/// per-cycle polymerase rate x sites, damage-eligible sites).
 fn tail_counts(
     t: &Tail,
     si: u32,
@@ -992,7 +999,7 @@ fn tail_counts(
     j: &Jackpot,
     kinds: &[usize],
     site_edits: Option<&HashMap<(String, u32), Vec<Edit>>>,
-) -> ([f64; 2], Vec<(f64, f64, f64)>) {
+) -> ([f64; 2], Vec<(f64, u64, f64, f64)>) {
     let mut observed = [0.0f64; 2];
     for (k, x, key) in &t.obs {
         if !kinds.contains(k) {
@@ -1031,7 +1038,7 @@ fn tail_counts(
     let units = t
         .units
         .iter()
-        .map(|(per_n, opp, locus, id, span)| {
+        .map(|(per_n, par_pairs, opp, locus, id, span)| {
             let mut mu_opp: f64 = kinds.iter().map(|&k| mu[k] * opp[k]).sum();
             if let Some(idx) = site_edits {
                 // add each observed site's rate above its class rate (expected jackpots are
@@ -1049,20 +1056,56 @@ fn tail_counts(
                 }
             }
             let dmg: f64 = kinds.iter().filter(|&&k| is_damage(TRANSITIONS[k].0, TRANSITIONS[k].1)).map(|&k| opp[k]).sum();
-            (*per_n, mu_opp, dmg)
+            (*per_n, *par_pairs, mu_opp, dmg)
         })
         .collect();
     (observed, units)
 }
 
-/// Expected errors in [1%, 2%) and [2%, 20%) for N genomes and damage rate delta.
-fn expected_tail(units: &[(f64, f64, f64)], n: f64, delta: f64, j: &Jackpot) -> [f64; 2] {
+/// P(Y >= k) for Y ~ NegativeBinomial(mean, shape = r), i.e. Poisson(S) with S ~ Gamma(r, r/mean).
+fn nb_upper(k: u64, mean: f64, r: f64) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    if mean <= 0.0 {
+        return 0.0;
+    }
+    if k <= 40 {
+        let p = r / (r + mean);
+        let q = 1.0 - p;
+        let mut term = (r * p.ln()).exp();
+        let mut cdf = term;
+        for j in 1..k {
+            term *= (r + j as f64 - 1.0) / j as f64 * q;
+            cdf += term;
+        }
+        (1.0 - cdf).clamp(0.0, 1.0)
+    } else {
+        // Moment-matched Gamma approximation (variance = mean + mean^2/r) with continuity correction.
+        let r_eff = r * mean / (mean + r);
+        gamma_q(r_eff, r_eff * (k as f64 - 0.5) / mean)
+    }
+}
+
+/// Expected errors in [1%, 2%) and [2%, 20%) (with >= TAIL_MIN_READS pairs) for N genomes and
+/// damage rate delta, accounting for discrete read sampling at each parent's depth.
+fn expected_tail(units: &[(f64, u64, f64, f64)], n: f64, delta: f64, j: &Jackpot) -> [f64; 2] {
     let mut e = [0.0f64; 2];
-    let bins = |t: f64, c: usize| {
-        let (p1, p2, p3) = (p_reach(0.01, t, c, j), p_reach(0.02, t, c, j), p_reach(0.2, t, c, j));
-        [p1 - p2, p2 - p3]
-    };
-    for &(per_n, mu_opp, dmg_opp) in units {
+    for &(per_n, par_pairs, mu_opp, dmg_opp) in units {
+        let d = par_pairs as f64;
+        let k1 = ((0.01 * d).ceil() as u64).max(TAIL_MIN_READS);
+        let k2 = ((0.02 * d).ceil() as u64).max(TAIL_MIN_READS);
+        let k3 = ((0.20 * d).ceil() as u64).max(TAIL_MIN_READS);
+        if k2 >= k3 && k1 >= k2 {
+            continue;
+        }
+        let bins = |t: f64, c: usize| {
+            let mean = d / (2.0 * t * (1.0 + j.eta).powi(c as i32));
+            let p2 = nb_upper(k2, mean, j.alpha);
+            let b0 = if k1 < k2 { (nb_upper(k1, mean, j.alpha) - p2).max(0.0) } else { 0.0 };
+            let b1 = if k2 < k3 { (p2 - nb_upper(k3, mean, j.alpha)).max(0.0) } else { 0.0 };
+            [b0, b1]
+        };
         let t = (n * per_n).max(1.0);
         if mu_opp > 0.0 {
             for c in 1..=j.cmax {
@@ -1146,18 +1189,13 @@ fn gamma_q(a: f64, x: f64) -> f64 {
     }
 }
 
-
-/// Probability that one cycle-c mutant lineage reaches share >= x of its parent, with T templates.
-fn p_reach(x: f64, t: f64, c: usize, j: &Jackpot) -> f64 {
-    let m = 2.0 * t * (1.0 + j.eta).powi(c as i32);
-    gamma_q(j.alpha, j.alpha * x * m)
-}
-
 /// Input genomes N from the sample's own error tail: the N that best explains how many of its
-/// non-recurrent A>G/T>C errors seen by both reads reach 1-2% and 2-20% of their parent, given
-/// the run's rates (Poisson likelihood over a grid of N). C>T/G>A are left out so damage can't
-/// pose as a small N. With `prior` = (kappa x density, sigma), the qPCR prior
-/// log N ~ Normal(log(kappa x density), sigma^2) is added (MAP); without, maximum likelihood.
+/// non-recurrent A>G/T>C errors seen by both reads reach 1-2% and 2-20% of their parent
+/// (>= TAIL_MIN_READS pairs), given the run's rates (Poisson likelihood over a grid of N).
+/// C>T/G>A are left out so damage can't pose as a small N. With `prior` = (kappa x density, sigma),
+/// the qPCR prior log N ~ Normal(log(kappa x density), sigma^2) is added (MAP); without, a weak
+/// regulariser keeps zero-error samples from drifting to the top of the grid, and uninformative
+/// ultra-low-depth samples fall back to the prior (or conservative N = 2).
 fn estimate_genomes(
     t: &Tail,
     si: u32,
@@ -1167,10 +1205,16 @@ fn estimate_genomes(
     site_edits: Option<&HashMap<(String, u32), Vec<Edit>>>,
 ) -> f64 {
     let (observed, units) = tail_counts(t, si, m, j, &[0, 3], site_edits);
+    let e_at_2 = expected_tail(&units, 2.0, 0.0, j);
+    if e_at_2[0] + e_at_2[1] < 0.5 && observed[0] + observed[1] == 0.0 {
+        return prior.map_or(2.0, |(n0, _)| n0);
+    }
     let grid: Vec<f64> = (0..=60).map(|k| 2.0 * 10f64.powf(k as f64 / 15.0)).collect(); // 2 .. 20,000
+    let weak_prior = (30.0f64, 2.5f64);
     grid.into_iter()
         .map(|n| {
-            let lp = prior.map_or(0.0, |(n0, sd)| -0.5 * ((n.ln() - n0.ln()) / sd).powi(2));
+            let (n0, sd) = prior.unwrap_or(weak_prior);
+            let lp = -0.5 * ((n.ln() - n0.ln()) / sd).powi(2);
             (poisson_loglik(&observed, &expected_tail(&units, n, 0.0, j)) + lp, n)
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
@@ -1536,6 +1580,42 @@ mod tests {
         assert!((gamma_q(1.0, 0.7) - (-0.7f64).exp()).abs() < 1e-12);
         assert!((gamma_q(3.0, 2.0) - 0.676_676_416).abs() < 1e-8);
         assert!((gamma_q(8.0, 20.0) - 0.000_779_4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nb_upper_and_empty_tail_guard() {
+        // NB(mean=2, r=1) is Geometric(p=1/3): P(Y >= k) = (2/3)^k
+        assert!((nb_upper(0, 2.0, 1.0) - 1.0).abs() < 1e-12);
+        assert!((nb_upper(1, 2.0, 1.0) - 2.0 / 3.0).abs() < 1e-12);
+        assert!((nb_upper(4, 2.0, 1.0) - (2.0f64 / 3.0).powi(4)).abs() < 1e-12);
+        // Empty tail must not drift to the 20,000 grid ceiling
+        let m = Model {
+            pseudo: 2000.0,
+            alleles: HashMap::new(),
+            y: HashMap::new(),
+            n: HashMap::new(),
+            recurrent: None,
+            leave_one_out: true,
+            cls: HashMap::new(),
+            n_genomes: vec![],
+            prior_genomes: vec![],
+            damage: vec![],
+            median_depth: vec![1.0],
+        };
+        let j = Jackpot {
+            kappa: 0.03,
+            eta: 0.9,
+            cycles: 30.0,
+            alpha: 8.0,
+            cmax: 8,
+            max_depth_ratio: 1.0,
+            min_depth_ratio: 1.0,
+            sigma_n: Some(0.7),
+            site_rates: true,
+            densities: HashMap::new(),
+        };
+        assert_eq!(estimate_genomes(&Tail::default(), 0, &m, &j, None, None), 2.0);
+        assert_eq!(estimate_genomes(&Tail::default(), 0, &m, &j, Some((30.0, 0.7)), None), 30.0);
     }
 
     #[test]
