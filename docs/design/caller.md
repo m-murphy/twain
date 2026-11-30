@@ -461,10 +461,11 @@ loaded with the `lab_strain` tag.
 ## Output
 
 Implemented (`call --model`): `calls.tsv` (reads, share, log10 null tail, log10 prior odds,
-`needs_prior`, flags per call), `samples.tsv` (*N*, damage, detection share 1/*N*),
-`candidates.tsv` (every haplotype tested), `flags.tsv` and `contamination.tsv` (with
-`--contamination`). The design below is the target; `posterior` is not computed yet (a
-calibrated posterior gained little over the tail threshold, RESEARCH.md §7).
+`needs_prior`, artifact and contamination flags per call), `samples.tsv` (pairs, loci called,
+`prior_genomes`, fitted `genomes`, damage, detection share 1/*N*), `candidates.tsv` (every
+haplotype tested), `flags.tsv` and `contamination.tsv` (with `--contamination`). The design
+below is the target; `posterior` is not computed yet (a calibrated posterior gained little over
+the tail threshold, RESEARCH.md §7).
 
 `dada2.clusters.txt` keeps the v1.0 columns. Added per call:
 
@@ -494,25 +495,33 @@ compatibility. The two segments are written to a separate column.
 `teaparty call --model` implements most of the design; where it differs, the measurements
 below decided it (details and every number in RESEARCH.md §7).
 
-**Pass 1 / level 1** (`src/call.rs`, `src/level1.rs`, level-1 version 2). Overlap is decided
+**Pass 1 / level 1** (`src/call.rs`, `src/level1.rs`, level-1 version 3). Overlap is decided
 per locus by the majority of pairs; short pairs at an overlapping locus are dropped (joining
-them made spacer haplotypes at ~1% on NextSeq 2000). Each haplotype records its overlap spans
-and resolved read disagreements. `call --from-level1` runs pass 2 on stored level 1.
+them made spacer haplotypes at ~1% on NextSeq 2000). Non-overlapping loci take fixed 100-base
+primer-end segments joined by 10 Ns (R5). Each haplotype records its overlap spans and resolved
+read disagreements. `call --from-level1` runs pass 2 on stored level 1.
+
+**Run calibration** (`teaparty calibrate-run`, `call --calibration`, `src/pass2.rs`). Fits the
+run-level class rates, run alleles, per-edit error pairs and sample recurrence counts into a
+content-hashed TSV without sample identifiers. Passing `--calibration` (and optional `--sample`)
+calls each sample independently with exact leave-one-out, bit-for-bit identical whether called
+alone or inside the full run (R7).
 
 **Pass 2** (`src/pass2.rs`):
 - Error rates per (locus, parent allele, edit), empirical Bayes with leave-one-out, split by
   whether both reads or one saw the base. Alleles (top haplotype of some sample, ≥ 50 pairs)
-  are never errors. Fitted per run inside `call`; `calibrate-run` as a separate pinned step is
-  not built yet.
+  are never errors. Fitted per run inside `call`, or loaded from `calibrate-run`.
 - Stage 2 jackpots for one- and two-edit children: early-cycle errors (and two errors on one
   lineage) reaching 1/(2T(1+η)^c) of the parent; damage as a cycle-0 jackpot with a per-sample
   rate. T = the sample's *N* × the parent's share. *N* is the same at every locus (deep loci
   amplify faster; they don't hold more genomes).
 - *N* per sample: estimated from the sample's own A→G/T→C errors with site-specific rates
   (hotspot sites included at their own rates), around a log-normal qPCR prior
-  (κ × density, σ 0.7). This catches bottlenecked libraries that κ × density alone misses.
-- Calling: greedy by abundance, null tail < 10^−(4 − log10 prior odds). No backward pruning,
-  no calibrated posterior yet.
+  (κ × density, σ 0.7). This catches bottlenecked libraries that κ × density alone misses;
+  clamping *N* to within ±3σ of the prior hurt clearly on the training runs.
+- Calling: greedy by abundance, null tail < 10^−(4 − log10 prior odds). Per-call artifact flags
+  (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) are emitted in
+  `calls.tsv` without removing calls. No backward pruning, no calibrated posterior yet.
 
 **Allele database** (`src/db.rs`, `teaparty db-build`). Built from level 1, not calls: odds rise
 only with major-allele evidence (≥ 20%, ≥ 50 pairs), fall for never-major haplotypes seen at
@@ -545,12 +554,12 @@ water negatives (hundreds of calls for every caller: contamination, M5).
 | M1a | Pass-1 fixes: indels up to 40 bases, disagreement resolution, fixed scorers | done; indel-locus recovery 38% → 76% at placeholder thresholds |
 | M1b | Level-1 writer (`src/level1.rs`, `call --level1-dir`): overlap from the panel reference, per-haplotype overlap spans and resolved disagreements, Parquet tables | done; 99.2–99.98% of reads in identical haplotypes, placeholder scores unchanged; the NextSeq hotspots are correctly read-once |
 | M1c | Fit the three-stage constants (*C*, η, α, κ) on pure samples and the density series | partly: *N* ≈ 10–20 at 100/µL from pure 3D7; η not identifiable; κ per protocol (culture ≈ 0.15, DBS ≈ 0.03); α kept at 8 |
-| M1d | Error model and pass 2 with jackpots, *N* and damage, in Rust | done (`call --model`); `calibrate-run` as a separate step and backward pruning still to do |
-| M2 | Detectability and flags (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) | flagged calls account for most of the remaining novel false alleles; undetectable loci explain most misses at 1,000/µL |
+| M1d | Error model and pass 2 with jackpots, *N* and damage, in Rust | done (`call --model`, `calibrate-run` + `--calibration`, R7 batch invariance verified bit-for-bit); backward pruning still optional |
+| M2 | Detectability and flags (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) | done: flags 63–73% of novel false alleles on ENV/SEQ/BOH22 (39% on HFS22, where 33/48 unflagged are joined loci); `N_prior` (κ × density) explains 100% of 1–2% misses at 1,000/µL (`exp(-Nf)` matches observed misses to < 1 allele) |
 | M3 | Allele database | first version done (`db-build`, `call --db`): +12–14 points of 2–5% recovery at 1,000/µL with flat false alleles |
 | M4 | Non-overlapping amplicons (R5) | done (level 1 v3): fixed 100-base segments; 3D7 gets the same allele in BOH22 and HFS22 at 6/6 joined loci (DADA2 1/6); joined-locus recovery 75 → 65% |
 | M5 | Contamination step | first version (`call --contamination`): cross_talk flags 53–57% of negative calls with ≤ 2% of real minors flagged; well-level contamination (≥ 10% share) not flagged; plate matching opt-in for field plates |
-| M6 | Hold-out evaluation | NICD done (table above); AAD1017ZANZ mixtures need a database built without that run |
+| M6 | Hold-out evaluation | done: NICD (database from AAD1017ZANZ) and AAD1017ZANZ (database from AE_RND3) both scored on level 1 v3 |
 
 The database comes after M1–M2 on purpose: its evidence must come from calls that didn't
 need it.

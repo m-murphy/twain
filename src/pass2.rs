@@ -31,7 +31,11 @@
 //! Not yet: the allele database.
 
 use crate::call::LocusEvidence;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 /// Rate for an edit class never seen in the run.
 const DEFAULT_RATE: f64 = 1e-7;
@@ -103,6 +107,67 @@ impl Edit {
 
 fn lcp(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+fn lcs(a: &[u8], b: &[u8]) -> usize {
+    a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
+}
+
+/// True if `seq` is an exact prefix of one more-abundant allele joined to a suffix of another.
+fn is_chimera(seq: &[u8], parents: &[&Hap]) -> bool {
+    let len = seq.len();
+    for (i, a) in parents.iter().enumerate() {
+        if a.seq == seq {
+            continue;
+        }
+        let p = lcp(seq, a.seq);
+        if p == 0 || p >= len {
+            continue;
+        }
+        for (j, b) in parents.iter().enumerate() {
+            if i == j || b.seq == seq {
+                continue;
+            }
+            let q = lcs(seq, b.seq);
+            if q > 0 && q < len && p + q >= len {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if `e` is a single homopolymer (length >= 5) or short tandem-repeat-unit (<= 6 bp) indel.
+fn is_stutter_edit(parent: &[u8], e: &Edit) -> bool {
+    match e {
+        Edit::Sub { .. } => false,
+        Edit::Del { pos, seq } => {
+            let p = *pos as usize;
+            let k = seq.len();
+            if k == 0 {
+                return false;
+            }
+            if seq.iter().all(|&b| b == seq[0]) {
+                return homopolymer_len(parent, p, seq[0]) >= 5;
+            }
+            k <= 6
+                && ((p >= k && &parent[p - k..p] == seq.as_slice())
+                    || (p + 2 * k <= parent.len() && &parent[p + k..p + 2 * k] == seq.as_slice()))
+        }
+        Edit::Ins { pos, seq } => {
+            let p = *pos as usize;
+            let k = seq.len();
+            if k == 0 {
+                return false;
+            }
+            if seq.iter().all(|&b| b == seq[0]) {
+                return homopolymer_len(parent, p, seq[0]) + k >= 5;
+            }
+            k <= 6
+                && ((p >= k && &parent[p - k..p] == seq.as_slice())
+                    || (p + k <= parent.len() && &parent[p..p + k] == seq.as_slice()))
+        }
+    }
 }
 
 fn normalize_del(parent: &[u8], mut p: usize, k: usize) -> Edit {
@@ -336,9 +401,13 @@ pub struct Model {
     y: HashMap<(String, u32, Edit), (u64, Vec<(u32, u64)>)>,
     /// (locus, allele id) -> (total parent pairs, per-sample parent pairs)
     n: HashMap<(String, u32), (u64, Vec<(u32, u64)>)>,
+    /// When loaded from a pinned calibration: total calibrated samples with y >= 0.001 * n.
+    recurrent: Option<HashMap<(String, u32, Edit), u32>>,
+    leave_one_out: bool,
     cls: HashMap<Class, f64>,
-    /// Per sample: input genomes N, and the median depth of its loci.
+    /// Per sample: input genomes N (estimated and qPCR prior), and the median depth of its loci.
     n_genomes: Vec<f64>,
+    prior_genomes: Vec<Option<f64>>,
     median_depth: Vec<f64>,
     /// Per sample: damage rate (C>T/G>A lesions per C/G site and strand, before PCR).
     damage: Vec<f64>,
@@ -346,6 +415,13 @@ pub struct Model {
 
 fn add(v: &mut (u64, Vec<(u32, u64)>), sample: u32, x: u64) {
     v.0 += x;
+    match v.1.last_mut() {
+        Some(last) if last.0 == sample => last.1 += x,
+        _ => v.1.push((sample, x)),
+    }
+}
+
+fn add_own(v: &mut (u64, Vec<(u32, u64)>), sample: u32, x: u64) {
     match v.1.last_mut() {
         Some(last) if last.0 == sample => last.1 += x,
         _ => v.1.push((sample, x)),
@@ -361,8 +437,8 @@ impl Model {
     fn rate_by_id(&self, locus: &str, id: u32, e: &Edit, floor: f64, sample: u32) -> f64 {
         let Some(nv) = self.n.get(&(locus.to_string(), id)) else { return floor };
         let yv = self.y.get(&(locus.to_string(), id, e.clone()));
-        let y = yv.map_or(0, |v| v.0 - own(v, sample)) as f64;
-        let n = (nv.0 - own(nv, sample)) as f64;
+        let y = yv.map_or(0, |v| if self.leave_one_out { v.0.saturating_sub(own(v, sample)) } else { v.0 }) as f64;
+        let n = (if self.leave_one_out { nv.0.saturating_sub(own(nv, sample)) } else { nv.0 }) as f64;
         (y + self.pseudo * floor) / (n + self.pseudo)
     }
 
@@ -375,8 +451,8 @@ impl Model {
             return floor;
         };
         let yv = self.y.get(&(locus.to_string(), id, e.clone()));
-        let y = yv.map_or(0, |v| v.0 - own(v, sample)) as f64;
-        let n = (nv.0 - own(nv, sample)) as f64;
+        let y = yv.map_or(0, |v| if self.leave_one_out { v.0.saturating_sub(own(v, sample)) } else { v.0 }) as f64;
+        let n = (if self.leave_one_out { nv.0.saturating_sub(own(nv, sample)) } else { nv.0 }) as f64;
         (y + self.pseudo * floor) / (n + self.pseudo)
     }
 }
@@ -476,6 +552,62 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
     c
 }
 
+fn median_depths(evidence: &[Vec<LocusEvidence>]) -> Vec<f64> {
+    evidence
+        .iter()
+        .map(|ev| {
+            let mut d: Vec<u64> = ev
+                .iter()
+                .map(|l| l.haplotypes.iter().map(|h| h.reads).sum())
+                .filter(|&x| x > 0)
+                .collect();
+            d.sort();
+            d.get(d.len() / 2).copied().unwrap_or(1) as f64
+        })
+        .collect()
+}
+
+fn estimate_per_sample(m: &mut Model, tails: &[Tail], names: &[String], j: &Jackpot, threads: usize) {
+    let site_edits: Option<HashMap<(String, u32), Vec<Edit>>> = j.site_rates.then(|| {
+        let mut idx: HashMap<(String, u32), Vec<Edit>> = HashMap::new();
+        for (locus, id, e) in m.y.keys() {
+            idx.entry((locus.clone(), *id)).or_default().push(e.clone());
+        }
+        for v in idx.values_mut() {
+            v.sort();
+        }
+        idx
+    });
+    let site_edits = &site_edits;
+    let m_ref = &*m;
+    let mut est: Vec<(usize, Option<f64>, f64, f64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                scope.spawn(move || {
+                    (t..names.len())
+                        .step_by(threads)
+                        .map(|si| {
+                            let prior = j.densities.get(&names[si]).map(|&d| (j.kappa * d).max(1.0));
+                            let n = match (prior, j.sigma_n) {
+                                (Some(n0), None) => n0,
+                                (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma), site_edits.as_ref()),
+                            };
+                            (si, prior, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    est.sort_by_key(|x| x.0);
+    for (si, prior, n, d) in est {
+        m.prior_genomes[si] = prior;
+        m.n_genomes[si] = n;
+        m.damage[si] = d;
+    }
+}
+
 pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, threads: usize) -> Model {
     let mut alleles: HashMap<String, HashMap<Vec<u8>, u32>> = HashMap::new();
     for ev in evidence {
@@ -494,17 +626,13 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
         alleles,
         y: HashMap::new(),
         n: HashMap::new(),
+        recurrent: None,
+        leave_one_out: true,
         cls: HashMap::new(),
         n_genomes: vec![f64::INFINITY; evidence.len()],
+        prior_genomes: vec![None; evidence.len()],
         damage: vec![0.0; evidence.len()],
-        median_depth: evidence
-            .iter()
-            .map(|ev| {
-                let mut d: Vec<u64> = ev.iter().map(|l| l.haplotypes.iter().map(|h| h.reads).sum()).filter(|&x| x > 0).collect();
-                d.sort();
-                d.get(d.len() / 2).copied().unwrap_or(1) as f64
-            })
-            .collect(),
+        median_depth: median_depths(evidence),
     };
     // Counts per sample, in parallel; merged in sample order. Every count is a whole number of
     // read pairs (or sites x pairs), so the sums are exact and don't depend on the thread count.
@@ -546,41 +674,306 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
     }
     m.cls = cls_y.into_iter().filter_map(|(c, y)| cls_opp.get(&c).map(|&o| (c, y / o))).collect();
     if let Some(j) = &p.jackpot {
-        let site_edits: Option<HashMap<(String, u32), Vec<Edit>>> = j.site_rates.then(|| {
-            let mut idx: HashMap<(String, u32), Vec<Edit>> = HashMap::new();
-            for (locus, id, e) in m.y.keys() {
-                idx.entry((locus.clone(), *id)).or_default().push(e.clone());
-            }
-            idx
-        });
-        let site_edits = &site_edits;
-        let m_ref = &m;
-        let mut est: Vec<(usize, f64, f64)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|t| {
-                    let tails = &tails;
-                    scope.spawn(move || {
-                        (t..names.len())
-                            .step_by(threads)
-                            .map(|si| {
-                                let prior = j.densities.get(&names[si]).map(|&d| (j.kappa * d).max(1.0));
-                                let n = match (prior, j.sigma_n) {
-                                    (Some(n0), None) => n0,
-                                    (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma), site_edits.as_ref()),
-                                };
-                                (si, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
-        est.sort_by_key(|x| x.0);
-        for (si, n, d) in est {
-            m.n_genomes[si] = n;
-            m.damage[si] = d;
+        estimate_per_sample(&mut m, &tails, names, j, threads);
+    }
+    m
+}
+
+/// Pinned run-level calibration (`teaparty calibrate-run`, caller.md R7).
+///
+/// Holds no sample identifiers: only class error rates, run alleles with total parent pairs, and
+/// per-edit error pairs + sample recurrence counts. Calling a single sample with its run's
+/// calibration gives bit-for-bit the same calls as calling the full run (exact leave-one-out).
+pub struct Calibration {
+    pub run_name: String,
+    pub n_samples: usize,
+    pub min_parent: u64,
+    pub content_hash: String,
+    alleles: HashMap<String, HashMap<Vec<u8>, u32>>,
+    n_total: HashMap<(String, u32), u64>,
+    y_total: HashMap<(String, u32, Edit), u64>,
+    recurrent: HashMap<(String, u32, Edit), u32>,
+    cls: HashMap<Class, f64>,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fmt_reg(r: Region) -> char {
+    match r {
+        Region::Both => 'B',
+        Region::One => 'O',
+    }
+}
+
+fn parse_reg(s: &str) -> Result<Region> {
+    match s {
+        "B" => Ok(Region::Both),
+        "O" => Ok(Region::One),
+        _ => anyhow::bail!("invalid region: {s}"),
+    }
+}
+
+fn fmt_class(c: &Class) -> String {
+    match c {
+        Class::Sub(r, f, t) => format!("Sub:{}:{}:{}", fmt_reg(*r), *f as char, *t as char),
+        Class::DelHp(r, hp) => format!("DelHp:{}:{hp}", fmt_reg(*r)),
+        Class::InsHp(r, hp) => format!("InsHp:{}:{hp}", fmt_reg(*r)),
+        Class::DelLen(r, l) => format!("DelLen:{}:{l}", fmt_reg(*r)),
+        Class::InsLen(r, l) => format!("InsLen:{}:{l}", fmt_reg(*r)),
+    }
+}
+
+fn parse_class(s: &str) -> Result<Class> {
+    let f: Vec<&str> = s.split(':').collect();
+    match f.as_slice() {
+        ["Sub", r, a, b] if a.len() == 1 && b.len() == 1 => {
+            Ok(Class::Sub(parse_reg(r)?, a.as_bytes()[0], b.as_bytes()[0]))
         }
+        ["DelHp", r, n] => Ok(Class::DelHp(parse_reg(r)?, n.parse()?)),
+        ["InsHp", r, n] => Ok(Class::InsHp(parse_reg(r)?, n.parse()?)),
+        ["DelLen", r, n] => Ok(Class::DelLen(parse_reg(r)?, n.parse()?)),
+        ["InsLen", r, n] => Ok(Class::InsLen(parse_reg(r)?, n.parse()?)),
+        _ => anyhow::bail!("invalid class key: {s}"),
+    }
+}
+
+fn fmt_edit(e: &Edit) -> String {
+    match e {
+        Edit::Sub { pos, from, to } => format!("S:{pos}:{}:{}", *from as char, *to as char),
+        Edit::Del { pos, seq } => format!("D:{pos}:{}", String::from_utf8_lossy(seq)),
+        Edit::Ins { pos, seq } => format!("I:{pos}:{}", String::from_utf8_lossy(seq)),
+    }
+}
+
+fn parse_edit(s: &str) -> Result<Edit> {
+    let f: Vec<&str> = s.split(':').collect();
+    match f.as_slice() {
+        ["S", pos, a, b] if a.len() == 1 && b.len() == 1 => Ok(Edit::Sub {
+            pos: pos.parse()?,
+            from: a.as_bytes()[0],
+            to: b.as_bytes()[0],
+        }),
+        ["D", pos, seq] => Ok(Edit::Del { pos: pos.parse()?, seq: seq.as_bytes().to_vec() }),
+        ["I", pos, seq] => Ok(Edit::Ins { pos: pos.parse()?, seq: seq.as_bytes().to_vec() }),
+        _ => anyhow::bail!("invalid edit key: {s}"),
+    }
+}
+
+impl Calibration {
+    /// Fits a run-level calibration from all samples' level-1 evidence.
+    pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], run_name: &str, min_parent: u64, threads: usize) -> Self {
+        let params = Params {
+            log10p: 4.0,
+            min_share: 0.005,
+            min_reads: 3,
+            min_parent,
+            pseudo: 2000.0,
+            phi: 0.25,
+            jackpot: None,
+            double_jackpots: true,
+            db: HashMap::new(),
+            db_weight: 1.0,
+        };
+        let m = fit(evidence, names, &params, threads);
+        let n_total: HashMap<(String, u32), u64> = m.n.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+        let mut y_total: HashMap<(String, u32, Edit), u64> = HashMap::with_capacity(m.y.len());
+        let mut recurrent: HashMap<(String, u32, Edit), u32> = HashMap::with_capacity(m.y.len());
+        for (k, v) in &m.y {
+            y_total.insert(k.clone(), v.0);
+            let nv = &m.n[&(k.0.clone(), k.1)];
+            let rec = v
+                .1
+                .iter()
+                .filter(|(o, y)| (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64)
+                .count() as u32;
+            if rec > 0 {
+                recurrent.insert(k.clone(), rec);
+            }
+        }
+        let mut cal = Self {
+            run_name: run_name.to_string(),
+            n_samples: evidence.len(),
+            min_parent,
+            content_hash: String::new(),
+            alleles: m.alleles,
+            n_total,
+            y_total,
+            recurrent,
+            cls: m.cls,
+        };
+        let body = cal.format_body();
+        cal.content_hash = format!("{:016x}", fnv1a64(body.as_bytes()));
+        cal
+    }
+
+    fn format_body(&self) -> String {
+        let mut s = String::new();
+        let mut cls_rows: Vec<(String, f64)> = self.cls.iter().map(|(c, &r)| (fmt_class(c), r)).collect();
+        cls_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, r) in cls_rows {
+            let _ = writeln!(s, "C\t{k}\t{r:.17e}");
+        }
+        let mut allele_rows: Vec<(&str, u32, &[u8], u64)> = Vec::new();
+        for (locus, map) in &self.alleles {
+            for (seq, &id) in map {
+                let n = self.n_total.get(&(locus.clone(), id)).copied().unwrap_or(0);
+                allele_rows.push((locus.as_str(), id, seq.as_slice(), n));
+            }
+        }
+        allele_rows.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+        for (locus, id, seq, n) in allele_rows {
+            let _ = writeln!(s, "A\t{locus}\t{id}\t{}\t{n}", String::from_utf8_lossy(seq));
+        }
+        let mut edit_rows: Vec<(&str, u32, &Edit, u64, u32)> = self
+            .y_total
+            .iter()
+            .map(|((locus, id, e), &y)| {
+                let rec = self.recurrent.get(&(locus.clone(), *id, e.clone())).copied().unwrap_or(0);
+                (locus.as_str(), *id, e, y, rec)
+            })
+            .collect();
+        edit_rows.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+        for (locus, id, e, y, rec) in edit_rows {
+            let _ = writeln!(s, "E\t{locus}\t{id}\t{}\t{y}\t{rec}", fmt_edit(e));
+        }
+        s
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let body = self.format_body();
+        let hash = format!("{:016x}", fnv1a64(body.as_bytes()));
+        let mut out = String::new();
+        writeln!(out, "# teaparty run calibration (teaparty {})", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "# pass1_version: {}", crate::level1::PASS1_VERSION)?;
+        writeln!(out, "# run: {}", self.run_name)?;
+        writeln!(out, "# samples: {}", self.n_samples)?;
+        writeln!(out, "# min_parent: {}", self.min_parent)?;
+        writeln!(out, "# content_hash: {hash}")?;
+        out.push_str(&body);
+        fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut run_name = String::new();
+        let mut n_samples = 0usize;
+        let mut min_parent = 50u64;
+        let mut content_hash = String::new();
+        let mut alleles: HashMap<String, HashMap<Vec<u8>, u32>> = HashMap::new();
+        let mut n_total: HashMap<(String, u32), u64> = HashMap::new();
+        let mut y_total: HashMap<(String, u32, Edit), u64> = HashMap::new();
+        let mut recurrent: HashMap<(String, u32, Edit), u32> = HashMap::new();
+        let mut cls: HashMap<Class, f64> = HashMap::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# ") {
+                if let Some(v) = rest.strip_prefix("run: ") {
+                    run_name = v.to_string();
+                } else if let Some(v) = rest.strip_prefix("samples: ") {
+                    n_samples = v.parse()?;
+                } else if let Some(v) = rest.strip_prefix("min_parent: ") {
+                    min_parent = v.parse()?;
+                } else if let Some(v) = rest.strip_prefix("content_hash: ") {
+                    content_hash = v.to_string();
+                }
+                continue;
+            }
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["C", k, r] => {
+                    cls.insert(parse_class(k)?, r.parse()?);
+                }
+                ["A", locus, id, seq, n] => {
+                    let id: u32 = id.parse()?;
+                    alleles.entry((*locus).to_string()).or_default().insert(seq.as_bytes().to_vec(), id);
+                    n_total.insert(((*locus).to_string(), id), n.parse()?);
+                }
+                ["E", locus, id, ek, y, rec] => {
+                    let id: u32 = id.parse()?;
+                    let e = parse_edit(ek)?;
+                    let key = ((*locus).to_string(), id, e);
+                    y_total.insert(key.clone(), y.parse()?);
+                    let r: u32 = rec.parse()?;
+                    if r > 0 {
+                        recurrent.insert(key, r);
+                    }
+                }
+                _ => anyhow::bail!("malformed calibration row: {line}"),
+            }
+        }
+        Ok(Self { run_name, n_samples, min_parent, content_hash, alleles, n_total, y_total, recurrent, cls })
+    }
+}
+
+/// Builds a calling model from a pinned run calibration (`teaparty calibrate-run`), computing each
+/// sample's own error tail, N and damage independently (batch-invariant, R7).
+pub fn from_calibration(
+    cal: Calibration,
+    evidence: &[Vec<LocusEvidence>],
+    names: &[String],
+    p: &Params,
+    leave_one_out: bool,
+    threads: usize,
+) -> Model {
+    let mut m = Model {
+        pseudo: p.pseudo,
+        alleles: cal.alleles,
+        y: cal.y_total.into_iter().map(|(k, v)| (k, (v, Vec::new()))).collect(),
+        n: cal.n_total.into_iter().map(|(k, v)| (k, (v, Vec::new()))).collect(),
+        recurrent: Some(cal.recurrent),
+        leave_one_out,
+        cls: cal.cls,
+        n_genomes: vec![f64::INFINITY; evidence.len()],
+        prior_genomes: vec![None; evidence.len()],
+        damage: vec![0.0; evidence.len()],
+        median_depth: median_depths(evidence),
+    };
+    let collect = p.jackpot.is_some();
+    let threads = threads.max(1);
+    let m_ref = &m;
+    let mut per_sample: Vec<(usize, SampleCounts)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                scope.spawn(move || {
+                    (t..evidence.len())
+                        .step_by(threads)
+                        .map(|si| (si, sample_counts(&evidence[si], si, m_ref, p, collect)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    per_sample.sort_by_key(|x| x.0);
+    let mut tails: Vec<Tail> = Vec::with_capacity(evidence.len());
+    for (si, c) in per_sample {
+        let si = si as u32;
+        if leave_one_out {
+            for (k, x) in c.n {
+                if let Some(v) = m.n.get_mut(&k) {
+                    add_own(v, si, x);
+                }
+            }
+            for (k, x) in c.y {
+                if let Some(v) = m.y.get_mut(&k) {
+                    add_own(v, si, x);
+                }
+            }
+        }
+        tails.push(c.tail);
+    }
+    if let Some(j) = &p.jackpot {
+        estimate_per_sample(&mut m, &tails, names, j, threads);
     }
     m
 }
@@ -611,10 +1004,22 @@ fn tail_counts(
             continue;
         }
         // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
-        let others = m.y.get(key).map_or(0, |v| {
-            let nv = &m.n[&(key.0.clone(), key.1)];
-            v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
-        });
+        let others = if let Some(rec) = &m.recurrent {
+            let total = *rec.get(key).unwrap_or(&0) as usize;
+            if m.leave_one_out {
+                let own_y = m.y.get(key).map_or(0, |v| own(v, si));
+                let own_n = m.n.get(&(key.0.clone(), key.1)).map_or(0, |v| own(v, si));
+                let is_own = (own_y > 0 && (own_y as f64) >= 0.001 * own_n.max(1) as f64) as usize;
+                total.saturating_sub(is_own)
+            } else {
+                total
+            }
+        } else {
+            m.y.get(key).map_or(0, |v| {
+                let nv = &m.n[&(key.0.clone(), key.1)];
+                v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
+            })
+        };
         if others < 3 {
             observed[(*x >= 0.02) as usize] += 1.0;
         }
@@ -778,6 +1183,11 @@ impl Model {
         self.n_genomes[sample as usize]
     }
 
+    /// The sample's qPCR prior genomes (kappa x density), when density was given.
+    pub fn prior_genomes(&self, sample: u32) -> Option<f64> {
+        self.prior_genomes[sample as usize]
+    }
+
     /// The sample's damage rate (for the run log).
     pub fn damage(&self, sample: u32) -> f64 {
         self.damage[sample as usize]
@@ -929,6 +1339,9 @@ pub struct Candidate {
     /// Fewest edits from any more abundant haplotype (0 for the major; 99 when none is close).
     pub edits: usize,
     pub called: bool,
+    /// Artifact mechanism flags (M2, caller.md): chimera, stutter, damage, single_read_site,
+    /// low_confidence. Populated for called minor alleles; calls are flagged, not removed.
+    pub flags: Vec<&'static str>,
 }
 
 /// Calls one locus of sample `sample`: every haplotype tested, with its evidence and decision.
@@ -939,7 +1352,8 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         return Vec::new();
     }
     let tot: u64 = hs.iter().map(|h| h.pairs).sum();
-    let mut called = vec![Candidate { hap: 0, log10_tail: f64::NAN, log10_odds: 0.0, edits: 0, called: true }];
+    let mut called = vec![Candidate { hap: 0, log10_tail: f64::NAN, log10_odds: 0.0, edits: 0, called: true, flags: Vec::new() }];
+    let mut called_haps: Vec<&Hap> = vec![first];
     for (k, s) in hs.iter().enumerate().skip(1) {
         if s.pairs < p.min_reads || (s.pairs as f64) < p.min_share * tot as f64 {
             break;
@@ -1023,13 +1437,61 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                 }
             }
         }
-        let tail = match (&p.jackpot, best) {
+        let tail = match (&p.jackpot, &best) {
             (Some(j), Some(b)) => log10_tail_jackpot(s.pairs, lam, b.np, b.t, &b.mus, b.late, b.delta, p.phi, j),
             (_, Some(b)) => log10_tail_nb(s.pairs, lam + b.weight, p.phi),
             _ => log10_tail_nb(s.pairs, lam, p.phi),
         };
         let odds = p.db_weight * p.db.get(&(l.locus.clone(), s.seq.to_vec())).copied().unwrap_or(0.0);
-        called.push(Candidate { hap: k, log10_tail: tail, log10_odds: odds, edits: fewest, called: tail < -p.log10p + odds });
+        let is_called = tail < -p.log10p + odds;
+        let mut flags = Vec::new();
+        if is_called {
+            let share = s.pairs as f64 / tot as f64;
+            if is_chimera(s.seq, &called_haps) {
+                flags.push("chimera");
+            }
+            let (mut stutter, mut single_read) = (false, false);
+            for par in &called_haps {
+                if par.seq.len().abs_diff(s.seq.len()) > MAX_INDEL {
+                    continue;
+                }
+                let Some(es) = edits(par.seq, s.seq) else { continue };
+                if es.len() == 1 && share < 0.25 && is_stutter_edit(par.seq, &es[0]) {
+                    stutter = true;
+                }
+                if tail > -(p.log10p + 4.0)
+                    && !es.is_empty()
+                    && es.len() <= 2
+                    && es.iter().all(|e| region(par.span, e.pos()) == Region::One)
+                    && es.iter().any(|e| {
+                        let floor = *m.cls.get(&edit_class(par.seq, par.span, e)).unwrap_or(&DEFAULT_RATE);
+                        m.rate(&l.locus, par.seq, par.span, e, sample) > 2.0 * floor
+                    })
+                {
+                    single_read = true;
+                }
+            }
+            if stutter {
+                flags.push("stutter");
+            }
+            if let (Some(j), Some(b)) = (&p.jackpot, &best) {
+                if b.delta > 0.0 && tail > -(p.log10p + 4.0) {
+                    let nodmg = log10_tail_jackpot(s.pairs, lam, b.np, b.t, &b.mus, b.late, 0.0, p.phi, j);
+                    if tail - nodmg >= 0.5 {
+                        flags.push("damage");
+                    }
+                }
+            }
+            if single_read {
+                flags.push("single_read_site");
+            }
+            let n_gen = m.n_genomes[sample as usize];
+            if tail > -(p.log10p + 2.0) && (share * n_gen < 2.0 || tail >= -p.log10p) {
+                flags.push("low_confidence");
+            }
+            called_haps.push(s);
+        }
+        called.push(Candidate { hap: k, log10_tail: tail, log10_odds: odds, edits: fewest, called: is_called, flags });
     }
     called
 }
@@ -1101,5 +1563,113 @@ mod tests {
         // with few templates a 2% error is plausible (not called at 10^-6); with many it is not
         assert!(few > -6.0, "few templates: {few}");
         assert!(many < -8.0, "many templates: {many}");
+    }
+
+    #[test]
+    fn artifact_flag_helpers() {
+        let a = Hap { seq: b"AAAAACCCCCGGGGG", pairs: 500, span: (0, 15) };
+        let b = Hap { seq: b"TTTTTCCCCCAAAAA", pairs: 400, span: (0, 15) };
+        assert!(is_chimera(b"AAAAACCCCCAAAAA", &[&a, &b]));
+        assert!(!is_chimera(b"AAAAACCCCCGGGGT", &[&a, &b]));
+        // homopolymer stutter (run length >= 5)
+        let hp = b"CGAAAAATT";
+        let del = edits(hp, b"CGAAAATT").unwrap();
+        assert!(is_stutter_edit(hp, &del[0]));
+        let short_hp = b"CGAAATT";
+        let del_short = edits(short_hp, b"CGAATT").unwrap();
+        assert!(!is_stutter_edit(short_hp, &del_short[0]));
+        // tandem repeat unit stutter (GAT repeat)
+        let rep = b"CCGATGATGATCC";
+        let del_rep = edits(rep, b"CCGATGATCC").unwrap();
+        assert!(is_stutter_edit(rep, &del_rep[0]));
+        let ins_rep = edits(rep, b"CCGATGATGATGATCC").unwrap();
+        assert!(is_stutter_edit(rep, &ins_rep[0]));
+    }
+
+    #[test]
+    fn calibration_roundtrip_and_batch_invariance() {
+        use crate::call::Haplotype;
+        let mk = |seq: &[u8], reads: u64, span: (u32, u32)| Haplotype {
+            seq: seq.to_vec(),
+            reads,
+            pairs_with_disagreement: 0,
+            spans: HashMap::from([(span, reads)]),
+            disagreements: HashMap::new(),
+        };
+        let parent = b"ACGTACGTACGTACGTACGTACGTACGT";
+        let err1 = b"ACGTACGTACGAACGTACGTACGTACGT"; // T>A in overlap
+        let err2 = b"ACGTACGTACGTACGTATGTACGTACGT"; // C>T in overlap
+        let minor = b"TCGTACGTACGTACGTACGTACGTTCGT"; // 2 edits
+        let mk_locus = |haps: Vec<Haplotype>| LocusEvidence {
+            locus: "loc1".into(),
+            ref_len: Some(parent.len()),
+            overlapping: true,
+            pairs_in: haps.iter().map(|h| h.reads).sum(),
+            pairs_dropped: 0,
+            pairs_joined: 0,
+            haplotypes: haps,
+        };
+        let ev = vec![
+            vec![mk_locus(vec![
+                mk(parent, 1000, (5, 23)),
+                mk(minor, 40, (5, 23)),
+                mk(err1, 15, (5, 23)),
+                mk(err2, 12, (5, 23)),
+            ])],
+            vec![mk_locus(vec![
+                mk(parent, 1200, (5, 23)),
+                mk(err1, 8, (5, 23)),
+                mk(err2, 4, (5, 23)),
+            ])],
+            vec![mk_locus(vec![
+                mk(parent, 900, (5, 23)),
+                mk(err1, 6, (5, 23)),
+            ])],
+        ];
+        let names: Vec<String> = vec!["s0".into(), "s1".into(), "s2".into()];
+        let params = Params {
+            log10p: 4.0,
+            min_share: 0.005,
+            min_reads: 3,
+            min_parent: 50,
+            pseudo: 2000.0,
+            phi: 0.25,
+            jackpot: Some(Jackpot {
+                kappa: 0.03,
+                eta: 0.9,
+                cycles: 30.0,
+                alpha: 8.0,
+                cmax: 8,
+                max_depth_ratio: 1.0,
+                min_depth_ratio: 1.0,
+                sigma_n: Some(0.7),
+                site_rates: true,
+                densities: HashMap::from([("s0".into(), 1000.0)]),
+            }),
+            double_jackpots: true,
+            db: HashMap::new(),
+            db_weight: 1.0,
+        };
+        let full = fit(&ev, &names, &params, 1);
+        let cal = Calibration::fit(&ev, &names, "test_run", params.min_parent, 1);
+        let tmp = std::env::temp_dir().join("teaparty_test_cal.tsv");
+        cal.write(&tmp).unwrap();
+        let cal2 = Calibration::read(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(cal.content_hash, cal2.content_hash);
+        // Call sample 0 alone against the saved calibration: must match the full-run model identically.
+        let solo = from_calibration(cal2, &ev[0..1], &names[0..1], &params, true, 1);
+        assert_eq!(full.genomes(0), solo.genomes(0));
+        assert_eq!(full.damage(0), solo.damage(0));
+        assert_eq!(full.prior_genomes(0), solo.prior_genomes(0));
+        let c_full = call_locus(&ev[0][0], 0, &full, &params);
+        let c_solo = call_locus(&ev[0][0], 0, &solo, &params);
+        assert_eq!(c_full.len(), c_solo.len());
+        for (a, b) in c_full.iter().zip(&c_solo) {
+            assert_eq!(a.hap, b.hap);
+            assert_eq!(a.called, b.called);
+            assert_eq!(a.flags, b.flags);
+            assert!((a.log10_tail.is_nan() && b.log10_tail.is_nan()) || (a.log10_tail - b.log10_tail).abs() < 1e-12);
+        }
     }
 }

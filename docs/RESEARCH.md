@@ -620,6 +620,61 @@ needing the database prior, 34 flagged.
 Open issue seen in `samples.tsv`: pure 3D7 at 100,000/µL gets *N* ≈ 43–68 although the qPCR
 prior is 15,000 (κ 0.15). The sample's own error tail overrides the prior by > 7σ, consistent
 with Neon's observation that *N* from reads saturates at ~50–70 (residual hotspots or read
-errors the both-read filter doesn't remove look like jackpots). It makes high-density calling
-more conservative than needed. Candidate fix: bound the estimate to the prior ± 3σ, or treat
-the tail's evidence as saturating; to test on the training runs before NICD/AAD.
+errors the both-read filter doesn't remove look like jackpots).
+
+Tested bounding *N* to the qPCR prior ± 3σ (`--n-bound 3`) on the four training runs: it hurts
+clearly. Recovery barely moves (+1 allele at 2% and +1 at 10% in 2-strain ENV; +1 at 10% in
+3-strain ENV; 0 on ISGlobal), while false alleles surge in bottlenecked 10,000/µL libraries and
+pure controls: ENV 2-strain 10K max novel false 64 → 109 (1-SNP false 223 → 322), 3-strain 10K
+median 22 → 36.5 and max 76 → 127 (1-SNP false 103 → 177), and HFS22 pure 3D7 controls +29
+false calls (including +11 in `N3D710kc_S248` and +7 in `N3D7100Kc_S199`). The read-based *N*
+overriding the qPCR prior is protective: it catches genuine library bottlenecks (such as
+`DS4-DC5-10000` at *N* ≈ 4–6 and `N3D7100Kc_S199` at *N* ≈ 6) and reflects the real ~0.6–1.5%
+residual error ceiling even in 100,000/µL controls. Dropped `--n-bound`; the gap between qPCR
+prior and read-based *N* stays a QC signal rather than a hard clamp, and `samples.tsv` now
+reports both `prior_genomes` (κ × density, or `NA`) and fitted `genomes`.
+
+**Artifact flags and detectability (M2)** (`src/pass2.rs`, `src/call.rs`, `bench/eval_m2.py`).
+Every called minor in `calls.tsv` now carries mechanism flags without removing calls (R2):
+`chimera` (exact prefix of one more-abundant called allele + suffix of another), `stutter` (1
+homopolymer ≥ 5 bp or tandem-repeat-unit ≤ 6 bp indel, share < 25%), `damage` (1 C→T/G→A with
+fitted δ raising the null tail by ≥ 0.5 log₁₀ in the marginal tail range > −(log10p + 4)),
+`single_read_site` (1–2 edits all outside the read overlap with at least one calibrated
+single-read rate > 2× class rate, tail > −(log10p + 4)), and `low_confidence` (tail within 2
+log₁₀ units of threshold and *N* × share < 2 or `needs_prior`), alongside contamination flags.
+
+Training runs (fraction of novel false alleles flagged vs real minors flagged):
+
+| run | novel false flagged | real minors flagged | standout mechanism flags (novel vs real) |
+|---|---|---|---|
+| ENV_MixtureCTRL | 73% (486/669) | 36% (1,150/3,224) | `low_confidence` 64 vs 32%, `single_read_site` 15 vs 4%, `chimera` 6 vs 3%, `stutter` 5 vs 1% |
+| SEQ_051520_SA | 68% (245/358) | 31% (280/905) | `low_confidence` 65 vs 29%, `single_read_site` 15 vs 0%, `chimera` 6 vs 2% |
+| BOH22 | 63% (334/526) | 21% (570/2,762) | `low_confidence` 59 vs 20%, `single_read_site` 10 vs 0%, `damage` 6 vs 2%, `chimera` 5 vs 0%, `stutter` 4 vs 0% |
+| HFS22 | 39% (31/79) | 17% (225/1,342) | `chimera` 19 vs 0%, `single_read_site` 11 vs 0%, `stutter` 6 vs 1% (33/48 unflagged novel are at joined loci) |
+
+Detectability on ENV+SEQ 2-strain mixtures at 1,000/µL: `N_prior = 0.03 × 1000 = 30` marks 100%
+of 1% and 2% misses as undetectable (*N·f* < 1), and expected Poisson template dropouts
+`Σ exp(−N_prior · f)` match observed misses to within 1 allele (240.0 vs 241 misses at 1%;
+176.2 vs 177 misses at 2%). At 10,000/µL, detectable recovery (*N·f* ≥ 1) is 95% at 5% and 89%
+at 10%.
+
+**Separate run calibration and batch invariance (R7)** (`teaparty calibrate-run`,
+`call --calibration`, `--sample`, `bench/check_batch_invariance.sh`). `calibrate-run` writes a
+content-hashed TSV of class rates, run alleles with parent totals, and per-edit error pairs and
+sample recurrence counts (no sample IDs; 5.9 MB for HFS22, 11 MB for ENV_MixtureCTRL, 26 MB for
+NICD). Calling with `--calibration` performs exact leave-one-out from each sample's own level-1
+evidence. Verified bit-for-bit identical `calls.tsv` and `samples.tsv` on both HFS22 and
+ENV_MixtureCTRL: full run with `--calibration` matches direct `call --model`, and 5 samples
+called individually (`--sample`) match their rows in the full run with zero differences.
+
+**Hold-outs verified on level 1 v3 + calibrated pipeline + M2 + M5** (never tuned on):
+- **NICD_230131_VH00728** (`db_zanz_p3.tsv`, calibration `984a31e239fb74ca`): all 3D7 dilution
+  and DS4-DC2 W2 2% scores unchanged from level 1 v2 (16/78/93/96% recovery; 21/3.5/0.5/2 novel
+  per mixture; 17.5/6.5/1/0 per pure 3D7; negatives 252/153/26). M2 flags 71% of mixture novel
+  false alleles (55/78) and 68% of pure 3D7 false alleles (159/233) vs 32% of real minors
+  (`single_read_site` 10 vs 2%, `stutter` 8 vs 2%).
+- **AAD1017ZANZ** (`db_ae_p3.tsv`, 653 samples, calibration `26fc03a9b54889cf`): all coded
+  mixture scores unchanged from level 1 v2 (10/µL 1/0/19/34% with 3/0 novel/other; 100/µL
+  13/22/44/63% with 17/1; 1,000/µL 63/76/93/98% with 5/0; field median 234 calls/sample,
+  negatives 458). M2 flags 79% of coded-mixture novel false alleles (478/605) vs 17% of real
+  minors (663/3,823; `single_read_site` 11 vs 0%, `low_confidence` 75 vs 12%).

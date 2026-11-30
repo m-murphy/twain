@@ -289,6 +289,40 @@ enum Command {
         /// Minimum share of the locus's read pairs (placeholder default 0.01; model 0.005).
         #[arg(long)]
         min_share: Option<f64>,
+        /// Pinned run calibration (`teaparty calibrate-run`): calls each sample independently of
+        /// what else is in the batch (batch-invariant, caller.md R7).
+        #[arg(long)]
+        calibration: Option<PathBuf>,
+        /// Call only the named sample(s); repeatable.
+        #[arg(long)]
+        sample: Vec<String>,
+        #[arg(short = 't', long, default_value_t = 1)]
+        threads: usize,
+    },
+    /// Fit a run-level error calibration from level 1 (or a demux store) and write a pinned file.
+    /// Pass it to `call --model --calibration` so each sample is called independently (R7).
+    CalibrateRun {
+        /// Directory with <sample>.derep.{tsv,bin} from `teaparty demux --derep-dir`.
+        #[arg(long, required_unless_present = "from_level1")]
+        derep_dir: Option<PathBuf>,
+        /// Read this level-1 directory (the run named by --run-name) instead of running pass 1.
+        #[arg(long, conflicts_with = "derep_dir")]
+        from_level1: Option<PathBuf>,
+        /// Amplicon table with a target_name column (needed with --derep-dir).
+        #[arg(long)]
+        amplicon_info: Option<PathBuf>,
+        /// Insert sequences per target (needed with --derep-dir for panel overlaps).
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// Run name (required with --from-level1; defaults to parent of --derep-dir).
+        #[arg(long)]
+        run_name: Option<String>,
+        /// Output calibration TSV file.
+        #[arg(short = 'o', long, default_value = "calibration.tsv")]
+        out: PathBuf,
+        /// Minimum read pairs for an allele to serve as a parent in the rate fit.
+        #[arg(long, default_value_t = 50)]
+        min_parent: u64,
         #[arg(short = 't', long, default_value_t = 1)]
         threads: usize,
     },
@@ -364,6 +398,8 @@ fn main() -> Result<()> {
             plate_match,
             min_reads,
             min_share,
+            calibration,
+            sample,
             threads,
         } => {
             let min_reads = min_reads.unwrap_or(if model { 3 } else { 10 });
@@ -408,6 +444,8 @@ fn main() -> Result<()> {
                 min_reads,
                 min_share,
                 threads,
+                calibration,
+                samples: sample,
                 contamination: contamination.then(|| contam::Params {
                     negative_patterns: negative_patterns.iter().map(|x| x.to_ascii_lowercase()).collect(),
                     default_rate: crosstalk_rate,
@@ -433,6 +471,25 @@ fn main() -> Result<()> {
                 }),
             })
         }
+        Command::CalibrateRun {
+            derep_dir,
+            from_level1,
+            amplicon_info,
+            reference,
+            run_name,
+            out,
+            min_parent,
+            threads,
+        } => call::calibrate_run(&call::CalibrateOptions {
+            derep_dir,
+            from_level1,
+            amplicon_info,
+            reference,
+            run_name,
+            out,
+            min_parent,
+            threads,
+        }),
         Command::Demux {
             r1,
             r2,

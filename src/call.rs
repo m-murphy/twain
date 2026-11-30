@@ -57,8 +57,24 @@ pub struct Options {
     pub threads: usize,
     /// Pass 2 with the run-level error model (`pass2.rs`) instead of the read/share thresholds.
     pub model: Option<crate::pass2::Params>,
+    /// Pinned run calibration (`teaparty calibrate-run`): makes each sample's calls independent of
+    /// what else is in the batch (caller.md R7).
+    pub calibration: Option<PathBuf>,
+    /// Call only the named sample(s) (empty = all samples).
+    pub samples: Vec<String>,
     /// Contamination step (`contam.rs`): writes flags.tsv and contamination.tsv.
     pub contamination: Option<crate::contam::Params>,
+}
+
+pub struct CalibrateOptions {
+    pub derep_dir: Option<PathBuf>,
+    pub from_level1: Option<PathBuf>,
+    pub amplicon_info: Option<PathBuf>,
+    pub reference: Option<PathBuf>,
+    pub run_name: Option<String>,
+    pub out: PathBuf,
+    pub min_parent: u64,
+    pub threads: usize,
 }
 
 /// One distinct haplotype at one locus in one sample.
@@ -437,81 +453,137 @@ fn write_evidence(dir: &Path, sample: &str, ev: &[LocusEvidence]) -> Result<()> 
     Ok(())
 }
 
-pub fn run(opts: &Options) -> Result<()> {
-    let targets = target_names(&opts.amplicon_info)?;
-    let ref_lens: HashMap<String, usize> = match &opts.reference {
-        Some(p) => crate::annotate::read_fasta(p)?
-            .into_iter()
-            .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
-            .collect(),
-        None => HashMap::new(),
-    };
-    let (names, results): (Vec<String>, Vec<Vec<LocusEvidence>>) = match (&opts.derep_dir, &opts.from_level1) {
+fn load_evidence(
+    derep_dir: Option<&Path>,
+    from_level1: Option<&Path>,
+    amplicon_info: Option<&Path>,
+    reference: Option<&Path>,
+    run_name: Option<&str>,
+    threads: usize,
+) -> Result<(String, Vec<String>, Vec<Vec<LocusEvidence>>)> {
+    match (derep_dir, from_level1) {
         (_, Some(l1)) => {
-            let run = opts.run_name.as_deref().context("--from-level1 needs --run-name")?;
-            crate::level1::read(l1, run)?
+            let run = run_name.context("--from-level1 needs --run-name")?;
+            let (names, results) = crate::level1::read(l1, run)?;
+            Ok((run.to_string(), names, results))
         }
         (Some(derep_dir), None) => {
-        let names = samples(derep_dir)?;
-        let threads = opts.threads.max(1);
-        let results: Vec<Result<Vec<LocusEvidence>>> = std::thread::scope(|scope| {
-            let chunks: Vec<Vec<(usize, &String)>> = (0..threads)
-                .map(|t| {
-                    names
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| i % threads == t)
-                        .collect()
-                })
-                .collect();
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
-                    let (dir, targets, ref_lens) = (derep_dir, &targets, &ref_lens);
-                    scope.spawn(move || {
-                        chunk
-                            .into_iter()
-                            .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
-                            .collect::<Vec<_>>()
+            let targets = target_names(amplicon_info.context("--derep-dir needs --amplicon-info")?)?;
+            let ref_lens: HashMap<String, usize> = match reference {
+                Some(p) => crate::annotate::read_fasta(p)?
+                    .into_iter()
+                    .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
+                    .collect(),
+                None => HashMap::new(),
+            };
+            let names = samples(derep_dir)?;
+            let threads = threads.max(1);
+            let results: Vec<Result<Vec<LocusEvidence>>> = std::thread::scope(|scope| {
+                let chunks: Vec<Vec<(usize, &String)>> = (0..threads)
+                    .map(|t| names.iter().enumerate().filter(|(i, _)| i % threads == t).collect())
+                    .collect();
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        let (dir, targets, ref_lens) = (derep_dir, &targets, &ref_lens);
+                        scope.spawn(move || {
+                            chunk
+                                .into_iter()
+                                .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
+                                .collect::<Vec<_>>()
+                        })
                     })
-                })
-                .collect();
-            let mut all: Vec<(usize, Result<Vec<LocusEvidence>>)> = handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap())
-                .collect();
-            all.sort_by_key(|(i, _)| *i);
-            all.into_iter().map(|(_, r)| r).collect()
-        });
-            (names, results.into_iter().collect::<Result<_>>()?)
+                    .collect();
+                let mut all: Vec<(usize, Result<Vec<LocusEvidence>>)> =
+                    handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+                all.sort_by_key(|(i, _)| *i);
+                all.into_iter().map(|(_, r)| r).collect()
+            });
+            let run = run_name.map(str::to_string).unwrap_or_else(|| default_run_name(derep_dir));
+            Ok((run, names, results.into_iter().collect::<Result<_>>()?))
         }
         (None, None) => anyhow::bail!("give --derep-dir or --from-level1"),
-    };
+    }
+}
+
+/// `teaparty calibrate-run`: fits the run-level error model and writes it to a pinned file (R7).
+pub fn calibrate_run(opts: &CalibrateOptions) -> Result<()> {
+    let (run, names, results) = load_evidence(
+        opts.derep_dir.as_deref(),
+        opts.from_level1.as_deref(),
+        opts.amplicon_info.as_deref(),
+        opts.reference.as_deref(),
+        opts.run_name.as_deref(),
+        opts.threads,
+    )?;
+    let cal = crate::pass2::Calibration::fit(&results, &names, &run, opts.min_parent, opts.threads);
+    cal.write(&opts.out)?;
+    eprintln!(
+        "calibrated run {run} ({} samples, hash {}) -> {}",
+        cal.n_samples,
+        cal.content_hash,
+        opts.out.display()
+    );
+    Ok(())
+}
+
+pub fn run(opts: &Options) -> Result<()> {
+    let (run, mut names, mut results) = load_evidence(
+        opts.derep_dir.as_deref(),
+        opts.from_level1.as_deref(),
+        Some(opts.amplicon_info.as_path()),
+        opts.reference.as_deref(),
+        opts.run_name.as_deref(),
+        opts.threads,
+    )?;
+    if let (Some(dir), None) = (&opts.level1_dir, &opts.from_level1) {
+        crate::level1::write(dir, &run, &names, &results)?;
+    }
+    if !opts.samples.is_empty() {
+        let wanted: std::collections::HashSet<&str> = opts.samples.iter().map(String::as_str).collect();
+        let mut keep_names = Vec::new();
+        let mut keep_results = Vec::new();
+        for (n, ev) in names.into_iter().zip(results) {
+            if wanted.contains(n.as_str()) {
+                keep_names.push(n);
+                keep_results.push(ev);
+            }
+        }
+        for w in &opts.samples {
+            if !keep_names.iter().any(|n| n == w) {
+                anyhow::bail!("--sample {w} not found in run {run}");
+            }
+        }
+        names = keep_names;
+        results = keep_results;
+    }
     let mut allele_ids: HashMap<(String, Vec<u8>), String> = HashMap::new();
     let mut per_locus: HashMap<String, usize> = HashMap::new();
     let mut out =
         String::from("sampleID\tlocus\tasv\treads\tallele\tnorm.reads.locus\tn.alleles\n");
-    if let (Some(dir), None) = (&opts.level1_dir, &opts.from_level1) {
-        let run = match &opts.run_name {
-            Some(r) => r.clone(),
-            None => default_run_name(opts.derep_dir.as_deref().context("--run-name needed")?),
-        };
-        crate::level1::write(dir, &run, &names, &results)?;
-    }
     // Pass 2: indices of the called haplotypes, per sample and locus (and, with the model, the
     // evidence for every haplotype tested, written to candidates.tsv).
     let mut cands = String::from("sample\tlocus\tasv\tpairs\tlocus_pairs\tlog10_tail\tlog10_odds\tedits\tgenomes\tcalled\n");
     // With the model: per called haplotype (sample, locus, hap) its null tail and prior odds, and
-    // per sample its input genomes and damage rate (for calls.tsv and samples.tsv).
+    // per sample its qPCR prior genomes, fitted input genomes and damage rate (for calls.tsv and
+    // samples.tsv).
     let mut evidence_of: HashMap<(usize, usize, usize), (f64, f64)> = HashMap::new();
-    let mut per_sample: Vec<(f64, f64)> = Vec::new();
+    let mut flags_of: HashMap<(usize, usize, usize), Vec<String>> = HashMap::new();
+    let mut per_sample: Vec<(Option<f64>, f64, f64)> = Vec::new();
     let chosen: Vec<Vec<Vec<usize>>> = match &opts.model {
         None => results
             .iter()
             .map(|ev| ev.iter().map(|l| decide(l, opts)).collect())
             .collect(),
         Some(params) => {
-            let model = crate::pass2::fit(&results, &names, params, opts.threads);
+            let model = match &opts.calibration {
+                Some(path) => {
+                    let cal = crate::pass2::Calibration::read(path)?;
+                    let loo = !cal.run_name.is_empty() && cal.run_name == run;
+                    crate::pass2::from_calibration(cal, &results, &names, params, loo, opts.threads)
+                }
+                None => crate::pass2::fit(&results, &names, params, opts.threads),
+            };
             if params.jackpot.is_some() {
                 let mut log = String::from("sample\tgenomes\tdamage\n");
                 for (i, n) in names.iter().enumerate() {
@@ -568,16 +640,20 @@ pub fn run(opts: &Options) -> Result<()> {
                 for (li, cs) in per_locus.iter().enumerate() {
                     for c in cs.iter().filter(|c| c.called) {
                         evidence_of.insert((*i, li, c.hap), (c.log10_tail, c.log10_odds));
+                        if !c.flags.is_empty() {
+                            flags_of.entry((*i, li, c.hap)).or_default().extend(c.flags.iter().map(|&f| f.to_string()));
+                        }
                     }
                 }
             }
-            per_sample = (0..names.len()).map(|i| (model.genomes(i as u32), model.damage(i as u32))).collect();
+            per_sample = (0..names.len())
+                .map(|i| (model.prior_genomes(i as u32), model.genomes(i as u32), model.damage(i as u32)))
+                .collect();
             out.into_iter()
                 .map(|(_, c)| c.into_iter().map(|cs| cs.into_iter().filter(|c| c.called).map(|c| c.hap).collect()).collect())
                 .collect()
         }
     };
-    let mut flags_of: HashMap<(usize, usize, usize), Vec<String>> = HashMap::new();
     if let Some(cp) = &opts.contamination {
         let rep = crate::contam::run(&names, &results, &chosen, cp);
         for (si, li, k, flag) in &rep.flags {
@@ -607,7 +683,7 @@ pub fn run(opts: &Options) -> Result<()> {
             "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\tflags\n",
         );
         // samples.tsv: what each sample could have detected.
-        let mut sm = String::from("sample\tpairs\tloci_called\tgenomes\tdamage\tdetection_share\n");
+        let mut sm = String::from("sample\tpairs\tloci_called\tprior_genomes\tgenomes\tdamage\tdetection_share\n");
         for (i, (ev, ch)) in results.iter().zip(&chosen).enumerate() {
             let mut loci = 0;
             for (li, (l, idx)) in ev.iter().zip(ch).enumerate() {
@@ -633,10 +709,11 @@ pub fn run(opts: &Options) -> Result<()> {
                 }
             }
             let pairs: u64 = ev.iter().flat_map(|l| &l.haplotypes).map(|h| h.reads).sum();
-            let (n, dmg) = per_sample.get(i).copied().unwrap_or((f64::NAN, f64::NAN));
+            let (prior, n, dmg) = per_sample.get(i).copied().unwrap_or((None, f64::NAN, f64::NAN));
+            let prior_s = prior.map_or_else(|| "NA".to_string(), |p| format!("{p:.1}"));
             // an allele below 1/N of the locus has under one expected genome: undetectable
             let det = if n.is_finite() { (1.0 / n).min(1.0) } else { f64::NAN };
-            writeln!(sm, "{}\t{pairs}\t{loci}\t{n:.1}\t{dmg:.2e}\t{det:.4}", names[i])?;
+            writeln!(sm, "{}\t{pairs}\t{loci}\t{prior_s}\t{n:.1}\t{dmg:.2e}\t{det:.4}", names[i])?;
         }
         fs::write(opts.out.with_file_name("calls.tsv"), c)?;
         fs::write(opts.out.with_file_name("samples.tsv"), sm)?;
