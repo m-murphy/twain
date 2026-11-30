@@ -698,4 +698,5 @@ revealed that `--log10p 5.0` is the better default on the four training runs:
     `DS4-DC2` 2% minor `16/74/95/97%` recovery with `14.5 / 3 / 1 / 3` novel false (was `16/78/93/96%`
     with `21 / 3.5 / 0.5 / 2`).
   - **AAD1017ZANZ:** `10/µL` `1/0/19/34%` (`2/0` novel/other, was `3/0`); `100/µL` `13/22/44/62%`
-    (`9/1`, was `17/1`); `1K/µL` `63/76/93/98%` (`10/0`, was `5/0`); field median `234` calls/sample.
+    (`9/1`, was `17/1`); `1K/µL` `63/76/93/98%` (`10/0`, was `5/0`); field median `234` calls/sample;
+    negatives `464` (was `458`; DADA2 `844`).

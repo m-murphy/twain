@@ -1,0 +1,1547 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>teaparty — A Physical Error Model for MAD4HatTeR Allele Calling</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/white.css" id="theme" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/monokai.css" />
+
+  <style>
+    :root {
+      --navy: #16233a;
+      --navy-soft: #223454;
+      --ink: #111827;
+      --muted: #525c6a;
+      --blue: #2563eb;
+      --teal: #0d9488;
+      --orange: #e05a2b;
+      --amber: #d97706;
+      --purple: #7c3aed;
+      --red: #dc2626;
+      --tint: #f4f6f9;
+      --border: #dfe4ec;
+      --r-main-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --r-heading-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --r-code-font: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --r-main-color: var(--ink);
+      --r-heading-color: var(--navy);
+      --r-link-color: var(--blue);
+      --r-heading-text-transform: none;
+      --r-heading-font-weight: 700;
+      --r-main-font-size: 24px;
+    }
+
+    .reveal .slides {
+      text-align: left;
+    }
+
+    .reveal .slides section {
+      padding: 18px 40px 20px;
+      box-sizing: border-box;
+    }
+
+    .reveal .slides section.title-slide {
+      padding-top: 64px;
+    }
+
+    .reveal .controls {
+      bottom: 14px;
+      right: 12px;
+      transform: scale(0.76);
+      transform-origin: bottom right;
+    }
+
+    .reveal .slide-number {
+      left: 16px !important;
+      right: auto !important;
+      bottom: 10px !important;
+      font-family: var(--r-code-font);
+      font-size: 13px;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+
+    .reveal h1 {
+      font-size: 2.05em;
+      line-height: 1.12;
+      letter-spacing: -0.02em;
+      margin: 0 0 12px 0;
+    }
+
+    .reveal h2 {
+      font-size: 1.38em;
+      line-height: 1.15;
+      letter-spacing: -0.015em;
+      margin: 0 0 6px 0;
+    }
+
+    .reveal h3 {
+      font-size: 0.86em;
+      font-weight: 700;
+      margin: 0 0 6px 0;
+      color: var(--navy);
+    }
+
+    .eyebrow {
+      font-family: var(--r-code-font);
+      font-size: 0.52em;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--blue);
+      margin: 0 0 4px 0;
+    }
+
+    .subtitle {
+      font-size: 0.76em;
+      color: var(--muted);
+      margin: 0 0 14px 0;
+      line-height: 1.38;
+      max-width: 980px;
+    }
+
+    /* Dark title & closing slides */
+    section.dark-slide h1,
+    section.dark-slide h2,
+    section.dark-slide h3,
+    section.dark-slide p,
+    section.dark-slide li {
+      color: #f8fafc;
+    }
+
+    section.dark-slide .eyebrow {
+      color: #60a5fa;
+    }
+
+    section.dark-slide .subtitle {
+      color: #cbd5e1;
+    }
+
+    /* Layout grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--tint);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 13px 16px;
+      overflow: hidden;
+    }
+
+    .card .katex-display {
+      margin: 6px 0;
+      font-size: 0.9em;
+    }
+
+    .card.white {
+      background: #ffffff;
+    }
+
+    .card.accent-blue {
+      background: #eff6ff;
+      border-color: #93c5fd;
+    }
+
+    .card.accent-teal {
+      background: #f0fdfa;
+      border-color: #99f6e4;
+    }
+
+    .card.accent-red {
+      background: #fef2f2;
+      border-color: #fecaca;
+    }
+
+    .card.accent-amber {
+      background: #fffbeb;
+      border-color: #fde68a;
+    }
+
+    section.dark-slide .card {
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .kpi-val {
+      font-family: var(--r-code-font);
+      font-size: 1.75em;
+      font-weight: 800;
+      line-height: 1.08;
+      margin-bottom: 6px;
+      color: #60a5fa;
+    }
+
+    .kpi-val.teal { color: #2dd4bf; }
+    .kpi-val.amber { color: #fbbf24; }
+    .kpi-val.purple { color: #c084fc; }
+    .kpi-val.dark-teal { color: var(--teal); }
+    .kpi-val.dark-blue { color: var(--blue); }
+    .kpi-val.dark-purple { color: var(--purple); }
+
+    .kpi-title {
+      font-size: 0.78em;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+
+    .kpi-desc {
+      font-size: 0.64em;
+      line-height: 1.35;
+      color: var(--muted);
+    }
+
+    section.dark-slide .kpi-desc {
+      color: #cbd5e1;
+    }
+
+    .card p, .card li {
+      font-size: 0.67em;
+      line-height: 1.4;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .card ul {
+      margin: 0;
+      padding-left: 1.15em;
+    }
+
+    .card li {
+      margin-bottom: 5px;
+    }
+
+    .card li:last-child {
+      margin-bottom: 0;
+    }
+
+    .card strong {
+      color: var(--ink);
+    }
+
+    section.dark-slide .card p,
+    section.dark-slide .card li {
+      color: #cbd5e1;
+    }
+
+    section.dark-slide .card strong {
+      color: #ffffff;
+    }
+
+    .reveal code {
+      font-family: var(--r-code-font);
+      font-size: 0.88em;
+      background: rgba(15, 23, 42, 0.07);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--navy);
+    }
+
+    section.dark-slide code {
+      background: rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+    }
+
+    .reveal pre {
+      width: 100%;
+      margin: 0;
+      box-shadow: none;
+      border-radius: 10px;
+      font-size: 0.50em;
+      line-height: 1.38;
+    }
+
+    .reveal pre code {
+      padding: 12px 16px;
+      max-height: 310px;
+      border-radius: 10px;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+
+    .reveal pre code .hljs-comment {
+      color: #94a3b8;
+    }
+
+    .pill {
+      display: inline-block;
+      font-family: var(--r-code-font);
+      font-size: 0.62em;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1.5px solid var(--border);
+      background: #fff;
+      color: var(--navy);
+    }
+
+    .pill.blue { border-color: var(--blue); color: var(--blue); background: #eff6ff; }
+    .pill.teal { border-color: var(--teal); color: var(--teal); background: #f0fdfa; }
+    .pill.orange { border-color: var(--orange); color: var(--orange); background: #fff7ed; }
+    .pill.amber { border-color: var(--amber); color: var(--amber); background: #fffbeb; }
+    .pill.purple { border-color: var(--purple); color: var(--purple); background: #f5f3ff; }
+    .pill.red { border-color: var(--red); color: var(--red); background: #fef2f2; }
+
+    /* Tables */
+    .reveal table.clean-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.64em;
+      margin: 0;
+    }
+
+    .reveal table.clean-table th,
+    .reveal table.clean-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: middle;
+    }
+
+    .reveal table.clean-table th {
+      font-size: 0.85em;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      font-weight: 700;
+      border-bottom: 2px solid var(--border);
+    }
+
+    .reveal table.clean-table th .katex {
+      text-transform: none;
+    }
+
+    .reveal table.clean-table td.num,
+    .reveal table.clean-table th.num {
+      text-align: right;
+      font-family: var(--r-code-font);
+    }
+
+    .reveal table.clean-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .good { color: var(--teal); font-weight: 700; }
+    .bad { color: var(--red); font-weight: 700; }
+
+    .takeaway {
+      margin-top: 12px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: #eff6ff;
+      border-left: 4px solid var(--blue);
+      font-size: 0.67em;
+      color: var(--navy);
+      line-height: 1.38;
+    }
+
+    .mt-16 { margin-top: 12px; }
+    .mt-20 { margin-top: 16px; }
+
+    /* Interactive N buttons on Slide 5b */
+    .n-controls {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .n-btn {
+      font-family: var(--r-code-font);
+      font-size: 0.68em;
+      font-weight: 700;
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1.5px solid var(--border);
+      background: #fff;
+      color: var(--muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .n-btn.active {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #fff;
+    }
+
+    .hbar-row {
+      display: grid;
+      grid-template-columns: 165px 1fr 110px;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+      font-size: 0.68em;
+    }
+
+    .hbar-track {
+      height: 12px;
+      background: #e2e8f0;
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    .hbar-fill {
+      height: 100%;
+      border-radius: 6px;
+    }
+
+    .legend-row {
+      display: flex;
+      gap: 20px;
+      font-size: 0.65em;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .legend-dot {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      margin-right: 6px;
+      vertical-align: -1px;
+    }
+
+    .hint-bar {
+      margin-top: 28px;
+      font-family: var(--r-code-font);
+      font-size: 0.56em;
+      color: #94a3b8;
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .down-cue {
+      display: inline-block;
+      margin-top: 10px;
+      font-family: var(--r-code-font);
+      font-size: 0.56em;
+      color: var(--blue);
+      background: #eff6ff;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid #bfdbfe;
+    }
+
+    svg text {
+      font-family: var(--r-main-font);
+    }
+
+    svg text.mono {
+      font-family: var(--r-code-font);
+    }
+  </style>
+</head>
+<body>
+<div class="reveal">
+  <div class="slides">
+
+    <!-- SLIDE 1: TITLE -->
+    <section class="dark-slide title-slide" data-background-color="#16233a">
+      <p class="eyebrow">MAD4HatTeR Allele Calling · Rust Pipeline</p>
+      <h1>teaparty: A Physical Error Model<br/>for Malaria Amplicon Calling</h1>
+      <p class="subtitle">
+        Replacing DADA2's plate-dependent clustering with a generative model of paired-read overlap,
+        PCR template jackpots, DNA damage, and cross-run population priors — built to recover 1–10%
+        minority clones without borrowing sensitivity from the rest of the plate.
+      </p>
+
+      <div class="grid-4 mt-20">
+        <div class="card">
+          <div class="kpi-val teal">14–64×</div>
+          <div class="kpi-title">Fewer False Alleles</div>
+          <div class="kpi-desc">Held-out NICD at 100–10K/µL (1–3 vs DADA2's 43–73)</div>
+        </div>
+        <div class="card">
+          <div class="kpi-val">95–97%</div>
+          <div class="kpi-title">2% Minor Recovery</div>
+          <div class="kpi-desc">Held-out NICD 1K–10K/µL, with no plate-wide oracle</div>
+        </div>
+        <div class="card">
+          <div class="kpi-val amber">6 / 6</div>
+          <div class="kpi-title">Joined-Locus Match</div>
+          <div class="kpi-desc">Consistent 3D7 alleles across runs (DADA2: 1/6)</div>
+        </div>
+        <div class="card">
+          <div class="kpi-val purple">100%</div>
+          <div class="kpi-title">Batch Invariant</div>
+          <div class="kpi-desc">Bit-for-bit identical solo vs 384-sample plate (R7)</div>
+        </div>
+      </div>
+
+      <div class="hint-bar">
+        <span>→ Next chapter</span>
+        <span>↓ Vertical deep-dive slides</span>
+        <span>S Presenter notes</span>
+        <span>O Overview grid</span>
+        <span>?print-pdf Export PDF</span>
+      </div>
+
+      <aside class="notes">
+        Welcome! Today we'll walk through teaparty, our new Rust allele caller for the MAD4HatTeR panel.
+        The core thesis is simple: instead of repurposing a 16S microbiome denoiser (DADA2) that relies on plate-wide pseudo-pooling,
+        we explicitly model the physical error processes we measured in our benchmarks — paired-read overlap, early-cycle PCR jackpots,
+        pre-PCR DNA damage, and cross-run population priors. On two held-out runs we never tuned on, teaparty matches DADA2's 2% minor
+        sensitivity while cutting false alleles by 14–64× on NICD and eliminating plate contamination leakage.
+      </aside>
+    </section>
+
+    <!-- SLIDE 2: WHY REPLACE DADA2 -->
+    <section>
+      <p class="eyebrow">01 · Motivation</p>
+      <h2>Why DADA2 Struggles on MAD4HatTeR</h2>
+      <p class="subtitle">
+        Benchmarks across ISGlobal (NextSeq), ENV mixtures (MiSeq), and field plates revealed five
+        structural mismatches between DADA2 and low-input malaria amplicons.
+      </p>
+
+      <div class="grid-2">
+        <div class="card accent-red fragment">
+          <h3>1. Borrowed Sensitivity &amp; Contamination</h3>
+          <p>
+            Without pseudo-pooling (<code>pool=false</code>), DADA2 recovers only <strong>26% / 42% / 42%</strong>
+            of 2/5/10% minors on ENV. Pseudo-pooling lifts that by making plate-wide alleles
+            &gt;100 orders of magnitude easier to call — acting as an oracle on control plates while carrying
+            <strong>2–56 contaminant alleles</strong> into mixtures and up to <strong>97 calls</strong> into blanks.
+          </p>
+        </div>
+
+        <div class="card fragment">
+          <h3>2. Treats Reads as Independent Evidence</h3>
+          <p>
+            At 1,000 parasites/µL, a locus captures ~<strong>30 input genomes</strong> ($N$). One polymerase
+            error in PCR cycle 1 reaches ~<strong>$1/(2N) \approx 1.7\%$</strong> of all reads — thousands of reads
+            from a single molecule. Read-count tests call that jackpot a real clone.
+          </p>
+        </div>
+
+        <div class="card fragment">
+          <h3>3. Separate R1/R2 Denoising</h3>
+          <p>
+            Denoising forward and reverse reads separately discards the <strong>3× error reduction</strong> from
+            comparing overlapping reads, and <code>mergePairs(maxMismatch=0)</code> drops minor pairs whenever
+            either direction fails.
+          </p>
+        </div>
+
+        <div class="card fragment">
+          <h3>4. Indel Blindness &amp; Run-Dependent Joins</h3>
+          <p>
+            DADA2 compares sequences by substitutions only — recovering <strong>0/24</strong> at indel locus
+            <code>Pf3D7_08_v3-1375056</code> (<strong>66%</strong> on ISGlobal indels). Non-overlapping N-joined
+            alleles shift with read length &amp; trimming (only <strong>1/6</strong> match between BOH22 and HFS22).
+          </p>
+        </div>
+      </div>
+
+      <div class="takeaway fragment">
+        <strong>Core insight:</strong> Sequencing errors (1 read), polymerase hotspots (recurring across samples),
+        PCR jackpots (scale as $1/N$), DNA damage (C→T/G→A at cycle 0), and homopolymer stutter (run length ≥ 6)
+        each obey distinct physics — and our caller models each directly.
+      </div>
+
+      <aside class="notes">
+        Walk through the four cards one by one. Emphasize #1 and #2: on lab-control plates, DADA2 looks great
+        only because every strain is a major allele somewhere else on the plate — pseudo-pooling gives those alleles
+        a 100-order-of-magnitude head start. On real field plates, that same mechanism pulls cross-talk and
+        contaminants into every well, while failing to rescue rare genuine alleles. Meanwhile, treating 1,000 reads
+        as 1,000 independent observations breaks whenever input template count N is ~20–50.
+      </aside>
+    </section>
+
+    <!-- SLIDE 3: ARCHITECTURE -->
+    <section>
+      <p class="eyebrow">02 · System Architecture</p>
+      <h2>Layered Store &amp; Batch-Invariant Calling (R7)</h2>
+      <p class="subtitle">
+        Pass 1 runs once per sample into write-once Level-1 Parquet. Run calibration, cross-run allele priors,
+        and per-sample calling layer cleanly on top — so re-calling never re-reads FASTQs.
+      </p>
+
+      <div class="card white" style="padding: 10px 14px;">
+        <svg viewBox="0 0 1160 350" width="100%" height="285" role="img" aria-label="teaparty layered architecture diagram">
+          <defs>
+            <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+            </marker>
+            <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+            </marker>
+            <marker id="a-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
+            </marker>
+            <marker id="a-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed" />
+            </marker>
+          </defs>
+
+          <!-- Top Row -->
+          <rect x="14" y="18" width="185" height="74" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.8" />
+          <text x="106" y="48" text-anchor="middle" font-size="17" font-weight="700" fill="#16233a">Demux Store</text>
+          <text x="106" y="72" text-anchor="middle" font-size="13.5" fill="#525c6a">R1/R2 uniques + mean Q</text>
+
+          <line x1="199" y1="55" x2="246" y2="55" stroke="#64748b" stroke-width="2.2" marker-end="url(#a-gray)" />
+
+          <rect x="250" y="18" width="190" height="74" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2" />
+          <text x="345" y="48" text-anchor="middle" font-size="17" font-weight="700" fill="#1e40af">Pass 1</text>
+          <text x="345" y="72" text-anchor="middle" font-size="13.5" fill="#475569">Merge · Resolve · Span</text>
+
+          <line x1="440" y1="55" x2="487" y2="55" stroke="#2563eb" stroke-width="2.2" marker-end="url(#a-blue)" />
+
+          <rect x="491" y="12" width="265" height="86" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="2.2" />
+          <text x="623" y="40" text-anchor="middle" font-size="17.5" font-weight="700" fill="#0f766e">Level 1 Parquet (v3)</text>
+          <text x="623" y="62" text-anchor="middle" font-size="13.5" fill="#475569">haplotypes · overlap spans</text>
+          <text x="623" y="82" text-anchor="middle" font-size="13" fill="#64748b">disagreements · write-once (8–71 MB)</text>
+
+          <line x1="756" y1="55" x2="824" y2="55" stroke="#d97706" stroke-width="2.2" marker-end="url(#a-amber)" />
+
+          <rect x="828" y="14" width="316" height="82" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2" />
+          <text x="986" y="42" text-anchor="middle" font-size="16" font-weight="700" class="mono" fill="#b45309">teaparty calibrate-run</text>
+          <text x="986" y="64" text-anchor="middle" font-size="13.5" fill="#525c6a">Pinned run calibration TSV (6–26 MB)</text>
+          <text x="986" y="83" text-anchor="middle" font-size="12.5" fill="#78716c">content-hashed · zero sample IDs</text>
+
+          <!-- Left Inputs -->
+          <rect x="14" y="152" width="295" height="82" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2" />
+          <text x="161" y="180" text-anchor="middle" font-size="16" font-weight="700" class="mono" fill="#6d28d9">teaparty db-build</text>
+          <text x="161" y="202" text-anchor="middle" font-size="13.5" fill="#525c6a">Cross-run field allele database</text>
+          <text x="161" y="221" text-anchor="middle" font-size="12.5" fill="#64748b">major priors + recurring-artifact penalties</text>
+
+          <rect x="14" y="252" width="295" height="72" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.8" />
+          <text x="161" y="282" text-anchor="middle" font-size="16.5" font-weight="700" fill="#16233a">qPCR Density Sheet</text>
+          <text x="161" y="305" text-anchor="middle" font-size="13.5" fill="#525c6a">Template prior N₀ = κ × parasites/µL</text>
+
+          <!-- Central Pass 2 -->
+          <rect x="405" y="154" width="365" height="172" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5" />
+          <text x="587" y="184" text-anchor="middle" font-size="18.5" font-weight="800" fill="#1e40af">Pass 2 · Per-Sample Caller</text>
+          <text x="587" y="211" text-anchor="middle" font-size="14.5" fill="#1e293b">1. Exact leave-one-out site error rates</text>
+          <text x="587" y="235" text-anchor="middle" font-size="14.5" fill="#1e293b">2. Fit sample N &amp; pre-PCR damage δ</text>
+          <text x="587" y="259" text-anchor="middle" font-size="14.5" fill="#1e293b">3. 3-stage jackpot null + DB log₁₀ odds</text>
+          <text x="587" y="283" text-anchor="middle" font-size="14.5" fill="#1e293b">4. Emit M2 per-call artifact flags</text>
+          <text x="587" y="311" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Batch-invariant: 1 sample = full 384-sample run</text>
+
+          <!-- Arrows into Pass 2 -->
+          <line x1="587" y1="98" x2="587" y2="148" stroke="#2563eb" stroke-width="2.2" marker-end="url(#a-blue)" />
+          <path d="M 986 96 L 986 126 L 670 126 L 670 148" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#a-amber)" />
+          <line x1="309" y1="193" x2="399" y2="193" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#a-purple)" />
+          <line x1="309" y1="288" x2="399" y2="288" stroke="#64748b" stroke-width="2.2" marker-end="url(#a-gray)" />
+
+          <!-- Outputs & Contam -->
+          <line x1="770" y1="210" x2="824" y2="210" stroke="#2563eb" stroke-width="2.2" marker-end="url(#a-blue)" />
+
+          <rect x="828" y="156" width="316" height="86" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.8" />
+          <text x="986" y="183" text-anchor="middle" font-size="16.5" font-weight="700" fill="#16233a">Per-Call &amp; Per-Sample Outputs</text>
+          <text x="986" y="206" text-anchor="middle" font-size="13.5" class="mono" fill="#2563eb">calls.tsv · samples.tsv</text>
+          <text x="986" y="227" text-anchor="middle" font-size="13.5" class="mono" fill="#525c6a">dada2.clusters.txt (v1.0 layout)</text>
+
+          <line x1="986" y1="242" x2="986" y2="258" stroke="#d97706" stroke-width="2" />
+          <rect x="828" y="260" width="316" height="66" rx="10" fill="#fff7ed" stroke="#e05a2b" stroke-width="1.8" />
+          <text x="986" y="287" text-anchor="middle" font-size="15.5" font-weight="700" fill="#c2410c">Plate Contamination Step (M5)</text>
+          <text x="986" y="310" text-anchor="middle" font-size="13" fill="#525c6a">cross_talk &amp; plate_match — flags only</text>
+        </svg>
+      </div>
+
+      <div class="grid-3 mt-16">
+        <div class="card">
+          <h3>Reproducible &amp; Pinned</h3>
+          <p>Calling 1 sample alone with <code>--calibration --sample</code> is <strong>bit-for-bit identical</strong> to calling the whole plate.</p>
+        </div>
+        <div class="card">
+          <h3>Exact Leave-One-Out</h3>
+          <p>Each sample subtracts its own error pairs on the fly from the calibration totals — real minors never inflate their own error rate.</p>
+        </div>
+        <div class="card">
+          <h3>No COI Double-Counting (R9)</h3>
+          <p>Each locus is called independently, giving downstream tools (<code>moire</code>, <code>pfaser</code>) unbiased per-call evidence.</p>
+        </div>
+      </div>
+
+      <aside class="notes">
+        Here is the end-to-end architecture. Notice the strict separation between Pass 1 (which writes immutable Level-1 Parquet once)
+        and Pass 2 (which runs in seconds to ~2 minutes from Level 1). The key engineering guarantee is R7 batch invariance:
+        calibrate-run writes a compact, content-hashed TSV with no sample IDs. When Pass 2 calls any single sample with that calibration,
+        it performs exact leave-one-out using only that sample's own Level-1 evidence — verified bit-for-bit identical to calling the full run.
+      </aside>
+    </section>
+
+    <!-- SLIDE 4: PASS 1 -->
+    <section>
+      <p class="eyebrow">03 · Pass 1 (Level 1 v3)</p>
+      <h2>One Haplotype per Read Pair — Before Calling</h2>
+      <p class="subtitle">
+        Comparing R1 and R2 before calling removes two-thirds of all sequencing errors, handles large indels,
+        and makes non-overlapping loci consistent across runs.
+      </p>
+
+      <div class="card white" style="padding: 12px 16px;">
+        <svg viewBox="0 0 1160 285" width="100%" height="245" role="img" aria-label="Paired-read overlap and fixed non-overlapping segments">
+          <!-- Part A -->
+          <text x="12" y="24" font-size="17" font-weight="700" fill="#16233a">A. Overlapping Amplicons (~96% of panel) — Panel-Guided Overlap + ±40 bp Indel Shift</text>
+
+          <rect x="20" y="42" width="210" height="28" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" />
+          <text x="125" y="61" text-anchor="middle" font-size="13.5" font-weight="700" fill="#b45309">Region::One (R1 only)</text>
+
+          <rect x="236" y="42" width="668" height="28" rx="6" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.8" />
+          <text x="570" y="61" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Region::Both — Overlap Span [ov_start, ov_end) · Molecule Errors Only</text>
+
+          <rect x="910" y="42" width="230" height="28" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" />
+          <text x="1025" y="61" text-anchor="middle" font-size="13.5" font-weight="700" fill="#b45309">Region::One (R2 only)</text>
+
+          <!-- Reads -->
+          <rect x="20" y="80" width="884" height="24" rx="5" fill="#2563eb" />
+          <text x="36" y="96.5" font-size="13.5" font-weight="700" fill="#ffffff">R1 (forward read) →</text>
+
+          <rect x="236" y="112" width="904" height="24" rx="5" fill="#7c3aed" />
+          <text x="1124" y="128.5" text-anchor="end" font-size="13.5" font-weight="700" fill="#ffffff">← R2 (reverse-complement)</text>
+
+          <!-- Disagreement callout -->
+          <rect x="546" y="76" width="26" height="64" rx="4" fill="none" stroke="#dc2626" stroke-width="2.5" />
+          <text x="559" y="159" text-anchor="middle" font-size="14" font-weight="700" fill="#dc2626">
+            R1 ≠ R2? Score 2ᵏ candidates by ln(agreeing pairs + 0.5) + Σ ln P(Q)
+          </text>
+
+          <line x1="12" y1="178" x2="1148" y2="178" stroke="#cbd5e1" stroke-dasharray="6 4" stroke-width="1.5" />
+
+          <!-- Part B -->
+          <text x="12" y="206" font-size="17" font-weight="700" fill="#16233a">B. Non-Overlapping Amplicons (9 D1 loci, inserts 232–249 bp) — Fixed 100 bp Segments (R5)</text>
+
+          <rect x="20" y="222" width="405" height="32" rx="6" fill="#2563eb" />
+          <text x="222" y="243" text-anchor="middle" font-size="14.5" font-weight="700" fill="#ffffff">First 100 bp of R1 (primer end)</text>
+
+          <rect x="433" y="222" width="160" height="32" rx="6" fill="#f1f5f9" stroke="#94a3b8" stroke-dasharray="5 3" stroke-width="1.6" />
+          <text x="513" y="243" text-anchor="middle" font-size="14" font-weight="700" class="mono" fill="#475569">NNNNNNNNNN</text>
+
+          <rect x="601" y="222" width="405" height="32" rx="6" fill="#7c3aed" />
+          <text x="803" y="243" text-anchor="middle" font-size="14.5" font-weight="700" fill="#ffffff">Last 100 bp of R2 (rev-comp)</text>
+
+          <rect x="1020" y="222" width="120" height="32" rx="6" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.6" />
+          <text x="1080" y="243" text-anchor="middle" font-size="14" font-weight="700" fill="#0f766e">6 / 6 match!</text>
+
+          <text x="20" y="275" font-size="13" fill="#64748b">
+            Overlap is decided once per locus by majority of pairs — preventing poly-G trimmed reads on NextSeq 2000 from creating spurious 10-N spacers.
+          </text>
+        </svg>
+      </div>
+
+      <div class="grid-3 mt-16">
+        <div class="card">
+          <h3>Indels First-Class (R3)</h3>
+          <p>±40 bp shift search + full-sequence alignment lifts ISGlobal indel-only minor recovery from <strong>66% → 78%</strong>.</p>
+        </div>
+        <div class="card">
+          <h3>Disagreement Resolution</h3>
+          <p>Quality scores alone choose the wrong base ~<strong>40%</strong> of the time. Weighting by agreeing-pair support recovers the true molecule.</p>
+        </div>
+        <div class="card">
+          <h3>Cross-Run Stability (R5)</h3>
+          <p>3D7 gets the exact same allele in BOH22 and HFS22 at <strong>6/6</strong> joined loci (vs <strong>1/6</strong> for DADA2) and all 232 loci overall.</p>
+        </div>
+      </div>
+
+      <aside class="notes">
+        Pass 1 does three crucial things DADA2 never does. First, it places R2 using the panel's reference length and searches ±40 bp shifts for indels.
+        Second, where R1 and R2 disagree inside the overlap, it doesn't blindly trust quality scores (which are wrong 40% of the time) or drop the pair —
+        it scores all 2^k candidate resolutions using both agreeing-pair abundance and Phred error probabilities.
+        Third, it records the exact overlap interval [ov_start, ov_end) so Pass 2 knows which edits were confirmed by both reads vs only one read.
+        And at the 9 non-overlapping loci, taking fixed 100-bp segments from each primer end makes alleles independent of read length and trimming (6/6 consistent across runs, at a modest trade-off of 75% → 65% joined-locus recovery where differences sit in the unsequenced gap).
+      </aside>
+    </section>
+
+    <!-- SLIDE 5: 3-STAGE ERROR MODEL (VERTICAL STACK) -->
+    <section>
+      <!-- 5a: Main 3-stage equations -->
+      <section>
+        <p class="eyebrow">04 · Pass 2 Generative Null</p>
+        <h2>Three-Stage Error Model: Templates → Jackpots → Reads</h2>
+        <p class="subtitle">
+          Every candidate haplotype is tested against a closed-form mixture of Negative Binomials integrating
+          over early-cycle PCR jackpots, pre-PCR damage, and empirical-Bayes site rates.
+        </p>
+
+        <div class="grid-3">
+          <div class="card accent-blue">
+            <span class="pill blue">Stage 1 · Templates</span>
+            <h3 style="margin-top:12px;">Input Genomes ($N_s$)</h3>
+            <p style="margin-bottom:10px;">
+              $$n_k \sim \mathrm{Poisson}(N_s \cdot w_k)$$
+            </p>
+            <p>
+              Post-PCR share carries amplification noise $\mathrm{Gamma}(\alpha, \alpha)$ ($\alpha=8$).
+              Parent templates: $T = N_s \cdot \text{parent share}$.
+            </p>
+          </div>
+
+          <div class="card accent-red">
+            <span class="pill red">Stage 2 · Molecule Errors</span>
+            <h3 style="margin-top:10px;">PCR Jackpots &amp; Damage</h3>
+            <p style="margin-bottom:4px;">
+              <strong>Damage ($c=0$):</strong>
+              $$M_0 \sim \mathrm{Poisson}(2T\delta_s),\;\; \text{share} \approx \frac{1}{2T}$$
+            </p>
+            <p>
+              <strong>Polymerase ($c=1..8$):</strong>
+              $$M_c \sim \mathrm{Poisson}\!\big(2T(1+\eta)^{c-1}\mu\big)$$
+              $$\text{share} \approx \frac{1}{2T(1+\eta)^c}$$
+              Two-error lineages modeled explicitly too.
+            </p>
+          </div>
+
+          <div class="card accent-amber">
+            <span class="pill amber">Stage 3 · Reads</span>
+            <h3 style="margin-top:12px;">Empirical-Bayes Rates</h3>
+            <p style="margin-bottom:10px;">
+              $$\hat{\mu}_{l,e} = \frac{y_{-s} + 2000\,\mu_{\text{class}}}{n_{-s} + 2000}$$
+            </p>
+            <p>
+              Split by <code>Both</code> vs <code>One</code> read. Classes cover 12 substitutions, homopolymer
+              stutter by run length (1–12 bp), and indels. Late cycles + single-read errors merge into background.
+            </p>
+          </div>
+        </div>
+
+        <div class="takeaway mt-16">
+          <strong>Decision rule:</strong> Test haplotypes greedily by abundance; call when
+          $\log_{10} P_{\text{null}}(Y \ge y) &lt; -(5.0 - \log_{10}\text{odds}_{\text{DB}})$.
+          High-rate edits (e.g. long homopolymer stutter, $\lambda_c &gt; 0.3$) automatically switch to a moment-matched Negative Binomial.
+        </div>
+
+        <span class="down-cue">↓ Press Down for interactive jackpot intuition across N = 20 / 50 / 300</span>
+
+        <aside class="notes">
+          This is the heart of teaparty. Instead of fitting a flat per-base error rate, we model all three physical stages.
+          In Stage 1, a parent enters PCR with T templates. In Stage 2, an error made before cycle 1 (DNA damage) or in early PCR cycles c=1..8
+          gets amplified into a macroscopic fraction 1/(2T(1+eta)^c) of the parent's reads. Integrating out the early-cycle Poisson counts
+          and Gamma(8,8) amplification noise yields a fast, closed-form mixture of Negative Binomials.
+          In Stage 3, each (locus, parent, edit) gets a leave-one-out empirical-Bayes rate shrunk toward its edit class rate.
+          Press Down to see how dramatically N shifts the null tail for the exact same 2% read count.
+        </aside>
+      </section>
+
+      <!-- 5b: Interactive N intuition -->
+      <section>
+        <p class="eyebrow">04b · Deep Dive</p>
+        <h2>Why the Same 2% Candidate Calls Differently by $N$</h2>
+        <p class="subtitle">
+          Consider a 1-SNP candidate at <strong>20 of 1,000 read pairs (2.0%)</strong> in the overlap
+          ($\mu = 3\times 10^{-4}$, neutral database prior). Click an input genome count $N$ below:
+        </p>
+
+        <div class="n-controls" id="revealNTabs">
+          <button class="n-btn active" type="button" data-n="20">N = 20 (low input / bottleneck)</button>
+          <button class="n-btn" type="button" data-n="50">N = 50 (medium density)</button>
+          <button class="n-btn" type="button" data-n="300">N = 300 (10,000/µL DBS)</button>
+        </div>
+
+        <div class="card white" id="revealNCard" style="padding: 24px 28px;"></div>
+
+        <div class="takeaway mt-20">
+          <strong>Why this beats a fixed read/share cutoff:</strong> At low $N$, the caller automatically raises the bar
+          against single-template jackpots without hurting high-density sensitivity — where a 2% minor is
+          &gt;20× larger than any cycle-1 error.
+        </div>
+
+        <aside class="notes">
+          Use the three buttons live during the talk to illustrate how N governs the jackpot null.
+          At N=20, a single cycle-1 polymerase error averages 1.32% of the parent, so observing 2.0% is completely plausible (log10 tail -3.1) and rejected.
+          At N=50, a cycle-1 error averages 0.53%, so 2.0% passes at -5.8 (and gets flagged low_confidence if N*f < 2).
+          At N=300 (10,000 parasites/µL DBS), a cycle-1 error stays below 0.1%, so 2.0% is 18 orders of magnitude past the null.
+        </aside>
+      </section>
+    </section>
+
+    <!-- SLIDE 6: PER-SAMPLE N, DAMAGE & DETECTABILITY -->
+    <section>
+      <p class="eyebrow">05 · Per-Sample Physics</p>
+      <h2>Estimating $N$, DNA Damage ($\delta$) &amp; Detectability</h2>
+      <p class="subtitle">
+        Individual libraries vary widely even at identical qPCR density (ENV 1K/µL dropout-measured $N$
+        has median 26, IQR 9–54). <code>teaparty</code> refines $N$ and $\delta$ from each sample's own transition tail.
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Per-Sample $N$ &amp; Bottleneck Protection</h3>
+          <ul>
+            <li><strong>Both-read A→G / T→C tail (1–20%, $\ge 4$ pairs):</strong> Exact NB read sampling per locus; excludes C→T / G→A (damage) and DB-known alleles, with an empty-tail guard for blanks.</li>
+            <li><strong>qPCR prior:</strong> $\log N \sim \mathcal{N}(\log(\kappa \cdot \text{density}),\, 0.7^2)$ ($\kappa \approx 0.03$ DBS, $0.15$ culture).</li>
+            <li><strong>Reads catch bottlenecks:</strong> e.g. <code>DS4-DC5-10000</code> ($N \approx 10$ across ENV &amp; SEQ repools vs 68–80 healthy). Clamping $N$ to ±3σ added <strong>+173 false SNPs</strong> on ENV/SEQ.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h3>Damage $\delta_s$ &amp; Detectability Contract</h3>
+          <ul>
+            <li><strong>Cycle-0 damage $\delta_s$:</strong> Excess non-recurrent C→T / G→A given $N$. Each lesion reaches $\approx 1/(2T)$ — <strong>25–30×</strong> more high-share errors per unit rate.</li>
+            <li><strong>Clean run split:</strong> Captures heavy damage in BOH22 low-density samples while staying near 0 in undamaged HFS22.</li>
+            <li><strong><code>samples.tsv</code> QC:</strong> Reports <code>prior_genomes</code>, fitted <code>genomes</code>, damage $\delta$, and <code>detection_share = 1/N</code>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="card white mt-16" style="padding: 10px 16px;">
+        <h3 style="margin-bottom:4px;">Template Dropout Explains Missed Minors at 1,000/µL (ENV + SEQ 2-Strain, $N_{\text{prior}} = 30$)</h3>
+        <table class="clean-table" style="font-size:0.60em;">
+          <thead>
+            <tr>
+              <th style="padding:4px 10px;">Minor Fraction</th>
+              <th class="num" style="padding:4px 10px;">Informative Loci</th>
+              <th class="num" style="padding:4px 10px;">Observed Misses</th>
+              <th class="num" style="padding:4px 10px;">Expected Dropouts $\sum e^{-N\cdot f}$</th>
+              <th class="num" style="padding:4px 10px;">Undetectable ($N\cdot f &lt; 1$)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td style="padding:4px 10px;"><strong>1%</strong> ($N\cdot f = 0.30$)</td>
+              <td class="num" style="padding:4px 10px;">324</td>
+              <td class="num" style="padding:4px 10px;"><strong>241</strong></td>
+              <td class="num good" style="padding:4px 10px;">240.0</td>
+              <td class="num" style="padding:4px 10px;">100%</td>
+            </tr>
+            <tr>
+              <td style="padding:4px 10px;"><strong>2%</strong> ($N\cdot f = 0.60$)</td>
+              <td class="num" style="padding:4px 10px;">321</td>
+              <td class="num" style="padding:4px 10px;"><strong>177</strong></td>
+              <td class="num good" style="padding:4px 10px;">176.2</td>
+              <td class="num" style="padding:4px 10px;">100%</td>
+            </tr>
+            <tr>
+              <td style="padding:4px 10px;"><strong>5%</strong> ($N\cdot f = 1.50$)</td>
+              <td class="num" style="padding:4px 10px;">293</td>
+              <td class="num" style="padding:4px 10px;">99</td>
+              <td class="num" style="padding:4px 10px;">65.4</td>
+              <td class="num" style="padding:4px 10px;">0%</td>
+            </tr>
+            <tr>
+              <td style="padding:4px 10px;"><strong>10%</strong> ($N\cdot f = 3.00$)</td>
+              <td class="num" style="padding:4px 10px;">360</td>
+              <td class="num" style="padding:4px 10px;">99</td>
+              <td class="num" style="padding:4px 10px;">17.9</td>
+              <td class="num" style="padding:4px 10px;">0%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <aside class="notes">
+        Two striking findings on this slide. First, we tested whether clamping read-based N to within 3 sigma of the qPCR prior
+        would help high-density sensitivity — it failed decisively, adding +173 false 1-SNP calls on ENV/SEQ and +29 on HFS22 pure 3D7
+        for only +3 real calls, because several 10K/µL libraries really were bottlenecked down to N=4–6.
+        Second, look at the bottom table: at 1,000 parasites/µL (N_prior = 30), pure Poisson template sampling exp(-N*f) predicts
+        240.0 dropouts at 1% (we observed 241) and 176.2 at 2% (we observed 177). Those alleles physically never entered the PCR reaction.
+      </aside>
+    </section>
+
+    <!-- SLIDE 7: ALLELE DATABASE -->
+    <section>
+      <p class="eyebrow">06 · Population Priors (M3, R8)</p>
+      <h2>Cross-Run Allele Database Replaces Pseudo-Pooling</h2>
+      <p class="subtitle">
+        Prior odds come from field samples across <em>other</em> runs — never from the current plate and never
+        from lab controls — so true population alleles gain power while contaminants stay neutral.
+      </p>
+
+      <div class="grid-2">
+        <div class="card accent-blue">
+          <h3>How <code>teaparty db-build</code> Works</h3>
+          <ul>
+            <li><strong>Built from Level 1, not calls:</strong> Prevents errors from reinforcing themselves over successive snapshots.</li>
+            <li><strong>Positive odds (real alleles):</strong> Only major-allele sightings ($\ge 20\%$ share, $\ge 50$ pairs) raise odds:
+              $$\log_{10}\text{odds} = \min\!\big(\omega_{\max},\; \log_{10}(1 + \text{major samples})\big)$$
+            </li>
+            <li><strong>Negative odds (recurring artifacts):</strong> Never a major, seen at $\ge 0.1\%$ in $\ge 3$ samples and $\ge 5\%$ of covering samples → penalized down to $-2.0$.</li>
+            <li><strong>Full audit trail:</strong> Every call that needed the prior is flagged <code>needs_prior=true</code> in <code>calls.tsv</code>.</li>
+          </ul>
+        </div>
+
+        <div class="card white">
+          <h3>DADA2 Pseudo-Pooling vs teaparty DB</h3>
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>Property</th>
+                <th>DADA2 Pseudo</th>
+                <th>teaparty DB</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Source of prior</td>
+                <td>Current plate</td>
+                <td><strong>Other field runs</strong></td>
+              </tr>
+              <tr>
+                <td>Prior strength</td>
+                <td>&gt;100 log₁₀ units</td>
+                <td><strong>Capped (~2–3)</strong></td>
+              </tr>
+              <tr>
+                <td>Plate contaminant</td>
+                <td class="bad">Boosted</td>
+                <td class="good">Neutral / flagged</td>
+              </tr>
+              <tr>
+                <td>Batch invariant?</td>
+                <td class="bad">No</td>
+                <td class="good">Yes (pinned)</td>
+              </tr>
+              <tr>
+                <td>Self-reinforcing?</td>
+                <td class="bad">Within plate</td>
+                <td class="good">No (Level 1 majors)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-3 mt-16">
+        <div class="card accent-teal">
+          <div class="kpi-val dark-teal" style="font-size:1.35em;">+12–14 pts</div>
+          <div class="kpi-desc">Higher 2–5% recovery at 1,000/µL over jackpots alone at matched false-allele rate</div>
+        </div>
+        <div class="card accent-blue">
+          <div class="kpi-val dark-blue" style="font-size:1.35em;">~2× DADA2</div>
+          <div class="kpi-desc">Recovery vs DADA2 <code>pool=false</code> (25/46/61% vs 13/22/29%) with half the false calls (3 vs 6)</div>
+        </div>
+        <div class="card">
+          <div class="kpi-val dark-purple" style="font-size:1.35em;">1.5% of calls</div>
+          <div class="kpi-desc">Only 98 of 6,348 calls on HFS22 required the DB prior — all audited via <code>needs_prior</code></div>
+        </div>
+      </div>
+
+      <aside class="notes">
+        To replace DADA2's pseudo-pooling without losing sensitivity on known population alleles, teaparty builds a versioned
+        allele database directly from Level-1 evidence of field runs (with control samples excluded and the scored run held out).
+        Only major-allele evidence can raise prior odds, and recurring low-share errors get negative odds.
+        This lifts 2–5% recovery at 1,000/µL by 12–14 percentage points with zero increase in false alleles — and zero help to plate contaminants.
+      </aside>
+    </section>
+
+    <!-- SLIDE 8: ARTIFACT & CONTAMINATION FLAGS -->
+    <section>
+      <p class="eyebrow">07 · Interpretability (M2 &amp; M5)</p>
+      <h2>Artifact &amp; Contamination Flags — Never Silent Filters</h2>
+      <p class="subtitle">
+        Hard filters erase real biology (mosaic strains in multi-clone infections, microsatellite variation in field
+        parasites). <code>calls.tsv</code> tags likely mechanisms while preserving every call for downstream tools.
+      </p>
+
+      <div class="grid-2">
+        <div class="card white">
+          <h3>Seven Per-Call Mechanism Flags</h3>
+          <table class="clean-table" style="font-size:0.64em;">
+            <tbody>
+              <tr><td><span class="pill red">chimera</span></td><td>Exact prefix of one called allele + suffix of another</td></tr>
+              <tr><td><span class="pill amber">stutter</span></td><td>1 homopolymer (≥5 bp) or repeat-unit (≤6 bp) indel, &lt;25%</td></tr>
+              <tr><td><span class="pill purple">damage</span></td><td>1 C→T/G→A where fitted $\delta$ raises null tail ≥0.5 log₁₀</td></tr>
+              <tr><td><span class="pill blue">single_read_site</span></td><td>Edits outside overlap at calibrated site &gt;2× class rate</td></tr>
+              <tr><td><span class="pill">low_confidence</span></td><td>Marginal tail (within 2 log₁₀) &amp; $N\cdot f &lt; 2$ or <code>needs_prior</code></td></tr>
+              <tr><td><span class="pill orange">cross_talk</span></td><td>Major elsewhere in run; count plausible as negative leakage</td></tr>
+              <tr><td><span class="pill teal">plate_match</span></td><td>Reproduces ≥50% of another sample's majors (opt-in)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card white">
+          <h3>M2 Flag Separation Across 5 Runs</h3>
+          <div class="legend-row">
+            <span><span class="legend-dot" style="background:#e05a2b;"></span>Novel false alleles flagged</span>
+            <span><span class="legend-dot" style="background:#2563eb;"></span>Real minor calls flagged</span>
+          </div>
+
+          <div class="hbar-row">
+            <span><strong>AAD1017ZANZ</strong> (test)</span>
+            <div>
+              <div class="hbar-track" style="margin-bottom:4px;"><div class="hbar-fill" style="width:79%;background:#e05a2b;"></div></div>
+              <div class="hbar-track"><div class="hbar-fill" style="width:17%;background:#2563eb;"></div></div>
+            </div>
+            <span style="font-family:var(--r-code-font);text-align:right;"><strong>79%</strong> / 17%</span>
+          </div>
+
+          <div class="hbar-row">
+            <span><strong>NICD</strong> (test)</span>
+            <div>
+              <div class="hbar-track" style="margin-bottom:4px;"><div class="hbar-fill" style="width:71%;background:#e05a2b;"></div></div>
+              <div class="hbar-track"><div class="hbar-fill" style="width:32%;background:#2563eb;"></div></div>
+            </div>
+            <span style="font-family:var(--r-code-font);text-align:right;"><strong>71%</strong> / 32%</span>
+          </div>
+
+          <div class="hbar-row">
+            <span><strong>ENV_MixtureCTRL</strong></span>
+            <div>
+              <div class="hbar-track" style="margin-bottom:4px;"><div class="hbar-fill" style="width:73%;background:#e05a2b;"></div></div>
+              <div class="hbar-track"><div class="hbar-fill" style="width:36%;background:#2563eb;"></div></div>
+            </div>
+            <span style="font-family:var(--r-code-font);text-align:right;"><strong>73%</strong> / 36%</span>
+          </div>
+
+          <div class="hbar-row">
+            <span><strong>BOH22</strong></span>
+            <div>
+              <div class="hbar-track" style="margin-bottom:4px;"><div class="hbar-fill" style="width:63%;background:#e05a2b;"></div></div>
+              <div class="hbar-track"><div class="hbar-fill" style="width:21%;background:#2563eb;"></div></div>
+            </div>
+            <span style="font-family:var(--r-code-font);text-align:right;"><strong>63%</strong> / 21%</span>
+          </div>
+
+          <div class="hbar-row" style="margin-bottom:4px;">
+            <span><strong>HFS22</strong></span>
+            <div>
+              <div class="hbar-track" style="margin-bottom:4px;"><div class="hbar-fill" style="width:39%;background:#e05a2b;"></div></div>
+              <div class="hbar-track"><div class="hbar-fill" style="width:17%;background:#2563eb;"></div></div>
+            </div>
+            <span style="font-family:var(--r-code-font);text-align:right;"><strong>39%</strong> / 17%</span>
+          </div>
+
+          <p style="margin-top:12px;">
+            <code>single_read_site</code> flags <strong>10–15%</strong> of novel false vs <strong>0–4%</strong> real minors;
+            <code>cross_talk</code> flags <strong>53–57%</strong> of negative-control calls vs ≤2% real minors.
+          </p>
+        </div>
+      </div>
+
+      <aside class="notes">
+        Every remaining false allele is also much easier to audit now. Without changing any calling decision, M2 flags
+        63–73% of remaining novel false alleles on ENV/SEQ/BOH22, and generalizes even more sharply to the unseen hold-outs:
+        71% on NICD and 79% on AAD1017ZANZ coded mixtures (vs only 17% of real minors on AAD).
+        Contamination is handled as a separate optional step (M5) that uses the plate's negative controls to estimate cross-talk
+        and flags 53–57% of negative-control calls while touching ≤2% of real minors.
+      </aside>
+    </section>
+
+    <!-- SLIDE 9: BENCHMARKS (VERTICAL STACK) -->
+    <section>
+      <!-- 9a: Hold-out 1 NICD -->
+      <section>
+        <p class="eyebrow">08 · Held-Out Validation (M6)</p>
+        <h2>Hold-Out 1: NICD Dilution Series (NextSeq 2000)</h2>
+        <p class="subtitle">
+          Never used for tuning. W2 at 2% in D10 (DS4-DC2) across 10–10,000 parasites/µL, with field-only
+          database from AAD1017ZANZ and pinned run calibration.
+        </p>
+
+        <div class="grid-2">
+          <div class="card white">
+            <h3>W2 2% Minor Recovery (%)</h3>
+            <div class="legend-row">
+              <span><span class="legend-dot" style="background:#0d9488;"></span>teaparty (no plate oracle)</span>
+              <span><span class="legend-dot" style="background:#2563eb;"></span>DADA2 default (plate oracle)</span>
+            </div>
+            <svg viewBox="0 0 500 260" width="100%" height="240">
+              <line x1="48" y1="220" x2="480" y2="220" stroke="#cbd5e1" stroke-width="1.5" />
+              <line x1="48" y1="173" x2="480" y2="173" stroke="#e2e8f0" />
+              <line x1="48" y1="126" x2="480" y2="126" stroke="#e2e8f0" />
+              <line x1="48" y1="79" x2="480" y2="79" stroke="#e2e8f0" />
+              <line x1="48" y1="32" x2="480" y2="32" stroke="#e2e8f0" />
+              <text x="40" y="224" text-anchor="end" font-size="13" fill="#64748b">0%</text>
+              <text x="40" y="177" text-anchor="end" font-size="13" fill="#64748b">25%</text>
+              <text x="40" y="130" text-anchor="end" font-size="13" fill="#64748b">50%</text>
+              <text x="40" y="83" text-anchor="end" font-size="13" fill="#64748b">75%</text>
+              <text x="40" y="36" text-anchor="end" font-size="13" fill="#64748b">100%</text>
+
+              <!-- 10/uL: 16 vs 18 -->
+              <rect x="78" y="190" width="34" height="30" rx="5" fill="#0d9488" />
+              <text x="95" y="183" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">16%</text>
+              <rect x="118" y="186" width="34" height="34" rx="5" fill="#2563eb" opacity="0.72" />
+              <text x="135" y="179" text-anchor="middle" font-size="13" fill="#475569">18%</text>
+              <text x="115" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">10/µL</text>
+
+              <!-- 100/uL: 74 vs 86 -->
+              <rect x="182" y="81" width="34" height="139" rx="5" fill="#0d9488" />
+              <text x="199" y="74" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">74%</text>
+              <rect x="222" y="58" width="34" height="162" rx="5" fill="#2563eb" opacity="0.72" />
+              <text x="239" y="51" text-anchor="middle" font-size="13" fill="#475569">86%</text>
+              <text x="219" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">100/µL</text>
+
+              <!-- 1K/uL: 95 vs 99 -->
+              <rect x="286" y="41" width="34" height="179" rx="5" fill="#0d9488" />
+              <text x="303" y="34" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">95%</text>
+              <rect x="326" y="34" width="34" height="186" rx="5" fill="#2563eb" opacity="0.72" />
+              <text x="343" y="27" text-anchor="middle" font-size="13" fill="#475569">99%</text>
+              <text x="323" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">1K/µL</text>
+
+              <!-- 10K/uL: 97 vs 97 -->
+              <rect x="390" y="37" width="34" height="183" rx="5" fill="#0d9488" />
+              <text x="407" y="30" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">97%</text>
+              <rect x="430" y="37" width="34" height="183" rx="5" fill="#2563eb" opacity="0.72" />
+              <text x="447" y="30" text-anchor="middle" font-size="13" fill="#475569">97%</text>
+              <text x="427" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">10K/µL</text>
+            </svg>
+          </div>
+
+          <div class="card white">
+            <h3>Novel False Alleles per Mixture (Lower is Better)</h3>
+            <div class="legend-row">
+              <span><span class="legend-dot" style="background:#0d9488;"></span>teaparty</span>
+              <span><span class="legend-dot" style="background:#e05a2b;"></span>DADA2 default</span>
+            </div>
+            <svg viewBox="0 0 500 260" width="100%" height="240">
+              <line x1="44" y1="220" x2="480" y2="220" stroke="#cbd5e1" stroke-width="1.5" />
+              <line x1="44" y1="173" x2="480" y2="173" stroke="#e2e8f0" />
+              <line x1="44" y1="126" x2="480" y2="126" stroke="#e2e8f0" />
+              <line x1="44" y1="79" x2="480" y2="79" stroke="#e2e8f0" />
+              <line x1="44" y1="32" x2="480" y2="32" stroke="#e2e8f0" />
+              <text x="36" y="224" text-anchor="end" font-size="13" fill="#64748b">0</text>
+              <text x="36" y="177" text-anchor="end" font-size="13" fill="#64748b">20</text>
+              <text x="36" y="130" text-anchor="end" font-size="13" fill="#64748b">40</text>
+              <text x="36" y="83" text-anchor="end" font-size="13" fill="#64748b">60</text>
+              <text x="36" y="36" text-anchor="end" font-size="13" fill="#64748b">80</text>
+
+              <!-- 10/uL: 14.5 vs 10.5 -->
+              <rect x="76" y="186" width="34" height="34" rx="5" fill="#0d9488" />
+              <text x="93" y="179" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">14.5</text>
+              <rect x="116" y="195" width="34" height="25" rx="5" fill="#e05a2b" opacity="0.85" />
+              <text x="133" y="188" text-anchor="middle" font-size="13" fill="#c2410c">10.5</text>
+              <text x="113" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">10/µL</text>
+
+              <!-- 100/uL: 3 vs 73 -->
+              <rect x="180" y="213" width="34" height="7" rx="3" fill="#0d9488" />
+              <text x="197" y="206" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">3</text>
+              <rect x="220" y="48" width="34" height="172" rx="5" fill="#e05a2b" opacity="0.85" />
+              <text x="237" y="41" text-anchor="middle" font-size="13.5" font-weight="700" fill="#c2410c">73</text>
+              <text x="217" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">100/µL</text>
+
+              <!-- 1K/uL: 1 vs 64 -->
+              <rect x="284" y="217" width="34" height="3" rx="2" fill="#0d9488" />
+              <text x="301" y="210" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1</text>
+              <rect x="324" y="70" width="34" height="150" rx="5" fill="#e05a2b" opacity="0.85" />
+              <text x="341" y="63" text-anchor="middle" font-size="13.5" font-weight="700" fill="#c2410c">64</text>
+              <text x="321" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">1K/µL</text>
+
+              <!-- 10K/uL: 3 vs 43 -->
+              <rect x="388" y="213" width="34" height="7" rx="3" fill="#0d9488" />
+              <text x="405" y="206" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">3</text>
+              <rect x="428" y="119" width="34" height="101" rx="5" fill="#e05a2b" opacity="0.85" />
+              <text x="445" y="112" text-anchor="middle" font-size="13.5" font-weight="700" fill="#c2410c">43</text>
+              <text x="425" y="245" text-anchor="middle" font-size="14" font-weight="600" fill="#1e293b">10K/µL</text>
+            </svg>
+          </div>
+        </div>
+
+        <div class="takeaway mt-16">
+          <strong>Pure 3D7 dilution series (10 / 100 / 1K / 10K per µL):</strong>
+          <code>teaparty</code> makes <strong>12 / 7 / 1 / 0</strong> novel false alleles per sample vs
+          DADA2's <strong>31 / 59 / 35 / 60</strong>.
+        </div>
+        <span class="down-cue">↓ Press Down for Hold-out 2 (AAD1017ZANZ) &amp; Training Summary</span>
+
+        <aside class="notes">
+          This is our first unseen hold-out run from NICD on a NextSeq 2000. Without touching a single parameter on NICD,
+          teaparty reaches 95% and 97% 2% minor recovery at 1K and 10K/µL (matching DADA2's 97% at 10K/µL), while making
+          14–64× fewer false alleles (1 vs 64 at 1K/µL; 3 vs 43 at 10K/µL). Pure 3D7 controls drop to 0–1 novel false calls at 1K–10K/µL vs DADA2's 35–60.
+          Press Down for Hold-out 2: our 653-sample real field plate from Zanzibar.
+        </aside>
+      </section>
+
+      <!-- 9b: Hold-out 2 AAD1017ZANZ -->
+      <section>
+        <p class="eyebrow">08b · Held-Out Validation (M6)</p>
+        <h2>Hold-Out 2: AAD1017ZANZ (653-Sample Field Plate)</h2>
+        <p class="subtitle">
+          559 field samples + 63 coded mixtures (10 / 100 / 1,000/µL) + water negatives.
+          Database built exclusively from a separate field run (AE_RND3, 178 field samples, controls excluded).
+        </p>
+
+        <div class="card white">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>Density</th>
+                <th>Caller</th>
+                <th class="num">≤1%</th>
+                <th class="num">2%</th>
+                <th class="num">5%</th>
+                <th class="num">10%</th>
+                <th class="num">Novel / mix</th>
+                <th class="num">Other-strain / mix</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td rowspan="2"><strong>10 / µL</strong> (n=13)</td>
+                <td>DADA2 default</td>
+                <td class="num">1%</td><td class="num">2%</td><td class="num">24%</td><td class="num">38%</td>
+                <td class="num">6</td><td class="num">3</td>
+              </tr>
+              <tr>
+                <td><strong>teaparty</strong></td>
+                <td class="num">1%</td><td class="num">0%</td><td class="num">19%</td><td class="num">34%</td>
+                <td class="num good">2</td><td class="num good">0</td>
+              </tr>
+              <tr>
+                <td rowspan="2"><strong>100 / µL</strong> (n=15)</td>
+                <td>DADA2 default</td>
+                <td class="num">15%</td><td class="num">22%</td><td class="num">43%</td><td class="num">63%</td>
+                <td class="num">14</td><td class="num">4</td>
+              </tr>
+              <tr>
+                <td><strong>teaparty</strong></td>
+                <td class="num">13%</td><td class="num">22%</td><td class="num">44%</td><td class="num">62%</td>
+                <td class="num good">9</td><td class="num good">1</td>
+              </tr>
+              <tr>
+                <td rowspan="2" style="border-bottom:none;"><strong>1,000 / µL</strong> (n=33)</td>
+                <td>DADA2 default</td>
+                <td class="num">68%</td><td class="num">76%</td><td class="num">94%</td><td class="num">97%</td>
+                <td class="num">10</td><td class="num">5</td>
+              </tr>
+              <tr>
+                <td><strong>teaparty</strong></td>
+                <td class="num">63%</td><td class="num">76%</td><td class="num">93%</td><td class="num">98%</td>
+                <td class="num">10</td><td class="num good">0</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-3 mt-16">
+          <div class="card accent-teal">
+            <h3>Matched Sensitivity</h3>
+            <p>Identical 2/5/10% minor recovery to DADA2 at 100–1,000/µL on a real field plate, with fewer novel false alleles at 10–100/µL (2–9 vs 6–14).</p>
+          </div>
+          <div class="card accent-blue">
+            <h3>Zero Contamination Oracle</h3>
+            <p><strong>0–1</strong> other-strain calls per mixture (DADA2: <strong>3–5</strong>); negative calls drop <strong>844 → 464</strong>.</p>
+          </div>
+          <div class="card">
+            <h3>Field Samples &amp; Speed</h3>
+            <p>Median <strong>234</strong> calls/sample (DADA2: 228); M2 flags <strong>79%</strong> of mixture novel false vs 17% real minors. Runtime: <strong>134 s</strong>.</p>
+          </div>
+        </div>
+
+        <aside class="notes">
+          AAD1017ZANZ is our closest test to routine surveillance: 559 real field samples mixed with 63 coded mixtures and water blanks.
+          Using a completely independent field database from AE_RND3, teaparty matches DADA2's recovery at 100 and 1,000/µL,
+          cuts novel false alleles at 10 and 100/µL (2 vs 6; 9 vs 14), and virtually eliminates other-strain contamination (0–1 vs 3–5 per mixture).
+        </aside>
+      </section>
+
+      <!-- 9c: Training Summary -->
+      <section>
+        <p class="eyebrow">08c · Training Benchmarks</p>
+        <h2>Training Runs Summary (ENV + ISGlobal)</h2>
+        <p class="subtitle">
+          How the defaults perform across the four training runs used to fit constants and verify M1–M5.
+        </p>
+
+        <div class="card white">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>Caller</th>
+                <th class="num">ENV 10K (2/5/10%)</th>
+                <th class="num">ENV 10K False</th>
+                <th class="num">ISG SNP (1/2/5%)</th>
+                <th class="num">ISG Indels</th>
+                <th class="num">Joined 3D7 Match</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>DADA2 <code>pool=false</code> (1e-40)</td>
+                <td class="num">45 / 68 / 57%</td>
+                <td class="num">9</td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num">1 / 6</td>
+              </tr>
+              <tr>
+                <td>DADA2 default (pseudo)</td>
+                <td class="num">89 / 94 / 89%</td>
+                <td class="num">5</td>
+                <td class="num">47 / 72 / 82%</td>
+                <td class="num">66%</td>
+                <td class="num">1 / 6</td>
+              </tr>
+              <tr>
+                <td><strong>teaparty (v3 defaults)</strong></td>
+                <td class="num good">81 / 96 / 90%</td>
+                <td class="num good">2</td>
+                <td class="num">44 / 68 / 81%</td>
+                <td class="num good">78%</td>
+                <td class="num good">6 / 6</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="takeaway mt-20">
+          At 10,000/µL and on ISGlobal, <code>teaparty</code> approaches DADA2's plate-oracle recovery with
+          <strong>2.5× fewer false alleles</strong>, recovers <strong>+12 points more indel-only minors</strong>,
+          and makes joined-locus alleles consistent across runs (<strong>6/6</strong> vs <strong>1/6</strong>).
+        </div>
+
+        <aside class="notes">
+          For completeness, here is the training-run summary across ENV and ISGlobal: strong sensitivity without pseudo-pooling,
+          2.5× lower false alleles than DADA2 at 10K/µL, +12 points on indel-only minors, and 6/6 cross-run stability at non-overlapping loci.
+        </aside>
+      </section>
+    </section>
+
+    <!-- SLIDE 10: WORKFLOW & NEXT STEPS -->
+    <section class="dark-slide" data-background-color="#16233a">
+      <p class="eyebrow">09 · Production Workflow &amp; Roadmap</p>
+      <h2>Fast, Deterministic, Drop-In Compatible</h2>
+      <p class="subtitle">
+        Single Rust binary · deterministic across thread counts &amp; CPU architectures (x86_64 Linux &amp; arm64 macOS) ·
+        v1.0-compatible outputs for <code>teaparty annotate</code>, <code>moire</code>, and <code>pfaser</code>.
+      </p>
+
+      <pre><code class="language-bash"># 1. Pass 1: merge pairs &amp; write immutable Level-1 Parquet once
+teaparty call --derep-dir derep/ --amplicon-info amplicon_info.tsv --reference reference.fasta \
+  --level1-dir level1/ --run-name RUN_01 -t 8
+
+# 2. Fit pinned run calibration (content-hashed, no sample IDs)
+teaparty calibrate-run --from-level1 level1/ --run-name RUN_01 -o calibration.tsv -t 8
+
+# 3. Call samples (batch-invariant: full run or single --sample)
+teaparty call --from-level1 level1/ --run-name RUN_01 --amplicon-info amplicon_info.tsv \
+  --model --calibration calibration.tsv --db field_db.tsv --densities qpcr.tsv \
+  --contamination -o dada2.clusters.txt -t 8
+
+# 4. Downstream annotation unchanged
+teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --amplicon-info amplicon_info.tsv</code></pre>
+
+      <div class="grid-3 mt-16">
+        <div class="card">
+          <h3>Output Contract</h3>
+          <ul>
+            <li><code>dada2.clusters.txt</code> (v1.0 schema)</li>
+            <li><code>calls.tsv</code> (tail, odds, <code>needs_prior</code>, flags)</li>
+            <li><code>samples.tsv</code> (<code>prior_genomes</code>, <code>genomes</code>, $\delta$, <code>1/N</code>)</li>
+            <li><code>flags.tsv</code> &amp; <code>contamination.tsv</code></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Verified Engineering</h3>
+          <ul>
+            <li><strong>134 s</strong> for 653 samples from Level 1 (12 GB peak).</li>
+            <li><strong>49 unit tests</strong> + integration tests passing.</li>
+            <li><strong>Bit-for-bit R7 check</strong> verified on HFS22 &amp; ENV.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>What's Next</h3>
+          <ul>
+            <li>Wire <code>calibrate-run</code> + <code>call --model</code> into <code>mad4hatter</code> Nextflow.</li>
+            <li>Cross-run locus error model &amp; evidence-bundle DB store.</li>
+            <li>Evaluate on MedGenome <code>mixedctrl</code> (NovaSeq).</li>
+          </ul>
+        </div>
+      </div>
+
+      <aside class="notes">
+        To wrap up: the entire pipeline is a single Rust binary with four clean commands. Pass 1 writes Level-1 Parquet once;
+        calibrate-run pins the run's error model; call --model --calibration calls every sample independently and writes both
+        the legacy dada2.clusters.txt and the new evidence tables (calls.tsv, samples.tsv, contamination.tsv).
+        Next steps are integrating this into the Nextflow pipeline, building the cross-run locus error model and bundle store,
+        and evaluating on MedGenome NovaSeq controls. Happy to take questions!
+      </aside>
+    </section>
+
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/notes/notes.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/math/math.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/highlight.js"></script>
+<script>
+  Reveal.initialize({
+    width: 1280,
+    height: 720,
+    margin: 0.04,
+    hash: true,
+    slideNumber: 'c/t',
+    transition: 'slide',
+    backgroundTransition: 'fade',
+    center: false,
+    plugins: [RevealNotes, RevealMath.KaTeX, RevealHighlight]
+  });
+
+  // Interactive N jackpot widget on Slide 5b
+  const nPresets = {
+    20: {
+      c1: '1 / (2 · 20 · 1.9) = 1.32%',
+      c0: '1 / (2 · 20) = 2.50%',
+      tail: '−3.1',
+      pct: 72,
+      pillClass: 'red',
+      verdict: 'NOT CALLED — plausible cycle-1 jackpot',
+      desc: 'At N = 20, one early polymerase error averages 1.32% and easily reaches 2.0% under Gamma(8, 8) amplification noise. Without database support, it sits squarely inside the error tail.'
+    },
+    50: {
+      c1: '1 / (2 · 50 · 1.9) = 0.53%',
+      c0: '1 / (2 · 50) = 1.00%',
+      tail: '−5.8',
+      pct: 36,
+      pillClass: 'amber',
+      verdict: 'CALLED — flagged low_confidence (N·f < 2)',
+      desc: 'At N = 50, a cycle-1 error averages only 0.53%. Reaching 2.0% requires a ~3.8× amplification tail event (P ≈ 10⁻⁵·⁸), passing the 10⁻⁵ neutral threshold while flagging the marginal zone.'
+    },
+    300: {
+      c1: '1 / (2 · 300 · 1.9) = 0.09%',
+      c0: '1 / (2 · 300) = 0.17%',
+      tail: '−18.4',
+      pct: 6,
+      pillClass: 'teal',
+      verdict: 'CALLED — high confidence',
+      desc: 'At N = 300 (10,000 parasites/µL DBS), a cycle-1 error stays below 0.1%. A 2.0% candidate is >20× larger than any early jackpot and separates cleanly from noise.'
+    }
+  };
+
+  function renderNCard(key) {
+    const d = nPresets[key];
+    document.getElementById('revealNCard').innerHTML = `
+      <div style="display:grid;grid-template-columns:1.1fr 0.85fr 1.25fr;gap:20px;align-items:start;">
+        <div>
+          <div class="kpi-desc">Cycle-1 polymerase error mean</div>
+          <div style="font-family:var(--r-code-font);font-size:0.95em;font-weight:800;margin-top:6px;color:var(--navy);">${d.c1}</div>
+          <div class="kpi-desc" style="margin-top:8px;">Cycle-0 damage: <code>${d.c0}</code></div>
+        </div>
+        <div>
+          <div class="kpi-desc">Null tail log₁₀ P(Y ≥ 20)</div>
+          <div style="font-family:var(--r-code-font);font-size:1.45em;font-weight:800;margin-top:4px;color:var(--navy);">${d.tail}</div>
+          <div class="hbar-track" style="margin-top:8px;height:14px;">
+            <div class="hbar-fill" style="width:${d.pct}%;background:#e05a2b;"></div>
+          </div>
+        </div>
+        <div>
+          <div class="kpi-desc">Caller decision (threshold −5.0)</div>
+          <div style="margin-top:10px;"><span class="pill ${d.pillClass}" style="font-size:0.66em;padding:6px 12px;border-radius:10px;line-height:1.35;">${d.verdict}</span></div>
+        </div>
+      </div>
+      <p style="margin-top:18px;font-size:0.78em;color:var(--muted);line-height:1.45;">${d.desc}</p>
+    `;
+  }
+
+  document.getElementById('revealNTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('.n-btn');
+    if (!btn) return;
+    document.querySelectorAll('#revealNTabs .n-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderNCard(btn.dataset.n);
+  });
+  renderNCard('20');
+</script>
+</body>
+</html>

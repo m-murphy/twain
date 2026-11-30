@@ -541,7 +541,8 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
                         if let (Region::Both, Some(k), true) =
                             (region(par.span, pos as usize), transition_index(from, to), (0.01..0.2).contains(&x))
                         {
-                            let known_db = p.db.get(&(l.locus.clone(), s.seq.to_vec())).is_some_and(|&o| o > 0.0);
+                            let known_db = p.db_weight > 0.0
+                                && p.db.get(&(l.locus.clone(), s.seq.to_vec())).is_some_and(|&o| o > 0.0);
                             if !known_db {
                                 c.tail.obs.push((k, x, (l.locus.clone(), *id, e.clone())));
                             }

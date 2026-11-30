@@ -159,11 +159,14 @@ enum Command {
         #[arg(long)]
         intermediates: Option<PathBuf>,
     },
-    /// Call alleles from the demultiplexed store (replaces DADA2; work in progress).
+    /// Call alleles from the demultiplexed store or archived Level-1 Parquet (replaces DADA2).
     ///
-    /// Pass 1 merges each read pair into one haplotype and dereplicates per sample and locus.
-    /// Pass 2 is currently a placeholder read-count and share threshold. Writes
-    /// dada2.clusters.txt in the v1.0 layout.
+    /// Pass 1 merges each read pair into one haplotype (with overlap spans and resolved
+    /// disagreements) and optionally writes immutable Level-1 Parquet (`--level1-dir`). Pass 2
+    /// (`--model`) tests candidates against a physical error model of PCR jackpots, DNA damage,
+    /// empirical-Bayes site rates, and optional cross-run allele priors (`--db`) and pinned run
+    /// calibration (`--calibration`). Writes `dada2.clusters.txt` in the v1.0 layout plus
+    /// `calls.tsv` and `samples.tsv`.
     Call {
         /// Directory with <sample>.derep.{tsv,bin} from `teaparty demux --derep-dir`.
         #[arg(long, required_unless_present = "from_level1")]
@@ -246,7 +249,8 @@ enum Command {
         #[arg(long)]
         no_site_rates: bool,
         /// Contamination step after calling: flags cross-talk and plate-sample matches in
-        /// flags.tsv and contamination.tsv (calls are never removed).
+        /// flags.tsv and contamination.tsv, and populates crosstalk_p and plate_match_frac in
+        /// calls.tsv (NA without this flag; calls are never removed).
         #[arg(long)]
         contamination: bool,
         /// Contamination: case-insensitive substrings marking negative controls, comma-separated.

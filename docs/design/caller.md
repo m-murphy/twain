@@ -461,11 +461,12 @@ loaded with the `lab_strain` tag.
 ## Output
 
 Implemented (`call --model`): `calls.tsv` (reads, share, log10 null tail, log10 prior odds,
-`needs_prior`, artifact and contamination flags per call), `samples.tsv` (pairs, loci called,
-`prior_genomes`, fitted `genomes`, damage, detection share 1/*N*), `candidates.tsv` (every
-haplotype tested), `flags.tsv` and `contamination.tsv` (with `--contamination`). The design
-below is the target; `posterior` is not computed yet (a calibrated posterior gained little over
-the tail threshold, RESEARCH.md §7).
+`needs_prior`, dedicated numeric per-mechanism scores `expected_templates`, `chimera_score`,
+`stutter_rate`, `damage_delta`, `single_read_ratio`, `crosstalk_p`, `plate_match_frac`, and
+`;`-joined `flags`), `samples.tsv` (pairs, loci called, `prior_genomes`, fitted `genomes`,
+damage, detection share 1/*N*), `candidates.tsv` (every haplotype tested), `flags.tsv` and
+`contamination.tsv` (with `--contamination`). The design below is the original target; `posterior`
+is not computed yet (a calibrated posterior gained little over the tail threshold, RESEARCH.md §7).
 
 `dada2.clusters.txt` keeps the v1.0 columns. Added per call:
 
@@ -490,7 +491,7 @@ probability per call, and which loci could have seen a minor at all.
 For non-overlapping amplicons the sequence column keeps the v1.0 N-joined form for
 compatibility. The two segments are written to a separate column.
 
-## As built (2026-11-29)
+## As built (2026-11-30)
 
 `teaparty call --model` implements most of the design; where it differs, the measurements
 below decided it (details and every number in RESEARCH.md §7).
@@ -515,36 +516,44 @@ alone or inside the full run (R7).
   lineage) reaching 1/(2T(1+η)^c) of the parent; damage as a cycle-0 jackpot with a per-sample
   rate. T = the sample's *N* × the parent's share. *N* is the same at every locus (deep loci
   amplify faster; they don't hold more genomes).
-- *N* per sample: estimated from the sample's own A→G/T→C errors with site-specific rates
-  (hotspot sites included at their own rates), around a log-normal qPCR prior
-  (κ × density, σ 0.7). This catches bottlenecked libraries that κ × density alone misses;
-  clamping *N* to within ±3σ of the prior hurt clearly on the training runs.
-- Calling: greedy by abundance, null tail < 10^−(4 − log10 prior odds). Per-call artifact flags
-  (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) are emitted in
-  `calls.tsv` without removing calls. No backward pruning, no calibrated posterior yet.
+- *N* per sample: estimated from the sample's own A→G/T→C errors in [1%, 20%) (≥ 4 read pairs)
+  using discrete Negative Binomial read sampling (`nb_upper`) at each parent's depth and
+  site-specific rates, excluding positive-odds `--db` alleles, around a log-normal qPCR prior
+  (κ × density, σ 0.7; uninformative empty tails fall back to the prior or conservative *N* = 2,
+  and pure MLE uses a weak N(log 30, 2.5²) regulariser). This catches bottlenecked libraries
+  that κ × density alone misses; clamping *N* to within ±3σ of the prior hurt clearly on the
+  training runs.
+- Calling: greedy by abundance, null tail < 10^−(5 − log10 prior odds). Per-call artifact flags
+  (`chimera`, `stutter`, `damage`, `single_read_site`, `low_confidence`) and dedicated numeric
+  scores (`expected_templates`, `chimera_score`, `stutter_rate`, `damage_delta`,
+  `single_read_ratio`, `crosstalk_p`, `plate_match_frac`) are emitted in `calls.tsv` without
+  removing calls. No backward pruning, no calibrated posterior yet.
 
 **Allele database** (`src/db.rs`, `teaparty db-build`). Built from level 1, not calls: odds rise
 only with major-allele evidence (≥ 20%, ≥ 50 pairs), fall for never-major haplotypes seen at
-low share in ≥ 3 samples. A field-only snapshot (AAD1017ZANZ, controls left out) is the prior
-for every scored run.
+low share in ≥ 3 samples. A field-only snapshot (AAD1017ZANZ for NICD; AE_RND3 for AAD1017ZANZ;
+controls left out) is the prior for every scored run.
 
 **What didn't work, and why it's not in:** a uniform per-sample error scale (no effect);
 estimating *N* without site rates (misses hotspot jackpots); heavier amplification noise
 (α 2) and κ 0.04 (cost recovery); stronger database penalties (the remaining artifacts sit far
 below any reasonable prior).
 
-**Results.** Training runs, at matched false-allele rates, beat DADA2 `pool=false` everywhere
-and approach DADA2 with pseudo-pooling at 10,000/µL (81/95/89% recovery at 2/5/10% with 2 false
-alleles per mixture, against 89/94/89% with 5). On the held-out NICD run (never tuned on):
+**Results.** Training runs, at matched or lower false-allele rates, beat DADA2 `pool=false`
+everywhere and approach DADA2 with pseudo-pooling at 10,000/µL (81/96/90% recovery at 2/5/10%
+with 2 false alleles per mixture, against 89/94/89% with 5; ISGlobal 44/68/81% SNP, 78% indel,
+67% joined, 16 false/mixture). On the held-out NICD run (never tuned on):
 
 | | W2 2% recovery, 10 / 100 / 1K / 10K per µL | false alleles per mixture | per pure 3D7 sample, 10 / 100 / 1K / 10K |
 |---|---|---|---|
 | DADA2 default | 18 / 86 / 99 / 97% | 10.5 / 73 / 64 / 43 | 31 / 59 / 35 / 60 |
-| teaparty `--model` | 16 / 78 / 93 / 96% | 21 / 3.5 / 0.5 / 2 | 17.5 / 6.5 / 1 / 0 |
+| teaparty `--model` | 16 / 74 / 95 / 97% | 14.5 / 3 / 1 / 3 | 12 / 7 / 1 / 0 |
 
-Nearly DADA2's sensitivity to a 2% minor, without the plate, with 20–100× fewer false alleles.
-Weak spots: 1–10/µL samples, ENV at 1,000/µL (DADA2's plate oracle still recovers more), and
-water negatives (hundreds of calls for every caller: contamination, M5).
+Matches DADA2's sensitivity to a 2% minor at 10K/µL without the plate, with 14–64× fewer false
+alleles at 100–10K/µL. On held-out AAD1017ZANZ (653-sample field plate): 10/µL 1/0/19/34% (2/0
+novel/other vs DADA2 6/3), 100/µL 13/22/44/62% (9/1 vs 14/4), 1K/µL 63/76/93/98% (10/0 vs 10/5),
+field median 234 calls/sample, negative calls 464 vs 844. Weak spots: 1–10/µL samples, ENV at
+1,000/µL (DADA2's plate oracle still recovers more), and water negatives (contamination, M5).
 
 ## Plan
 

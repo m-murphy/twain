@@ -90,11 +90,9 @@ pub struct StoredAmplicon {
     /// The DADA2-style input name, `<amplicon>_<sample>_trimmed`.
     pub name: String,
     pub f_seqs: Vec<Vec<u8>>,
-    pub f_counts: Vec<u32>,
     /// Mean Phred score per position of each forward unique.
     pub f_quals: Vec<Vec<f32>>,
     pub r_seqs: Vec<Vec<u8>>,
-    pub r_counts: Vec<u32>,
     pub r_quals: Vec<Vec<f32>>,
     /// (forward unique, reverse unique, read pairs), 0-based, in first-appearance order.
     pub pairs: Vec<(u32, u32, u32)>,
@@ -154,10 +152,8 @@ pub fn read(dir: &Path, sample: &str) -> Result<Vec<StoredAmplicon>> {
         out.push(StoredAmplicon {
             name: f[c_name].to_string(),
             f_seqs,
-            f_counts,
             f_quals,
             r_seqs,
-            r_counts,
             r_quals,
             pairs: pf.iter().zip(&pr).zip(&pc).map(|((&a, &b), &c)| (a - 1, b - 1, c)).collect(),
         });
