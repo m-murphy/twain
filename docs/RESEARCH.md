@@ -558,3 +558,21 @@ minor allele at 10,000/µL, the minor dropout rate at 1,000/µL gives N by exp(�
 mixtures, N at 1,000/µL has median 26 (IQR 9–54; individual libraries from 4 to 78), so
 κ ≈ 0.026 for ENV DBS, close to the 0.03 default. The spread between libraries is why per-sample
 *N* (around the qPCR prior) matters more than the exact κ.
+
+**Contamination step (M5, first version)** (`call --contamination`, `src/contam.rs`,
+`bench/eval_flags.py`). Water/blank negatives mostly hold 1–500 read pairs (10⁻⁸–10⁻⁵ of the
+run), 40–80% of them alleles that are majors elsewhere: cross-talk. A few are contaminated wells
+(NICD water rep 2: 15 M pairs, 5.5% of the run). ENV's other-strain calls in QC-kept samples
+(116) are well-level, at a median 14% share; 270 more sit in QC-failed (mislabelled or low-read)
+samples.
+
+`cross_talk` flags a call when its haplotype is a major elsewhere in the run and its pairs are
+plausible as leakage (Poisson, rate × the haplotype's pairs in the rest of the run). Rate from
+the negatives: median → 28–42% of negative calls flagged; 75th percentile with negatives above
+10⁻⁴ of the run left out (default) → 53–57% on ENV and HFS22, ≤ 2% of real minor calls flagged
+on every run; maximum → up to 75%, but one 23,000-pair well made SEQ flag 39% of real minors.
+Well-level contamination (≥ 10% share) is real DNA in the well and isn't flagged.
+`matches_plate_sample` (another sample's majors reproduced as minors at ≥ 50% of informative
+loci) flags 59–77% of real minors on the lab-control ISGlobal plates, where mixtures reuse the
+same strains, so it is opt-in (`--plate-match`) for field plates; the best match is always
+reported in `contamination.tsv`.

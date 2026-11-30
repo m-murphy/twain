@@ -1,6 +1,7 @@
 mod align;
 mod annotate;
 mod call;
+mod contam;
 mod db;
 mod demux;
 mod derep;
@@ -239,6 +240,31 @@ enum Command {
         /// Jackpots: estimate N with class rates only, leaving recurring hotspot sites out.
         #[arg(long)]
         no_site_rates: bool,
+        /// Contamination step after calling: flags cross-talk and plate-sample matches in
+        /// flags.tsv and contamination.tsv (calls are never removed).
+        #[arg(long)]
+        contamination: bool,
+        /// Contamination: case-insensitive substrings marking negative controls, comma-separated.
+        #[arg(long, value_delimiter = ',', default_value = "neg,blank,water,ntc")]
+        negative_patterns: Vec<String>,
+        /// Contamination: cross-talk rate when the run has no negative controls.
+        #[arg(long, default_value_t = 1e-5)]
+        crosstalk_rate: f64,
+        /// Contamination: flag a sample's calls matching another sample's majors when they cover at
+        /// least this fraction of the loci where the two differ.
+        #[arg(long, default_value_t = 0.5)]
+        match_fraction: f64,
+        /// Contamination: quantile of the negatives' read fractions taken as the cross-talk rate.
+        #[arg(long, default_value_t = 0.75)]
+        crosstalk_quantile: f64,
+        /// Contamination: negatives holding more than this fraction of the run are contaminated
+        /// wells and don't set the cross-talk rate.
+        #[arg(long, default_value_t = 1e-4)]
+        max_negative_fraction: f64,
+        /// Contamination: also flag calls that reproduce another sample's majors (for field plates;
+        /// on lab-control plates mixtures share strains and real minors get flagged).
+        #[arg(long)]
+        plate_match: bool,
         /// Model: allele-database snapshot (`db-build`); a haplotype's log10 prior odds move its
         /// call threshold.
         #[arg(long)]
@@ -323,6 +349,13 @@ fn main() -> Result<()> {
             no_double_jackpots,
             db,
             db_weight,
+            contamination,
+            negative_patterns,
+            crosstalk_rate,
+            match_fraction,
+            crosstalk_quantile,
+            max_negative_fraction,
+            plate_match,
             min_reads,
             min_share,
             threads,
@@ -369,6 +402,14 @@ fn main() -> Result<()> {
                 min_reads,
                 min_share,
                 threads,
+                contamination: contamination.then(|| contam::Params {
+                    negative_patterns: negative_patterns.iter().map(|x| x.to_ascii_lowercase()).collect(),
+                    default_rate: crosstalk_rate,
+                    match_fraction,
+                    rate_quantile: crosstalk_quantile,
+                    max_negative_fraction,
+                    plate_match,
+                }),
                 model: model.then_some(pass2::Params {
                     log10p,
                     min_share,

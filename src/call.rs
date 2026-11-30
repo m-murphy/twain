@@ -52,6 +52,8 @@ pub struct Options {
     pub threads: usize,
     /// Pass 2 with the run-level error model (`pass2.rs`) instead of the read/share thresholds.
     pub model: Option<crate::pass2::Params>,
+    /// Contamination step (`contam.rs`): writes flags.tsv and contamination.tsv.
+    pub contamination: Option<crate::contam::Params>,
 }
 
 /// One distinct haplotype at one locus in one sample.
@@ -549,6 +551,26 @@ pub fn run(opts: &Options) -> Result<()> {
                 .collect()
         }
     };
+    if let Some(cp) = &opts.contamination {
+        let rep = crate::contam::run(&names, &results, &chosen, cp);
+        let mut f = String::from("sample\tlocus\tasv\treads\tflag\n");
+        let mut flags = rep.flags.clone();
+        flags.sort();
+        for (si, li, k, flag) in &flags {
+            let l = &results[*si][*li];
+            let h = &l.haplotypes[*k];
+            writeln!(f, "{}\t{}\t{}\t{}\t{flag}", names[*si], l.locus, String::from_utf8_lossy(&h.seq), h.reads)?;
+        }
+        fs::write(opts.out.with_file_name("flags.tsv"), f)?;
+        let mut c = format!("# cross-talk rate {:.3e} from {} negative controls\nsample\tbest_match\tmatch_fraction\tinformative_loci\n", rep.rate, rep.negatives);
+        for (i, n) in names.iter().enumerate() {
+            match rep.best_match[i] {
+                Some((t, frac, k)) => writeln!(c, "{n}\t{}\t{frac:.3}\t{k}", names[t])?,
+                None => writeln!(c, "{n}\t\t\t")?,
+            }
+        }
+        fs::write(opts.out.with_file_name("contamination.tsv"), c)?;
+    }
     for ((sample, ev), chosen) in names.iter().zip(&results).zip(&chosen) {
         if let Some(dir) = &opts.evidence_dir {
             write_evidence(dir, sample, ev)?;
