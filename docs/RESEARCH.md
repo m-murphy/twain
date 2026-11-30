@@ -512,13 +512,32 @@ level 1 with `call --from-level1`; field database from AAD1017ZANZ; the sr confi
 
 | | 10/µL | 100/µL | 1,000/µL | 10,000/µL |
 |---|---|---|---|---|
-| DADA2 default | 12% | 40% | 78% | 93% |
+| DADA2 default | 18% | 86% | 99% | 97% |
 | teaparty sr 10⁻⁴ | 16% | 78% | 93% | 96% |
 
-But teaparty made ~73 novel calls per pure 3D7 control (DADA2 ~27, at ~0.1% share; ours at
-~1%). 91% were length changes: read pairs joined with the 10-N spacer at loci whose reads
+(Correction: an earlier version of this table gave DADA2 12/40/78/93%; those were the
+teaparty db 10⁻⁸ numbers, misread from a truncated score output.)
+
+But teaparty made ~73 novel calls per pure 3D7 control (ours at ~1% share). 91% were length changes: read pairs joined with the 10-N spacer at loci whose reads
 normally overlap. On this NextSeq 2000 run some reads are trimmed short (poly-G trimming), and
 pass 1 decided overlap per pair. Fixed in pass 1 (level 1 version 2): overlap is decided per
 locus by the majority of pairs, and short pairs at overlapping loci are dropped. The training
 runs are unchanged by the fix (identical scores). NICD has to be regenerated on CoreHPC before
 it can be rescored.
+
+**NICD hold-out with the fixed pass 1** (level 1 v2, field database rebuilt from AAD1017ZANZ v2;
+settings chosen on training runs, never tuned on NICD):
+
+| | W2 2% recovery 10 / 100 / 1K / 10K per µL | novel per mixture | novel per pure 3D7 sample, 10 / 100 / 1K / 10K per µL | water negatives (calls) |
+|---|---|---|---|---|
+| DADA2 default | 18 / 86 / 99 / 97% | 10.5 / 73 / 64 / 43 | 31 / 59 / 35 / 60 | 373 / 263 / 116 |
+| teaparty sr 10⁻⁴ | 16 / 78 / 93 / 96% | 21 / 3.5 / 0.5 / 2 | 17.5 / 6.5 / 1 / 0 | 252 / 153 / 27 |
+| teaparty db 10⁻⁸ | 12 / 40 / 78 / 93% | 2 / 1 / 0 / 0.5 | 2 / 0 / 0 / 0 | 251 / 152 / 27 |
+
+- On a run never used for tuning, teaparty gets within 1–8 points of DADA2's 2% recovery at
+  100–10,000/µL, with 20–100× fewer false alleles (DADA2's pseudo-pooling also has every
+  other DS4-DC2 sample on the plate as an oracle for W2's alleles).
+- Low-input samples (1–10/µL) still carry 17–30 novel calls per pure 3D7 sample at 10⁻⁴; the
+  stricter 10⁻⁸ setting removes them at a recovery cost.
+- κ 0.15 instead of 0.03 changes almost nothing here: with site-rate *N* the reads set *N*.
+- Water negatives carry 27–252 calls for every caller: contamination, for the M5 step.
