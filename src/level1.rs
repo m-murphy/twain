@@ -252,3 +252,93 @@ pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvi
     fs::rename(&tmp, &part).with_context(|| format!("moving level 1 into {}", part.display()))?;
     Ok(())
 }
+
+/// Reads one run's level 1 back into pass-1 evidence: (sample names, evidence per sample), both
+/// in sample-name order. Resolved disagreements are not read (pass 2 doesn't use them).
+pub fn read(dir: &Path, run: &str) -> Result<(Vec<String>, Vec<Vec<LocusEvidence>>)> {
+    use crate::call::Haplotype;
+    use arrow_array::Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::collections::{BTreeMap, HashMap};
+
+    let part = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
+    let batches = |name: &str| -> Result<Vec<RecordBatch>> {
+        let path = part.join(name);
+        let f = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        Ok(ParquetRecordBatchReaderBuilder::try_new(f)?.with_batch_size(65_536).build()?.collect::<Result<Vec<_>, _>>()?)
+    };
+    fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> Result<&'a T> {
+        b.column_by_name(name).and_then(|c| c.as_any().downcast_ref::<T>()).with_context(|| format!("level 1 column {name}"))
+    }
+    // sample -> locus -> evidence
+    let mut ev: BTreeMap<String, BTreeMap<String, LocusEvidence>> = BTreeMap::new();
+    for b in batches("locus.parquet")? {
+        let (s, l, rl, pin, pd, pj) = (
+            col::<StringArray>(&b, "sample")?,
+            col::<StringArray>(&b, "locus")?,
+            col::<UInt32Array>(&b, "ref_len")?,
+            col::<UInt64Array>(&b, "pairs_in")?,
+            col::<UInt64Array>(&b, "pairs_dropped")?,
+            col::<UInt64Array>(&b, "pairs_joined")?,
+        );
+        for i in 0..b.num_rows() {
+            ev.entry(s.value(i).to_string()).or_default().insert(
+                l.value(i).to_string(),
+                LocusEvidence {
+                    locus: l.value(i).to_string(),
+                    ref_len: (!rl.is_null(i)).then(|| rl.value(i) as usize),
+                    overlapping: pj.value(i) < pin.value(i) - pd.value(i),
+                    pairs_in: pin.value(i),
+                    pairs_dropped: pd.value(i),
+                    pairs_joined: pj.value(i),
+                    haplotypes: Vec::new(),
+                },
+            );
+        }
+    }
+    let mut spans: HashMap<(String, String, u32), HashMap<(u32, u32), u64>> = HashMap::new();
+    for b in batches("span.parquet")? {
+        let (s, l, h, a, e, n) = (
+            col::<StringArray>(&b, "sample")?,
+            col::<StringArray>(&b, "locus")?,
+            col::<UInt32Array>(&b, "hap")?,
+            col::<UInt32Array>(&b, "ov_start")?,
+            col::<UInt32Array>(&b, "ov_end")?,
+            col::<UInt64Array>(&b, "pairs")?,
+        );
+        for i in 0..b.num_rows() {
+            spans
+                .entry((s.value(i).to_string(), l.value(i).to_string(), h.value(i)))
+                .or_default()
+                .insert((a.value(i), e.value(i)), n.value(i));
+        }
+    }
+    for b in batches("haplotype.parquet")? {
+        let (s, l, h, q, n, r) = (
+            col::<StringArray>(&b, "sample")?,
+            col::<StringArray>(&b, "locus")?,
+            col::<UInt32Array>(&b, "hap")?,
+            col::<StringArray>(&b, "seq")?,
+            col::<UInt64Array>(&b, "pairs")?,
+            col::<UInt64Array>(&b, "pairs_resolved")?,
+        );
+        for i in 0..b.num_rows() {
+            let key = (s.value(i).to_string(), l.value(i).to_string(), h.value(i));
+            let locus = ev
+                .get_mut(&key.0)
+                .and_then(|m| m.get_mut(&key.1))
+                .with_context(|| format!("haplotype of {}/{} has no locus row", key.0, key.1))?;
+            debug_assert_eq!(locus.haplotypes.len(), key.2 as usize, "haplotypes are stored in rank order");
+            locus.haplotypes.push(Haplotype {
+                seq: q.value(i).as_bytes().to_vec(),
+                reads: n.value(i),
+                pairs_with_disagreement: r.value(i),
+                spans: spans.remove(&key).unwrap_or_default(),
+                disagreements: HashMap::new(),
+            });
+        }
+    }
+    let names: Vec<String> = ev.keys().cloned().collect();
+    let evidence = ev.into_values().map(|m| m.into_values().collect()).collect();
+    Ok((names, evidence))
+}

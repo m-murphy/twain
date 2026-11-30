@@ -33,7 +33,10 @@ const MAX_DISAGREE: f64 = 0.2;
 const SPACER: &[u8] = b"NNNNNNNNNN";
 
 pub struct Options {
-    pub derep_dir: PathBuf,
+    /// Demux store to run pass 1 on; or None with `from_level1`.
+    pub derep_dir: Option<PathBuf>,
+    /// Skip pass 1 and read this level-1 directory (run `run_name`) instead.
+    pub from_level1: Option<PathBuf>,
     pub amplicon_info: PathBuf,
     /// Insert sequences per target (annotate's reference.fasta). Sets each locus's expected
     /// merged length, so the overlap comes from the panel, not from the sample's reads.
@@ -414,47 +417,55 @@ pub fn run(opts: &Options) -> Result<()> {
             .collect(),
         None => HashMap::new(),
     };
-    let names = samples(&opts.derep_dir)?;
-    let threads = opts.threads.max(1);
-    let results: Vec<Result<Vec<LocusEvidence>>> = std::thread::scope(|scope| {
-        let chunks: Vec<Vec<(usize, &String)>> = (0..threads)
-            .map(|t| {
-                names
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % threads == t)
-                    .collect()
-            })
-            .collect();
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| {
-                let (dir, targets, ref_lens) = (&opts.derep_dir, &targets, &ref_lens);
-                scope.spawn(move || {
-                    chunk
-                        .into_iter()
-                        .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
-                        .collect::<Vec<_>>()
+    let (names, results): (Vec<String>, Vec<Vec<LocusEvidence>>) = match (&opts.derep_dir, &opts.from_level1) {
+        (_, Some(l1)) => {
+            let run = opts.run_name.as_deref().context("--from-level1 needs --run-name")?;
+            crate::level1::read(l1, run)?
+        }
+        (Some(derep_dir), None) => {
+        let names = samples(derep_dir)?;
+        let threads = opts.threads.max(1);
+        let results: Vec<Result<Vec<LocusEvidence>>> = std::thread::scope(|scope| {
+            let chunks: Vec<Vec<(usize, &String)>> = (0..threads)
+                .map(|t| {
+                    names
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| i % threads == t)
+                        .collect()
                 })
-            })
-            .collect();
-        let mut all: Vec<(usize, Result<Vec<LocusEvidence>>)> = handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect();
-        all.sort_by_key(|(i, _)| *i);
-        all.into_iter().map(|(_, r)| r).collect()
-    });
-
+                .collect();
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    let (dir, targets, ref_lens) = (derep_dir, &targets, &ref_lens);
+                    scope.spawn(move || {
+                        chunk
+                            .into_iter()
+                            .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all: Vec<(usize, Result<Vec<LocusEvidence>>)> = handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect();
+            all.sort_by_key(|(i, _)| *i);
+            all.into_iter().map(|(_, r)| r).collect()
+        });
+            (names, results.into_iter().collect::<Result<_>>()?)
+        }
+        (None, None) => anyhow::bail!("give --derep-dir or --from-level1"),
+    };
     let mut allele_ids: HashMap<(String, Vec<u8>), String> = HashMap::new();
     let mut per_locus: HashMap<String, usize> = HashMap::new();
     let mut out =
         String::from("sampleID\tlocus\tasv\treads\tallele\tnorm.reads.locus\tn.alleles\n");
-    let results: Vec<Vec<LocusEvidence>> = results.into_iter().collect::<Result<_>>()?;
-    if let Some(dir) = &opts.level1_dir {
+    if let (Some(dir), None) = (&opts.level1_dir, &opts.from_level1) {
         let run = match &opts.run_name {
             Some(r) => r.clone(),
-            None => default_run_name(&opts.derep_dir),
+            None => default_run_name(opts.derep_dir.as_deref().context("--run-name needed")?),
         };
         crate::level1::write(dir, &run, &names, &results)?;
     }

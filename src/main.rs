@@ -161,8 +161,11 @@ enum Command {
     /// dada2.clusters.txt in the v1.0 layout.
     Call {
         /// Directory with <sample>.derep.{tsv,bin} from `teaparty demux --derep-dir`.
-        #[arg(long)]
-        derep_dir: PathBuf,
+        #[arg(long, required_unless_present = "from_level1")]
+        derep_dir: Option<PathBuf>,
+        /// Skip pass 1: read this level-1 directory (the run named by --run-name) instead.
+        #[arg(long, conflicts_with = "derep_dir")]
+        from_level1: Option<PathBuf>,
         /// Amplicon table with a target_name column.
         #[arg(long)]
         amplicon_info: PathBuf,
@@ -287,6 +290,7 @@ fn main() -> Result<()> {
         }),
         Command::Call {
             derep_dir,
+            from_level1,
             amplicon_info,
             reference,
             out,
@@ -347,6 +351,7 @@ fn main() -> Result<()> {
             let min_share = min_share.unwrap_or(if model { 0.005 } else { 0.01 });
             call::run(&call::Options {
                 derep_dir,
+                from_level1,
                 amplicon_info,
                 reference,
                 out,
