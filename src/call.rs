@@ -482,7 +482,9 @@ pub fn run(opts: &Options) -> Result<()> {
         };
         crate::level1::write(dir, &run, &names, &results)?;
     }
-    // Pass 2: indices of the called haplotypes, per sample and locus.
+    // Pass 2: indices of the called haplotypes, per sample and locus (and, with the model, the
+    // evidence for every haplotype tested, written to candidates.tsv).
+    let mut cands = String::from("sample\tlocus\tasv\tpairs\tlocus_pairs\tlog10_tail\tlog10_odds\tedits\tgenomes\tcalled\n");
     let chosen: Vec<Vec<Vec<usize>>> = match &opts.model {
         None => results
             .iter()
@@ -499,7 +501,7 @@ pub fn run(opts: &Options) -> Result<()> {
                 fs::write(path, log)?;
             }
             let threads = opts.threads.max(1);
-            let mut out: Vec<(usize, Vec<Vec<usize>>)> = std::thread::scope(|scope| {
+            let mut out: Vec<(usize, Vec<Vec<crate::pass2::Candidate>>)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..threads)
                     .map(|t| {
                         let (results, model) = (&results, &model);
@@ -520,7 +522,31 @@ pub fn run(opts: &Options) -> Result<()> {
                 handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
             });
             out.sort_by_key(|(i, _)| *i);
-            out.into_iter().map(|(_, c)| c).collect()
+            for (i, per_locus) in &out {
+                for (l, cs) in results[*i].iter().zip(per_locus) {
+                    let tot: u64 = l.haplotypes.iter().map(|h| h.reads).sum();
+                    for c in cs {
+                        let h = &l.haplotypes[c.hap];
+                        writeln!(
+                            cands,
+                            "{}\t{}\t{}\t{}\t{tot}\t{:.3}\t{:.3}\t{}\t{:.1}\t{}",
+                            names[*i],
+                            l.locus,
+                            String::from_utf8_lossy(&h.seq),
+                            h.reads,
+                            c.log10_tail,
+                            c.log10_odds,
+                            c.edits,
+                            model.genomes(*i as u32),
+                            c.called as u8
+                        )?;
+                    }
+                }
+            }
+            fs::write(opts.out.with_file_name("candidates.tsv"), &cands)?;
+            out.into_iter()
+                .map(|(_, c)| c.into_iter().map(|cs| cs.into_iter().filter(|c| c.called).map(|c| c.hap).collect()).collect())
+                .collect()
         }
     };
     for ((sample, ev), chosen) in names.iter().zip(&results).zip(&chosen) {

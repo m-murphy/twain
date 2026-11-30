@@ -243,6 +243,10 @@ enum Command {
         /// call threshold.
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Model: weight of the database log odds against the null tail. Leave-one-run-out on
+        /// the training runs and NICD favoured 3-4 on ENV and NICD, slightly <1 on ISGlobal.
+        #[arg(long, default_value_t = 1.0)]
+        db_weight: f64,
         /// Jackpots: don't model two-error lineages (two-edit children) as jackpots.
         #[arg(long)]
         no_double_jackpots: bool,
@@ -318,6 +322,7 @@ fn main() -> Result<()> {
             no_site_rates,
             no_double_jackpots,
             db,
+            db_weight,
             min_reads,
             min_share,
             threads,
@@ -373,6 +378,7 @@ fn main() -> Result<()> {
                     phi,
                     jackpot,
                     double_jackpots: !no_double_jackpots,
+                    db_weight,
                     db: match &db {
                         Some(p) => db::load(p)?,
                         None => Default::default(),

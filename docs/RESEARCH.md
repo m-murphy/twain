@@ -541,3 +541,20 @@ settings chosen on training runs, never tuned on NICD):
   stricter 10⁻⁸ setting removes them at a recovery cost.
 - κ 0.15 instead of 0.03 changes almost nothing here: with site-rate *N* the reads set *N*.
 - Water negatives carry 27–252 calls for every caller: contamination, for the M5 step.
+
+**Calibrated posterior vs the fixed threshold** (`bench/model/calibrate.py`; every candidate's
+evidence is now written to `candidates.tsv`). Leave-one-run-out logistic regression on −log10
+tail, database odds, share, edits, *N* and depth, compared at the same number of novel calls
+as the current rule (tail < 10^−(4 − odds)): real calls kept ENV_MixtureCTRL 3,408 → 3,514,
+SEQ 1,086 → 1,107, NICD 456 → 485, HFS22 1,357 → 1,351, BOH22 2,794 → 2,783. The null tail
+already carries most of the information. The posterior weights the database odds about 3.5×
+more than the current 1:1 rule; weighting odds ×4 in the simple rule gives NICD 456 → 522
+(+14%) and ENV +67, for −9 to −10 on ISGlobal. Added as `--db-weight` (default 1) until more
+held-out data decides it. A penalty for 3+ edits changes nothing.
+
+**κ from minor dropouts** (`bench/model/kappa_dropout.py`, Neon's method). ENV two-strain pairs at
+1,000 and 10,000/µL: at informative loci where the major allele is present at 1,000/µL and the
+minor allele at 10,000/µL, the minor dropout rate at 1,000/µL gives N by exp(−N f). Over 20
+mixtures, N at 1,000/µL has median 26 (IQR 9–54; individual libraries from 4 to 78), so
+κ ≈ 0.026 for ENV DBS, close to the 0.03 default. The spread between libraries is why per-sample
+*N* (around the qPCR prior) matters more than the exact κ.

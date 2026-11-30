@@ -56,6 +56,8 @@ pub struct Params {
     /// Allele-database prior: (locus, haplotype) -> log10 odds. A haplotype is called when its
     /// null tail is below 10^-(log10p - odds). Empty = neutral.
     pub db: HashMap<(String, Vec<u8>), f64>,
+    /// Weight of the database log odds against the null tail (1 = as written).
+    pub db_weight: f64,
 }
 
 /// Stage-2 settings (caller.md, "Three stages").
@@ -916,15 +918,28 @@ fn complex_rate(p: &[u8], s: &[u8]) -> f64 {
     COMPLEX_RATE_PER_BASE.powi(d.max(1) as i32)
 }
 
-/// Calls one locus of sample `sample`: indices into `l.haplotypes` of the called haplotypes.
-pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<usize> {
+/// One haplotype pass 2 tested (or the locus major, which is always called).
+pub struct Candidate {
+    /// Index into the locus's haplotypes.
+    pub hap: usize,
+    /// log10 of the null tail probability (NaN for the major).
+    pub log10_tail: f64,
+    /// log10 database prior odds (0 = neutral).
+    pub log10_odds: f64,
+    /// Fewest edits from any more abundant haplotype (0 for the major; 99 when none is close).
+    pub edits: usize,
+    pub called: bool,
+}
+
+/// Calls one locus of sample `sample`: every haplotype tested, with its evidence and decision.
+pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<Candidate> {
     let hs = haps(l);
     let Some(first) = hs.first() else { return Vec::new() };
     if first.pairs < p.min_reads {
         return Vec::new();
     }
     let tot: u64 = hs.iter().map(|h| h.pairs).sum();
-    let mut called = vec![0];
+    let mut called = vec![Candidate { hap: 0, log10_tail: f64::NAN, log10_odds: 0.0, edits: 0, called: true }];
     for (k, s) in hs.iter().enumerate().skip(1) {
         if s.pairs < p.min_reads || (s.pairs as f64) < p.min_share * tot as f64 {
             break;
@@ -933,6 +948,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
         // children the molecule part is kept apart for the jackpot model (main parent only).
         let mut lam = 0.0;
         let mut best: Option<JackpotTerm> = None;
+        let mut fewest = 99usize;
         for par in &hs {
             if par.pairs < s.pairs || par.seq == s.seq {
                 continue;
@@ -945,6 +961,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                 lam += par.pairs as f64 * complex_rate(par.seq, s.seq);
                 continue;
             };
+            fewest = fewest.min(es.len());
             let rates: Vec<f64> = es.iter().map(|e| m.rate(&l.locus, par.seq, par.span, e, sample)).collect();
             let r: f64 = rates.iter().product();
             let Some(j) = &p.jackpot else {
@@ -1011,10 +1028,8 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
             (_, Some(b)) => log10_tail_nb(s.pairs, lam + b.weight, p.phi),
             _ => log10_tail_nb(s.pairs, lam, p.phi),
         };
-        let odds = p.db.get(&(l.locus.clone(), s.seq.to_vec())).copied().unwrap_or(0.0);
-        if tail < -p.log10p + odds {
-            called.push(k);
-        }
+        let odds = p.db_weight * p.db.get(&(l.locus.clone(), s.seq.to_vec())).copied().unwrap_or(0.0);
+        called.push(Candidate { hap: k, log10_tail: tail, log10_odds: odds, edits: fewest, called: tail < -p.log10p + odds });
     }
     called
 }
