@@ -27,6 +27,8 @@ pub struct BuildOptions {
     pub runs: Vec<String>,
     /// Keep samples whose name starts with one of these (empty = all).
     pub include_prefixes: Vec<String>,
+    /// Leave out samples whose name contains one of these (case-insensitive), e.g. controls.
+    pub exclude_substrings: Vec<String>,
     pub out: PathBuf,
     pub major_share: f64,
     pub major_pairs: u64,
@@ -85,7 +87,11 @@ fn read_run(path: &Path, keep: &dyn Fn(&str) -> bool) -> Result<HashMap<String, 
 }
 
 pub fn build(o: &BuildOptions) -> Result<()> {
-    let keep = |s: &str| o.include_prefixes.is_empty() || o.include_prefixes.iter().any(|p| s.starts_with(p.as_str()));
+    let keep = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        (o.include_prefixes.is_empty() || o.include_prefixes.iter().any(|p| s.starts_with(p.as_str())))
+            && !o.exclude_substrings.iter().any(|x| low.contains(&x.to_ascii_lowercase()))
+    };
     let mut entries: HashMap<(String, String), Entry> = HashMap::new();
     let mut locus_samples: HashMap<String, u64> = HashMap::new();
     let mut n_samples = 0u64;
@@ -133,7 +139,12 @@ pub fn build(o: &BuildOptions) -> Result<()> {
     let mut s = String::new();
     writeln!(s, "# teaparty allele database snapshot (teaparty {})", env!("CARGO_PKG_VERSION"))?;
     writeln!(s, "# runs: {}", o.runs.join(","))?;
-    writeln!(s, "# samples kept: {n_samples} (prefixes: {})", if o.include_prefixes.is_empty() { "all".into() } else { o.include_prefixes.join(",") })?;
+    writeln!(
+        s,
+        "# samples kept: {n_samples} (prefixes: {}; excluded: {})",
+        if o.include_prefixes.is_empty() { "all".into() } else { o.include_prefixes.join(",") },
+        if o.exclude_substrings.is_empty() { "none".into() } else { o.exclude_substrings.join(",") }
+    )?;
     writeln!(
         s,
         "# major: share >= {} and pairs >= {}; artifact: never major, share >= {} and pairs >= {} in >= {} samples and >= {} of covering samples; log10 odds in [-{}, {}]",

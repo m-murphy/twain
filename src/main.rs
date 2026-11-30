@@ -38,6 +38,10 @@ enum Command {
         /// samples, leaving controls out). Default: all.
         #[arg(long, value_delimiter = ',')]
         include: Vec<String>,
+        /// Leave out samples whose names contain one of these, case-insensitive, comma-separated
+        /// (e.g. neg,neagtive,pos,water,blank).
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
         #[arg(short = 'o', long)]
         out: PathBuf,
         #[arg(long, default_value_t = 0.2)]
@@ -296,6 +300,7 @@ fn main() -> Result<()> {
             level1_dir,
             runs,
             include,
+            exclude,
             out,
             major_share,
             major_pairs,
@@ -310,6 +315,7 @@ fn main() -> Result<()> {
             level1_dir,
             runs,
             include_prefixes: include,
+            exclude_substrings: exclude,
             out,
             major_share,
             major_pairs,
