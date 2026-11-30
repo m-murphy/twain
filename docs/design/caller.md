@@ -460,6 +460,12 @@ loaded with the `lab_strain` tag.
 
 ## Output
 
+Implemented (`call --model`): `calls.tsv` (reads, share, log10 null tail, log10 prior odds,
+`needs_prior`, flags per call), `samples.tsv` (*N*, damage, detection share 1/*N*),
+`candidates.tsv` (every haplotype tested), `flags.tsv` and `contamination.tsv` (with
+`--contamination`). The design below is the target; `posterior` is not computed yet (a
+calibrated posterior gained little over the tail threshold, RESEARCH.md §7).
+
 `dada2.clusters.txt` keeps the v1.0 columns. Added per call:
 
 | Column | Meaning |

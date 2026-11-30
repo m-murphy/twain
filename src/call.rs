@@ -501,6 +501,10 @@ pub fn run(opts: &Options) -> Result<()> {
     // Pass 2: indices of the called haplotypes, per sample and locus (and, with the model, the
     // evidence for every haplotype tested, written to candidates.tsv).
     let mut cands = String::from("sample\tlocus\tasv\tpairs\tlocus_pairs\tlog10_tail\tlog10_odds\tedits\tgenomes\tcalled\n");
+    // With the model: per called haplotype (sample, locus, hap) its null tail and prior odds, and
+    // per sample its input genomes and damage rate (for calls.tsv and samples.tsv).
+    let mut evidence_of: HashMap<(usize, usize, usize), (f64, f64)> = HashMap::new();
+    let mut per_sample: Vec<(f64, f64)> = Vec::new();
     let chosen: Vec<Vec<Vec<usize>>> = match &opts.model {
         None => results
             .iter()
@@ -560,13 +564,25 @@ pub fn run(opts: &Options) -> Result<()> {
                 }
             }
             fs::write(opts.out.with_file_name("candidates.tsv"), &cands)?;
+            for (i, per_locus) in &out {
+                for (li, cs) in per_locus.iter().enumerate() {
+                    for c in cs.iter().filter(|c| c.called) {
+                        evidence_of.insert((*i, li, c.hap), (c.log10_tail, c.log10_odds));
+                    }
+                }
+            }
+            per_sample = (0..names.len()).map(|i| (model.genomes(i as u32), model.damage(i as u32))).collect();
             out.into_iter()
                 .map(|(_, c)| c.into_iter().map(|cs| cs.into_iter().filter(|c| c.called).map(|c| c.hap).collect()).collect())
                 .collect()
         }
     };
+    let mut flags_of: HashMap<(usize, usize, usize), Vec<String>> = HashMap::new();
     if let Some(cp) = &opts.contamination {
         let rep = crate::contam::run(&names, &results, &chosen, cp);
+        for (si, li, k, flag) in &rep.flags {
+            flags_of.entry((*si, *li, *k)).or_default().push(flag.clone());
+        }
         let mut f = String::from("sample\tlocus\tasv\treads\tflag\n");
         let mut flags = rep.flags.clone();
         flags.sort();
@@ -584,6 +600,46 @@ pub fn run(opts: &Options) -> Result<()> {
             }
         }
         fs::write(opts.out.with_file_name("contamination.tsv"), c)?;
+    }
+    if let Some(params) = &opts.model {
+        // calls.tsv: every call with its evidence and flags (caller.md, Output).
+        let mut c = String::from(
+            "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\tflags\n",
+        );
+        // samples.tsv: what each sample could have detected.
+        let mut sm = String::from("sample\tpairs\tloci_called\tgenomes\tdamage\tdetection_share\n");
+        for (i, (ev, ch)) in results.iter().zip(&chosen).enumerate() {
+            let mut loci = 0;
+            for (li, (l, idx)) in ev.iter().zip(ch).enumerate() {
+                let tot: u64 = l.haplotypes.iter().map(|h| h.reads).sum();
+                loci += !idx.is_empty() as usize;
+                for &k in idx {
+                    let h = &l.haplotypes[k];
+                    let (tail, odds) = evidence_of.get(&(i, li, k)).copied().unwrap_or((f64::NAN, 0.0));
+                    let needs_prior = !tail.is_nan() && tail >= -params.log10p;
+                    let fl = flags_of.get(&(i, li, k)).map(|v| v.join(";")).unwrap_or_default();
+                    writeln!(
+                        c,
+                        "{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.3}\t{}\t{fl}",
+                        names[i],
+                        l.locus,
+                        String::from_utf8_lossy(&h.seq),
+                        h.reads,
+                        h.reads as f64 / tot as f64,
+                        if tail.is_nan() { "major".to_string() } else { format!("{tail:.3}") },
+                        odds,
+                        needs_prior
+                    )?;
+                }
+            }
+            let pairs: u64 = ev.iter().flat_map(|l| &l.haplotypes).map(|h| h.reads).sum();
+            let (n, dmg) = per_sample.get(i).copied().unwrap_or((f64::NAN, f64::NAN));
+            // an allele below 1/N of the locus has under one expected genome: undetectable
+            let det = if n.is_finite() { (1.0 / n).min(1.0) } else { f64::NAN };
+            writeln!(sm, "{}\t{pairs}\t{loci}\t{n:.1}\t{dmg:.2e}\t{det:.4}", names[i])?;
+        }
+        fs::write(opts.out.with_file_name("calls.tsv"), c)?;
+        fs::write(opts.out.with_file_name("samples.tsv"), sm)?;
     }
     for ((sample, ev), chosen) in names.iter().zip(&results).zip(&chosen) {
         if let Some(dir) = &opts.evidence_dir {

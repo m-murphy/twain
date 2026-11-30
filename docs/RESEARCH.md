@@ -610,3 +610,16 @@ alleles at joined loci are identical in BOH22 and HFS22 at 6/6 loci (DADA2: 1/6;
 with a read under 100 bases are dropped. SNP, indel and ENV scores are unchanged. The ISGlobal
 scorer now takes joined-locus strain alleles from each label's own pure samples
 (`compare_settings.py`), since the joined form depends on the caller.
+
+**Output contract.** `call --model` now writes `calls.tsv` (every call: reads, share, log10 null
+tail or `major`, log10 prior odds, `needs_prior`, flags) and `samples.tsv` (pairs, loci called,
+*N*, damage rate, and the detection share 1/*N* below which a locus can't see an allele).
+`dada2.clusters.txt` is unchanged for annotate and v1.0 consumers. On HFS22: 6,348 calls, 98
+needing the database prior, 34 flagged.
+
+Open issue seen in `samples.tsv`: pure 3D7 at 100,000/µL gets *N* ≈ 43–68 although the qPCR
+prior is 15,000 (κ 0.15). The sample's own error tail overrides the prior by > 7σ, consistent
+with Neon's observation that *N* from reads saturates at ~50–70 (residual hotspots or read
+errors the both-read filter doesn't remove look like jackpots). It makes high-density calling
+more conservative than needed. Candidate fix: bound the estimate to the prior ± 3σ, or treat
+the tail's evidence as saturating; to test on the training runs before NICD/AAD.
