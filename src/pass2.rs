@@ -249,32 +249,53 @@ fn within_edit_dist(a: &[u8], b: &[u8], max_dist: usize) -> bool {
 
 /// Unit-cost global alignment of the differing middles `a` (parent) and `b`; -> edits, or
 /// None if the difference is too large or too complex.
+///
+/// Exact banded DP (half-width K = MAX_EDITS * 2): every optimal path of cost <= K stays inside
+/// |i - j| <= K, so both the distance and traceback tie-breaking match the full (n+1)x(m+1) DP.
 fn align_edits(parent: &[u8], offset: usize, a: &[u8], b: &[u8]) -> Option<Vec<Edit>> {
     let (n, m) = (a.len(), b.len());
+    const K: usize = MAX_EDITS * 2;
+    const BW: usize = 2 * K + 1;
     if n.abs_diff(m) > MAX_INDEL || n * m > 90_000 {
         return None;
     }
-    if !within_edit_dist(a, b, MAX_EDITS * 2) {
+    if !within_edit_dist(a, b, K) {
         return None;
     }
-    let w = m + 1;
-    let mut d = vec![0u32; (n + 1) * w];
-    for i in 0..=n {
-        d[i * w] = i as u32;
-    }
-    for j in 0..=m {
-        d[j] = j as u32;
+    let inf = (K + 1) as u32;
+    let mut d = vec![inf; (n + 1) * BW];
+    for j in 0..=m.min(K) {
+        d[j + K] = j as u32;
     }
     for i in 1..=n {
-        for j in 1..=m {
-            let sub = d[(i - 1) * w + j - 1] + (a[i - 1] != b[j - 1]) as u32;
-            d[i * w + j] = sub.min(d[(i - 1) * w + j] + 1).min(d[i * w + j - 1] + 1);
+        let j_lo = i.saturating_sub(K);
+        let j_hi = (i + K).min(m);
+        let ai = a[i - 1];
+        let row = i * BW;
+        let prev_row = (i - 1) * BW;
+        for j in j_lo..=j_hi {
+            let slot = j + K - i;
+            let v = if j == 0 {
+                i as u32
+            } else {
+                let sub = d[prev_row + slot] + (ai != b[j - 1]) as u32;
+                let del = if slot + 1 < BW { d[prev_row + slot + 1] + 1 } else { inf };
+                let ins = if slot > 0 { d[row + slot - 1] + 1 } else { inf };
+                sub.min(del).min(ins)
+            };
+            d[row + slot] = v;
         }
     }
-    if d[n * w + m] as usize > MAX_EDITS * 2 {
+    let at = |i: usize, j: usize| -> u32 {
+        if j + K >= i && j <= i + K {
+            d[i * BW + (j + K - i)]
+        } else {
+            inf
+        }
+    };
+    if at(n, m) as usize > K {
         return None;
     }
-    let at = |i: usize, j: usize| d[i * w + j];
     let (mut out, mut i, mut j) = (Vec::new(), n, m);
     while i > 0 || j > 0 {
         if i > 0 && j > 0 && at(i, j) == at(i - 1, j - 1) + (a[i - 1] != b[j - 1]) as u32 {
@@ -310,23 +331,53 @@ fn align_edits(parent: &[u8], offset: usize, a: &[u8], b: &[u8]) -> Option<Vec<E
 /// Edits turning `parent` into `s`, or None if too many or too complex.
 pub fn edits(parent: &[u8], s: &[u8]) -> Option<Vec<Edit>> {
     if parent.len() == s.len() {
-        let diff: Vec<usize> = (0..s.len()).filter(|&i| parent[i] != s[i]).collect();
-        let subs = || diff.iter().map(|&i| Edit::Sub { pos: i as u32, from: parent[i], to: s[i] }).collect::<Vec<_>>();
-        if diff.len() <= 2 {
+        let mut diff_count = 0usize;
+        let mut first = 0usize;
+        let mut last = 0usize;
+        for (i, (&a, &b)) in parent.iter().zip(s).enumerate() {
+            if a != b {
+                if diff_count == 0 {
+                    first = i;
+                }
+                last = i;
+                diff_count += 1;
+            }
+        }
+        if diff_count == 0 {
+            return Some(Vec::new());
+        }
+        let subs = || {
+            parent[first..=last]
+                .iter()
+                .zip(&s[first..=last])
+                .enumerate()
+                .filter_map(|(off, (&a, &b))| {
+                    (a != b).then_some(Edit::Sub { pos: (first + off) as u32, from: a, to: b })
+                })
+                .collect::<Vec<_>>()
+        };
+        if diff_count <= 2 {
             return Some(subs());
         }
-        // A deletion and an insertion of the same length look like a run of substitutions.
-        let (p, q) = (diff[0], s.len() - 1 - diff[diff.len() - 1]);
-        let al = align_edits(parent, p, &parent[p..parent.len() - q], &s[p..s.len() - q]);
-        let sb = (diff.len() <= MAX_EDITS).then(subs);
+        // Unit-cost alignment (align_edits) prefers substitutions on ties, so it can only differ
+        // from pure substitutions if unit-cost Levenshtein distance is strictly below diff_count
+        // (and within MAX_EDITS * 2).
+        let mid_a = &parent[first..=last];
+        let mid_b = &s[first..=last];
+        let k = (diff_count - 1).min(MAX_EDITS * 2);
+        let al = if within_edit_dist(mid_a, mid_b, k) {
+            align_edits(parent, first, mid_a, mid_b)
+        } else {
+            None
+        };
+        let sb = (diff_count <= MAX_EDITS).then(subs);
         return match (al, sb) {
             (Some(a), Some(b)) => Some(if a.len() < b.len() { a } else { b }),
             (a, b) => a.or(b),
         };
     }
     let p = lcp(parent, s);
-    let rev = |x: &[u8]| x.iter().rev().copied().collect::<Vec<u8>>();
-    let q = lcp(&rev(parent), &rev(s)).min(parent.len() - p).min(s.len() - p);
+    let q = lcs(parent, s).min(parent.len() - p).min(s.len() - p);
     let (mid_p, mid_s) = (&parent[p..parent.len() - q], &s[p..s.len() - q]);
     if !mid_p.is_empty() && !mid_s.is_empty() {
         return align_edits(parent, p, mid_p, mid_s);
