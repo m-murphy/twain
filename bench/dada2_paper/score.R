@@ -60,6 +60,16 @@ bb <- read.table(
                 "seq_start", "seq_end", "sub_start", "sub_end", "e", "score"),
   stringsAsFactors = FALSE
 )
+extra_blast_txt <- file.path(work_dir, "ncbi_blast_extra.tsv")
+if (file.exists(extra_blast_txt) && file.info(extra_blast_txt)$size > 0) {
+  bb_extra <- read.table(
+    extra_blast_txt, comment.char = "#", sep = "\t",
+    col.names = c("seqid", "subject", "identity", "coverage", "mismatches", "gaps",
+                  "seq_start", "seq_end", "sub_start", "sub_end", "e", "score"),
+    stringsAsFactors = FALSE
+  )
+  bb <- rbind(bb, bb_extra)
+}
 blasted_seqs <- unique(sub("^sq", "", bb$seqid))
 
 # Precompute Exact (100% full-length) and One-Off sets from BLAST table
