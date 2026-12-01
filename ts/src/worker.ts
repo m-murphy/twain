@@ -6,6 +6,7 @@
  */
 import init, {
   annotate_clusters,
+  build_plate_provenance_json,
   calls_header,
   clusters_header,
   demux_and_merge_stream,
@@ -88,6 +89,24 @@ export type WorkerRequest =
       ampliconInfo: string;
       trfMaskFasta?: string;
       optionsJson?: string;
+    }
+  | {
+      id: number;
+      type: "provenance";
+      runName: string;
+      ampliconInfo: string;
+      referenceFasta: string;
+      trfMaskFasta?: string;
+      densitiesCanonical?: string;
+      calibrationTsv: string;
+      calibrationPinned: boolean;
+      dbTsv?: string;
+      demuxOptionsJson?: string;
+      callOptionsJson?: string;
+      contamEnabled: boolean;
+      contamOptionsJson?: string;
+      annotateEnabled: boolean;
+      annotateOptionsJson?: string;
     }
   | {
       id: number;
@@ -227,6 +246,27 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       } finally {
         out.free();
       }
+      return;
+    }
+
+    if (msg.type === "provenance") {
+      const provenanceJson = build_plate_provenance_json(
+        msg.runName,
+        msg.ampliconInfo,
+        msg.referenceFasta,
+        msg.trfMaskFasta ?? null,
+        msg.densitiesCanonical ?? null,
+        msg.calibrationTsv,
+        msg.calibrationPinned,
+        msg.dbTsv ?? null,
+        msg.demuxOptionsJson ?? null,
+        msg.callOptionsJson ?? null,
+        msg.contamEnabled,
+        msg.contamOptionsJson ?? null,
+        msg.annotateEnabled,
+        msg.annotateOptionsJson ?? null
+      );
+      self.postMessage({ id, ok: true, provenanceJson, ms: performance.now() - t0 });
       return;
     }
 

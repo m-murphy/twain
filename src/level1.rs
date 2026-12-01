@@ -22,6 +22,7 @@
 
 use crate::call::{Disagreements, Haplotype, LocusEvidence, Spans};
 use crate::demux::DemuxStats;
+use crate::provenance::{self, Level1Provenance, PARQUET_PROVENANCE_KEY};
 use anyhow::{bail, Context, Result};
 use arrow_array::builder::StringBuilder;
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
@@ -29,6 +30,7 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 use std::collections::HashSet;
@@ -71,14 +73,25 @@ struct Table {
 
 impl Table {
     fn create(path: &Path, cols: &[(&str, DataType, bool)]) -> Result<Table> {
+        Self::create_with_metadata(path, cols, None)
+    }
+
+    fn create_with_metadata(
+        path: &Path,
+        cols: &[(&str, DataType, bool)],
+        kv_metadata: Option<Vec<KeyValue>>,
+    ) -> Result<Table> {
         let schema = Arc::new(Schema::new(
             cols.iter().map(|(n, t, null)| Field::new(*n, t.clone(), *null)).collect::<Vec<_>>(),
         ));
-        let props = WriterProperties::builder()
+        let mut builder = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
             .set_max_row_group_size(WRITE_ROW_GROUP_SIZE)
-            .set_created_by(format!("twain {}", env!("CARGO_PKG_VERSION")))
-            .build();
+            .set_created_by(format!("twain {}", env!("CARGO_PKG_VERSION")));
+        if let Some(kv) = kv_metadata {
+            builder = builder.set_key_value_metadata(Some(kv));
+        }
+        let props = builder.build();
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         Ok(Table { schema: schema.clone(), writer: ArrowWriter::try_new(file, schema, Some(props))? })
     }
@@ -130,6 +143,7 @@ pub struct Level1Writer {
     last_sample: Option<String>,
     sample_rows: Vec<SampleRow>,
     tables: Option<StreamTables>,
+    provenance: Option<Level1Provenance>,
     finished: bool,
 }
 
@@ -214,8 +228,20 @@ impl Level1Writer {
             last_sample: None,
             sample_rows: Vec::new(),
             tables: Some(StreamTables { locus_t, hap_t, span_t, dis_t }),
+            provenance: None,
             finished: false,
         })
+    }
+
+    /// Attaches deterministic provenance to be written as `provenance.json` and embedded in
+    /// `run.parquet`'s Parquet `key_value_metadata` (`twain.provenance`).
+    pub fn with_provenance(mut self, provenance: Level1Provenance) -> Self {
+        self.provenance = Some(provenance);
+        self
+    }
+
+    pub fn set_provenance(&mut self, provenance: Level1Provenance) {
+        self.provenance = Some(provenance);
     }
 
     /// Writes one sample's `LocusEvidence` as a single RecordBatch per table (without demux stats).
@@ -387,9 +413,17 @@ impl Level1Writer {
 
     pub fn finish(mut self) -> Result<()> {
         use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
-        let mut run_t = Table::create(
+        let prov_json = match &self.provenance {
+            Some(p) => Some(provenance::to_pretty_json(p)?),
+            None => None,
+        };
+        let run_kv = prov_json
+            .as_ref()
+            .map(|j| vec![KeyValue::new(PARQUET_PROVENANCE_KEY.to_string(), Some(j.clone()))]);
+        let mut run_t = Table::create_with_metadata(
             &self.tmp.join("run.parquet"),
             &[("run", Str, false), ("pass1_version", Str, false), ("twain_version", Str, false), ("samples", U32, false)],
+            run_kv,
         )?;
         run_t.write_arrays(vec![
             Arc::new(StringArray::from(vec![self.run.as_str()])),
@@ -398,6 +432,11 @@ impl Level1Writer {
             Arc::new(UInt32Array::from(vec![self.n_samples])),
         ])?;
         run_t.close()?;
+
+        if let Some(j) = &prov_json {
+            let p = self.tmp.join("provenance.json");
+            fs::write(&p, j).with_context(|| format!("writing {}", p.display()))?;
+        }
 
         let mut sample_t = Table::create(
             &self.tmp.join("sample.parquet"),
@@ -466,13 +505,61 @@ impl Level1Writer {
 /// partition: level 1 is write-once. Files appear only when complete (written to a temporary
 /// directory, then renamed).
 pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvidence>]) -> Result<()> {
+    write_with_provenance(dir, run, samples, evidence, None)
+}
+
+/// Writes one run's level 1 together with optional deterministic provenance (`provenance.json` +
+/// `run.parquet` `twain.provenance` Parquet key-value metadata).
+pub fn write_with_provenance(
+    dir: &Path,
+    run: &str,
+    samples: &[String],
+    evidence: &[Vec<LocusEvidence>],
+    provenance: Option<Level1Provenance>,
+) -> Result<()> {
     let mut writer = Level1Writer::create(dir, run)?;
+    if let Some(p) = provenance {
+        writer.set_provenance(p);
+    }
     let mut order: Vec<usize> = (0..samples.len()).collect();
     order.sort_by(|&a, &b| samples[a].cmp(&samples[b]));
     for &i in &order {
         writer.write_sample(&samples[i], &evidence[i])?;
     }
     writer.finish()
+}
+
+/// Reads deterministic Level-1 provenance from `<partition>/provenance.json`, falling back to
+/// `run.parquet`'s `twain.provenance` Parquet key-value metadata. Returns `Ok(None)` for older
+/// partitions written without provenance.
+pub fn read_provenance(dir: &Path, run: &str) -> Result<Option<Level1Provenance>> {
+    let part = partition_dir(dir, run)?;
+    let sidecar = part.join("provenance.json");
+    if sidecar.exists() {
+        let text = fs::read_to_string(&sidecar).with_context(|| format!("reading {}", sidecar.display()))?;
+        let prov: Level1Provenance = serde_json::from_str(&text)
+            .with_context(|| format!("parsing {}", sidecar.display()))?;
+        return Ok(Some(prov));
+    }
+    let run_pq = part.join("run.parquet");
+    if !run_pq.exists() {
+        return Ok(None);
+    }
+    let f = File::open(&run_pq).with_context(|| format!("opening {}", run_pq.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(f)?;
+    let kv = builder.metadata().file_metadata().key_value_metadata();
+    if let Some(entries) = kv {
+        if let Some(val) = entries
+            .iter()
+            .find(|e| e.key == PARQUET_PROVENANCE_KEY)
+            .and_then(|e| e.value.as_deref())
+        {
+            let prov: Level1Provenance = serde_json::from_str(val)
+                .with_context(|| format!("parsing {PARQUET_PROVENANCE_KEY} in {}", run_pq.display()))?;
+            return Ok(Some(prov));
+        }
+    }
+    Ok(None)
 }
 
 fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> Result<&'a T> {

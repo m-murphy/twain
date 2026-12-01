@@ -11,6 +11,7 @@ pub mod filter;
 #[cfg(feature = "native")]
 pub mod level1;
 pub mod pass2;
+pub mod provenance;
 pub mod pwalign;
 pub mod store;
 pub mod trim;

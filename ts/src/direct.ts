@@ -1,5 +1,6 @@
 import init, {
   annotate_clusters,
+  build_plate_provenance_json,
   calls_header,
   clusters_header,
   demux_and_merge_stream,
@@ -10,6 +11,7 @@ import init, {
   type InitInput,
 } from "../wasm/twain_wasm.js";
 import {
+  canonicalizeDensities,
   normalizeDensities,
   serializeAnnotateOptions,
   serializeCallOptions,
@@ -31,6 +33,7 @@ import type {
   DemuxSummary,
   EvidenceStore,
   FastqSource,
+  PlateProvenance,
   PlateResult,
   PlateRunOptions,
   PlateSession,
@@ -135,9 +138,11 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
     runName: string,
     sampleNames: string[],
     calibrationTsv: string,
+    calibrationPinned: boolean,
     ampliconInfoTsv: string,
     referenceFasta: string,
     trfMaskFasta: string | undefined,
+    demuxOpts: DemuxOptions | undefined,
     demuxSummaries: DemuxSummary[],
     demuxMs: number,
     calMs: number,
@@ -277,6 +282,25 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
       });
     }
 
+    const provenance = JSON.parse(
+      build_plate_provenance_json(
+        runName,
+        ampliconInfoTsv,
+        referenceFasta,
+        trfMaskFasta ?? null,
+        canonicalizeDensities(densities) ?? null,
+        calibrationTsv,
+        calibrationPinned,
+        dbTsv ?? null,
+        serializeDemuxOptions(demuxOpts) ?? null,
+        serializeCallOptions(callOpts) ?? null,
+        Boolean(contamOpt),
+        typeof contamOpt === "object" ? (serializeContamOptions(contamOpt) ?? null) : null,
+        annotateOpt !== false,
+        typeof annotateOpt === "object" ? (serializeAnnotateOptions(annotateOpt) ?? null) : null
+      )
+    ) as PlateProvenance;
+
     return {
       runName,
       samples: sampleNames,
@@ -290,6 +314,7 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
       annotate: annotateResult,
       demuxSummaries,
       callSummaries,
+      provenance,
       timingsMs: {
         demux: demuxMs,
         calibrate: calMs,
@@ -370,6 +395,7 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
       const demuxMs = performance.now() - tDemux0;
 
       // Stage 2: Two-pass streaming calibration (unless pinned calibrationTsv provided)
+      const calibrationPinned = Boolean(options.calibrationTsv);
       let calibrationTsv = options.calibrationTsv ?? "";
       let calMs = 0;
       if (!calibrationTsv) {
@@ -404,9 +430,11 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
         runName,
         sampleNames,
         calibrationTsv,
+        calibrationPinned,
         ampliconInfoTsv,
         referenceFasta,
         trfMaskFasta,
+        options.demux,
         demuxSummaries,
         demuxMs,
         calMs,
@@ -432,9 +460,11 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
             runName,
             sampleNames,
             calibrationTsv,
+            calibrationPinned,
             ampliconInfoTsv,
             referenceFasta,
             trfMaskFasta,
+            options.demux,
             demuxSummaries,
             0,
             0,

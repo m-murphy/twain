@@ -7,6 +7,10 @@
 //! quirk numbers (Q) point to `spec/postprocessing-semantics.md` in the benchmark harness. Where
 //! v1.0 crashes, this fails with an explanation instead of guessing a new behaviour.
 
+use crate::provenance::{
+    self, AnnotateInputsProvenance, AnnotateParamsProvenance, AnnotateProvenance, BuildInfo,
+    FileDigest, PROVENANCE_SCHEMA_VERSION,
+};
 use crate::pwalign;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -590,7 +594,29 @@ pub fn run(opts: &Options) -> Result<()> {
         }
     }
 
-    write_allele_tables(opts, &clusters, &filtered)
+    write_allele_tables(opts, &clusters, &filtered)?;
+    let prov = AnnotateProvenance {
+        schema_version: PROVENANCE_SCHEMA_VERSION,
+        command: "annotate".to_string(),
+        twain: BuildInfo::current(false),
+        inputs: AnnotateInputsProvenance {
+            clusters: FileDigest::from_path(&opts.clusters)?,
+            reference: FileDigest::from_path(&opts.reference)?,
+            amplicon_info: FileDigest::from_path(&opts.amplicon_info)?,
+            trf_mask: if opts.masking {
+                opts.trf_mask.as_deref().map(FileDigest::from_path).transpose()?
+            } else {
+                None
+            },
+        },
+        params: AnnotateParamsProvenance {
+            collapse: opts.collapse,
+            alignment_threshold: opts.alignment_threshold,
+            masking: opts.masking,
+            homopolymer_threshold: if opts.masking { opts.homopolymer_threshold } else { None },
+        },
+    };
+    provenance::write_json(&opts.out_dir.join("annotate.provenance.json"), &prov)
 }
 
 /// §3.8 BUILD_ALLELETABLE.

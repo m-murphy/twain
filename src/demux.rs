@@ -15,6 +15,10 @@ use crate::call::LocusEvidence;
 use crate::derep::{Derep, PairTable};
 use crate::fastq::{mate_id, GzSink, Reader, Record};
 use crate::filter::{filter_pair_detailed, FilterParams, FilterReject, PhixIndex};
+use crate::provenance::{
+    self, BuildInfo, DemuxParamsProvenance, FileDigest, FilterProvenance, Level1InputsProvenance,
+    Level1Provenance, PROVENANCE_SCHEMA_VERSION,
+};
 use crate::store;
 use crate::trim::{nextseq_trim, quality_trim, trim_n};
 use anyhow::{bail, Context, Result};
@@ -624,7 +628,6 @@ fn process_sample(
     Ok(evidence)
 }
 
-#[cfg(feature = "native")]
 fn default_run_name_for_manifest(manifest: &Path) -> String {
     let abs = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
     abs.parent()
@@ -632,6 +635,31 @@ fn default_run_name_for_manifest(manifest: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(str::to_string)
         .unwrap_or_else(|| "run".into())
+}
+
+fn build_demux_provenance(
+    run: &str,
+    source: &str,
+    amplicon_info: &Path,
+    reference: Option<&Path>,
+    params: DemuxParamsProvenance,
+) -> Result<Level1Provenance> {
+    Ok(Level1Provenance {
+        schema_version: PROVENANCE_SCHEMA_VERSION,
+        command: "demux".to_string(),
+        twain: BuildInfo::current(true),
+        run: run.to_string(),
+        source: source.to_string(),
+        inputs: Level1InputsProvenance {
+            amplicon_info: FileDigest::from_path(amplicon_info)?,
+            reference: reference.map(FileDigest::from_path).transpose()?,
+        },
+        params: Some(params),
+    })
+}
+
+fn demux_params(min_len: usize, quality: i32, nextseq: bool, errors: f64, filter: &FilterParams) -> DemuxParamsProvenance {
+    DemuxParamsProvenance { min_len, quality, nextseq, errors, filter: FilterProvenance::from(filter) }
 }
 
 pub fn run(opts: &Options) -> Result<()> {
@@ -664,7 +692,14 @@ pub fn run(opts: &Options) -> Result<()> {
                 .run_name
                 .as_deref()
                 .context("--level1-dir with -1/-2 requires --run-name")?;
-            Some(crate::level1::Level1Writer::create(dir, run)?)
+            let prov = build_demux_provenance(
+                run,
+                "fastq_fused",
+                &opts.amplicon_info,
+                opts.reference.as_deref(),
+                demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
+            )?;
+            Some(crate::level1::Level1Writer::create(dir, run)?.with_provenance(prov))
         }
         None => None,
     };
@@ -693,6 +728,17 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     #[cfg(not(feature = "native"))]
     let _ = out;
+    if let Some(dir) = &opts.derep_dir {
+        let run_label = opts.run_name.as_deref().unwrap_or(&sample);
+        let prov = build_demux_provenance(
+            run_label,
+            "fastq_derep",
+            &opts.amplicon_info,
+            opts.reference.as_deref(),
+            demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
+        )?;
+        provenance::write_json(&dir.join(format!("{sample}.provenance.json")), &prov)?;
+    }
     Ok(())
 }
 
@@ -725,14 +771,22 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
 
+    let batch_run = opts
+        .run_name
+        .clone()
+        .unwrap_or_else(|| default_run_name_for_manifest(&opts.manifest));
+
     #[cfg(feature = "native")]
     let mut l1_writer = match &opts.level1_dir {
         Some(dir) => {
-            let run = opts
-                .run_name
-                .clone()
-                .unwrap_or_else(|| default_run_name_for_manifest(&opts.manifest));
-            Some(crate::level1::Level1Writer::create(dir, &run)?)
+            let prov = build_demux_provenance(
+                &batch_run,
+                "fastq_fused",
+                &opts.amplicon_info,
+                opts.reference.as_deref(),
+                demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
+            )?;
+            Some(crate::level1::Level1Writer::create(dir, &batch_run)?.with_provenance(prov))
         }
         None => None,
     };
@@ -953,6 +1007,16 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
     #[cfg(feature = "native")]
     if let Some(w) = l1_writer {
         w.finish()?;
+    }
+    if let Some(dir) = &opts.derep_dir {
+        let prov = build_demux_provenance(
+            &batch_run,
+            "fastq_derep",
+            &opts.amplicon_info,
+            opts.reference.as_deref(),
+            demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
+        )?;
+        provenance::write_json(&dir.join("demux.provenance.json"), &prov)?;
     }
     Ok(())
 }

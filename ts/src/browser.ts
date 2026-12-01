@@ -1,4 +1,5 @@
 import {
+  canonicalizeDensities,
   normalizeDensities,
   serializeAnnotateOptions,
   serializeCallOptions,
@@ -14,8 +15,10 @@ import type {
   CallSummary,
   ContamOptions,
   ContamSummary,
+  DemuxOptions,
   DemuxSummary,
   FastqSource,
+  PlateProvenance,
   PlateResult,
   PlateRunOptions,
   PlateSession,
@@ -138,9 +141,11 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
     runName: string,
     sampleNames: string[],
     calibrationTsv: string,
+    calibrationPinned: boolean,
     ampliconInfoTsv: string,
     referenceFasta: string,
     trfMaskFasta: string | undefined,
+    demuxOpts: DemuxOptions | undefined,
     demuxSummaries: DemuxSummary[],
     demuxMs: number,
     calMs: number,
@@ -266,6 +271,25 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
       onProgress?.({ stage: "annotate", completed: 1, total: 1, elapsedMs: annotateMs });
     }
 
+    const provRes = await activePool.runOn(0, {
+      type: "provenance",
+      runName,
+      ampliconInfo: ampliconInfoTsv,
+      referenceFasta,
+      trfMaskFasta,
+      densitiesCanonical: canonicalizeDensities(densities),
+      calibrationTsv,
+      calibrationPinned,
+      dbTsv,
+      demuxOptionsJson: serializeDemuxOptions(demuxOpts),
+      callOptionsJson: serializeCallOptions(callOpts),
+      contamEnabled: Boolean(contamOpt),
+      contamOptionsJson: typeof contamOpt === "object" ? serializeContamOptions(contamOpt) : undefined,
+      annotateEnabled: annotateOpt !== false,
+      annotateOptionsJson: typeof annotateOpt === "object" ? serializeAnnotateOptions(annotateOpt) : undefined,
+    } as Omit<WorkerRequest, "id">);
+    const provenance = JSON.parse(String(provRes["provenanceJson"])) as PlateProvenance;
+
     return {
       runName,
       samples: sampleNames,
@@ -279,6 +303,7 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
       annotate: annotateResult,
       demuxSummaries,
       callSummaries,
+      provenance,
       timingsMs: {
         demux: demuxMs,
         calibrate: calMs,
@@ -358,6 +383,7 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
       const demuxMs = performance.now() - tDemux0;
 
       // Stage 2: Two-pass streaming calibration from OPFS
+      const calibrationPinned = Boolean(options.calibrationTsv);
       let calibrationTsv = options.calibrationTsv ?? "";
       let calMs = 0;
       if (!calibrationTsv) {
@@ -381,9 +407,11 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
         runName,
         sampleNames,
         calibrationTsv,
+        calibrationPinned,
         ampliconInfoTsv,
         referenceFasta,
         trfMaskFasta,
+        options.demux,
         demuxSummaries,
         demuxMs,
         calMs,
@@ -411,9 +439,11 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
             runName,
             sampleNames,
             calibrationTsv,
+            calibrationPinned,
             ampliconInfoTsv,
             referenceFasta,
             trfMaskFasta,
+            options.demux,
             demuxSummaries,
             0,
             0,

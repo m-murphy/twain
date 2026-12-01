@@ -88,3 +88,10 @@ export function normalizeDensities(
   }
   return map;
 }
+
+/** Deterministic canonical string for hashing per-sample densities (sorted by sample name). */
+export function canonicalizeDensities(densities: ReadonlyMap<string, number>): string | undefined {
+  if (densities.size === 0) return undefined;
+  const entries = [...densities.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return entries.map(([sample, d]) => `${sample}\t${d}\n`).join("");
+}

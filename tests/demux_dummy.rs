@@ -135,19 +135,55 @@ fn fused_manifest_matches_twostep_and_records_sample_funnel() {
         assert!(!work.join(dir).join("demultiplexed_fastqs").exists());
     }
 
-    // All 5 core Level-1 Parquet tables match byte-for-byte between two-step, fused -t 1, and fused -t 2
+    // All 4 evidence Parquet tables match byte-for-byte between two-step, fused -t 1, and fused -t 2
     let p_two = work.join("twostep/l1/pass1=4/run=DUMMY");
     let p_t1 = work.join("fused_t1/l1/pass1=4/run=DUMMY");
     let p_t2 = work.join("fused_t2/l1/pass1=4/run=DUMMY");
-    for tbl in ["run.parquet", "locus.parquet", "haplotype.parquet", "span.parquet", "disagreement.parquet"] {
+    for tbl in ["locus.parquet", "haplotype.parquet", "span.parquet", "disagreement.parquet"] {
         let b_two = fs::read(p_two.join(tbl)).unwrap();
         let b_t1 = fs::read(p_t1.join(tbl)).unwrap();
         let b_t2 = fs::read(p_t2.join(tbl)).unwrap();
         assert_eq!(b_two, b_t1, "{tbl} differs between two-step and fused -t 1");
         assert_eq!(b_t1, b_t2, "{tbl} differs between fused -t 1 and fused -t 2");
     }
-    // sample.parquet matches byte-for-byte between -t 1 and -t 2
-    assert_eq!(fs::read(p_t1.join("sample.parquet")).unwrap(), fs::read(p_t2.join("sample.parquet")).unwrap());
+    // run.parquet, sample.parquet, and provenance.json match byte-for-byte between -t 1 and -t 2
+    for name in ["run.parquet", "sample.parquet", "provenance.json"] {
+        assert_eq!(
+            fs::read(p_t1.join(name)).unwrap(),
+            fs::read(p_t2.join(name)).unwrap(),
+            "{name} differs between fused -t 1 and fused -t 2"
+        );
+    }
+
+    // Verify Level-1 provenance roundtrips from both sidecar provenance.json and run.parquet KV metadata
+    let prov_fused = twain::level1::read_provenance(&work.join("fused_t1/l1"), "DUMMY").unwrap().unwrap();
+    assert_eq!(prov_fused.command, "demux");
+    assert_eq!(prov_fused.source, "fastq_fused");
+    assert_eq!(prov_fused.run, "DUMMY");
+    assert_eq!(prov_fused.inputs.amplicon_info.name, "dummy_amplicon_info.tsv");
+    let dp = prov_fused.params.as_ref().expect("fused demux params");
+    assert_eq!(dp.min_len, 5);
+    assert_eq!(dp.filter.min_len, 5);
+    assert!(!dp.nextseq);
+    // Remove sidecar on fused_t2 and confirm fallback to run.parquet KV metadata yields identical provenance
+    fs::remove_file(p_t2.join("provenance.json")).unwrap();
+    let prov_kv = twain::level1::read_provenance(&work.join("fused_t2/l1"), "DUMMY").unwrap().unwrap();
+    assert_eq!(prov_fused, prov_kv);
+
+    // Two-step call --derep-dir --level1-dir records source="derep" and call.provenance.json
+    let prov_two = twain::level1::read_provenance(&work.join("twostep/l1"), "DUMMY").unwrap().unwrap();
+    assert_eq!(prov_two.command, "call");
+    assert_eq!(prov_two.source, "derep");
+    assert!(prov_two.params.is_none());
+    let call_prov: twain::provenance::CallProvenance =
+        serde_json::from_str(&fs::read_to_string(work.join("twostep/call.provenance.json")).unwrap()).unwrap();
+    assert_eq!(call_prov.command, "call");
+    assert_eq!(call_prov.run, "DUMMY");
+    assert_eq!(call_prov.params.mode, "threshold");
+    assert_eq!(call_prov.inputs.source, "derep");
+    // Per-sample demux provenance was written alongside derep stores without races
+    assert!(work.join("twostep/derep/sample1.provenance.json").exists());
+    assert!(work.join("twostep/derep/sample2.provenance.json").exists());
 
     // Verify sample.parquet conservation identities on fused output
     let file = fs::File::open(p_t2.join("sample.parquet")).unwrap();

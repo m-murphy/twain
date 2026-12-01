@@ -243,6 +243,96 @@ export interface AnnotateResult {
   alignmentsTsv: string;
 }
 
+export interface FileDigest {
+  name: string;
+  fnv1a64: string;
+}
+
+export interface BuildInfo {
+  version: string;
+  git_sha: string | null;
+  pass1_version?: string;
+}
+
+export interface CalibrationRef {
+  pinned: boolean;
+  run: string;
+  samples: number;
+  min_parent: number;
+  leave_one_out: boolean;
+  content_hash: string;
+}
+
+export interface DbRef {
+  name: string;
+  content_hash: string;
+}
+
+export interface PlateProvenance {
+  schema_version: number;
+  twain: BuildInfo;
+  run: string;
+  inputs: {
+    amplicon_info: FileDigest;
+    reference: FileDigest;
+    trf_mask: FileDigest | null;
+    densities_fnv1a64: string | null;
+    calibration: CalibrationRef;
+    db: DbRef | null;
+  };
+  demux: {
+    min_len: number;
+    quality: number;
+    nextseq: boolean;
+    errors: number;
+    filter: {
+      trim_left: number;
+      trunc_q: number;
+      min_len: number;
+      max_ee: number;
+      rm_phix: boolean;
+    };
+  };
+  call: {
+    mode: string;
+    min_reads: number;
+    min_share: number;
+    model: {
+      log10p: number;
+      min_parent: number;
+      pseudo: number;
+      phi: number;
+      double_jackpots: boolean;
+      db_weight: number;
+      jackpot: {
+        kappa: number;
+        eta: number;
+        cycles: number;
+        alpha: number;
+        cmax: number;
+        min_depth_ratio: number;
+        max_depth_ratio: number;
+        sigma_n: number | null;
+        site_rates: boolean;
+      } | null;
+    } | null;
+    contamination: {
+      negative_patterns: string[];
+      crosstalk_rate: number;
+      match_fraction: number;
+      crosstalk_quantile: number;
+      max_negative_fraction: number;
+      plate_match: boolean;
+    } | null;
+  };
+  annotate: {
+    collapse: boolean;
+    alignment_threshold: number;
+    masking: boolean;
+    homopolymer_threshold: number | null;
+  } | null;
+}
+
 export interface PlateResult {
   runName: string;
   samples: string[];
@@ -256,6 +346,7 @@ export interface PlateResult {
   annotate: AnnotateResult | null;
   demuxSummaries: DemuxSummary[];
   callSummaries: CallSummary[];
+  provenance: PlateProvenance;
   timingsMs: {
     demux: number;
     calibrate: number;

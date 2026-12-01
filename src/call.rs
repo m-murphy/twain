@@ -7,6 +7,12 @@
 //! haplotypes against the jackpot + damage null, writing `calls.tsv`, `samples.tsv`,
 //! `candidates.tsv`, and `dada2.clusters.txt` (v1.0 layout, so `twain annotate` runs unchanged).
 
+#[cfg(feature = "native")]
+use crate::provenance::{Level1InputsProvenance, Level1Provenance};
+use crate::provenance::{
+    self, BuildInfo, CalibrationRef, CallInputsProvenance, CallParamsProvenance, CallProvenance,
+    ContamParamsProvenance, DbRef, FileDigest, ModelParamsProvenance, PROVENANCE_SCHEMA_VERSION,
+};
 use crate::store::{self, StoredAmplicon};
 use anyhow::{Context, Result};
 use hashbrown::HashTable;
@@ -76,6 +82,10 @@ pub struct Options {
     pub samples: Vec<String>,
     /// Contamination step (`contam.rs`): writes flags.tsv and contamination.tsv.
     pub contamination: Option<crate::contam::Params>,
+    /// Optional path to qPCR densities TSV (for deterministic provenance hashing).
+    pub densities_path: Option<PathBuf>,
+    /// Optional loaded database snapshot reference (for deterministic provenance).
+    pub db_ref: Option<DbRef>,
 }
 
 pub struct CalibrateOptions {
@@ -921,6 +931,61 @@ fn write_cluster_rows<W: std::io::Write>(
     Ok(())
 }
 
+#[cfg(feature = "native")]
+fn build_call_level1_provenance(opts: &Options, run: &str) -> Result<Level1Provenance> {
+    Ok(Level1Provenance {
+        schema_version: PROVENANCE_SCHEMA_VERSION,
+        command: "call".to_string(),
+        twain: BuildInfo::current(true),
+        run: run.to_string(),
+        source: "derep".to_string(),
+        inputs: Level1InputsProvenance {
+            amplicon_info: FileDigest::from_path(&opts.amplicon_info)?,
+            reference: opts.reference.as_deref().map(FileDigest::from_path).transpose()?,
+        },
+        params: None,
+    })
+}
+
+fn write_call_provenance(opts: &Options, run: &str, calibration: Option<CalibrationRef>) -> Result<()> {
+    let samples_filter = if opts.samples.is_empty() {
+        None
+    } else {
+        let mut v = opts.samples.clone();
+        v.sort();
+        v.dedup();
+        Some(v)
+    };
+    let amplicon_info = if opts.amplicon_info.exists() {
+        Some(FileDigest::from_path(&opts.amplicon_info)?)
+    } else {
+        None
+    };
+    let prov = CallProvenance {
+        schema_version: PROVENANCE_SCHEMA_VERSION,
+        command: "call".to_string(),
+        twain: BuildInfo::current(true),
+        run: run.to_string(),
+        inputs: CallInputsProvenance {
+            source: if opts.from_level1.is_some() { "level1" } else { "derep" }.to_string(),
+            amplicon_info,
+            reference: opts.reference.as_deref().map(FileDigest::from_path).transpose()?,
+            samples_filter,
+            densities: opts.densities_path.as_deref().map(FileDigest::from_path).transpose()?,
+            calibration,
+            db: opts.db_ref.clone(),
+        },
+        params: CallParamsProvenance {
+            mode: if opts.model.is_some() { "model" } else { "threshold" }.to_string(),
+            min_reads: opts.min_reads,
+            min_share: opts.min_share,
+            model: opts.model.as_ref().map(ModelParamsProvenance::from),
+            contamination: opts.contamination.as_ref().map(ContamParamsProvenance::from),
+        },
+    };
+    provenance::write_json(&opts.out.with_file_name("call.provenance.json"), &prov)
+}
+
 /// Streaming Pass 1 from `--derep-dir`: processes samples in parallel with bounded in-flight RAM,
 /// streaming Level-1 Parquet and (when `write_placeholder`) `dada2.clusters.txt` in sorted sample
 /// order, dropping each sample's `LocusEvidence` immediately. Returns `(run_name, all_sample_names)`.
@@ -945,7 +1010,10 @@ fn run_derep_pass1_streaming(opts: &Options, derep_dir: &Path, write_placeholder
 
     #[cfg(feature = "native")]
     let mut l1_writer = match &opts.level1_dir {
-        Some(dir) => Some(crate::level1::Level1Writer::create(dir, &run)?),
+        Some(dir) => {
+            let prov = build_call_level1_provenance(opts, &run)?;
+            Some(crate::level1::Level1Writer::create(dir, &run)?.with_provenance(prov))
+        }
         None => None,
     };
 
@@ -999,6 +1067,7 @@ fn run_derep_pass1_streaming(opts: &Options, derep_dir: &Path, write_placeholder
         if let Some(p) = &tmp_out {
             fs::rename(p, &opts.out)?;
         }
+        write_call_provenance(opts, &run, None)?;
     }
     Ok((run, names))
 }
@@ -1089,6 +1158,7 @@ fn run_from_level1_streaming(opts: &Options, l1: &Path, run: &str, all_names: Op
             write_cluster_rows(&mut out_w, &sample, &ev, &chosen, &mut allele_ids, &mut per_locus)?;
         }
         out_w.flush()?;
+        write_call_provenance(opts, run, None)?;
         return Ok(());
     };
 
@@ -1297,6 +1367,7 @@ fn run_from_level1_streaming(opts: &Options, l1: &Path, run: &str, all_names: Op
         contam_w.flush()?;
     }
 
+    write_call_provenance(opts, run, Some(ctx.calibration_ref(opts.calibration.is_some())))?;
     Ok(())
 }
 
@@ -1334,7 +1405,8 @@ pub fn run(opts: &Options) -> Result<()> {
     )?;
     #[cfg(feature = "native")]
     if let (Some(dir), None) = (&opts.level1_dir, &opts.from_level1) {
-        crate::level1::write(dir, &run, &names, &results)?;
+        let prov = build_call_level1_provenance(opts, &run)?;
+        crate::level1::write_with_provenance(dir, &run, &names, &results, Some(prov))?;
     }
     if !opts.samples.is_empty() {
         let wanted: std::collections::HashSet<&str> = opts.samples.iter().map(String::as_str).collect();
@@ -1368,6 +1440,7 @@ pub fn run(opts: &Options) -> Result<()> {
     let mut flags_of: HashMap<(usize, usize, usize), Vec<String>> = HashMap::new();
     let mut contam_scores: Option<(HashMap<(usize, usize, usize), f64>, HashMap<(usize, usize, usize), f64>)> = None;
     let mut per_sample: Vec<(Option<f64>, f64, f64)> = Vec::new();
+    let mut cal_ref: Option<CalibrationRef> = None;
     let chosen: Vec<Vec<Vec<usize>>> = match &opts.model {
         None => results
             .iter()
@@ -1378,9 +1451,15 @@ pub fn run(opts: &Options) -> Result<()> {
                 Some(path) => {
                     let cal = crate::pass2::Calibration::read(path)?;
                     let loo = !cal.run_name.is_empty() && cal.run_name == run;
+                    cal_ref = Some(CalibrationRef::from_calibration(&cal, true, loo));
                     crate::pass2::from_calibration(cal, &results, &names, params, loo, opts.threads)
                 }
-                None => crate::pass2::fit(&results, &names, params, opts.threads),
+                None => {
+                    let m = crate::pass2::fit(&results, &names, params, opts.threads);
+                    let cal = crate::pass2::Calibration::from_model(&m, &run, params.min_parent);
+                    cal_ref = Some(CalibrationRef::from_calibration(&cal, false, true));
+                    m
+                }
             };
             if params.jackpot.is_some() {
                 let mut log = String::from("sample\tgenomes\tdamage\n");
@@ -1577,6 +1656,7 @@ pub fn run(opts: &Options) -> Result<()> {
         }
     }
     fs::write(&opts.out, out)?;
+    write_call_provenance(opts, &run, cal_ref)?;
     Ok(())
 }
 

@@ -31,6 +31,7 @@
 //! Not yet: the allele database.
 
 use crate::call::LocusEvidence;
+use crate::provenance::{fnv1a64, fnv1a64_hex, CalibrationRef};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -871,15 +872,6 @@ pub struct Calibration {
     cls: HashMap<Class, f64>,
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 fn fmt_reg(r: Region) -> char {
     match r {
         Region::Both => 'B',
@@ -942,6 +934,47 @@ fn parse_edit(s: &str) -> Result<Edit> {
 }
 
 impl Calibration {
+    /// Extracts a `Calibration` (with deterministic `content_hash`) from an already-fitted `Model`.
+    pub fn from_model(m: &Model, run_name: &str, min_parent: u64) -> Self {
+        let n_total: HashMap<(String, u32), u64> = m.n.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+        let mut y_total: HashMap<(String, u32, Edit), u64> = HashMap::with_capacity(m.y.len());
+        let mut recurrent: HashMap<(String, u32, Edit), u32> = HashMap::with_capacity(m.y.len());
+        for (k, v) in &m.y {
+            y_total.insert(k.clone(), v.0);
+            if let Some(rec_map) = &m.recurrent {
+                if let Some(&r) = rec_map.get(k) {
+                    if r > 0 {
+                        recurrent.insert(k.clone(), r);
+                    }
+                }
+            } else {
+                let nv = &m.n[&(k.0.clone(), k.1)];
+                let rec = v
+                    .1
+                    .iter()
+                    .filter(|(o, y)| (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64)
+                    .count() as u32;
+                if rec > 0 {
+                    recurrent.insert(k.clone(), rec);
+                }
+            }
+        }
+        let mut cal = Self {
+            run_name: run_name.to_string(),
+            n_samples: m.n_genomes.len(),
+            min_parent,
+            content_hash: String::new(),
+            alleles: m.alleles.clone(),
+            n_total,
+            y_total,
+            recurrent,
+            cls: m.cls.clone(),
+        };
+        let body = cal.format_body();
+        cal.content_hash = format!("{:016x}", fnv1a64(body.as_bytes()));
+        cal
+    }
+
     /// Fits a run-level calibration from all samples' level-1 evidence.
     pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], run_name: &str, min_parent: u64, threads: usize) -> Self {
         let params = Params {
@@ -957,35 +990,7 @@ impl Calibration {
             db_weight: 1.0,
         };
         let m = fit(evidence, names, &params, threads);
-        let n_total: HashMap<(String, u32), u64> = m.n.iter().map(|(k, v)| (k.clone(), v.0)).collect();
-        let mut y_total: HashMap<(String, u32, Edit), u64> = HashMap::with_capacity(m.y.len());
-        let mut recurrent: HashMap<(String, u32, Edit), u32> = HashMap::with_capacity(m.y.len());
-        for (k, v) in &m.y {
-            y_total.insert(k.clone(), v.0);
-            let nv = &m.n[&(k.0.clone(), k.1)];
-            let rec = v
-                .1
-                .iter()
-                .filter(|(o, y)| (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64)
-                .count() as u32;
-            if rec > 0 {
-                recurrent.insert(k.clone(), rec);
-            }
-        }
-        let mut cal = Self {
-            run_name: run_name.to_string(),
-            n_samples: evidence.len(),
-            min_parent,
-            content_hash: String::new(),
-            alleles: m.alleles,
-            n_total,
-            y_total,
-            recurrent,
-            cls: m.cls,
-        };
-        let body = cal.format_body();
-        cal.content_hash = format!("{:016x}", fnv1a64(body.as_bytes()));
-        cal
+        Self::from_model(&m, run_name, min_parent)
     }
 
     fn format_body(&self) -> String {
@@ -1051,16 +1056,17 @@ impl Calibration {
         let mut y_total: HashMap<(String, u32, Edit), u64> = HashMap::new();
         let mut recurrent: HashMap<(String, u32, Edit), u32> = HashMap::new();
         let mut cls: HashMap<Class, f64> = HashMap::new();
-        for line in text.lines() {
+        for raw in text.lines() {
+            let line = raw.trim_end_matches('\r');
             if let Some(rest) = line.strip_prefix("# ") {
                 if let Some(v) = rest.strip_prefix("run: ") {
-                    run_name = v.to_string();
+                    run_name = v.trim().to_string();
                 } else if let Some(v) = rest.strip_prefix("samples: ") {
-                    n_samples = v.parse()?;
+                    n_samples = v.trim().parse()?;
                 } else if let Some(v) = rest.strip_prefix("min_parent: ") {
-                    min_parent = v.parse()?;
+                    min_parent = v.trim().parse()?;
                 } else if let Some(v) = rest.strip_prefix("content_hash: ") {
-                    content_hash = v.to_string();
+                    content_hash = v.trim().to_string();
                 }
                 continue;
             }
@@ -1090,7 +1096,12 @@ impl Calibration {
                 _ => anyhow::bail!("malformed calibration row: {line}"),
             }
         }
-        Ok(Self { run_name, n_samples, min_parent, content_hash, alleles, n_total, y_total, recurrent, cls })
+        let mut cal = Self { run_name, n_samples, min_parent, content_hash, alleles, n_total, y_total, recurrent, cls };
+        if cal.content_hash.is_empty() {
+            let body = cal.format_body();
+            cal.content_hash = format!("{:016x}", fnv1a64(body.as_bytes()));
+        }
+        Ok(cal)
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -1258,16 +1269,47 @@ impl CalibrationBuilder {
     }
 }
 
-/// Parses an allele-database snapshot TSV (same format as `db::load`), without requiring Parquet.
-pub fn parse_db_str(text: &str) -> Result<HashMap<(String, Vec<u8>), f64>> {
+pub type DbOdds = HashMap<(String, Vec<u8>), f64>;
+
+/// Extracts `# content_hash:` from an allele-database snapshot TSV, or computes FNV-1a64 over its
+/// non-comment body if the header is absent.
+pub fn db_content_hash(text: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(h) = trimmed.strip_prefix("# content_hash: ") {
+            let h = h.trim();
+            if !h.is_empty() {
+                return h.to_string();
+            }
+        }
+    }
+    let mut body = String::new();
+    for line in text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        body.push_str(line);
+        body.push('\n');
+    }
+    fnv1a64_hex(body.as_bytes())
+}
+
+/// Parses an allele-database snapshot TSV together with its `content_hash`, without requiring Parquet.
+pub fn parse_db_str_with_hash(text: &str) -> Result<(DbOdds, String)> {
     let mut out = HashMap::new();
-    for line in text.lines().filter(|l| !l.starts_with('#')).skip(1) {
+    for line in text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.starts_with('#')).skip(1) {
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() >= 7 {
             out.insert((f[0].to_string(), f[1].as_bytes().to_vec()), f[6].parse::<f64>()?);
         }
     }
-    Ok(out)
+    Ok((out, db_content_hash(text)))
+}
+
+/// Parses an allele-database snapshot TSV (same format as `db::load`), without requiring Parquet.
+pub fn parse_db_str(text: &str) -> Result<DbOdds> {
+    Ok(parse_db_str_with_hash(text)?.0)
 }
 
 /// Parses a two-column `sample\tdensity` TSV (skipping comments/header/non-numeric rows).
@@ -1363,6 +1405,10 @@ impl CalibratedContext {
             idx
         });
         Self { cal, leave_one_out, site_edits }
+    }
+
+    pub fn calibration_ref(&self, pinned: bool) -> CalibrationRef {
+        CalibrationRef::from_calibration(&self.cal, pinned, self.leave_one_out)
     }
 }
 

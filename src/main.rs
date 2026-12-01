@@ -1,4 +1,4 @@
-use twain::{annotate, call, contam, db, demux, filter, pass2};
+use twain::{annotate, call, contam, db, demux, filter, pass2, provenance};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -26,9 +26,13 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         include: Vec<String>,
         /// Leave out samples whose names contain one of these, case-insensitive, comma-separated
-        /// (e.g. neg,neagtive,pos,water,blank).
+        /// (e.g. neg,negative,pos,water,blank).
         #[arg(long, value_delimiter = ',')]
         exclude: Vec<String>,
+        /// Manifest file(s) of exact samples to exclude (`sample` or `run\tsample[\treason...]`,
+        /// with `*` or empty `run` matching every run; repeatable).
+        #[arg(long)]
+        exclude_samples: Vec<PathBuf>,
         #[arg(short = 'o', long)]
         out: PathBuf,
         #[arg(long, default_value_t = 0.2)]
@@ -37,9 +41,18 @@ enum Command {
         major_pairs: u64,
         #[arg(long, default_value_t = 0.001)]
         low_share: f64,
-        /// A never-major haplotype seen at low share in this many samples is an artifact.
+        /// Minimum major-allele sample sightings required for positive odds.
+        #[arg(long, default_value_t = 1)]
+        min_major_samples: u64,
+        /// Minimum distinct runs with a major sighting required for positive odds.
+        #[arg(long, default_value_t = 1)]
+        min_major_runs: u32,
+        /// A haplotype below the major gate seen at low share in this many samples is an artifact.
         #[arg(long, default_value_t = 3)]
         min_artifact_samples: u64,
+        /// ... and in at least this many distinct runs.
+        #[arg(long, default_value_t = 1)]
+        min_artifact_runs: u32,
         /// ... and in at least this fraction of the samples covering its locus.
         #[arg(long, default_value_t = 0.0)]
         min_artifact_fraction: f64,
@@ -52,8 +65,103 @@ enum Command {
         /// Read pairs a low-share sighting needs to count as artifact evidence.
         #[arg(long, default_value_t = 2)]
         low_min_pairs: u64,
+        /// Loci count toward a sample's coverage with at least this many pairs.
         #[arg(long, default_value_t = 100)]
         min_locus_pairs: u64,
+    },
+    /// Extract a write-once, sample-ID-free allele evidence bundle from one or more Level-1 runs.
+    ///
+    /// Retains exact per-locus coverage and per-haplotype major/low summary statistics so disjoint
+    /// bundles can be merged cleanly with `twain db-merge` (for LORO, regional weighting, or
+    /// cross-lab sharing) without re-reading Level-1 Parquet.
+    DbBundle {
+        /// Level-1 directory (the one given to `call --level1-dir`).
+        #[arg(long)]
+        level1_dir: PathBuf,
+        /// Run(s) to include, comma-separated (`--run` or `--runs`).
+        #[arg(long, alias = "run", value_delimiter = ',')]
+        runs: Vec<String>,
+        /// Keep only samples whose names start with one of these, comma-separated. Default: all.
+        #[arg(long, value_delimiter = ',')]
+        include: Vec<String>,
+        /// Leave out samples whose names contain one of these, case-insensitive, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+        /// Manifest file(s) of exact samples to exclude (`sample` or `run\tsample[\treason...]`,
+        /// with `*` or empty `run` matching every run; repeatable).
+        #[arg(long)]
+        exclude_samples: Vec<PathBuf>,
+        /// Optional geographic region tag stored in the bundle header.
+        #[arg(long)]
+        region: Option<String>,
+        /// Optional lab tag stored in the bundle header.
+        #[arg(long)]
+        lab: Option<String>,
+        /// Optional panel tag stored in the bundle header.
+        #[arg(long)]
+        panel: Option<String>,
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.2)]
+        major_share: f64,
+        #[arg(long, default_value_t = 50)]
+        major_pairs: u64,
+        #[arg(long, default_value_t = 0.001)]
+        low_share: f64,
+        /// Read pairs a low-share sighting needs to count toward artifact evidence.
+        #[arg(long, default_value_t = 2)]
+        low_min_pairs: u64,
+        /// Loci count toward a sample's coverage with at least this many pairs.
+        #[arg(long, default_value_t = 100)]
+        min_locus_pairs: u64,
+    },
+    /// Merge run-disjoint evidence bundles into a pinned prior snapshot (or a combined bundle).
+    ///
+    /// Pass one or more `--group <path>[,<path>...][:weight=<f>,cap=<f>,name=<s>]` specs (each path
+    /// may be a bundle `.tsv` or a directory of `.tsv` bundles). Positive major-allele counts are
+    /// weighted and capped per group, while artifact evidence pools unweighted across all groups.
+    DbMerge {
+        /// Bundle group spec: `<path>[,<path>...][:weight=<f>,cap=<f>,name=<s>]` (repeatable).
+        #[arg(long = "group", required = true)]
+        groups: Vec<String>,
+        /// Exclude bundles for these run(s) (comma-separated, repeatable; for LORO snapshots).
+        #[arg(long, value_delimiter = ',')]
+        exclude_runs: Vec<String>,
+        /// Emit a merged unweighted evidence bundle instead of a compiled prior snapshot.
+        #[arg(long)]
+        emit_bundle: bool,
+        /// Optional region tag for `--emit-bundle`.
+        #[arg(long)]
+        region: Option<String>,
+        /// Optional lab tag for `--emit-bundle`.
+        #[arg(long)]
+        lab: Option<String>,
+        /// Optional panel tag for `--emit-bundle`.
+        #[arg(long)]
+        panel: Option<String>,
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// Minimum unweighted major-allele sample sightings required for positive odds.
+        #[arg(long, default_value_t = 1)]
+        min_major_samples: u64,
+        /// Minimum distinct runs with a major sighting required for positive odds.
+        #[arg(long, default_value_t = 1)]
+        min_major_runs: u32,
+        /// Minimum low-share sample sightings (when below the major gate) for negative artifact odds.
+        #[arg(long, default_value_t = 3)]
+        min_artifact_samples: u64,
+        /// Minimum distinct runs with a low-share sighting for negative artifact odds.
+        #[arg(long, default_value_t = 1)]
+        min_artifact_runs: u32,
+        /// Minimum fraction of covering samples with a low-share sighting for negative artifact odds.
+        #[arg(long, default_value_t = 0.0)]
+        min_artifact_fraction: f64,
+        /// Cap on positive log10 prior odds.
+        #[arg(long, default_value_t = 2.0)]
+        max_log10: f64,
+        /// Cap on negative artifact penalty (|negative log10 odds|).
+        #[arg(long, default_value_t = 2.0)]
+        max_neg_log10: f64,
     },
     /// Demultiplex, trim, filter, and (with `--level1-dir`) fuse Pass 1 straight to Level-1 Parquet.
     ///
@@ -359,11 +467,15 @@ fn main() -> Result<()> {
             runs,
             include,
             exclude,
+            exclude_samples,
             out,
             major_share,
             major_pairs,
             low_share,
+            min_major_samples,
+            min_major_runs,
             min_artifact_samples,
+            min_artifact_runs,
             min_artifact_fraction,
             max_log10,
             max_neg_log10,
@@ -374,17 +486,89 @@ fn main() -> Result<()> {
             runs,
             include_prefixes: include,
             exclude_substrings: exclude,
+            exclude_samples,
             out,
             major_share,
             major_pairs,
             low_share,
+            min_major_samples,
+            min_major_runs,
             min_artifact_samples,
+            min_artifact_runs,
             min_artifact_fraction,
             max_log10,
             max_neg_log10,
             low_min_pairs,
             min_locus_pairs,
         }),
+        Command::DbBundle {
+            level1_dir,
+            runs,
+            include,
+            exclude,
+            exclude_samples,
+            region,
+            lab,
+            panel,
+            out,
+            major_share,
+            major_pairs,
+            low_share,
+            low_min_pairs,
+            min_locus_pairs,
+        } => db::bundle(&db::BundleOptions {
+            level1_dir,
+            runs,
+            include_prefixes: include,
+            exclude_substrings: exclude,
+            exclude_samples,
+            thresholds: db::BundleThresholds {
+                major_share,
+                major_pairs,
+                low_share,
+                low_min_pairs,
+                min_locus_pairs,
+            },
+            metadata: db::BundleMetadata { region, lab, panel },
+            out,
+        }),
+        Command::DbMerge {
+            groups,
+            exclude_runs,
+            emit_bundle,
+            region,
+            lab,
+            panel,
+            out,
+            min_major_samples,
+            min_major_runs,
+            min_artifact_samples,
+            min_artifact_runs,
+            min_artifact_fraction,
+            max_log10,
+            max_neg_log10,
+        } => {
+            let parsed_groups = groups
+                .iter()
+                .map(|s| db::GroupSpec::parse(s))
+                .collect::<Result<Vec<_>>>()?;
+            db::merge(&db::MergeOptions {
+                groups: parsed_groups,
+                exclude_runs,
+                compile: db::CompileOptions {
+                    min_major_samples,
+                    min_major_runs,
+                    min_artifact_samples,
+                    min_artifact_runs,
+                    min_artifact_fraction,
+                    max_log10,
+                    max_neg_log10,
+                },
+                emit_bundle,
+                metadata: db::BundleMetadata { region, lab, panel },
+                out,
+            })
+        }
         Command::Call {
             derep_dir,
             from_level1,
@@ -456,6 +640,24 @@ fn main() -> Result<()> {
                 None
             };
             let min_share = min_share.unwrap_or(if model { 0.005 } else { 0.01 });
+            let (db_map, db_ref) = if model {
+                match &db {
+                    Some(p) => {
+                        let loaded = db::load_with_meta(p)?;
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string());
+                        (
+                            loaded.odds,
+                            Some(provenance::DbRef { name, content_hash: loaded.content_hash }),
+                        )
+                    }
+                    None => (Default::default(), None),
+                }
+            } else {
+                (Default::default(), None)
+            };
             call::run(&call::Options {
                 derep_dir,
                 from_level1,
@@ -478,6 +680,8 @@ fn main() -> Result<()> {
                     max_negative_fraction,
                     plate_match,
                 }),
+                densities_path: if model && !no_jackpot { densities } else { None },
+                db_ref,
                 model: model.then_some(pass2::Params {
                     log10p,
                     min_share,
@@ -488,10 +692,7 @@ fn main() -> Result<()> {
                     jackpot,
                     double_jackpots: !no_double_jackpots,
                     db_weight,
-                    db: match &db {
-                        Some(p) => db::load(p)?,
-                        None => Default::default(),
-                    },
+                    db: db_map,
                 }),
             })
         }
