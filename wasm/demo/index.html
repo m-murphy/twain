@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>teaparty-wasm — Local-First Streaming PoC</title>
+  <style>
+    :root {
+      --bg: #0e1116;
+      --panel: #161b22;
+      --border: #2a3240;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      max-width: 1120px;
+      margin-inline: auto;
+      line-height: 1.45;
+    }
+    h1 { margin: 0 0 4px; font-size: 1.45rem; }
+    p.sub { margin: 0 0 20px; color: var(--muted); font-size: 0.92rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
+    input[type="file"], input[type="number"], input[type="text"] {
+      width: 100%;
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 0.85rem;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 14px; }
+    .chk { display: flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--text); margin: 0; font-weight: 400; }
+    button {
+      background: var(--accent);
+      color: #0b1017;
+      border: none;
+      border-radius: 7px;
+      padding: 9px 15px;
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    button.secondary { background: #21262d; color: var(--text); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .status { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; color: var(--muted); }
+    .ok { color: var(--ok); }
+    .err { color: var(--err); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; margin-top: 10px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .downloads { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    pre.log {
+      background: #0b0f14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.78rem;
+      max-height: 200px;
+      overflow: auto;
+      color: var(--muted);
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+  <h1>teaparty-wasm — Local-First Streaming PoC</h1>
+  <p class="sub">
+    Runs <code>demux + Pass 1 → calibrate-run → call --model → annotate</code> completely in your browser
+    via Web Workers + <code>FileReaderSync</code> chunked streaming + OPFS scratch storage. No data leaves your machine.
+  </p>
+
+  <div class="grid">
+    <div class="card">
+      <label>1. Paired FASTQs (*_R1*.fastq.gz &amp; *_R2*.fastq.gz)</label>
+      <input id="fastqs" type="file" multiple accept=".gz,.fastq,.fq" />
+      <div id="pairCount" class="status" style="margin-top:6px;">No FASTQs selected</div>
+    </div>
+    <div class="card">
+      <label>2. Panel amplicon_info.tsv (with target_name, fwd_primer, rev_primer, pool)</label>
+      <input id="ampInfo" type="file" accept=".tsv,.txt" />
+      <label style="margin-top:10px;">3. Panel reference.fasta</label>
+      <input id="refFasta" type="file" accept=".fasta,.fa,.fna" />
+    </div>
+    <div class="card">
+      <label>4. Optional allele database (db.tsv)</label>
+      <input id="dbFile" type="file" accept=".tsv,.txt" />
+      <label style="margin-top:10px;">5. Optional densities.tsv (sample\tdensity)</label>
+      <input id="densFile" type="file" accept=".tsv,.txt" />
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <div class="row">
+      <label class="chk"><input id="nextseq" type="checkbox" checked /> Two-colour (NextSeq/NovaSeq poly-G trim)</label>
+      <label class="chk">log10p: <input id="log10p" type="number" step="0.5" value="5.0" style="width:74px;" /></label>
+      <label class="chk">kappa: <input id="kappa" type="number" step="0.01" value="0.03" style="width:78px;" /></label>
+      <label class="chk">Workers: <input id="workers" type="number" min="1" max="16" value="4" style="width:64px;" /></label>
+      <button id="runBtn">Run Full Pipeline</button>
+      <button id="recallBtn" class="secondary" disabled>Re-call from OPFS (instant)</button>
+    </div>
+    <div id="phaseStatus" class="status">Idle — select FASTQs and panel files above.</div>
+    <div id="downloads" class="downloads"></div>
+    <pre id="log" class="log"></pre>
+  </div>
+
+  <div class="card">
+    <label>Per-Sample Progress &amp; Physical QC</label>
+    <table>
+      <thead>
+        <tr>
+          <th>Sample</th>
+          <th class="num">Input Pairs</th>
+          <th class="num">Loci</th>
+          <th class="num">OPFS Blob</th>
+          <th class="num">Genomes (N)</th>
+          <th class="num">Damage</th>
+          <th class="num">Calls (Minors)</th>
+          <th class="num">Status</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const workersInput = $('workers');
+    workersInput.value = String(Math.min(Math.max(1, (navigator.hardwareConcurrency || 4) - 1), 8));
+
+    let pairedSamples = [];
+    let cachedState = null;
+
+    function log(msg) {
+      const el = $('log');
+      el.textContent += `[${new Date().toISOString().slice(11, 19)}] ${msg}\n`;
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function sampleIdFromName(name) {
+      const m = name.match(/^(.*?)_R[12](?:[._].*)?$/);
+      return m ? m[1] : null;
+    }
+
+    function pairFiles(fileList) {
+      const map = new Map();
+      for (const f of fileList) {
+        const sid = sampleIdFromName(f.name);
+        if (!sid) continue;
+        const entry = map.get(sid) || { sample: sid, r1: null, r2: null };
+        if (/_R1(?:[._]|$)/.test(f.name)) entry.r1 = f;
+        else if (/_R2(?:[._]|$)/.test(f.name)) entry.r2 = f;
+        map.set(sid, entry);
+      }
+      return [...map.values()]
+        .filter((e) => e.r1 && e.r2)
+        .sort((a, b) => a.sample.localeCompare(b.sample));
+    }
+
+    function parseDensities(text) {
+      const map = new Map();
+      if (!text) return map;
+      for (const line of text.split(/\r?\n/)) {
+        const f = line.split('\t');
+        if (f.length >= 2) {
+          const v = Number(f[1]);
+          if (Number.isFinite(v) && v > 0) map.set(f[0], v);
+        }
+      }
+      return map;
+    }
+
+    function ensurePoolColumn(tsv) {
+      const lines = tsv.trimEnd().split(/\r?\n/);
+      if (lines.length === 0) return tsv;
+      const header = lines[0].split(/\s+/);
+      if (header.includes('pool')) return tsv;
+      return lines.map((l, i) => (i === 0 ? `${l}\tpool` : `${l}\tpanel`)).join('\n') + '\n';
+    }
+
+    function makePool(n) {
+      const workers = Array.from({ length: n }, () => new Worker('./worker.js', { type: 'module' }));
+      let nextId = 1;
+      const pending = new Map();
+      for (const w of workers) {
+        w.onmessage = (ev) => {
+          const { id, ok, error, ...rest } = ev.data;
+          const p = pending.get(id);
+          if (!p) return;
+          pending.delete(id);
+          if (ok) p.resolve(rest);
+          else p.reject(new Error(error));
+        };
+        w.onerror = (err) => log(`Worker error: ${err.message}`);
+      }
+      const runOn = (worker, payload) =>
+        new Promise((resolve, reject) => {
+          const id = nextId++;
+          pending.set(id, { resolve, reject });
+          worker.postMessage({ id, ...payload });
+        });
+      async function mapParallel(items, fn) {
+        let idx = 0;
+        const results = new Array(items.length);
+        await Promise.all(
+          workers.map(async (w) => {
+            while (idx < items.length) {
+              const i = idx++;
+              results[i] = await fn(items[i], i, (payload) => runOn(w, payload));
+            }
+          })
+        );
+        return results;
+      }
+      return {
+        runFirst: (payload) => runOn(workers[0], payload),
+        mapParallel,
+        terminate: () => workers.forEach((w) => w.terminate()),
+      };
+    }
+
+    function setDownloads(files) {
+      const box = $('downloads');
+      box.innerHTML = '';
+      for (const [name, content] of Object.entries(files)) {
+        const btn = document.createElement('button');
+        btn.className = 'secondary';
+        btn.textContent = `Download ${name} (${(content.length / 1024).toFixed(1)} KB)`;
+        btn.onclick = () => {
+          const blob = new Blob([content], { type: 'text/tab-separated-values' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = name;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        };
+        box.appendChild(btn);
+      }
+    }
+
+    function renderRows(rows) {
+      $('tbody').innerHTML = rows
+        .map(
+          (r) => `<tr>
+            <td><code>${r.sample}</code></td>
+            <td class="num">${r.inputPairs ?? '—'}</td>
+            <td class="num">${r.loci ?? '—'}</td>
+            <td class="num">${r.blobKb ?? '—'}</td>
+            <td class="num">${r.genomes ?? '—'}</td>
+            <td class="num">${r.damage ?? '—'}</td>
+            <td class="num">${r.calls ?? '—'}</td>
+            <td class="num">${r.status}</td>
+          </tr>`
+        )
+        .join('');
+    }
+
+    $('fastqs').onchange = () => {
+      pairedSamples = pairFiles($('fastqs').files);
+      const totalMb = pairedSamples.reduce((a, p) => a + p.r1.size + p.r2.size, 0) / 1e6;
+      $('pairCount').textContent = pairedSamples.length
+        ? `${pairedSamples.length} paired samples (${totalMb.toFixed(1)} MB compressed)`
+        : 'No matching *_R1 / *_R2 pairs found';
+      renderRows(pairedSamples.map((p) => ({ sample: p.sample, status: 'queued' })));
+    };
+
+    async function runCallAndAnnotate(state, rows) {
+      const pool = makePool(Math.min(Number($('workers').value) || 4, state.samples.length));
+      try {
+        const log10p = Number($('log10p').value);
+        const kappa = Number($('kappa').value);
+        const dbTsv = $('dbFile').files[0] ? await $('dbFile').files[0].text() : null;
+        const densText = $('densFile').files[0] ? await $('densFile').files[0].text() : null;
+        const densities = parseDensities(densText);
+
+        $('phaseStatus').textContent = 'Stage 3/4: Calling samples in parallel (R7 batch-invariant)...';
+        const tCall0 = performance.now();
+        const callResults = await pool.mapParallel(state.samples, async (sample, i, exec) => {
+          rows[i].status = 'calling...';
+          renderRows(rows);
+          const res = await exec({
+            type: 'call',
+            sample,
+            calibrationTsv: state.calibrationTsv,
+            dbTsv,
+            density: densities.get(sample) ?? null,
+            options: { log10p, kappa },
+          });
+          const s = res.summary;
+          rows[i].genomes = s.genomes.toFixed(1);
+          rows[i].damage = s.damage.toExponential(1);
+          rows[i].calls = `${s.total_calls} (${s.minor_calls})`;
+          rows[i].status = `called (${(res.ms / 1000).toFixed(2)}s)`;
+          renderRows(rows);
+          return res;
+        });
+        log(`Stage 3 (call): ${state.samples.length} samples in ${((performance.now() - tCall0) / 1000).toFixed(2)}s`);
+
+        const hdr = callResults[0].headers;
+        const clustersTsv = hdr.clusters + callResults.map((r) => r.clustersRows).join('');
+        const callsTsv = hdr.calls + callResults.map((r) => r.callsRows).join('');
+        const samplesTsv = hdr.samples + callResults.map((r) => r.sampleRow).join('');
+
+        $('phaseStatus').textContent = 'Stage 4/4: Aligning, masking & building allele tables...';
+        const tAnn0 = performance.now();
+        const ann = await pool.runFirst({
+          type: 'annotate',
+          clustersTsv,
+          referenceFasta: state.referenceFasta,
+          ampliconInfo: state.ampliconInfo,
+        });
+        log(`Stage 4 (annotate): finished in ${((performance.now() - tAnn0) / 1000).toFixed(2)}s`);
+
+        $('phaseStatus').innerHTML = `<span class="ok">Done!</span> All outputs ready locally.`;
+        setDownloads({
+          'calibration.tsv': state.calibrationTsv,
+          'samples.tsv': samplesTsv,
+          'calls.tsv': callsTsv,
+          'dada2.clusters.txt': clustersTsv,
+          'allele_data.txt': ann.alleleData,
+          'allele_data_collapsed.txt': ann.alleleDataCollapsed,
+          [ann.alignmentsFilename]: ann.alignments,
+        });
+      } finally {
+        pool.terminate();
+      }
+    }
+
+    $('runBtn').onclick = async () => {
+      if (!pairedSamples.length || !$('ampInfo').files[0] || !$('refFasta').files[0]) {
+        alert('Please select paired FASTQs, amplicon_info.tsv, and reference.fasta.');
+        return;
+      }
+      $('runBtn').disabled = true;
+      $('recallBtn').disabled = true;
+      $('log').textContent = '';
+
+      const ampliconInfo = ensurePoolColumn(await $('ampInfo').files[0].text());
+      const referenceFasta = await $('refFasta').files[0].text();
+      const nextseq = $('nextseq').checked;
+      const rows = pairedSamples.map((p) => ({ sample: p.sample, status: 'waiting' }));
+      renderRows(rows);
+
+      const nWorkers = Math.min(Number($('workers').value) || 4, pairedSamples.length);
+      const pool = makePool(nWorkers);
+      const tAll0 = performance.now();
+      try {
+        $('phaseStatus').textContent = `Stage 1/4: Streaming demux + Pass 1 across ${nWorkers} Web Workers...`;
+        const tDemux0 = performance.now();
+        await pool.mapParallel(pairedSamples, async (pair, i, exec) => {
+          rows[i].status = 'streaming...';
+          renderRows(rows);
+          const res = await exec({
+            type: 'demux',
+            sample: pair.sample,
+            r1File: pair.r1,
+            r2File: pair.r2,
+            ampliconInfo,
+            referenceFasta,
+            options: { nextseq },
+          });
+          rows[i].inputPairs = res.summary.input_pairs.toLocaleString();
+          rows[i].loci = res.summary.loci_with_reads;
+          rows[i].blobKb = `${(res.summary.evidence_bytes / 1024).toFixed(1)} KB`;
+          rows[i].status = `OPFS (${(res.ms / 1000).toFixed(2)}s)`;
+          renderRows(rows);
+        });
+        log(`Stage 1 (demux+Pass1): ${pairedSamples.length} samples in ${((performance.now() - tDemux0) / 1000).toFixed(2)}s`);
+
+        $('phaseStatus').textContent = 'Stage 2/4: Two-pass streaming run calibration from OPFS...';
+        const tCal0 = performance.now();
+        const sampleNames = pairedSamples.map((p) => p.sample);
+        const cal = await pool.runFirst({ type: 'calibrate', runName: 'WEB_RUN', samples: sampleNames, minParent: 50 });
+        log(`Stage 2 (calibrate-run): ${(cal.calibrationTsv.length / 1024).toFixed(1)} KB in ${((performance.now() - tCal0) / 1000).toFixed(2)}s`);
+
+        cachedState = { samples: sampleNames, calibrationTsv: cal.calibrationTsv, ampliconInfo, referenceFasta, rows };
+        pool.terminate();
+
+        await runCallAndAnnotate(cachedState, rows);
+        log(`Total wall-clock time: ${((performance.now() - tAll0) / 1000).toFixed(2)}s`);
+        $('recallBtn').disabled = false;
+      } catch (err) {
+        pool.terminate();
+        $('phaseStatus').innerHTML = `<span class="err">Error: ${err.message}</span>`;
+        log(`ERROR: ${err.message}`);
+      } finally {
+        $('runBtn').disabled = false;
+      }
+    };
+
+    $('recallBtn').onclick = async () => {
+      if (!cachedState) return;
+      $('runBtn').disabled = true;
+      $('recallBtn').disabled = true;
+      try {
+        await runCallAndAnnotate(cachedState, cachedState.rows);
+      } catch (err) {
+        $('phaseStatus').innerHTML = `<span class="err">Error: ${err.message}</span>`;
+        log(`ERROR: ${err.message}`);
+      } finally {
+        $('runBtn').disabled = false;
+        $('recallBtn').disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>

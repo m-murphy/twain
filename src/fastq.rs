@@ -39,6 +39,30 @@ impl Reader {
         })
     }
 
+    /// Streams FASTQ records from any `Read`, auto-detecting gzip via the 2-byte magic header.
+    pub fn from_reader(mut reader: Box<dyn Read>, label: &str) -> Result<Self> {
+        let mut magic = [0u8; 2];
+        let mut n = 0usize;
+        while n < 2 {
+            let k = reader.read(&mut magic[n..])?;
+            if k == 0 {
+                break;
+            }
+            n += k;
+        }
+        let chained = std::io::Read::chain(std::io::Cursor::new(magic[..n].to_vec()), reader);
+        let raw: Box<dyn Read> = if n == 2 && magic == [0x1f, 0x8b] {
+            Box::new(MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained)))
+        } else {
+            Box::new(chained)
+        };
+        Ok(Self {
+            inner: Box::new(BufReader::with_capacity(256 * 1024, raw)),
+            path: PathBuf::from(label),
+            line: Vec::new(),
+        })
+    }
+
     fn read_line(&mut self) -> Result<bool> {
         self.line.clear();
         let n = self.inner.read_until(b'\n', &mut self.line)?;

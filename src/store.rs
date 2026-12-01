@@ -98,6 +98,33 @@ pub struct StoredAmplicon {
     pub pairs: Vec<(u32, u32, u32)>,
 }
 
+/// Converts in-memory dereplicated reads directly into a `StoredAmplicon`, matching the exact
+/// ordering and mean Phred rounding of `write` + `read` without a zlib round-trip.
+pub fn to_stored(a: &AmpliconReads) -> StoredAmplicon {
+    let (ord_f, rank_f) = a.fwd.order();
+    let (ord_r, rank_r) = a.rev.order();
+    let extract = |d: &Derep, ord: &[u32]| {
+        let mut seqs = Vec::with_capacity(ord.len());
+        let mut quals = Vec::with_capacity(ord.len());
+        for &i in ord {
+            let c = d.count(i).max(1) as f32;
+            seqs.push(d.seq(i).to_vec());
+            quals.push(d.qual_sums(i).iter().map(|&q| q as f32 / c).collect());
+        }
+        (seqs, quals)
+    };
+    let (f_seqs, f_quals) = extract(a.fwd, &ord_f);
+    let (r_seqs, r_quals) = extract(a.rev, &ord_r);
+    let pairs = a
+        .pairs
+        .pairs
+        .iter()
+        .zip(&a.pairs.counts)
+        .map(|(&(f, r), &c)| (rank_f[f as usize] - 1, rank_r[r as usize] - 1, c))
+        .collect();
+    StoredAmplicon { name: a.sample_name.clone(), f_seqs, f_quals, r_seqs, r_quals, pairs }
+}
+
 /// Reads every non-empty amplicon block of one sample's store.
 pub fn read(dir: &Path, sample: &str) -> Result<Vec<StoredAmplicon>> {
     use anyhow::{bail, Context};

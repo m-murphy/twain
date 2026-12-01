@@ -1,0 +1,52 @@
+# `teaparty-wasm`
+
+WebAssembly bindings for running the full `teaparty` MAD4HatTeR allele-calling pipeline locally in
+the browser (or Node.js) with **constant-memory chunked streaming** and **OPFS scratch storage**.
+
+## Build
+
+Requires `wasm-pack` and the `wasm32-unknown-unknown` Rust target:
+
+```sh
+cd wasm
+wasm-pack build --release --target web --out-dir pkg-web
+wasm-pack build --release --target nodejs --out-dir pkg-node
+# For Vite / webpack / PMOTools bundler integration:
+wasm-pack build --release --target bundler --out-dir pkg-bundler
+```
+
+The optimized release binary is ~618 KB uncompressed (~261 KB gzipped) with zero C dependencies.
+
+## End-to-end parity & benchmark test (Node.js)
+
+Streams real paired-end `.fastq.gz` files in chunks via `fs.readSync`, runs the full pipeline in
+WASM, and asserts byte-for-byte identity against the native `teaparty` CLI on `calibration.tsv`,
+`samples.tsv`, `calls.tsv`, `allele_data.txt`, `allele_data_collapsed.txt`, and
+`masked.alignments.txt`:
+
+```sh
+node wasm/test_node.mjs [optional_fastq_dir]
+```
+
+## Browser demo (Web Workers + `FileReaderSync` + OPFS)
+
+```sh
+python3 -m http.server 8080 --directory wasm
+# Open http://localhost:8080/demo/
+```
+
+No `SharedArrayBuffer` or COOP/COEP headers are required: each Web Worker streams one sample's
+`.fastq.gz` pair via `FileReaderSync`, writes a compact zlib-compressed Pass-1 blob (~0.4 MB) to
+OPFS, and later calls samples independently using the pinned run calibration (R7).
+
+## Streaming API surface
+
+- `demux_and_merge_stream(readR1, readR2, sample, ampliconInfoTsv, referenceFasta?, optionsJson?)`
+  - `readR1(offset, len) -> Uint8Array` synchronous chunk reader (`FileReaderSync` in a Web Worker)
+  - Returns `{ evidence_bytes, summary_json }`
+- `new WasmCalibrationBuilder(runName, minParent?)`
+  - Two-pass streaming: `observe_majors(bytes)` → `begin_counts()` → `observe_counts(bytes)` → `finish() -> calibrationTsv`
+- `new WasmCaller(calibrationTsv, dbTsv?, optionsJson?)`
+  - `call_sample(sample, evidenceBytes, density?)` → `{ clusters_rows, calls_rows, sample_row, summary_json }`
+- `annotate_clusters(clustersTsv, referenceFasta, ampliconInfoTsv, trfMaskFasta?, optionsJson?)`
+  - Returns `{ allele_data, allele_data_collapsed, alignments, alignments_filename }`

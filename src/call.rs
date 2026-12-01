@@ -14,6 +14,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Bumped whenever pass 1 changes what it writes; level 1 is regenerated from the demux stores.
+/// 2: overlap decided per locus (majority of pairs); short pairs at overlapping loci dropped.
+/// 3: non-overlapping loci joined from fixed 100-base segments (caller.md R5).
+pub const PASS1_VERSION: &str = "3";
+
 /// Shortest forward/reverse overlap accepted when merging (DADA2 mergePairs minOverlap).
 const MIN_OVERLAP: usize = 12;
 /// Overlaps at least this long may contain mismatches; shorter ones must match exactly, since
@@ -464,9 +469,17 @@ fn load_evidence(
 ) -> Result<(String, Vec<String>, Vec<Vec<LocusEvidence>>)> {
     match (derep_dir, from_level1) {
         (_, Some(l1)) => {
-            let run = run_name.context("--from-level1 needs --run-name")?;
-            let (names, results) = crate::level1::read(l1, run)?;
-            Ok((run.to_string(), names, results))
+            #[cfg(feature = "native")]
+            {
+                let run = run_name.context("--from-level1 needs --run-name")?;
+                let (names, results) = crate::level1::read(l1, run)?;
+                Ok((run.to_string(), names, results))
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (l1, run_name);
+                anyhow::bail!("--from-level1 requires the `native` feature (Parquet support)")
+            }
         }
         (Some(derep_dir), None) => {
             let targets = target_names(amplicon_info.context("--derep-dir needs --amplicon-info")?)?;
@@ -479,27 +492,37 @@ fn load_evidence(
             };
             let names = samples(derep_dir)?;
             let threads = threads.max(1);
-            let results: Vec<Result<Vec<LocusEvidence>>> = std::thread::scope(|scope| {
-                let chunks: Vec<Vec<(usize, &String)>> = (0..threads)
-                    .map(|t| names.iter().enumerate().filter(|(i, _)| i % threads == t).collect())
-                    .collect();
-                let handles: Vec<_> = chunks
-                    .into_iter()
-                    .map(|chunk| {
-                        let (dir, targets, ref_lens) = (derep_dir, &targets, &ref_lens);
-                        scope.spawn(move || {
-                            chunk
-                                .into_iter()
-                                .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
-                                .collect::<Vec<_>>()
-                        })
+            let results: Vec<Result<Vec<LocusEvidence>>> = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::thread::scope(|scope| {
+                        let chunks: Vec<Vec<(usize, &String)>> = (0..threads)
+                            .map(|t| names.iter().enumerate().filter(|(i, _)| i % threads == t).collect())
+                            .collect();
+                        let handles: Vec<_> = chunks
+                            .into_iter()
+                            .map(|chunk| {
+                                let (dir, targets, ref_lens) = (derep_dir, &targets, &ref_lens);
+                                scope.spawn(move || {
+                                    chunk
+                                        .into_iter()
+                                        .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        let mut all: Vec<(usize, Result<Vec<LocusEvidence>>)> =
+                            handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+                        all.sort_by_key(|(i, _)| *i);
+                        all.into_iter().map(|(_, r)| r).collect()
                     })
-                    .collect();
-                let mut all: Vec<(usize, Result<Vec<LocusEvidence>>)> =
-                    handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
-                all.sort_by_key(|(i, _)| *i);
-                all.into_iter().map(|(_, r)| r).collect()
-            });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = threads;
+                    names.iter().map(|s| sample_evidence(derep_dir, s, &targets, &ref_lens)).collect()
+                }
+            };
             let run = run_name.map(str::to_string).unwrap_or_else(|| default_run_name(derep_dir));
             Ok((run, names, results.into_iter().collect::<Result<_>>()?))
         }
@@ -537,6 +560,7 @@ pub fn run(opts: &Options) -> Result<()> {
         opts.run_name.as_deref(),
         opts.threads,
     )?;
+    #[cfg(feature = "native")]
     if let (Some(dir), None) = (&opts.level1_dir, &opts.from_level1) {
         crate::level1::write(dir, &run, &names, &results)?;
     }
@@ -595,26 +619,42 @@ pub fn run(opts: &Options) -> Result<()> {
                 fs::write(path, log)?;
             }
             let threads = opts.threads.max(1);
-            let mut out: Vec<(usize, Vec<Vec<crate::pass2::Candidate>>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads)
-                    .map(|t| {
-                        let (results, model) = (&results, &model);
-                        scope.spawn(move || {
-                            (t..results.len())
-                                .step_by(threads)
-                                .map(|i| {
-                                    let calls = results[i]
-                                        .iter()
-                                        .map(|l| crate::pass2::call_locus(l, i as u32, model, params))
-                                        .collect();
-                                    (i, calls)
+            let mut out: Vec<(usize, Vec<Vec<crate::pass2::Candidate>>)> = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|t| {
+                                let (results, model) = (&results, &model);
+                                scope.spawn(move || {
+                                    (t..results.len())
+                                        .step_by(threads)
+                                        .map(|i| {
+                                            let calls = results[i]
+                                                .iter()
+                                                .map(|l| crate::pass2::call_locus(l, i as u32, model, params))
+                                                .collect();
+                                            (i, calls)
+                                        })
+                                        .collect::<Vec<_>>()
                                 })
-                                .collect::<Vec<_>>()
-                        })
+                            })
+                            .collect();
+                        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
                     })
-                    .collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-            });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = threads;
+                    results
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ev)| {
+                            (i, ev.iter().map(|l| crate::pass2::call_locus(l, i as u32, &model, params)).collect())
+                        })
+                        .collect()
+                }
+            };
             out.sort_by_key(|(i, _)| *i);
             for (i, per_locus) in &out {
                 for (l, cs) in results[*i].iter().zip(per_locus) {
@@ -766,6 +806,231 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     fs::write(&opts.out, out)?;
     Ok(())
+}
+
+pub const CLUSTERS_HEADER: &str = "sampleID\tlocus\tasv\treads\tallele\tnorm.reads.locus\tn.alleles\n";
+pub const CALLS_HEADER: &str = "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\texpected_templates\tchimera_score\tstutter_rate\tdamage_delta\tsingle_read_ratio\tcrosstalk_p\tplate_match_frac\tflags\n";
+pub const SAMPLES_HEADER: &str = "sample\tpairs\tloci_called\tprior_genomes\tgenomes\tdamage\tdetection_share\n";
+
+const EV_MAGIC: &[u8; 4] = b"TPE1";
+
+/// Compact zlib-compressed binary encoding of one sample's Pass-1 `LocusEvidence` (for OPFS/WASM
+/// scratch storage, ~0.3–0.5 MB per sample).
+pub fn encode_evidence(ev: &[LocusEvidence]) -> Result<Vec<u8>> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(EV_MAGIC);
+    raw.extend_from_slice(&(ev.len() as u32).to_le_bytes());
+    for l in ev {
+        let lb = l.locus.as_bytes();
+        raw.extend_from_slice(&(lb.len() as u32).to_le_bytes());
+        raw.extend_from_slice(lb);
+        raw.extend_from_slice(&l.ref_len.map_or(u32::MAX, |x| x as u32).to_le_bytes());
+        raw.push(l.overlapping as u8);
+        raw.extend_from_slice(&l.pairs_in.to_le_bytes());
+        raw.extend_from_slice(&l.pairs_dropped.to_le_bytes());
+        raw.extend_from_slice(&l.pairs_joined.to_le_bytes());
+        raw.extend_from_slice(&(l.haplotypes.len() as u32).to_le_bytes());
+        for h in &l.haplotypes {
+            raw.extend_from_slice(&(h.seq.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&h.seq);
+            raw.extend_from_slice(&h.reads.to_le_bytes());
+            raw.extend_from_slice(&h.pairs_with_disagreement.to_le_bytes());
+            let mut spans: Vec<_> = h.spans.iter().map(|(&k, &v)| (k, v)).collect();
+            spans.sort_unstable();
+            raw.extend_from_slice(&(spans.len() as u32).to_le_bytes());
+            for ((s, e), c) in spans {
+                raw.extend_from_slice(&s.to_le_bytes());
+                raw.extend_from_slice(&e.to_le_bytes());
+                raw.extend_from_slice(&c.to_le_bytes());
+            }
+            let mut dz: Vec<_> = h.disagreements.iter().map(|(&k, &v)| (k, v)).collect();
+            dz.sort_unstable();
+            raw.extend_from_slice(&(dz.len() as u32).to_le_bytes());
+            for ((pos, fb, rb, ch), c) in dz {
+                raw.extend_from_slice(&pos.to_le_bytes());
+                raw.push(fb);
+                raw.push(rb);
+                raw.push(ch);
+                raw.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(1));
+    enc.write_all(&raw)?;
+    Ok(enc.finish()?)
+}
+
+/// Decodes a sample's Pass-1 `LocusEvidence` written by `encode_evidence`.
+pub fn decode_evidence(bytes: &[u8]) -> Result<Vec<LocusEvidence>> {
+    use anyhow::bail;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read as _;
+
+    let mut raw = Vec::new();
+    ZlibDecoder::new(bytes).read_to_end(&mut raw)?;
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        if *pos + n > raw.len() {
+            bail!("truncated evidence blob");
+        }
+        let s = &raw[*pos..*pos + n];
+        *pos += n;
+        Ok(s)
+    };
+    if take(&mut pos, 4)? != EV_MAGIC {
+        bail!("invalid evidence blob magic");
+    }
+    let u32_le = |pos: &mut usize| -> Result<u32> { Ok(u32::from_le_bytes(take(pos, 4)?.try_into().unwrap())) };
+    let u64_le = |pos: &mut usize| -> Result<u64> { Ok(u64::from_le_bytes(take(pos, 8)?.try_into().unwrap())) };
+    let n_loci = u32_le(&mut pos)? as usize;
+    let mut out = Vec::with_capacity(n_loci);
+    for _ in 0..n_loci {
+        let lb_len = u32_le(&mut pos)? as usize;
+        let locus = std::str::from_utf8(take(&mut pos, lb_len)?)?.to_string();
+        let rl = u32_le(&mut pos)?;
+        let ref_len = (rl != u32::MAX).then_some(rl as usize);
+        let overlapping = take(&mut pos, 1)?[0] != 0;
+        let pairs_in = u64_le(&mut pos)?;
+        let pairs_dropped = u64_le(&mut pos)?;
+        let pairs_joined = u64_le(&mut pos)?;
+        let n_haps = u32_le(&mut pos)? as usize;
+        let mut haplotypes = Vec::with_capacity(n_haps);
+        for _ in 0..n_haps {
+            let seq_len = u32_le(&mut pos)? as usize;
+            let seq = take(&mut pos, seq_len)?.to_vec();
+            let reads = u64_le(&mut pos)?;
+            let pairs_with_disagreement = u64_le(&mut pos)?;
+            let n_spans = u32_le(&mut pos)? as usize;
+            let mut spans = HashMap::with_capacity(n_spans);
+            for _ in 0..n_spans {
+                let s = u32_le(&mut pos)?;
+                let e = u32_le(&mut pos)?;
+                let c = u64_le(&mut pos)?;
+                spans.insert((s, e), c);
+            }
+            let n_dz = u32_le(&mut pos)? as usize;
+            let mut disagreements = HashMap::with_capacity(n_dz);
+            for _ in 0..n_dz {
+                let p = u32_le(&mut pos)?;
+                let b = take(&mut pos, 3)?;
+                let c = u64_le(&mut pos)?;
+                disagreements.insert((p, b[0], b[1], b[2]), c);
+            }
+            haplotypes.push(Haplotype { seq, reads, pairs_with_disagreement, spans, disagreements });
+        }
+        out.push(LocusEvidence { locus, ref_len, overlapping, pairs_in, pairs_dropped, pairs_joined, haplotypes });
+    }
+    Ok(out)
+}
+
+/// Result of calling one sample against a pinned run calibration (R7).
+pub struct SingleSampleCall {
+    /// Body rows for `dada2.clusters.txt` (without header).
+    pub clusters_rows: String,
+    /// Body rows for `calls.tsv` (without header).
+    pub calls_rows: String,
+    /// Single row for `samples.tsv` (without header).
+    pub sample_row: String,
+    pub pairs: u64,
+    pub loci_called: usize,
+    pub total_calls: usize,
+    pub minor_calls: usize,
+    pub prior_genomes: Option<f64>,
+    pub genomes: f64,
+    pub damage: f64,
+    pub detection_share: f64,
+}
+
+/// Calls one sample independently against a pinned `Calibration` (R7 batch-invariant), emitting
+/// exact `dada2.clusters.txt`, `calls.tsv`, and `samples.tsv` rows with zero disk I/O.
+pub fn call_sample_with_calibration(
+    sample: &str,
+    ev: Vec<LocusEvidence>,
+    cal: crate::pass2::Calibration,
+    params: &crate::pass2::Params,
+    leave_one_out: bool,
+) -> Result<SingleSampleCall> {
+    let names = vec![sample.to_string()];
+    let results = vec![ev];
+    let model = crate::pass2::from_calibration(cal, &results, &names, params, leave_one_out, 1);
+    let prior = model.prior_genomes(0);
+    let n = model.genomes(0);
+    let dmg = model.damage(0);
+    let ev = &results[0];
+
+    let mut clusters_rows = String::new();
+    let mut calls_rows = String::new();
+    let mut loci_called = 0usize;
+    let mut total_calls = 0usize;
+    let mut minor_calls = 0usize;
+
+    for l in ev {
+        let cs = crate::pass2::call_locus(l, 0, &model, params);
+        let called: Vec<&crate::pass2::Candidate> = cs.iter().filter(|c| c.called).collect();
+        if called.is_empty() {
+            continue;
+        }
+        loci_called += 1;
+        total_calls += called.len();
+        minor_calls += called.len().saturating_sub(1);
+        let tot: u64 = l.haplotypes.iter().map(|h| h.reads).sum();
+        let called_tot: u64 = called.iter().map(|c| l.haplotypes[c.hap].reads).sum();
+        for (idx_i, c) in called.iter().enumerate() {
+            let h = &l.haplotypes[c.hap];
+            let share = h.reads as f64 / tot as f64;
+            let needs_prior = !c.log10_tail.is_nan() && c.log10_tail >= -params.log10p;
+            let exp_tpl = if n.is_finite() { format!("{:.2}", share * n) } else { "NA".to_string() };
+            let fl = c.flags.join(";");
+            writeln!(
+                calls_rows,
+                "{sample}\t{}\t{}\t{}\t{:.4}\t{}\t{:.3}\t{}\t{exp_tpl}\t{:.2}\t{:.2e}\t{:.3}\t{:.2}\tNA\tNA\t{fl}",
+                l.locus,
+                String::from_utf8_lossy(&h.seq),
+                h.reads,
+                share,
+                if c.log10_tail.is_nan() { "major".to_string() } else { format!("{:.3}", c.log10_tail) },
+                c.log10_odds,
+                needs_prior,
+                c.scores.chimera_score,
+                c.scores.stutter_rate,
+                c.scores.damage_delta,
+                c.scores.single_read_ratio,
+            )?;
+            writeln!(
+                clusters_rows,
+                "{sample}\t{}\t{}\t{}\t{}.{}\t{}\t{}",
+                l.locus,
+                String::from_utf8_lossy(&h.seq),
+                h.reads,
+                l.locus,
+                idx_i + 1,
+                h.reads as f64 / called_tot as f64,
+                called.len()
+            )?;
+        }
+    }
+    let pairs: u64 = ev.iter().flat_map(|l| &l.haplotypes).map(|h| h.reads).sum();
+    let prior_s = prior.map_or_else(|| "NA".to_string(), |p| format!("{p:.1}"));
+    let det = if n.is_finite() { (1.0 / n).min(1.0) } else { f64::NAN };
+    let mut sample_row = String::new();
+    writeln!(sample_row, "{sample}\t{pairs}\t{loci_called}\t{prior_s}\t{n:.1}\t{dmg:.2e}\t{det:.4}")?;
+    Ok(SingleSampleCall {
+        clusters_rows,
+        calls_rows,
+        sample_row,
+        pairs,
+        loci_called,
+        total_calls,
+        minor_calls,
+        prior_genomes: prior,
+        genomes: n,
+        damage: dmg,
+        detection_share: det,
+    })
 }
 
 #[cfg(test)]

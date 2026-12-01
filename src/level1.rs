@@ -30,10 +30,7 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Bumped whenever pass 1 changes what it writes; level 1 is regenerated from the demux stores.
-/// 2: overlap decided per locus (majority of pairs); short pairs at overlapping loci dropped.
-/// 3: non-overlapping loci joined from fixed 100-base segments (caller.md R5).
-pub const PASS1_VERSION: &str = "3";
+pub use crate::call::PASS1_VERSION;
 
 enum Col {
     Str(Vec<String>),

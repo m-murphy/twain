@@ -1,0 +1,459 @@
+//! WebAssembly bindings for local-first streaming `teaparty` execution in browsers and Node.js.
+//!
+//! Designed for Web Workers with `FileReaderSync` (chunked `std::io::Read` over arbitrarily large
+//! `.fastq.gz` files) and OPFS scratch storage for compact per-sample Pass-1 evidence blobs.
+
+use js_sys::{Function, Uint8Array};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{self, Read};
+use teaparty::{annotate, call, demux, filter, pass2};
+use wasm_bindgen::prelude::*;
+
+fn js_err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+/// Synchronous chunked `std::io::Read` adapter backed by a JS callback `readChunk(offset, len) -> Uint8Array`.
+struct JsChunkReader {
+    cb: Function,
+    offset: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl JsChunkReader {
+    fn new(cb: Function) -> Self {
+        Self { cb, offset: 0, buf: Vec::new(), pos: 0, eof: false }
+    }
+}
+
+impl Read for JsChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos < self.buf.len() {
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        let want = out.len().clamp(64 * 1024, 1024 * 1024) as u32;
+        let ret = self
+            .cb
+            .call2(&JsValue::NULL, &JsValue::from_f64(self.offset as f64), &JsValue::from_f64(want as f64))
+            .map_err(|e| io::Error::other(format!("JS read callback failed: {e:?}")))?;
+        let arr: Uint8Array = ret
+            .dyn_into()
+            .map_err(|_| io::Error::other("JS read callback must return Uint8Array"))?;
+        let len = arr.length() as usize;
+        if len == 0 {
+            self.eof = true;
+            return Ok(0);
+        }
+        self.offset += len as u64;
+        if len <= out.len() {
+            arr.copy_to(&mut out[..len]);
+            Ok(len)
+        } else {
+            self.buf.resize(len, 0);
+            arr.copy_to(&mut self.buf);
+            let n = out.len();
+            out.copy_from_slice(&self.buf[..n]);
+            self.pos = n;
+            Ok(n)
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DemuxOptsJson {
+    min_len: Option<usize>,
+    quality: Option<i32>,
+    nextseq: Option<bool>,
+    errors: Option<f64>,
+    trim_left: Option<usize>,
+    trunc_q: Option<u8>,
+    filter_min_len: Option<usize>,
+    max_ee: Option<f64>,
+    keep_phix: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct DemuxSummaryJson {
+    input_pairs: u64,
+    no_dimers: u64,
+    amplicon_pairs: u64,
+    filtered_pairs: u64,
+    loci_with_reads: usize,
+    merged_pairs: u64,
+    dropped_pairs: u64,
+    evidence_bytes: usize,
+}
+
+#[wasm_bindgen]
+pub struct DemuxOutput {
+    evidence: Vec<u8>,
+    summary: String,
+}
+
+#[wasm_bindgen]
+impl DemuxOutput {
+    #[wasm_bindgen(getter)]
+    pub fn evidence_bytes(&self) -> Vec<u8> {
+        self.evidence.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn summary_json(&self) -> String {
+        self.summary.clone()
+    }
+}
+
+/// Streams R1 and R2 FASTQ (or `.fastq.gz`) via synchronous JS chunk callbacks through fused
+/// demux + trim + filter + derep + Pass-1 pair merging, returning a compact zlib-compressed
+/// Pass-1 evidence blob ready for OPFS scratch storage.
+#[wasm_bindgen]
+pub fn demux_and_merge_stream(
+    read_r1: Function,
+    read_r2: Function,
+    sample: &str,
+    amplicon_info_tsv: &str,
+    reference_fasta: Option<String>,
+    options_json: Option<String>,
+) -> Result<DemuxOutput, JsValue> {
+    let parsed: DemuxOptsJson = match options_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
+        _ => DemuxOptsJson::default(),
+    };
+    let def = demux::StreamOptions::default();
+    let opts = demux::StreamOptions {
+        min_len: parsed.min_len.unwrap_or(def.min_len),
+        quality: parsed.quality.unwrap_or(def.quality),
+        nextseq: parsed.nextseq.unwrap_or(def.nextseq),
+        errors: parsed.errors.unwrap_or(def.errors),
+        filter: filter::FilterParams {
+            trim_left: parsed.trim_left.unwrap_or(def.filter.trim_left),
+            trunc_q: parsed.trunc_q.unwrap_or(def.filter.trunc_q),
+            min_len: parsed.filter_min_len.unwrap_or(def.filter.min_len),
+            max_ee: parsed.max_ee.unwrap_or(def.filter.max_ee),
+            rm_phix: !parsed.keep_phix.unwrap_or(false),
+        },
+    };
+    let (ev, sum) = demux::demux_to_evidence(
+        Box::new(JsChunkReader::new(read_r1)),
+        Box::new(JsChunkReader::new(read_r2)),
+        sample,
+        amplicon_info_tsv,
+        reference_fasta.as_deref(),
+        &opts,
+    )
+    .map_err(js_err)?;
+    let bytes = call::encode_evidence(&ev).map_err(js_err)?;
+    let summary = serde_json::to_string(&DemuxSummaryJson {
+        input_pairs: sum.input_pairs,
+        no_dimers: sum.no_dimers,
+        amplicon_pairs: sum.amplicon_pairs,
+        filtered_pairs: sum.filtered_pairs,
+        loci_with_reads: sum.loci_with_reads,
+        merged_pairs: sum.merged_pairs,
+        dropped_pairs: sum.dropped_pairs,
+        evidence_bytes: bytes.len(),
+    })
+    .map_err(js_err)?;
+    Ok(DemuxOutput { evidence: bytes, summary })
+}
+
+/// Two-pass streaming `calibrate-run` builder: holds only one sample's evidence in memory at a time.
+#[wasm_bindgen]
+pub struct WasmCalibrationBuilder {
+    inner: pass2::CalibrationBuilder,
+}
+
+#[wasm_bindgen]
+impl WasmCalibrationBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(run_name: &str, min_parent: Option<u32>) -> Self {
+        Self {
+            inner: pass2::CalibrationBuilder::new(run_name.to_string(), min_parent.unwrap_or(50) as u64),
+        }
+    }
+
+    pub fn observe_majors(&mut self, evidence_bytes: &[u8]) -> Result<(), JsValue> {
+        let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
+        self.inner.observe_majors(&ev);
+        Ok(())
+    }
+
+    pub fn begin_counts(&mut self) {
+        self.inner.begin_counts();
+    }
+
+    pub fn observe_counts(&mut self, evidence_bytes: &[u8]) -> Result<(), JsValue> {
+        let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
+        self.inner.observe_counts(&ev);
+        Ok(())
+    }
+
+    /// Consumes the builder and returns the pinned `calibration.tsv` text (bit-for-bit identical to
+    /// native `teaparty calibrate-run`).
+    pub fn finish(self) -> Result<String, JsValue> {
+        self.inner.finish().to_tsv().map_err(js_err)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CallOptsJson {
+    log10p: Option<f64>,
+    min_share: Option<f64>,
+    min_reads: Option<u64>,
+    min_parent: Option<u64>,
+    pseudo: Option<f64>,
+    phi: Option<f64>,
+    db_weight: Option<f64>,
+    kappa: Option<f64>,
+    eta: Option<f64>,
+    cycles: Option<f64>,
+    alpha: Option<f64>,
+    cmax: Option<usize>,
+    max_depth_ratio: Option<f64>,
+    min_depth_ratio: Option<f64>,
+    sigma_n: Option<f64>,
+    no_site_rates: Option<bool>,
+    no_double_jackpots: Option<bool>,
+    leave_one_out: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct CallSummaryJson {
+    sample: String,
+    pairs: u64,
+    loci_called: usize,
+    total_calls: usize,
+    minor_calls: usize,
+    prior_genomes: Option<f64>,
+    genomes: f64,
+    damage: f64,
+    detection_share: f64,
+}
+
+#[wasm_bindgen]
+pub struct CallOutput {
+    clusters_rows: String,
+    calls_rows: String,
+    sample_row: String,
+    summary: String,
+}
+
+#[wasm_bindgen]
+impl CallOutput {
+    #[wasm_bindgen(getter)]
+    pub fn clusters_rows(&self) -> String {
+        self.clusters_rows.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn calls_rows(&self) -> String {
+        self.calls_rows.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn sample_row(&self) -> String {
+        self.sample_row.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn summary_json(&self) -> String {
+        self.summary.clone()
+    }
+}
+
+/// Reusable calibrated caller (holds pinned `Calibration` and optional `db.tsv` once per worker,
+/// calls any number of samples independently with exact R7 batch invariance).
+#[wasm_bindgen]
+pub struct WasmCaller {
+    cal: pass2::Calibration,
+    params: pass2::Params,
+    leave_one_out: bool,
+}
+
+#[wasm_bindgen]
+impl WasmCaller {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        calibration_tsv: &str,
+        db_tsv: Option<String>,
+        options_json: Option<String>,
+    ) -> Result<WasmCaller, JsValue> {
+        let cal = pass2::Calibration::parse(calibration_tsv).map_err(js_err)?;
+        let db = match db_tsv.as_deref() {
+            Some(s) if !s.trim().is_empty() => pass2::parse_db_str(s).map_err(js_err)?,
+            _ => HashMap::new(),
+        };
+        let o: CallOptsJson = match options_json.as_deref() {
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
+            _ => CallOptsJson::default(),
+        };
+        let sigma_val = o.sigma_n.unwrap_or(0.7);
+        let jackpot = pass2::Jackpot {
+            kappa: o.kappa.unwrap_or(0.03),
+            eta: o.eta.unwrap_or(0.9),
+            cycles: o.cycles.unwrap_or(30.0),
+            alpha: o.alpha.unwrap_or(8.0),
+            cmax: o.cmax.unwrap_or(8),
+            max_depth_ratio: o.max_depth_ratio.unwrap_or(1.0),
+            min_depth_ratio: o.min_depth_ratio.unwrap_or(1.0),
+            sigma_n: (sigma_val > 0.0).then_some(sigma_val),
+            site_rates: !o.no_site_rates.unwrap_or(false),
+            densities: HashMap::new(),
+        };
+        let params = pass2::Params {
+            log10p: o.log10p.unwrap_or(5.0),
+            min_share: o.min_share.unwrap_or(0.005),
+            min_reads: o.min_reads.unwrap_or(3),
+            min_parent: o.min_parent.unwrap_or(50),
+            pseudo: o.pseudo.unwrap_or(2000.0),
+            phi: o.phi.unwrap_or(0.25),
+            jackpot: Some(jackpot),
+            double_jackpots: !o.no_double_jackpots.unwrap_or(false),
+            db,
+            db_weight: o.db_weight.unwrap_or(1.0),
+        };
+        Ok(Self { cal, params, leave_one_out: o.leave_one_out.unwrap_or(true) })
+    }
+
+    pub fn call_sample(
+        &self,
+        sample: &str,
+        evidence_bytes: &[u8],
+        density: Option<f64>,
+    ) -> Result<CallOutput, JsValue> {
+        let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
+        let mut densities = HashMap::new();
+        if let Some(d) = density {
+            if d.is_finite() && d > 0.0 {
+                densities.insert(sample.to_string(), d);
+            }
+        }
+        let jackpot = self.params.jackpot.as_ref().map(|j| pass2::Jackpot {
+            densities,
+            ..*j
+        });
+        let params = pass2::Params {
+            jackpot,
+            db: self.params.db.clone(),
+            ..self.params
+        };
+        let res = call::call_sample_with_calibration(sample, ev, self.cal.clone(), &params, self.leave_one_out)
+            .map_err(js_err)?;
+        let summary = serde_json::to_string(&CallSummaryJson {
+            sample: sample.to_string(),
+            pairs: res.pairs,
+            loci_called: res.loci_called,
+            total_calls: res.total_calls,
+            minor_calls: res.minor_calls,
+            prior_genomes: res.prior_genomes,
+            genomes: res.genomes,
+            damage: res.damage,
+            detection_share: res.detection_share,
+        })
+        .map_err(js_err)?;
+        Ok(CallOutput {
+            clusters_rows: res.clusters_rows,
+            calls_rows: res.calls_rows,
+            sample_row: res.sample_row,
+            summary,
+        })
+    }
+}
+
+#[wasm_bindgen]
+pub fn clusters_header() -> String {
+    call::CLUSTERS_HEADER.to_string()
+}
+
+#[wasm_bindgen]
+pub fn calls_header() -> String {
+    call::CALLS_HEADER.to_string()
+}
+
+#[wasm_bindgen]
+pub fn samples_header() -> String {
+    call::SAMPLES_HEADER.to_string()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AnnotateOptsJson {
+    homopolymer_threshold: Option<i64>,
+    masking: Option<bool>,
+    alignment_threshold: Option<f64>,
+    collapse: Option<bool>,
+}
+
+#[wasm_bindgen]
+pub struct AnnotateOutput {
+    allele_data: String,
+    allele_data_collapsed: String,
+    alignments_filename: String,
+    alignments: String,
+}
+
+#[wasm_bindgen]
+impl AnnotateOutput {
+    #[wasm_bindgen(getter)]
+    pub fn allele_data(&self) -> String {
+        self.allele_data.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn allele_data_collapsed(&self) -> String {
+        self.allele_data_collapsed.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn alignments_filename(&self) -> String {
+        self.alignments_filename.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn alignments(&self) -> String {
+        self.alignments.clone()
+    }
+}
+
+#[wasm_bindgen]
+pub fn annotate_clusters(
+    clusters_tsv: &str,
+    reference_fasta: &str,
+    amplicon_info_tsv: &str,
+    trf_mask_fasta: Option<String>,
+    options_json: Option<String>,
+) -> Result<AnnotateOutput, JsValue> {
+    let o: AnnotateOptsJson = match options_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
+        _ => AnnotateOptsJson::default(),
+    };
+    let def = annotate::InMemoryOptions::default();
+    let opts = annotate::InMemoryOptions {
+        homopolymer_threshold: o.homopolymer_threshold.or(def.homopolymer_threshold),
+        masking: o.masking.unwrap_or(def.masking),
+        alignment_threshold: o.alignment_threshold.unwrap_or(def.alignment_threshold),
+        collapse: o.collapse.unwrap_or(def.collapse),
+    };
+    let out = annotate::annotate_in_memory(
+        clusters_tsv,
+        reference_fasta,
+        amplicon_info_tsv,
+        trf_mask_fasta.as_deref(),
+        &opts,
+    )
+    .map_err(js_err)?;
+    Ok(AnnotateOutput {
+        allele_data: out.allele_data,
+        allele_data_collapsed: out.allele_data_collapsed,
+        alignments_filename: out.alignments_filename,
+        alignments: out.alignments,
+    })
+}

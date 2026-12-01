@@ -1,17 +1,4 @@
-mod align;
-mod annotate;
-mod call;
-mod contam;
-mod db;
-mod demux;
-mod derep;
-mod fastq;
-mod level1;
-mod pass2;
-mod filter;
-mod pwalign;
-mod store;
-mod trim;
+use teaparty::{annotate, call, contam, db, demux, filter, pass2};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

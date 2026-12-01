@@ -60,21 +60,28 @@ struct Aligned {
 // ---------------------------------------------------------------------------------------------
 // I/O helpers
 
-fn read_tsv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+fn read_tsv_str(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let mut lines = text.lines();
     let header: Vec<String> = lines.next().unwrap_or_default().split('\t').map(str::to_string).collect();
     let rows = lines.filter(|l| !l.is_empty()).map(|l| l.split('\t').map(str::to_string).collect()).collect();
-    Ok((header, rows))
+    (header, rows)
+}
+
+fn read_tsv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(read_tsv_str(&text))
+}
+
+fn column_named(header: &[String], name: &str, label: &str) -> Result<usize> {
+    header.iter().position(|h| h == name).with_context(|| format!("{label} has no '{name}' column"))
 }
 
 fn column(header: &[String], name: &str, path: &Path) -> Result<usize> {
-    header.iter().position(|h| h == name).with_context(|| format!("{} has no '{name}' column", path.display()))
+    column_named(header, name, &path.display().to_string())
 }
 
-/// FASTA records in file order: (full header line after '>', uppercase sequence).
-pub(crate) fn read_fasta(path: &Path) -> Result<Vec<(String, String)>> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+/// FASTA records from text in file order: (full header line after '>', uppercase sequence).
+pub(crate) fn read_fasta_str(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         if let Some(name) = line.strip_prefix('>') {
@@ -83,7 +90,13 @@ pub(crate) fn read_fasta(path: &Path) -> Result<Vec<(String, String)>> {
             seq.push_str(&line.trim().to_ascii_uppercase());
         }
     }
-    Ok(out)
+    out
+}
+
+/// FASTA records in file order: (full header line after '>', uppercase sequence).
+pub(crate) fn read_fasta(path: &Path) -> Result<Vec<(String, String)>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(read_fasta_str(&text))
 }
 
 /// R `write.table` of a whole-number double (the only doubles written here: alignment scores).
@@ -368,14 +381,14 @@ fn pseudocigar(reference: &str, query: &str) -> Result<String> {
 
 // ---------------------------------------------------------------------------------------------
 
-fn read_clusters(path: &Path) -> Result<Vec<Cluster>> {
-    let (h, rows) = read_tsv(path)?;
+fn read_clusters_str(text: &str, label: &str) -> Result<Vec<Cluster>> {
+    let (h, rows) = read_tsv_str(text);
     let (s, l, a, r, al) = (
-        column(&h, "sampleID", path)?,
-        column(&h, "locus", path)?,
-        column(&h, "asv", path)?,
-        column(&h, "reads", path)?,
-        column(&h, "allele", path)?,
+        column_named(&h, "sampleID", label)?,
+        column_named(&h, "locus", label)?,
+        column_named(&h, "asv", label)?,
+        column_named(&h, "reads", label)?,
+        column_named(&h, "allele", label)?,
     );
     rows.iter()
         .map(|f| {
@@ -383,20 +396,29 @@ fn read_clusters(path: &Path) -> Result<Vec<Cluster>> {
                 sample: f[s].clone(),
                 locus: f[l].clone(),
                 asv: f[a].clone(),
-                reads: f[r].parse().with_context(|| format!("reads '{}' in {}", f[r], path.display()))?,
+                reads: f[r].parse().with_context(|| format!("reads '{}' in {label}", f[r]))?,
                 allele: f.get(al).cloned().unwrap_or_default(),
             })
         })
         .collect()
 }
 
+fn read_clusters(path: &Path) -> Result<Vec<Cluster>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    read_clusters_str(&text, &path.display().to_string())
+}
+
 /// Union of mask positions per reference name (§3.6.1).
-fn mask_positions(opts: &Options, reference: &[(String, String)]) -> Result<HashMap<String, HashSet<usize>>> {
+fn mask_positions_from(
+    trf_records: Option<Vec<(String, String)>>,
+    homopolymer_threshold: Option<i64>,
+    reference: &[(String, String)],
+) -> Result<HashMap<String, HashSet<usize>>> {
     let mut sources: Vec<Vec<(String, String)>> = Vec::new();
-    if let Some(trf) = &opts.trf_mask {
-        sources.push(read_fasta(trf)?);
+    if let Some(trf) = trf_records {
+        sources.push(trf);
     }
-    if let Some(t) = opts.homopolymer_threshold {
+    if let Some(t) = homopolymer_threshold {
         sources.push(reference.iter().map(|(name, seq)| (name.clone(), homopolymer_mask(seq, t))).collect());
     }
     let mut positions: HashMap<String, HashSet<usize>> = HashMap::new();
@@ -421,6 +443,14 @@ fn mask_positions(opts: &Options, reference: &[(String, String)]) -> Result<Hash
         }
     }
     Ok(positions)
+}
+
+fn mask_positions(opts: &Options, reference: &[(String, String)]) -> Result<HashMap<String, HashSet<usize>>> {
+    let trf = match &opts.trf_mask {
+        Some(p) => Some(read_fasta(p)?),
+        None => None,
+    };
+    mask_positions_from(trf, opts.homopolymer_threshold, reference)
 }
 
 fn write_rows(path: &Path, header: &str, rows: impl Iterator<Item = String>) -> Result<()> {
@@ -633,6 +663,204 @@ fn write_allele_tables(opts: &Options, clusters: &[Cluster], filtered: &[Aligned
     }
     fs::write(opts.out_dir.join("allele_data_collapsed.txt"), collapsed)?;
     Ok(())
+}
+
+/// Output of `annotate_in_memory` (exact same TSVs written by `teaparty annotate`, zero disk I/O).
+pub struct AnnotateOutput {
+    pub allele_data: String,
+    pub allele_data_collapsed: String,
+    pub alignments_filename: String,
+    pub alignments: String,
+}
+
+/// Options for `annotate_in_memory`.
+pub struct InMemoryOptions {
+    pub homopolymer_threshold: Option<i64>,
+    pub masking: bool,
+    pub alignment_threshold: f64,
+    pub collapse: bool,
+}
+
+impl Default for InMemoryOptions {
+    fn default() -> Self {
+        Self {
+            homopolymer_threshold: Some(5),
+            masking: true,
+            alignment_threshold: 60.0,
+            collapse: true,
+        }
+    }
+}
+
+/// Runs `teaparty annotate` completely in memory (WASM / library friendly).
+pub fn annotate_in_memory(
+    clusters_tsv: &str,
+    reference_fasta: &str,
+    amplicon_info_tsv: &str,
+    trf_mask_fasta: Option<&str>,
+    opts: &InMemoryOptions,
+) -> Result<AnnotateOutput> {
+    let reference = read_fasta_str(reference_fasta);
+    let ref_seq: HashMap<&str, &str> = reference.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+
+    let mut clusters = read_clusters_str(clusters_tsv, "clusters")?;
+    if opts.collapse {
+        clusters = collapse(clusters)?;
+    }
+
+    let mut alignment_cache: HashMap<(&str, &str), (String, String, f64)> = HashMap::new();
+    for c in &clusters {
+        let key = (c.locus.as_str(), c.asv.as_str());
+        if alignment_cache.contains_key(&key) {
+            continue;
+        }
+        let refseq = ref_seq
+            .get(c.locus.as_str())
+            .with_context(|| format!("no reference sequence named {}", c.locus))?;
+        let hap: String = c.asv.chars().filter(|&ch| ch != 'N').collect();
+        let aln = pwalign::align(refseq.as_bytes(), hap.as_bytes())
+            .with_context(|| format!("aligning {} {} to its reference", c.locus, c.asv))?;
+        alignment_cache.insert(key, aln);
+    }
+    let all_aligned: Vec<(&Cluster, &(String, String, f64))> =
+        clusters.iter().map(|c| (c, &alignment_cache[&(c.locus.as_str(), c.asv.as_str())])).collect();
+
+    let masks = if opts.masking {
+        let trf = trf_mask_fasta.map(read_fasta_str);
+        Some(mask_positions_from(trf, opts.homopolymer_threshold, &reference)?)
+    } else {
+        None
+    };
+    let empty = HashSet::new();
+    let mut pc_cache: HashMap<(String, String), String> = HashMap::new();
+    let mut pc = |r: &str, q: &str| -> Result<String> {
+        if let Some(v) = pc_cache.get(&(r.to_string(), q.to_string())) {
+            return Ok(v.clone());
+        }
+        let v = pseudocigar(r, q)?;
+        pc_cache.insert((r.to_string(), q.to_string()), v.clone());
+        Ok(v)
+    };
+
+    let mut filtered: Vec<Aligned> = Vec::new();
+    for (c, (refseq, hapseq, score)) in &all_aligned {
+        if *score <= opts.alignment_threshold {
+            continue;
+        }
+        let (masked_refseq, masked_hapseq) = match &masks {
+            Some(m) => {
+                let p = m.get(c.locus.as_str()).unwrap_or(&empty);
+                (mask_refseq(refseq, p), mask_hapseq(refseq, hapseq, p))
+            }
+            None => (refseq.clone(), hapseq.clone()),
+        };
+        let pc_unmasked = pc(refseq, hapseq)?;
+        let pc_masked = if masks.is_some() { pc(&masked_refseq, hapseq)? } else { pc_unmasked.clone() };
+        filtered.push(Aligned {
+            sample: c.sample.clone(),
+            asv: c.asv.clone(),
+            hapseq: hapseq.clone(),
+            refseq: refseq.clone(),
+            refid: c.locus.clone(),
+            score: *score,
+            indels: refseq.matches('-').count() + hapseq.matches('-').count(),
+            masked_refseq,
+            masked_hapseq,
+            pc_unmasked,
+            pc_masked,
+        });
+    }
+    if filtered.is_empty() {
+        bail!(
+            "no ASV aligned with a score above {}; v1.0's BUILD_PSEUDOCIGAR fails on an empty table (Q16)",
+            opts.alignment_threshold
+        );
+    }
+
+    let (alignments_filename, alignments) = if masks.is_some() {
+        let mut s = String::from("sampleID\tasv\trefid\thapseq\trefseq\tmasked_hapseq\tscore\tindels\n");
+        for a in &filtered {
+            writeln!(
+                s,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                a.sample, a.asv, a.refid, a.hapseq, a.masked_refseq, a.masked_hapseq, r_number(a.score), a.indels
+            )?;
+        }
+        ("masked.alignments.txt".to_string(), s)
+    } else {
+        let mut s = String::from("sampleID\tasv\thapseq\trefseq\trefid\tscore\tindels\n");
+        for a in &filtered {
+            writeln!(
+                s,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                a.sample, a.asv, a.hapseq, a.refseq, a.refid, r_number(a.score), a.indels
+            )?;
+        }
+        ("filtered.alignments.txt".to_string(), s)
+    };
+
+    let mut by_key: HashMap<(&str, &str, &str), Vec<&Aligned>> = HashMap::new();
+    for a in &filtered {
+        by_key.entry((a.sample.as_str(), a.refid.as_str(), a.asv.as_str())).or_default().push(a);
+    }
+    type Row = (String, String, String, i64, String, String, String);
+    let mut rows: Vec<Row> = Vec::new();
+    for c in &clusters {
+        let Some(m) = by_key.get(&(c.sample.as_str(), c.locus.as_str(), c.asv.as_str())) else { continue };
+        for u in m {
+            for k in m {
+                for a in m {
+                    rows.push((
+                        c.sample.clone(),
+                        c.locus.clone(),
+                        c.asv.clone(),
+                        c.reads,
+                        u.pc_unmasked.clone(),
+                        k.pc_masked.clone(),
+                        a.masked_hapseq.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+    let mut seen = HashSet::new();
+    rows.retain(|r| seen.insert(r.clone()));
+
+    let (h, info) = read_tsv_str(amplicon_info_tsv);
+    let (t, p) = (column_named(&h, "target_name", "amplicon_info")?, column_named(&h, "pool", "amplicon_info")?);
+    let mut pools: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in &info {
+        pools.entry(f[t].as_str()).or_default().push(f[p].as_str());
+    }
+    let na = vec!["NA"];
+    let mut allele_data = String::from(
+        "sample_name\ttarget_name\tasv\tpseudocigar_unmasked\tasv_masked\tpseudocigar_masked\treads\tpool\n",
+    );
+    let mut with_pool: Vec<(&Row, &str)> = Vec::new();
+    for r in &rows {
+        for pool in pools.get(r.1.as_str()).unwrap_or(&na) {
+            with_pool.push((r, pool));
+            writeln!(allele_data, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.0, r.1, r.2, r.4, r.6, r.5, r.3, pool)?;
+        }
+    }
+    let key = |(r, _): &(&Row, &str)| (r.0.clone(), r.1.clone(), r.6.clone(), r.5.clone());
+    let mut sums: HashMap<(String, String, String, String), i64> = HashMap::new();
+    for x in &with_pool {
+        *sums.entry(key(x)).or_default() += x.0 .3;
+    }
+    let mut allele_data_collapsed =
+        String::from("sample_name\ttarget_name\tasv_masked\tpseudocigar_masked\treads\tpool\n");
+    let mut seen = HashSet::new();
+    for x in &with_pool {
+        let k = key(x);
+        let line = format!("{}\t{}\t{}\t{}\t{}\t{}", k.0, k.1, k.2, k.3, sums[&k], x.1);
+        if seen.insert(line.clone()) {
+            allele_data_collapsed.push_str(&line);
+            allele_data_collapsed.push('\n');
+        }
+    }
+    Ok(AnnotateOutput { allele_data, allele_data_collapsed, alignments_filename, alignments })
 }
 
 #[cfg(test)]

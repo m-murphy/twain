@@ -5,13 +5,22 @@ edition = "2021"
 description = "Amplicon allele calling for the MAD4HatTeR panel"
 license = "MIT"
 
+[features]
+default = ["native"]
+native = ["dep:arrow-array", "dep:arrow-schema", "dep:clap", "dep:parquet"]
+
+[[bin]]
+name = "teaparty"
+path = "src/main.rs"
+required-features = ["native"]
+
 [dependencies]
 anyhow = "1"
-arrow-array = "53"
-arrow-schema = "53"
-clap = { version = "4", features = ["derive"] }
+arrow-array = { version = "53", optional = true }
+arrow-schema = { version = "53", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-parquet = { version = "53", default-features = false, features = ["arrow", "zstd"] }
+parquet = { version = "53", default-features = false, features = ["arrow", "zstd"], optional = true }
 
 [profile.release]
 lto = "thin"

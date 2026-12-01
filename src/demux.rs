@@ -58,6 +58,10 @@ struct Amplicon {
 /// Primers as v1.0's `create_primer_files.sh` wrote them, in amplicon-table order.
 fn load_amplicons(path: &Path) -> Result<Vec<Amplicon>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    load_amplicons_str(&text, &path.display().to_string())
+}
+
+fn load_amplicons_str(text: &str, label: &str) -> Result<Vec<Amplicon>> {
     let mut lines = text.lines();
     // The script splits on whitespace (awk default FS), not just tabs.
     let header: Vec<&str> = lines.next().unwrap_or_default().split_whitespace().collect();
@@ -65,7 +69,7 @@ fn load_amplicons(path: &Path) -> Result<Vec<Amplicon>> {
         header
             .iter()
             .position(|h| *h == name)
-            .with_context(|| format!("{} has no '{name}' column", path.display()))
+            .with_context(|| format!("{label} has no '{name}' column"))
     };
     let (name_i, fwd_i, rev_i) = (col("target_name")?, col("fwd_primer")?, col("rev_primer")?);
     let norm = |s: &str| -> Vec<u8> {
@@ -131,11 +135,11 @@ impl View {
     }
 }
 
-fn quality_trimmed(v: View, r: &Record, opts: &Options) -> View {
-    if opts.nextseq {
-        v.sub((0, nextseq_trim(v.seq(r), v.qual(r), opts.quality)))
+fn quality_trimmed(v: View, r: &Record, quality: i32, nextseq: bool) -> View {
+    if nextseq {
+        v.sub((0, nextseq_trim(v.seq(r), v.qual(r), quality)))
     } else {
-        v.sub(quality_trim(v.qual(r), opts.quality))
+        v.sub(quality_trim(v.qual(r), quality))
     }
 }
 
@@ -278,8 +282,8 @@ pub fn run(opts: &Options) -> Result<()> {
         counts.no_dimers += 1;
 
         // Pass 2: forward primer on R1.
-        v1 = quality_trimmed(v1, &a, opts);
-        v2 = quality_trimmed(v2, &b, opts);
+        v1 = quality_trimmed(v1, &a, opts.quality, opts.nextseq);
+        v2 = quality_trimmed(v2, &b, opts.quality, opts.nextseq);
         let hit = fwd.find(v1.seq(&a));
         if let Some((_, removed)) = hit {
             v1 = v1.sub((removed.min(v1.len()), v1.len()));
@@ -292,8 +296,8 @@ pub fn run(opts: &Options) -> Result<()> {
         let Some((i, _)) = hit else { continue };
 
         // Pass 3: reverse primer on R2 (cutadapt's input1), R1 rides along as the mate.
-        v2 = quality_trimmed(v2, &b, opts);
-        v1 = quality_trimmed(v1, &a, opts);
+        v2 = quality_trimmed(v2, &b, opts.quality, opts.nextseq);
+        v1 = quality_trimmed(v1, &a, opts.quality, opts.nextseq);
         let rev = &rev_of[i];
         let matched = rev.locate(v2.seq(&b)).is_some();
         if matched {
@@ -376,6 +380,212 @@ fn write_summaries(
         format!("Input\t{}\nNo Dimers\t{}\nAmplicons\t{}\n", counts.input, counts.no_dimers, total),
     )?;
     Ok(())
+}
+
+/// Options for streaming `demux_to_evidence` (no filesystem I/O).
+pub struct StreamOptions {
+    pub min_len: usize,
+    pub quality: i32,
+    pub nextseq: bool,
+    pub errors: f64,
+    pub filter: FilterParams,
+}
+
+impl Default for StreamOptions {
+    fn default() -> Self {
+        Self {
+            min_len: 100,
+            quality: 20,
+            nextseq: false,
+            errors: 0.0,
+            filter: FilterParams {
+                trim_left: 1,
+                trunc_q: 5,
+                min_len: 75,
+                max_ee: 3.0,
+                rm_phix: true,
+            },
+        }
+    }
+}
+
+/// Summary statistics produced by `demux_to_evidence`.
+pub struct DemuxSummary {
+    pub input_pairs: u64,
+    pub no_dimers: u64,
+    pub amplicon_pairs: u64,
+    pub filtered_pairs: u64,
+    pub loci_with_reads: usize,
+    pub merged_pairs: u64,
+    pub dropped_pairs: u64,
+}
+
+/// Fused streaming demux + trim + DADA2 filter + derep + Pass-1 pair merging from arbitrary `Read`
+/// streams (auto-detecting gzip). Produces the exact same `Vec<LocusEvidence>` as running
+/// `teaparty demux --derep-dir` followed by `teaparty call` Pass 1, with zero disk I/O.
+pub fn demux_to_evidence(
+    r1: Box<dyn std::io::Read>,
+    r2: Box<dyn std::io::Read>,
+    sample: &str,
+    amplicon_info_tsv: &str,
+    reference_fasta: Option<&str>,
+    opts: &StreamOptions,
+) -> Result<(Vec<crate::call::LocusEvidence>, DemuxSummary)> {
+    let amplicons = load_amplicons_str(amplicon_info_tsv, "amplicon_info")?;
+    let ref_lens: HashMap<String, usize> = match reference_fasta {
+        Some(text) => crate::annotate::read_fasta_str(text)
+            .into_iter()
+            .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
+            .collect(),
+        None => HashMap::new(),
+    };
+    let fwd_primers: Vec<Vec<u8>> = amplicons.iter().map(|a| a.fwd.clone()).collect();
+    let fwd = PrimerMatcher::new(&fwd_primers, opts.errors);
+    let dimer = |adapter: &[u8]| BackAligner::new(adapter, error_rate(opts.errors, adapter), 3);
+    let (dimer1, dimer2) = (dimer(ADAPTER_R1), dimer(ADAPTER_R2));
+
+    let mut sink_of: Vec<usize> = Vec::with_capacity(amplicons.len());
+    let mut first_of_name: HashMap<&str, usize> = HashMap::new();
+    let mut sink_names: Vec<&str> = Vec::new();
+    for a in &amplicons {
+        let k = *first_of_name.entry(a.name.as_str()).or_insert_with(|| {
+            sink_names.push(a.name.as_str());
+            sink_names.len() - 1
+        });
+        sink_of.push(k);
+    }
+    let rev_of: Vec<PrefixComparer> = amplicons
+        .iter()
+        .map(|a| {
+            let rev = &amplicons[first_of_name[a.name.as_str()]].rev;
+            PrefixComparer::new(rev, error_rate(opts.errors, rev))
+        })
+        .collect();
+
+    let phix = PhixIndex::new();
+    let mut dereps: Vec<AmpliconDerep> = Vec::new();
+    dereps.resize_with(sink_names.len(), Default::default);
+
+    let mut rd1 = Reader::from_reader(r1, &format!("{sample}_R1"))?;
+    let mut rd2 = Reader::from_reader(r2, &format!("{sample}_R2"))?;
+    let (mut a, mut b) = (Record::default(), Record::default());
+    let min = opts.min_len;
+    let (mut qual_min, mut qual_max) = (u8::MAX, 0u8);
+    let (mut input_pairs, mut no_dimers, mut amplicon_pairs, mut filtered_pairs) = (0u64, 0u64, 0u64, 0u64);
+
+    loop {
+        let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
+        match (more1, more2) {
+            (false, false) => break,
+            (true, true) => {}
+            _ => bail!("{sample}: R1 and R2 have different numbers of reads"),
+        }
+        if mate_id(&a.head) != mate_id(&b.head) {
+            bail!(
+                "read names differ between mates: {} vs {}",
+                String::from_utf8_lossy(&a.head),
+                String::from_utf8_lossy(&b.head)
+            );
+        }
+        input_pairs += 1;
+        if input_pairs <= QUAL_CHECK_READS {
+            for &q in a.qual.iter().chain(&b.qual) {
+                qual_min = qual_min.min(q);
+                qual_max = qual_max.max(q);
+            }
+            if input_pairs == QUAL_CHECK_READS {
+                check_phred33(qual_min, qual_max)?;
+            }
+        }
+
+        let (mut v1, mut v2) = (View::whole(&a), View::whole(&b));
+        let c1 = dimer1.cut(v1.seq(&a));
+        let c2 = dimer2.cut(v2.seq(&b));
+        if let Some(c) = c1 {
+            v1 = v1.sub((0, c));
+        }
+        if let Some(c) = c2 {
+            v2 = v2.sub((0, c));
+        }
+        if v1.len() < min || v2.len() < min || (c1.is_some() && c2.is_some()) {
+            continue;
+        }
+        no_dimers += 1;
+
+        v1 = quality_trimmed(v1, &a, opts.quality, opts.nextseq);
+        v2 = quality_trimmed(v2, &b, opts.quality, opts.nextseq);
+        let hit = fwd.find(v1.seq(&a));
+        if let Some((_, removed)) = hit {
+            v1 = v1.sub((removed.min(v1.len()), v1.len()));
+        }
+        v1 = n_trimmed(v1, &a);
+        v2 = n_trimmed(v2, &b);
+        if v1.len() < min || v2.len() < min {
+            continue;
+        }
+        let Some((i, _)) = hit else { continue };
+
+        v2 = quality_trimmed(v2, &b, opts.quality, opts.nextseq);
+        v1 = quality_trimmed(v1, &a, opts.quality, opts.nextseq);
+        let rev = &rev_of[i];
+        let matched = rev.locate(v2.seq(&b)).is_some();
+        if matched {
+            v2 = v2.sub((rev.len(), v2.len()));
+        }
+        v2 = n_trimmed(v2, &b);
+        v1 = n_trimmed(v1, &a);
+        if v1.len() < min || v2.len() < min || !matched {
+            continue;
+        }
+
+        let k = sink_of[i];
+        amplicon_pairs += 1;
+        let d = &mut dereps[k];
+        d.reads_in += 1;
+        let (s1, q1, s2, q2) = (v1.seq(&a), v1.qual(&a), v2.seq(&b), v2.qual(&b));
+        if let Some((w1, w2)) = filter_pair(s1, q1, s2, q2, &opts.filter, &phix) {
+            d.reads_out += 1;
+            filtered_pairs += 1;
+            let f = d.fwd.push(&s1[w1.0..w1.1], &q1[w1.0..w1.1]);
+            let r = d.rev.push(&s2[w2.0..w2.1], &q2[w2.0..w2.1]);
+            d.pairs.push(f, r);
+        }
+    }
+    if input_pairs < QUAL_CHECK_READS && input_pairs > 0 {
+        check_phred33(qual_min, qual_max)?;
+    }
+
+    let mut ev = Vec::new();
+    let (mut merged_pairs, mut dropped_pairs) = (0u64, 0u64);
+    for (name, d) in sink_names.iter().zip(&dereps) {
+        if d.reads_out == 0 {
+            continue;
+        }
+        let ar = store::AmpliconReads {
+            sample_name: format!("{name}_{sample}_trimmed"),
+            reads_in: d.reads_in,
+            reads_out: d.reads_out,
+            fwd: &d.fwd,
+            rev: &d.rev,
+            pairs: &d.pairs,
+        };
+        let stored = store::to_stored(&ar);
+        let le = crate::call::evidence(name, &stored, ref_lens.get(*name).copied());
+        merged_pairs += le.pairs_in - le.pairs_dropped;
+        dropped_pairs += le.pairs_dropped;
+        ev.push(le);
+    }
+    ev.sort_by(|x, y| x.locus.cmp(&y.locus));
+    let summary = DemuxSummary {
+        input_pairs,
+        no_dimers,
+        amplicon_pairs,
+        filtered_pairs,
+        loci_with_reads: ev.len(),
+        merged_pairs,
+        dropped_pairs,
+    };
+    Ok((ev, summary))
 }
 
 #[cfg(test)]

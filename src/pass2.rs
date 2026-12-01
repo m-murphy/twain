@@ -578,6 +578,23 @@ fn median_depths(evidence: &[Vec<LocusEvidence>]) -> Vec<f64> {
         .collect()
 }
 
+fn run_indexed<T: Send, F: Fn(usize) -> T + Sync>(len: usize, threads: usize, f: F) -> Vec<(usize, T)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if threads > 1 && len > 1 {
+        let mut out: Vec<(usize, T)> = std::thread::scope(|scope| {
+            let f = &f;
+            let handles: Vec<_> = (0..threads)
+                .map(|t| scope.spawn(move || (t..len).step_by(threads).map(|i| (i, f(i))).collect::<Vec<_>>()))
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        out.sort_by_key(|x| x.0);
+        return out;
+    }
+    let _ = threads;
+    (0..len).map(|i| (i, f(i))).collect()
+}
+
 fn estimate_per_sample(m: &mut Model, tails: &[Tail], names: &[String], j: &Jackpot, threads: usize) {
     let site_edits: Option<HashMap<(String, u32), Vec<Edit>>> = j.site_rates.then(|| {
         let mut idx: HashMap<(String, u32), Vec<Edit>> = HashMap::new();
@@ -591,28 +608,15 @@ fn estimate_per_sample(m: &mut Model, tails: &[Tail], names: &[String], j: &Jack
     });
     let site_edits = &site_edits;
     let m_ref = &*m;
-    let mut est: Vec<(usize, Option<f64>, f64, f64)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                scope.spawn(move || {
-                    (t..names.len())
-                        .step_by(threads)
-                        .map(|si| {
-                            let prior = j.densities.get(&names[si]).map(|&d| (j.kappa * d).max(1.0));
-                            let n = match (prior, j.sigma_n) {
-                                (Some(n0), None) => n0,
-                                (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma), site_edits.as_ref()),
-                            };
-                            (si, prior, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    let est = run_indexed(names.len(), threads, |si| {
+        let prior = j.densities.get(&names[si]).map(|&d| (j.kappa * d).max(1.0));
+        let n = match (prior, j.sigma_n) {
+            (Some(n0), None) => n0,
+            (prior, sigma) => estimate_genomes(&tails[si], si as u32, m_ref, j, prior.zip(sigma), site_edits.as_ref()),
+        };
+        (prior, n, estimate_damage(&tails[si], si as u32, n, m_ref, j))
     });
-    est.sort_by_key(|x| x.0);
-    for (si, prior, n, d) in est {
+    for (si, (prior, n, d)) in est {
         m.prior_genomes[si] = prior;
         m.n_genomes[si] = n;
         m.damage[si] = d;
@@ -650,20 +654,7 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
     let collect = p.jackpot.is_some();
     let threads = threads.max(1);
     let m_ref = &m;
-    let mut per_sample: Vec<(usize, SampleCounts)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                scope.spawn(move || {
-                    (t..evidence.len())
-                        .step_by(threads)
-                        .map(|si| (si, sample_counts(&evidence[si], si, m_ref, p, collect)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-    });
-    per_sample.sort_by_key(|x| x.0);
+    let per_sample = run_indexed(evidence.len(), threads, |si| sample_counts(&evidence[si], si, m_ref, p, collect));
     let mut cls_y: HashMap<Class, f64> = HashMap::new();
     let mut cls_opp: HashMap<Class, f64> = HashMap::new();
     let mut tails: Vec<Tail> = Vec::with_capacity(evidence.len());
@@ -695,6 +686,7 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
 /// Holds no sample identifiers: only class error rates, run alleles with total parent pairs, and
 /// per-edit error pairs + sample recurrence counts. Calling a single sample with its run's
 /// calibration gives bit-for-bit the same calls as calling the full run (exact leave-one-out).
+#[derive(Clone)]
 pub struct Calibration {
     pub run_name: String,
     pub n_samples: usize,
@@ -857,23 +849,27 @@ impl Calibration {
         s
     }
 
-    pub fn write(&self, path: &Path) -> Result<()> {
+    pub fn to_tsv(&self) -> Result<String> {
         let body = self.format_body();
         let hash = format!("{:016x}", fnv1a64(body.as_bytes()));
         let mut out = String::new();
         writeln!(out, "# teaparty run calibration (teaparty {})", env!("CARGO_PKG_VERSION"))?;
-        writeln!(out, "# pass1_version: {}", crate::level1::PASS1_VERSION)?;
+        writeln!(out, "# pass1_version: {}", crate::call::PASS1_VERSION)?;
         writeln!(out, "# run: {}", self.run_name)?;
         writeln!(out, "# samples: {}", self.n_samples)?;
         writeln!(out, "# min_parent: {}", self.min_parent)?;
         writeln!(out, "# content_hash: {hash}")?;
         out.push_str(&body);
+        Ok(out)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let out = self.to_tsv()?;
         fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 
-    pub fn read(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    pub fn parse(text: &str) -> Result<Self> {
         let mut run_name = String::new();
         let mut n_samples = 0usize;
         let mut min_parent = 50u64;
@@ -924,6 +920,170 @@ impl Calibration {
         }
         Ok(Self { run_name, n_samples, min_parent, content_hash, alleles, n_total, y_total, recurrent, cls })
     }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text)
+    }
+}
+
+/// Two-pass streaming builder for `Calibration` (R7), holding only one sample's evidence in memory
+/// at a time. Produces bit-for-bit the same `Calibration` and `content_hash` as `Calibration::fit`.
+pub struct CalibrationBuilder {
+    run_name: String,
+    min_parent: u64,
+    n_samples: usize,
+    alleles: HashMap<String, HashMap<Vec<u8>, u32>>,
+    stub: Option<Model>,
+    params: Params,
+    n_total: HashMap<(String, u32), u64>,
+    y_total: HashMap<(String, u32, Edit), u64>,
+    recurrent: HashMap<(String, u32, Edit), u32>,
+    cls_y: HashMap<Class, f64>,
+    cls_opp: HashMap<Class, f64>,
+}
+
+impl CalibrationBuilder {
+    pub fn new(run_name: String, min_parent: u64) -> Self {
+        Self {
+            run_name,
+            min_parent,
+            n_samples: 0,
+            alleles: HashMap::new(),
+            stub: None,
+            params: Params {
+                log10p: 4.0,
+                min_share: 0.005,
+                min_reads: 3,
+                min_parent,
+                pseudo: 2000.0,
+                phi: 0.25,
+                jackpot: None,
+                double_jackpots: true,
+                db: HashMap::new(),
+                db_weight: 1.0,
+            },
+            n_total: HashMap::new(),
+            y_total: HashMap::new(),
+            recurrent: HashMap::new(),
+            cls_y: HashMap::new(),
+            cls_opp: HashMap::new(),
+        }
+    }
+
+    /// Pass 1: register any major allele (`reads >= min_parent`) from one sample.
+    pub fn observe_majors(&mut self, ev: &[LocusEvidence]) {
+        for l in ev {
+            if let Some(h) = l.haplotypes.first() {
+                if h.reads >= self.min_parent {
+                    let a = self.alleles.entry(l.locus.clone()).or_default();
+                    let k = a.len() as u32;
+                    a.entry(h.seq.clone()).or_insert(k);
+                }
+            }
+        }
+    }
+
+    /// Transitions from Pass 1 (majors) to Pass 2 (per-sample error counts).
+    pub fn begin_counts(&mut self) {
+        self.stub = Some(Model {
+            pseudo: self.params.pseudo,
+            alleles: std::mem::take(&mut self.alleles),
+            y: HashMap::new(),
+            n: HashMap::new(),
+            recurrent: None,
+            leave_one_out: true,
+            cls: HashMap::new(),
+            n_genomes: Vec::new(),
+            prior_genomes: Vec::new(),
+            damage: Vec::new(),
+            median_depth: vec![1.0],
+        });
+    }
+
+    /// Pass 2: accumulate parent pairs, error pairs, recurrence counts, and class opportunities
+    /// from one sample, then drop the sample.
+    pub fn observe_counts(&mut self, ev: &[LocusEvidence]) {
+        if self.stub.is_none() {
+            self.begin_counts();
+        }
+        let m = self.stub.as_ref().unwrap();
+        let c = sample_counts(ev, 0, m, &self.params, false);
+        self.n_samples += 1;
+        let mut own_n: HashMap<(String, u32), u64> = HashMap::new();
+        for (k, x) in c.n {
+            *own_n.entry(k.clone()).or_insert(0) += x;
+            *self.n_total.entry(k).or_insert(0) += x;
+        }
+        let mut own_y: HashMap<(String, u32, Edit), u64> = HashMap::new();
+        for (k, x) in c.y {
+            *own_y.entry(k.clone()).or_insert(0) += x;
+            *self.y_total.entry(k).or_insert(0) += x;
+        }
+        for (k, y) in own_y {
+            let n = own_n.get(&(k.0.clone(), k.1)).copied().unwrap_or(0).max(1);
+            if (y as f64) >= 0.001 * n as f64 {
+                *self.recurrent.entry(k).or_insert(0) += 1;
+            }
+        }
+        for (k, x) in c.cls_y {
+            *self.cls_y.entry(k).or_insert(0.0) += x;
+        }
+        for (k, x) in c.cls_opp {
+            *self.cls_opp.entry(k).or_insert(0.0) += x;
+        }
+    }
+
+    pub fn finish(mut self) -> Calibration {
+        let alleles = self.stub.take().map_or(self.alleles, |m| m.alleles);
+        let cls: HashMap<Class, f64> = self
+            .cls_y
+            .into_iter()
+            .filter_map(|(c, y)| self.cls_opp.get(&c).map(|&o| (c, y / o)))
+            .collect();
+        let mut cal = Calibration {
+            run_name: self.run_name,
+            n_samples: self.n_samples,
+            min_parent: self.min_parent,
+            content_hash: String::new(),
+            alleles,
+            n_total: self.n_total,
+            y_total: self.y_total,
+            recurrent: self.recurrent,
+            cls,
+        };
+        let body = cal.format_body();
+        cal.content_hash = format!("{:016x}", fnv1a64(body.as_bytes()));
+        cal
+    }
+}
+
+/// Parses an allele-database snapshot TSV (same format as `db::load`), without requiring Parquet.
+pub fn parse_db_str(text: &str) -> Result<HashMap<(String, Vec<u8>), f64>> {
+    let mut out = HashMap::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')).skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 7 {
+            out.insert((f[0].to_string(), f[1].as_bytes().to_vec()), f[6].parse::<f64>()?);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a two-column `sample\tdensity` TSV (skipping comments/header/non-numeric rows).
+pub fn parse_densities_str(text: &str) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 2 {
+            if let Ok(v) = f[1].parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    out.insert(f[0].to_string(), v);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Builds a calling model from a pinned run calibration (`teaparty calibrate-run`), computing each
@@ -952,20 +1112,7 @@ pub fn from_calibration(
     let collect = p.jackpot.is_some();
     let threads = threads.max(1);
     let m_ref = &m;
-    let mut per_sample: Vec<(usize, SampleCounts)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                scope.spawn(move || {
-                    (t..evidence.len())
-                        .step_by(threads)
-                        .map(|si| (si, sample_counts(&evidence[si], si, m_ref, p, collect)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-    });
-    per_sample.sort_by_key(|x| x.0);
+    let per_sample = run_indexed(evidence.len(), threads, |si| sample_counts(&evidence[si], si, m_ref, p, collect));
     let mut tails: Vec<Tail> = Vec::with_capacity(evidence.len());
     for (si, c) in per_sample {
         let si = si as u32;
@@ -1817,6 +1964,18 @@ mod tests {
         let cal2 = Calibration::read(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
         assert_eq!(cal.content_hash, cal2.content_hash);
+        // Streaming two-pass CalibrationBuilder must produce byte-for-byte identical calibration.tsv.
+        let mut cb = CalibrationBuilder::new("test_run".into(), params.min_parent);
+        for s_ev in &ev {
+            cb.observe_majors(s_ev);
+        }
+        cb.begin_counts();
+        for s_ev in &ev {
+            cb.observe_counts(s_ev);
+        }
+        let cal_stream = cb.finish();
+        assert_eq!(cal.content_hash, cal_stream.content_hash);
+        assert_eq!(cal.to_tsv().unwrap(), cal_stream.to_tsv().unwrap());
         // Call sample 0 alone against the saved calibration: must match the full-run model identically.
         let solo = from_calibration(cal2, &ev[0..1], &names[0..1], &params, true, 1);
         assert_eq!(full.genomes(0), solo.genomes(0));
