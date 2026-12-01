@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=teaparty-bench
+#SBATCH --job-name=twain-bench
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=64G
 #SBATCH --time=04:00:00
 #
 # Benchmark one sequencing run on CoreHPC: demux every sample, then call alleles with
-# DADA2 (v1.0 settings, in the mad4hatter v1.0.0 image) and/or teaparty, each followed by annotate.
+# DADA2 (v1.0 settings, in the mad4hatter v1.0.0 image) and/or twain, each followed by annotate.
 # Reads FASTQs straight from the lab share; writes to scratch.
 #
 # Env (pass with chpc submit --env):
@@ -14,16 +14,16 @@
 #   NAME       run name; output goes to $SCRATCH_BENCH/<NAME>/
 #   STEPS      comma list of demux, dada2, call (default: demux,dada2,call)
 #   GLOB       optional filename filter for R1 files (default: *_R1_001.fastq.gz)
-#   CALL_LABEL label for the teaparty call output (default: tp)
-#   CALL_OPTS  extra options for teaparty call
+#   CALL_LABEL label for the twain call output (default: tp)
+#   CALL_OPTS  extra options for twain call
 set -euo pipefail
 : "${FASTQ_DIR:?}" "${NAME:?}"
 STEPS=${STEPS:-demux,dada2,call}
 GLOB=${GLOB:-*_R1_001.fastq.gz}
 CALL_LABEL=${CALL_LABEL:-tp}
 S=/mnt/scratch/user/mamurphy
-T=$S/teaparty
-TP=$T/target/release/teaparty
+T=$S/twain
+TP=$T/target/release/twain
 SIF=$S/tools/images/mad4hatter_v1.0.0.sif
 IN=$T/bench/chpc/inputs_D1R1R2
 OUT=$S/bench/$NAME
@@ -61,7 +61,7 @@ if has dada2; then
 fi
 
 if has call; then
-  stamp "teaparty call ($CALL_LABEL)"
+  stamp "twain call ($CALL_LABEL)"
   mkdir -p "$CALL_LABEL/results"
   (cd "$CALL_LABEL/results" && "$TP" call --derep-dir "$OUT/derep" --amplicon-info "$IN/amplicon_info.tsv" \
     --reference "$IN/reference.fasta" --evidence-dir evidence --level1-dir "$OUT/level1" --run-name "$NAME" \

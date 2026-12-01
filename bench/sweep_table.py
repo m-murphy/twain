@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Threshold sweep table: ENV recovery/false by density and ISGlobal SNP recovery/false per run,
-for DADA2 baselines and teaparty variants at several -log10p thresholds. Run from bench/.
+for DADA2 baselines and twain variants at several -log10p thresholds. Run from bench/.
 Labels are hard-coded below (tp-sw-<variant>-<threshold>; the 1e-6 points are earlier labels)."""
 import sys, os, re
 from statistics import median

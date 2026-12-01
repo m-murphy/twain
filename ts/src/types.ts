@@ -13,7 +13,7 @@ export interface ChunkReader {
  * Supported FASTQ inputs:
  * - Browser `File` / `Blob` (streamed in chunks via `FileReaderSync` inside Web Workers)
  * - In-memory `Uint8Array`
- * - Custom synchronous `ChunkReader` (e.g. `openFastqChunkSource` from `teaparty-ts/node`)
+ * - Custom synchronous `ChunkReader` (e.g. `openFastqChunkSource` from `twain-ts/node`)
  */
 export type FastqSource = Blob | Uint8Array | ChunkReader;
 
@@ -286,7 +286,7 @@ export interface EvidenceStore {
   clear(): Promise<void>;
 }
 
-export interface TeapartyRunner {
+export interface TwainRunner {
   runPlate(options: PlateRunOptions): Promise<PlateSession>;
   terminate(): void;
 }

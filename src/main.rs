@@ -1,11 +1,11 @@
-use teaparty::{annotate, call, contam, db, demux, filter, pass2};
+use twain::{annotate, call, contam, db, demux, filter, pass2};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "teaparty", version, about = "Amplicon allele calling for the MAD4HatTeR panel")]
+#[command(name = "twain", version, about = "Two-read Amplicon Inference: paired-end amplicon haplotype calling")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -155,7 +155,7 @@ enum Command {
     /// calibration (`--calibration`). Writes `dada2.clusters.txt` in the v1.0 layout plus
     /// `calls.tsv` and `samples.tsv`.
     Call {
-        /// Directory with <sample>.derep.{tsv,bin} from `teaparty demux --derep-dir`.
+        /// Directory with <sample>.derep.{tsv,bin} from `twain demux --derep-dir`.
         #[arg(long, required_unless_present = "from_level1")]
         derep_dir: Option<PathBuf>,
         /// Skip pass 1: read this level-1 directory (the run named by --run-name) instead.
@@ -281,7 +281,7 @@ enum Command {
         /// Minimum share of the locus's read pairs (placeholder default 0.01; model 0.005).
         #[arg(long)]
         min_share: Option<f64>,
-        /// Pinned run calibration (`teaparty calibrate-run`): calls each sample independently of
+        /// Pinned run calibration (`twain calibrate-run`): calls each sample independently of
         /// what else is in the batch (batch-invariant, caller.md R7).
         #[arg(long)]
         calibration: Option<PathBuf>,
@@ -294,7 +294,7 @@ enum Command {
     /// Fit a run-level error calibration from level 1 (or a demux store) and write a pinned file.
     /// Pass it to `call --model --calibration` so each sample is called independently (R7).
     CalibrateRun {
-        /// Directory with <sample>.derep.{tsv,bin} from `teaparty demux --derep-dir`.
+        /// Directory with <sample>.derep.{tsv,bin} from `twain demux --derep-dir`.
         #[arg(long, required_unless_present = "from_level1")]
         derep_dir: Option<PathBuf>,
         /// Read this level-1 directory (the run named by --run-name) instead of running pass 1.

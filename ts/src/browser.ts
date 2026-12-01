@@ -20,7 +20,7 @@ import type {
   PlateRunOptions,
   PlateSession,
   RecallOptions,
-  TeapartyRunner,
+  TwainRunner,
 } from "./types.js";
 import type { WorkerRequest } from "./worker.js";
 
@@ -29,7 +29,7 @@ export interface BrowserRunnerOptions {
   workers?: number;
   /** Optional custom factory for constructing the module Worker (e.g. for custom bundlers). */
   createWorker?: () => Worker;
-  /** Prefix for OPFS scratch namespaces. Default: `"teaparty-ts"`. */
+  /** Prefix for OPFS scratch namespaces. Default: `"twain-ts"`. */
   opfsPrefix?: string;
 }
 
@@ -115,12 +115,12 @@ function assertBrowserFastq(src: FastqSource): Blob | Uint8Array {
  * Works out of the box with Vite (`new Worker(new URL('./worker.js', import.meta.url))`) with no
  * SharedArrayBuffer or COOP/COEP headers required.
  */
-export function createBrowserRunner(config: BrowserRunnerOptions = {}): TeapartyRunner {
+export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRunner {
   const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
   const workerCount = config.workers ?? Math.min(Math.max(1, hw - 1), 8);
   const createWorker =
     config.createWorker ?? (() => new Worker(new URL("./worker.js", import.meta.url), { type: "module" }));
-  const opfsPrefix = config.opfsPrefix ?? "teaparty-ts";
+  const opfsPrefix = config.opfsPrefix ?? "twain-ts";
 
   let pool: WorkerPool | null = null;
   let sessionSeq = 0;

@@ -31,7 +31,7 @@ data, and against which baselines.
    turns qPCR density into input genomes are fitted on training runs, like any threshold.
 8. **Compare against baselines from the same platform.** DADA2 1.28 gives slightly different
    calls on Linux x86 (CoreHPC) and macOS arm64: 3 of 17,158 calls on SEQ_051520_SA. On one
-   platform it is deterministic across core counts. `teaparty call` is identical on both.
+   platform it is deterministic across core counts. `twain call` is identical on both.
 
 ## Data
 

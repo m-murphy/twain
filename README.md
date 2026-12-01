@@ -1,24 +1,24 @@
-# teaparty
+# twain
 
-Amplicon allele calling for the MAD4HatTeR *P. falciparum* panel, as a single Rust binary.
+**Two-read Amplicon Inference** — paired-end amplicon haplotype calling with a physical error model, as a single Rust binary.
 
-`teaparty` started as a byte-for-byte rewrite of [mad4hatter](https://github.com/EPPIcenter/mad4hatter)
+`twain` started as a byte-for-byte rewrite of [mad4hatter](https://github.com/EPPIcenter/mad4hatter)
 v1.0's preprocessing and postprocessing (17× faster on the test set) and replaces DADA2 1.28 with a
-physical error model designed for low-input multiplexed malaria panels: paired-read overlap
-resolution before calling, early-cycle PCR template jackpots, pre-PCR DNA damage, cross-run
-population priors, pinned batch-invariant run calibration (R7), and per-call artifact flags and
-numeric scores.
+physical error model designed for low-input multiplexed panels and general paired-end amplicon
+sequencing: paired-read overlap resolution before calling, early-cycle PCR template jackpots,
+pre-PCR DNA damage, cross-run population priors, pinned batch-invariant run calibration (R7), and
+per-call artifact flags and numeric scores.
 
 ## Subcommands
 
-| Step | mad4hatter v1.0 | teaparty |
+| Step | mad4hatter v1.0 | twain |
 |---|---|---|
-| Primer demultiplexing, trimming, filtering, dereplication | cutadapt + DADA2 `filterAndTrim`/`derepFastq` | `teaparty demux` |
-| Pass 1 pair merging & write-once Level-1 Parquet store | — | `teaparty call --level1-dir` |
-| Cross-run field allele database (replaces pseudo-pooling) | DADA2 `pool = pseudo` | `teaparty db-build` |
-| Pinned run-level error calibration (batch-invariant R7) | — | `teaparty calibrate-run` |
-| Allele calling + per-call scores/flags + contamination QC | DADA2 1.28 in R | `teaparty call --model` |
-| Alignment, masking, pseudo-CIGARs, allele tables | R/Python postprocessing | `teaparty annotate` |
+| Primer demultiplexing, trimming, filtering, dereplication | cutadapt + DADA2 `filterAndTrim`/`derepFastq` | `twain demux` |
+| Pass 1 pair merging & write-once Level-1 Parquet store | — | `twain call --level1-dir` |
+| Cross-run field allele database (replaces pseudo-pooling) | DADA2 `pool = pseudo` | `twain db-build` |
+| Pinned run-level error calibration (batch-invariant R7) | — | `twain calibrate-run` |
+| Allele calling + per-call scores/flags + contamination QC | DADA2 1.28 in R | `twain call --model` |
+| Alignment, masking, pseudo-CIGARs, allele tables | R/Python postprocessing | `twain annotate` |
 
 ## Build and test
 
@@ -35,35 +35,35 @@ round-trip batch invariance.
 
 ```sh
 # 1. Demultiplex, filter & dereplicate each sample's FASTQs (add --nextseq for NextSeq/NovaSeq)
-teaparty demux -1 SAMPLE_R1.fastq.gz -2 SAMPLE_R2.fastq.gz \
+twain demux -1 SAMPLE_R1.fastq.gz -2 SAMPLE_R2.fastq.gz \
   -a panel/v2/v2_amplicon_info.tsv --derep-dir derep/ --no-fastq
 
 # 2. Pass 1 (write-once Level-1 Parquet) + pinned run calibration
-teaparty call --derep-dir derep/ --amplicon-info panel/v2/v2_amplicon_info.tsv \
+twain call --derep-dir derep/ --amplicon-info panel/v2/v2_amplicon_info.tsv \
   --reference panel/v2/v2_reference.fasta --level1-dir level1/ --run-name MY_RUN -t 8
-teaparty calibrate-run --from-level1 level1/ --run-name MY_RUN -t 8 -o out/calibration.tsv
+twain calibrate-run --from-level1 level1/ --run-name MY_RUN -t 8 -o out/calibration.tsv
 
 # 3. Build a cross-run allele database from OTHER field runs (never the current plate or controls)
-teaparty db-build --level1-dir level1/ --runs OTHER_FIELD_RUN \
+twain db-build --level1-dir level1/ --runs OTHER_FIELD_RUN \
   --exclude neg,negative,blank,water,ntc,pos,3d7,w2,dd2,hb3,d10 \
   --min-artifact-fraction 0.05 -o db/field_snapshot.tsv
 
 # 4. Call batch-invariantly (drop --contamination when re-calling a single --sample <ID>
 #    for bit-for-bit R7 identity with the full plate; contamination columns are plate-wide)
-teaparty call --from-level1 level1/ --run-name MY_RUN \
+twain call --from-level1 level1/ --run-name MY_RUN \
   --amplicon-info panel/v2/v2_amplicon_info.tsv --reference panel/v2/v2_reference.fasta \
   --model --calibration out/calibration.tsv --db db/field_snapshot.tsv \
   --densities densities.tsv --contamination -t 8 -o out/dada2.clusters.txt
 
 # 5. Align, mask & write v1.0-compatible MAD4HatTeR allele tables
-teaparty annotate --clusters out/dada2.clusters.txt \
+twain annotate --clusters out/dada2.clusters.txt \
   --reference panel/v2/v2_reference.fasta --amplicon-info panel/v2/v2_amplicon_info.tsv \
   -o out/annotated/
 ```
 
 ## Outputs (`call --model`)
 
-- `dada2.clusters.txt` — v1.0-compatible cluster table for `teaparty annotate`
+- `dada2.clusters.txt` — v1.0-compatible cluster table for `twain annotate`
 - `calls.tsv` — per-call evidence (`reads`, `share`, `log10_tail`, `log10_odds`, `needs_prior`),
   dedicated numeric mechanism scores (`expected_templates`, `chimera_score`, `stutter_rate`,
   `damage_delta`, `single_read_ratio`, `crosstalk_p`, `plate_match_frac`), and `;`-joined `flags`
@@ -74,13 +74,13 @@ teaparty annotate --clusters out/dada2.clusters.txt \
 
 ## Layout
 
-- `src/`: the `teaparty` binary (`demux`, `call`, `calibrate-run`, `db-build`, `annotate`)
+- `src/`: the `twain` binary (`demux`, `call`, `calibrate-run`, `db-build`, `annotate`)
 - `R/dada_overlaps.R`: DADA2 1.28 reference runner retained for benchmarking
 - `panel/`: panel amplicon info, references, and resistance-marker tables (from mad4hatter v1.0)
 - `docs/spec/`: specifications for reproducing cutadapt 4.4, DADA2 1.28, Biostrings, and v1.0 postprocessing
 - `docs/design/`: caller design ([caller.md](docs/design/caller.md)) and evaluation protocol ([evaluation.md](docs/design/evaluation.md))
 - `docs/RESEARCH.md`: full benchmark results and ablations
-- `docs/teaparty-reveal.html`, `docs/presentation.html`: interactive web & Reveal.js method decks
+- `docs/twain-reveal.html`, `docs/presentation.html`: interactive web & Reveal.js method decks
 - `bench/`: benchmark harness and scorers (`envmix/`, `isglobal/`, `nicd/`, `aad/`, `check_batch_invariance.sh`)
 
 Most `bench/` scripts reference local benchmark data (`~/data/mad4hatter_bench`), which is not

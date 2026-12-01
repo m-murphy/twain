@@ -1,4 +1,4 @@
-//! The dereplicated-reads store `teaparty demux --derep-dir` writes for the denoising step.
+//! The dereplicated-reads store `twain demux --derep-dir` writes for the denoising step.
 //!
 //! Per sample, two files:
 //!

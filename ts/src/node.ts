@@ -1,5 +1,5 @@
 /**
- * Node.js helpers for `teaparty-ts`: true `fs.readSync` chunked FASTQ streaming,
+ * Node.js helpers for `twain-ts`: true `fs.readSync` chunked FASTQ streaming,
  * disk-backed `FsEvidenceStore` (mirroring browser OPFS), and automatic `.wasm` loading.
  */
 import fs from "node:fs";
@@ -7,11 +7,11 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createDirectRunner, initWasm } from "./direct.js";
-import type { ChunkReader, EvidenceStore, TeapartyRunner } from "./types.js";
+import type { ChunkReader, EvidenceStore, TwainRunner } from "./types.js";
 
-/** Loads `teaparty_wasm_bg.wasm` from disk and initializes the WASM module in Node.js. */
+/** Loads `twain_wasm_bg.wasm` from disk and initializes the WASM module in Node.js. */
 export async function initNodeWasm(): Promise<void> {
-  const wasmBytes = await fsp.readFile(new URL("../wasm/teaparty_wasm_bg.wasm", import.meta.url));
+  const wasmBytes = await fsp.readFile(new URL("../wasm/twain_wasm_bg.wasm", import.meta.url));
   await initWasm(wasmBytes);
 }
 
@@ -58,7 +58,7 @@ export class FsEvidenceStore implements EvidenceStore {
 
   private async ensureDir(): Promise<string> {
     if (!this.dir) {
-      this.dir = await fsp.mkdtemp(path.join(os.tmpdir(), "teaparty-ts-"));
+      this.dir = await fsp.mkdtemp(path.join(os.tmpdir(), "twain-ts-"));
     } else {
       await fsp.mkdir(this.dir, { recursive: true });
     }
@@ -106,8 +106,8 @@ export interface NodeRunnerOptions {
   store?: EvidenceStore;
 }
 
-/** Creates a Node.js `TeapartyRunner` pre-configured with local `.wasm` loading and disk scratch storage. */
-export async function createNodeRunner(options: NodeRunnerOptions = {}): Promise<TeapartyRunner> {
+/** Creates a Node.js `TwainRunner` pre-configured with local `.wasm` loading and disk scratch storage. */
+export async function createNodeRunner(options: NodeRunnerOptions = {}): Promise<TwainRunner> {
   await initNodeWasm();
   return createDirectRunner({ store: options.store ?? new FsEvidenceStore() });
 }

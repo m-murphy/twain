@@ -1,9 +1,9 @@
 {
-  "name": "teaparty-ts",
+  "name": "twain-ts",
   "version": "0.1.0",
-  "description": "Local-first streaming TypeScript SDK for teaparty MAD4HatTeR amplicon allele calling (WebAssembly + Web Workers + OPFS)",
+  "description": "Local-first streaming TypeScript SDK for twain (Two-read Amplicon Inference) allele calling (WebAssembly + Web Workers + OPFS)",
   "keywords": [
-    "teaparty",
+    "twain",
     "mad4hatter",
     "microhaplotype",
     "pmo",
@@ -30,8 +30,8 @@
       "default": "./dist/worker.js"
     },
     "./wasm": {
-      "types": "./wasm/teaparty_wasm.d.ts",
-      "default": "./wasm/teaparty_wasm.js"
+      "types": "./wasm/twain_wasm.d.ts",
+      "default": "./wasm/twain_wasm.js"
     },
     "./package.json": "./package.json"
   },

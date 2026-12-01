@@ -137,7 +137,7 @@ pub fn build(o: &BuildOptions) -> Result<()> {
         .collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
     let mut s = String::new();
-    writeln!(s, "# teaparty allele database snapshot (teaparty {})", env!("CARGO_PKG_VERSION"))?;
+    writeln!(s, "# twain allele database snapshot (twain {})", env!("CARGO_PKG_VERSION"))?;
     writeln!(s, "# runs: {}", o.runs.join(","))?;
     writeln!(
         s,

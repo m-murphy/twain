@@ -1,10 +1,10 @@
 /**
- * teaparty-ts: local-first streaming TypeScript SDK for `teaparty` MAD4HatTeR allele calling.
+ * twain-ts: local-first streaming TypeScript SDK for `twain` MAD4HatTeR allele calling.
  *
  * - Browser apps (e.g. `pmo-builder`): `createBrowserRunner()` runs parallel Web Workers with
  *   `FileReaderSync` chunked streaming and OPFS scratch storage (no SharedArrayBuffer needed).
  * - Node.js / Vitest / single-worker contexts: `createDirectRunner()` (or `createNodeRunner()`
- *   from `teaparty-ts/node`).
+ *   from `twain-ts/node`).
  * - Typed parsers (`parseCallsTsv`, `parseSamplesTsv`, `parseAlleleDataTsv`,
  *   `buildReadCountsByStage`) bridge cleanly into `pmotools-ts` builders.
  */

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * End-to-end streaming WASM parity & benchmark test against native `teaparty`.
+ * End-to-end streaming WASM parity & benchmark test against native `twain`.
  *
  * Streams paired-end `.fastq.gz` files in chunks via `fs.readSync` (never loading raw FASTQs
  * into memory), runs the full pipeline in WASM:
  *   demux_and_merge_stream -> WasmCalibrationBuilder (2-pass streaming) -> WasmCaller -> annotate_clusters
- * and verifies byte-for-byte identity against the native `teaparty` CLI on every output table.
+ * and verifies byte-for-byte identity against the native `twain` CLI on every output table.
  */
 
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 
 const require = createRequire(import.meta.url);
-const wasm = require('./pkg-node/teaparty_wasm.js');
+const wasm = require('./pkg-node/twain_wasm.js');
 
 const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 function resolveNativeBin() {
@@ -25,13 +25,13 @@ function resolveNativeBin() {
       execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { cwd: REPO, encoding: 'utf8' })
     );
     if (meta.target_directory) {
-      const p = path.join(meta.target_directory, 'release/teaparty');
+      const p = path.join(meta.target_directory, 'release/twain');
       if (fs.existsSync(p)) return p;
     }
   } catch {
     // fallback below
   }
-  return path.join(process.env.CARGO_TARGET_DIR || path.join(REPO, 'target'), 'release/teaparty');
+  return path.join(process.env.CARGO_TARGET_DIR || path.join(REPO, 'target'), 'release/twain');
 }
 const NATIVE_BIN = resolveNativeBin();
 const AMPLICON_INFO_SRC = path.join(REPO, 'panel/D1.1/D1.1_amplicon_info.tsv');
@@ -108,7 +108,7 @@ console.log(`Total compressed FASTQ input: ${(totalGzBytes / 1e6).toFixed(2)} MB
 // ---------------------------------------------------------------------------
 // 1. Native CLI reference run (single-threaded for fair timing comparison)
 // ---------------------------------------------------------------------------
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teaparty-wasm-parity-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'twain-wasm-parity-'));
 const AMPLICON_INFO = path.join(tmp, 'amplicon_info.tsv');
 fs.writeFileSync(AMPLICON_INFO, ampliconInfoText);
 const nativeDerep = path.join(tmp, 'derep');

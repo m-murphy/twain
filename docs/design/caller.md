@@ -10,7 +10,7 @@ evidence is in `docs/RESEARCH.md` (§4–7) and `docs/spec/dada2-algorithm-walkt
 
 ## Problem
 
-For each sample and amplicon, teaparty must report the true alleles and their read counts.
+For each sample and amplicon, twain must report the true alleles and their read counts.
 MAD4HAT is used to measure complexity of infection (COI) and allele frequencies, so the
 alleles that matter most are minority clones at 1–10% of a sample's parasites. A false
 allele at 2% is as damaging as a missed one: it adds a clone that isn't there. A minor that
@@ -103,7 +103,7 @@ absence.
 level-1 evidence, its qPCR density, the run calibration, the locus error model and the
 database snapshot. Called alone or inside a run of 384, with the same inputs, it gets the
 same calls. Fitting the run calibration is a separate, explicit step
-(`teaparty calibrate-run`). The contamination step is the one plate-aware step, and it only
+(`twain calibrate-run`). The contamination step is the one plate-aware step, and it only
 adds flags.
 
 **R8. Priors come from across runs, not from within one.** An allele database built from
@@ -121,7 +121,7 @@ tools get calibrated per-call evidence instead (R2), so they can model caller er
 of 384 samples should be called in minutes on one node.
 
 **R11. Downstream compatibility.** The caller writes `dada2.clusters.txt` in the v1.0
-layout, so `teaparty annotate` and v1.0 consumers keep working. The new evidence and flags go
+layout, so `twain annotate` and v1.0 consumers keep working. The new evidence and flags go
 in extra columns and side tables.
 
 ## Design overview
@@ -133,7 +133,7 @@ is a fit over it, and each fit is versioned and pinned.
 |---|---|---|---|
 | Level 1: evidence | one sample's demux store (pass 1) | haplotypes per locus with read support, which bases were read twice, read disagreements | pass 1 changes; then regenerated from the archived demux stores |
 | Locus error model | level 1 of all accepted runs | per-locus, per-edit molecule error rates; stutter per repeat | refit as runs are accepted |
-| Run calibration | level 1 of one run, shrunk toward the locus model | run-level rate scales, single-read error sites, amplification noise, contamination rate | `teaparty calibrate-run` |
+| Run calibration | level 1 of one run, shrunk toward the locus model | run-level rate scales, single-read error sites, amplification noise, contamination rate | `twain calibrate-run` |
 | Sample | the sample's qPCR density and its own evidence | *N*, damage rate | every call |
 | Population | the allele database | prior odds per haplotype | new snapshot |
 
@@ -183,7 +183,7 @@ safe on the lab share.
 
 | Table | One row per | Columns |
 |---|---|---|
-| `run` | run | run, pass-1 version, teaparty version, samples (platform, lab and date to come from a run sheet) |
+| `run` | run | run, pass-1 version, twain version, samples (platform, lab and date to come from a run sheet) |
 | `locus` | sample × locus | reference length, pairs in, pairs dropped, pairs joined, haplotypes |
 | `haplotype` | sample × locus × haplotype | rank, sequence, read pairs, pairs that needed disagreement resolution |
 | `span` | haplotype × overlap interval | read pairs whose two reads both covered [ov_start, ov_end) of the haplotype; an empty interval is a joined pair |
@@ -281,7 +281,7 @@ which is what broke the prototype:
 - Molecule rates are fitted from both-read evidence, and read rates from single-read
   evidence.
 
-## Run calibration: `teaparty calibrate-run`
+## Run calibration: `twain calibrate-run`
 
 Fits the run-level parameters once per run and writes them to a pinned file, so pass 2 can
 call each sample independently (R7).
@@ -431,7 +431,7 @@ The database is level 3 of the store: a fit over the level-1 evidence and the ca
 accepted runs.
 
 ```text
-run ─► level 1 + calls ─► evidence bundle ─► lab bundle store ─► teaparty db build ─► snapshot
+run ─► level 1 + calls ─► evidence bundle ─► lab bundle store ─► twain db build ─► snapshot
                                              (append-only)       (chosen bundles)     + manifest
 ```
 
@@ -443,7 +443,7 @@ run ─► level 1 + calls ─► evidence bundle ─► lab bundle store ─►
   edited. A run is withdrawn by adding a withdrawal record for its hash.
 - **Acceptance.** A bundle joins the accepted set by a curator's decision or an automatic
   gate: clean negative controls, a low contamination rate, an accepted caller version.
-- **`teaparty db build`.** Turns a list of bundles into one read-only snapshot plus a
+- **`twain db build`.** Turns a list of bundles into one read-only snapshot plus a
   manifest. The same inputs always give the same snapshot. Leaving runs out for evaluation is
   a shorter list.
 
@@ -493,7 +493,7 @@ compatibility. The two segments are written to a separate column.
 
 ## As built (2026-11-30)
 
-`teaparty call --model` implements most of the design; where it differs, the measurements
+`twain call --model` implements most of the design; where it differs, the measurements
 below decided it (details and every number in RESEARCH.md §7).
 
 **Pass 1 / level 1** (`src/call.rs`, `src/level1.rs`, level-1 version 3). Overlap is decided
@@ -502,7 +502,7 @@ them made spacer haplotypes at ~1% on NextSeq 2000). Non-overlapping loci take f
 primer-end segments joined by 10 Ns (R5). Each haplotype records its overlap spans and resolved
 read disagreements. `call --from-level1` runs pass 2 on stored level 1.
 
-**Run calibration** (`teaparty calibrate-run`, `call --calibration`, `src/pass2.rs`). Fits the
+**Run calibration** (`twain calibrate-run`, `call --calibration`, `src/pass2.rs`). Fits the
 run-level class rates, run alleles, per-edit error pairs and sample recurrence counts into a
 content-hashed TSV without sample identifiers. Passing `--calibration` (and optional `--sample`)
 calls each sample independently with exact leave-one-out, bit-for-bit identical whether called
@@ -529,7 +529,7 @@ alone or inside the full run (R7).
   `single_read_ratio`, `crosstalk_p`, `plate_match_frac`) are emitted in `calls.tsv` without
   removing calls. No backward pruning, no calibrated posterior yet.
 
-**Allele database** (`src/db.rs`, `teaparty db-build`). Built from level 1, not calls: odds rise
+**Allele database** (`src/db.rs`, `twain db-build`). Built from level 1, not calls: odds rise
 only with major-allele evidence (≥ 20%, ≥ 50 pairs), fall for never-major haplotypes seen at
 low share in ≥ 3 samples. A field-only snapshot (AAD1017ZANZ for NICD; AE_RND3 for AAD1017ZANZ;
 controls left out) is the prior for every scored run.
@@ -547,7 +547,7 @@ with 2 false alleles per mixture, against 89/94/89% with 5; ISGlobal 44/68/81% S
 | | W2 2% recovery, 10 / 100 / 1K / 10K per µL | false alleles per mixture | per pure 3D7 sample, 10 / 100 / 1K / 10K |
 |---|---|---|---|
 | DADA2 default | 18 / 86 / 99 / 97% | 10.5 / 73 / 64 / 43 | 31 / 59 / 35 / 60 |
-| teaparty `--model` | 16 / 74 / 95 / 97% | 14.5 / 3 / 1 / 3 | 12 / 7 / 1 / 0 |
+| twain `--model` | 16 / 74 / 95 / 97% | 14.5 / 3 / 1 / 3 | 12 / 7 / 1 / 0 |
 
 Matches DADA2's sensitivity to a 2% minor at 10K/µL without the plate, with 14–64× fewer false
 alleles at 100–10K/µL. On held-out AAD1017ZANZ (653-sample field plate): 10/µL 1/0/19/34% (2/0
@@ -559,7 +559,7 @@ field median 234 calls/sample, negative calls 464 vs 844. Weak spots: 1–10/µL
 
 | Step | Delivers | Done when |
 |---|---|---|
-| M0 | `teaparty call` skeleton; CoreHPC benchmark environment | done |
+| M0 | `twain call` skeleton; CoreHPC benchmark environment | done |
 | M1a | Pass-1 fixes: indels up to 40 bases, disagreement resolution, fixed scorers | done; indel-locus recovery 38% → 76% at placeholder thresholds |
 | M1b | Level-1 writer (`src/level1.rs`, `call --level1-dir`): overlap from the panel reference, per-haplotype overlap spans and resolved disagreements, Parquet tables | done; 99.2–99.98% of reads in identical haplotypes, placeholder scores unchanged; the NextSeq hotspots are correctly read-once |
 | M1c | Fit the three-stage constants (*C*, η, α, κ) on pure samples and the density series | partly: *N* ≈ 10–20 at 100/µL from pure 3D7; η not identifiable; κ per protocol (culture ≈ 0.15, DBS ≈ 0.03); α kept at 8 |

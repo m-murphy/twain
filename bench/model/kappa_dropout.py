@@ -27,7 +27,7 @@ con = duckdb.connect()
 rows = con.execute(f"""select run, sample, locus, seq, pairs from read_parquet('{L1}/pass1=2/run=*/haplotype.parquet', hive_partitioning=true)
                        where run in ('ENV_MixtureCTRL','SEQ_051520_SA') and pairs >= 2""").fetchall()
 # haplotype -> truth ops is needed: map via sequences of called alleles in a DADA2-free way:
-# use the allele_data of the permissive teaparty run (every candidate annotated).
+# use the allele_data of the permissive twain run (every candidate annotated).
 cig = {}
 for run in ("ENV_MixtureCTRL", "SEQ_051520_SA"):
     import csv

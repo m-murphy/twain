@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run `teaparty call` + annotate on runs the pipeline has already demultiplexed.
+# Run `twain call` + annotate on runs the pipeline has already demultiplexed.
 #
-# Usage: [LEVEL1=<dir>] run_caller.sh <dataset> <label> [teaparty call options] -- <run> [<run> ...]
+# Usage: [LEVEL1=<dir>] run_caller.sh <dataset> <label> [twain call options] -- <run> [<run> ...]
 #   LEVEL1: also write each run's level-1 Parquet tables under <dir>.
 #   EVIDENCE=1: also write per-sample evidence TSVs (large: ~1 GB per MiSeq run).
 #   e.g. run_caller.sh envmix/fastq tp-m0 -- ENV_MixtureCTRL SEQ_051520_SA
@@ -25,10 +25,10 @@ for run in "$@"; do
   start=$(date +%s)
   l1=(); [[ -n ${LEVEL1:-} ]] && l1=(--level1-dir "$LEVEL1" --run-name "$run")
   ev=(); [[ -n ${EVIDENCE:-} ]] && ev=(--evidence-dir evidence)   # ~1 GB per MiSeq run
-  nice -n 15 $T/target/release/teaparty call --derep-dir "$dada/derep" --amplicon-info "$dada/amplicon_info.tsv" \
+  nice -n 15 $T/target/release/twain call --derep-dir "$dada/derep" --amplicon-info "$dada/amplicon_info.tsv" \
     --reference "$ann/reference.fasta" ${ev[@]+"${ev[@]}"} --threads ${THREADS:-6} ${l1[@]+"${l1[@]}"} \
     ${opts[@]+"${opts[@]}"} > call.log 2>&1
-  nice -n 15 $T/target/release/teaparty annotate --clusters dada2.clusters.txt \
+  nice -n 15 $T/target/release/twain annotate --clusters dada2.clusters.txt \
     --reference "$ann/reference.fasta" --amplicon-info "$ann/amplicon_info.tsv" \
     --trf-mask "$ann/trf/reference.fasta.2.7.7.80.10.25.3.mask" \
     --homopolymer-threshold 5 --alignment-threshold 60 --no-collapse > annotate.log 2>&1

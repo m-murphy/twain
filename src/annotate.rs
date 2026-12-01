@@ -1,4 +1,4 @@
-//! `teaparty annotate`: one-pass replacement for the postprocessing chain of mad4hatter v1.0
+//! `twain annotate`: one-pass replacement for the postprocessing chain of mad4hatter v1.0
 //! (COLLAPSE_CONCATENATED_READS → ALIGN_TO_REFERENCE → FILTER_ASVS → MASK_REFERENCE_HOMOPOLYMERS
 //! + MASK_SEQUENCES → BUILD_PSEUDOCIGAR ×2 → BUILD_ALLELETABLE). Tandem-repeat masks still come
 //! from `trf`, passed in as its `.mask` FASTA.
@@ -665,7 +665,7 @@ fn write_allele_tables(opts: &Options, clusters: &[Cluster], filtered: &[Aligned
     Ok(())
 }
 
-/// Output of `annotate_in_memory` (exact same TSVs written by `teaparty annotate`, zero disk I/O).
+/// Output of `annotate_in_memory` (exact same TSVs written by `twain annotate`, zero disk I/O).
 pub struct AnnotateOutput {
     pub allele_data: String,
     pub allele_data_collapsed: String,
@@ -692,7 +692,7 @@ impl Default for InMemoryOptions {
     }
 }
 
-/// Runs `teaparty annotate` completely in memory (WASM / library friendly).
+/// Runs `twain annotate` completely in memory (WASM / library friendly).
 pub fn annotate_in_memory(
     clusters_tsv: &str,
     reference_fasta: &str,

@@ -1,4 +1,4 @@
-//! `teaparty demux`: one-pass replacement for `bin/cutadapt_process.sh` (mad4hatter v1.0).
+//! `twain demux`: one-pass replacement for `bin/cutadapt_process.sh` (mad4hatter v1.0).
 //!
 //! For each read pair it applies, in order, what the script's three cutadapt passes do:
 //! 1. adapter-dimer removal (both reads must contain the Illumina adapter to be dropped),
@@ -422,7 +422,7 @@ pub struct DemuxSummary {
 
 /// Fused streaming demux + trim + DADA2 filter + derep + Pass-1 pair merging from arbitrary `Read`
 /// streams (auto-detecting gzip). Produces the exact same `Vec<LocusEvidence>` as running
-/// `teaparty demux --derep-dir` followed by `teaparty call` Pass 1, with zero disk I/O.
+/// `twain demux --derep-dir` followed by `twain call` Pass 1, with zero disk I/O.
 pub fn demux_to_evidence(
     r1: Box<dyn std::io::Read>,
     r2: Box<dyn std::io::Read>,

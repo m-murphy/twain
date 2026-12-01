@@ -104,7 +104,7 @@ def main(labels):
     for lab in labels:
         d, cig = load(lab)
         cig = {**base_cig, **cig}
-        # At Ns-joined loci the allele's form depends on the caller (teaparty joins fixed
+        # At Ns-joined loci the allele's form depends on the caller (twain joins fixed
         # 100-base segments), so take those loci's strain alleles from this label's own pure
         # samples; everywhere else the shared truth applies.
         own = S.truths(d)

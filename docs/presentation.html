@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>teaparty — Generative Amplicon Allele Caller for MAD4HatTeR</title>
+<title>twain — Generative Amplicon Allele Caller for MAD4HatTeR</title>
 <style>
   /* Theme fallbacks for standalone viewing; T3 Code injects :root variables directly */
   :root {
@@ -452,7 +452,7 @@
   <!-- Navigation -->
   <div class="nav">
     <div class="nav-left">
-      <span class="brand">teaparty</span>
+      <span class="brand">twain</span>
       <span class="slide-counter" id="counter">1 / 10</span>
     </div>
     <div class="nav-dots" id="dots"></div>
@@ -466,7 +466,7 @@
   <!-- SLIDE 1: Title & Overview -->
   <section class="slide active" data-title="Overview">
     <p class="eyebrow">MAD4HatTeR Allele Calling · Rust Pipeline</p>
-    <h1>teaparty: A Physical Error Model for Malaria Amplicon Calling</h1>
+    <h1>twain: A Physical Error Model for Malaria Amplicon Calling</h1>
     <p class="lead">
       Replaces DADA2's plate-dependent clustering with a generative model of paired-read overlap,
       PCR template jackpots, DNA damage, and cross-run population priors — built to detect 1–10%
@@ -578,7 +578,7 @@
     </p>
 
     <div class="card">
-      <svg viewBox="0 0 680 265" width="100%" height="265" role="img" aria-label="teaparty layered architecture diagram">
+      <svg viewBox="0 0 680 265" width="100%" height="265" role="img" aria-label="twain layered architecture diagram">
         <defs>
           <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground, #8b949e)" />
@@ -609,13 +609,13 @@
         <!-- Branch right to calibrate-run -->
         <line x1="438" y1="43" x2="484" y2="43" stroke="var(--muted-foreground, #8b949e)" stroke-width="1.5" marker-end="url(#arr)" />
         <rect x="486" y="16" width="184" height="54" rx="8" fill="var(--secondary, rgba(128,128,128,0.14))" stroke="var(--chart-3, #d29922)" />
-        <text x="578" y="36" text-anchor="middle" font-size="11" font-weight="700" fill="var(--chart-3, #d29922)" class="mono-svg">teaparty calibrate-run</text>
+        <text x="578" y="36" text-anchor="middle" font-size="11" font-weight="700" fill="var(--chart-3, #d29922)" class="mono-svg">twain calibrate-run</text>
         <text x="578" y="52" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground, #8b949e)">Pinned run calibration TSV</text>
         <text x="578" y="64" text-anchor="middle" font-size="9" fill="var(--muted-foreground, #8b949e)">(content-hashed, no sample IDs)</text>
 
         <!-- Row 2: External inputs (DB + qPCR) -->
         <rect x="8" y="112" width="170" height="56" rx="8" fill="var(--secondary, rgba(128,128,128,0.14))" stroke="var(--chart-5, #a371f7)" />
-        <text x="93" y="132" text-anchor="middle" font-size="11" font-weight="700" fill="var(--chart-5, #a371f7)" class="mono-svg">teaparty db-build</text>
+        <text x="93" y="132" text-anchor="middle" font-size="11" font-weight="700" fill="var(--chart-5, #a371f7)" class="mono-svg">twain db-build</text>
         <text x="93" y="147" text-anchor="middle" font-size="9.5" fill="var(--muted-foreground, #8b949e)">Cross-run field allele DB</text>
         <text x="93" y="160" text-anchor="middle" font-size="9" fill="var(--muted-foreground, #8b949e)">(major priors + artifact penalties)</text>
 
@@ -796,7 +796,7 @@
     <h2>Estimating Input Genomes (<i>N</i>), Damage (<i>δ</i>) &amp; Detectability</h2>
     <p class="lead">
       qPCR gives the expected template prior, but real libraries vary widely (IQR 9–54 at 1,000/µL).
-      <code>teaparty</code> refines <i>N</i> and fits <i>δ</i> directly from each sample's own transition error tail.
+      <code>twain</code> refines <i>N</i> and fits <i>δ</i> directly from each sample's own transition error tail.
     </p>
 
     <div class="grid-2">
@@ -877,7 +877,7 @@
 
     <div class="grid-2">
       <div class="card compact accent">
-        <h3>How <code>teaparty db-build</code> Works</h3>
+        <h3>How <code>twain db-build</code> Works</h3>
         <ul class="clean">
           <li><strong>Built from Level 1, not calls:</strong> Errors cannot reinforce themselves across rebuilds.</li>
           <li><strong>Positive odds (known alleles):</strong> Only major-allele sightings (≥ 20% share, ≥ 50 pairs) raise odds: log<sub>10</sub> odds = min(<i>ω</i><sub>max</sub>, log<sub>10</sub>(1 + major samples)).</li>
@@ -893,7 +893,7 @@
             <tr>
               <th>Property</th>
               <th>DADA2 Pseudo</th>
-              <th>teaparty DB</th>
+              <th>twain DB</th>
             </tr>
           </thead>
           <tbody>
@@ -1059,19 +1059,19 @@
     </p>
 
     <pre class="codeblock"># 1. Pass 1: demux + write immutable Level-1 Parquet once
-teaparty call --derep-dir derep/ --amplicon-info amplicon_info.tsv --reference reference.fasta \
+twain call --derep-dir derep/ --amplicon-info amplicon_info.tsv --reference reference.fasta \
   --level1-dir level1/ --run-name RUN_01 -t 8
 
 # 2. Fit pinned run calibration (content-hashed, no sample IDs)
-teaparty calibrate-run --from-level1 level1/ --run-name RUN_01 -o calibration.tsv -t 8
+twain calibrate-run --from-level1 level1/ --run-name RUN_01 -o calibration.tsv -t 8
 
 # 3. Call samples (batch-invariant: full run or individual --sample)
-teaparty call --from-level1 level1/ --run-name RUN_01 --amplicon-info amplicon_info.tsv \
+twain call --from-level1 level1/ --run-name RUN_01 --amplicon-info amplicon_info.tsv \
   --model --calibration calibration.tsv --db field_db.tsv --densities qpcr.tsv \
   --contamination -o dada2.clusters.txt -t 8
 
 # 4. Annotate unchanged
-teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --amplicon-info amplicon_info.tsv</pre>
+twain annotate --clusters dada2.clusters.txt --reference reference.fasta --amplicon-info amplicon_info.tsv</pre>
 
     <div class="grid-3 mt-12">
       <div class="card compact">
@@ -1104,7 +1104,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
 
   <div class="footer-bar">
     <span id="slideTitle">Overview</span>
-    <span>Use ← / → keys or click slide numbers · Saved at <code>teaparty/docs/presentation.html</code></span>
+    <span>Use ← / → keys or click slide numbers · Saved at <code>twain/docs/presentation.html</code></span>
   </div>
 </div>
 
@@ -1241,7 +1241,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
           <div class="card compact">
             <h3>W2 2% Minor Recovery in D10 (DS4-DC2)</h3>
             <div class="legend">
-              <span class="legend-item"><span class="swatch" style="background:var(--chart-2,#3fb950)"></span>teaparty (no plate oracle)</span>
+              <span class="legend-item"><span class="swatch" style="background:var(--chart-2,#3fb950)"></span>twain (no plate oracle)</span>
               <span class="legend-item"><span class="swatch" style="background:var(--chart-1,#58a6ff)"></span>DADA2 default (plate oracle)</span>
             </div>
             <svg viewBox="0 0 320 170" width="100%" height="170">
@@ -1270,7 +1270,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
           <div class="card compact">
             <h3>Novel False Alleles per Mixture (Lower is Better)</h3>
             <div class="legend">
-              <span class="legend-item"><span class="swatch" style="background:var(--chart-2,#3fb950)"></span>teaparty</span>
+              <span class="legend-item"><span class="swatch" style="background:var(--chart-2,#3fb950)"></span>twain</span>
               <span class="legend-item"><span class="swatch" style="background:var(--chart-4,#f85149)"></span>DADA2 default</span>
             </div>
             <svg viewBox="0 0 320 170" width="100%" height="170">
@@ -1299,7 +1299,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
         <div class="card compact mt-10">
           <p class="body-sm">
             <strong>Pure 3D7 dilution series (10 / 100 / 1K / 10K per µL):</strong>
-            <code>teaparty</code> makes <strong>12 / 7 / 1 / 0</strong> novel false alleles per sample vs DADA2's
+            <code>twain</code> makes <strong>12 / 7 / 1 / 0</strong> novel false alleles per sample vs DADA2's
             <strong>31 / 59 / 35 / 60</strong>. Uses field-only database from AAD1017ZANZ (controls excluded).
           </p>
         </div>
@@ -1329,7 +1329,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
                 <td class="num">6</td><td class="num">3</td>
               </tr>
               <tr>
-                <td><strong>teaparty</strong></td>
+                <td><strong>twain</strong></td>
                 <td class="num">1%</td><td class="num">0%</td><td class="num">19%</td><td class="num">34%</td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">2</td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">0</td>
@@ -1341,7 +1341,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
                 <td class="num">14</td><td class="num">4</td>
               </tr>
               <tr>
-                <td><strong>teaparty</strong></td>
+                <td><strong>twain</strong></td>
                 <td class="num">13%</td><td class="num">22%</td><td class="num">44%</td><td class="num">62%</td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">9</td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">1</td>
@@ -1353,7 +1353,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
                 <td class="num">10</td><td class="num">5</td>
               </tr>
               <tr>
-                <td><strong>teaparty</strong></td>
+                <td><strong>twain</strong></td>
                 <td class="num">63%</td><td class="num">76%</td><td class="num">93%</td><td class="num">98%</td>
                 <td class="num">10</td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">0</td>
@@ -1402,7 +1402,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
                 <td class="num">1 / 6</td>
               </tr>
               <tr>
-                <td><strong>teaparty (v3 defaults)</strong></td>
+                <td><strong>twain (v3 defaults)</strong></td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">81 / 96 / 90%</td>
                 <td class="num" style="color:var(--success,#3fb950);font-weight:700;">2</td>
                 <td class="num">44 / 68 / 81%</td>
@@ -1414,7 +1414,7 @@ teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --am
         </div>
         <div class="card compact mt-10">
           <p class="body-sm">
-            At 10,000/µL and on ISGlobal, <code>teaparty</code> approaches DADA2's plate-oracle recovery with
+            At 10,000/µL and on ISGlobal, <code>twain</code> approaches DADA2's plate-oracle recovery with
             <strong>2.5× fewer false alleles</strong>, recovers <strong>+12 points more indel-only minors</strong>,
             and makes joined-locus alleles consistent across runs (6/6 vs 1/6).
           </p>

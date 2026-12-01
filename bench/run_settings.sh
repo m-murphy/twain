@@ -28,7 +28,7 @@ for run in "$@"; do
   nice -n 15 Rscript $T/R/dada_overlaps.R --derep-dir derep --ampliconFILE "$dada/amplicon_info.tsv" \
     --pool "$pool" --band-size 16 --omega-a "$omega" --maxEE 3 --max-mismatch 0 --cores 6 \
     --concat-non-overlaps --seed 1 $extra > dada.log 2>&1
-  nice -n 15 $T/target/release/teaparty annotate --clusters dada2.clusters.txt \
+  nice -n 15 $T/target/release/twain annotate --clusters dada2.clusters.txt \
     --reference "$ann/reference.fasta" --amplicon-info "$ann/amplicon_info.tsv" \
     --trf-mask "$ann/trf/reference.fasta.2.7.7.80.10.25.3.mask" \
     --homopolymer-threshold 5 --alignment-threshold 60 > annotate.log 2>&1

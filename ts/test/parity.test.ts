@@ -20,13 +20,13 @@ function resolveNativeBin(): string {
       execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], { cwd: REPO, encoding: "utf8" })
     ) as { target_directory?: string };
     if (meta.target_directory) {
-      const p = path.join(meta.target_directory, "release/teaparty");
+      const p = path.join(meta.target_directory, "release/twain");
       if (fs.existsSync(p)) return p;
     }
   } catch {
     // fallback below
   }
-  return path.join(process.env["CARGO_TARGET_DIR"] || path.join(REPO, "target"), "release/teaparty");
+  return path.join(process.env["CARGO_TARGET_DIR"] || path.join(REPO, "target"), "release/twain");
 }
 const NATIVE_BIN = resolveNativeBin();
 const DATA_DIR = path.join(os.homedir(), "data/mad4hatter_bench/pipeline_test_dataset");
@@ -45,9 +45,9 @@ const hasBench =
       fs.existsSync(path.join(DATA_DIR, `${s}_R2.fastq.gz`))
   );
 
-describe("teaparty-ts streaming end-to-end", () => {
+describe("twain-ts streaming end-to-end", () => {
   it.runIf(hasBench)(
-    "matches native teaparty CLI byte-for-byte across all 8 outputs (including --contamination) and supports instant recall()",
+    "matches native twain CLI byte-for-byte across all 8 outputs (including --contamination) and supports instant recall()",
     async () => {
       const ampliconInfoTsv = ensurePoolColumn(
         fs.readFileSync(path.join(REPO, "panel/D1.1/D1.1_amplicon_info.tsv"), "utf8"),
@@ -55,7 +55,7 @@ describe("teaparty-ts streaming end-to-end", () => {
       );
       const referenceFasta = fs.readFileSync(path.join(REPO, "panel/D1.1/D1.1_reference.fasta"), "utf8");
 
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "teaparty-ts-parity-"));
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "twain-ts-parity-"));
       try {
         // 1. Native CLI reference run (with --contamination)
         const ampPath = path.join(tmp, "amplicon_info.tsv");
@@ -145,7 +145,7 @@ describe("teaparty-ts streaming end-to-end", () => {
           { stdio: "pipe" }
         );
 
-        // 2. Streaming teaparty-ts run
+        // 2. Streaming twain-ts run
         const streamStats = { chunks: 0, bytes: 0 };
         const progress: PlateProgressEvent[] = [];
         const runner = await createNodeRunner();

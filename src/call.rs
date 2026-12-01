@@ -1,11 +1,11 @@
-//! `teaparty call`: the allele caller (docs/design/caller.md).
+//! `twain call`: the allele caller (docs/design/caller.md).
 //!
 //! Pass 1 merges each read pair into one haplotype and dereplicates per sample and locus. It
 //! records, per haplotype, where the two reads overlapped (bases read twice) and the resolved read
 //! disagreements: the level-1 evidence (`level1.rs`, docs/design/caller.md). With `--model`, pass 2
 //! (`pass2.rs`) fits the run-level error model (or loads a pinned `--calibration`) and calls
 //! haplotypes against the jackpot + damage null, writing `calls.tsv`, `samples.tsv`,
-//! `candidates.tsv`, and `dada2.clusters.txt` (v1.0 layout, so `teaparty annotate` runs unchanged).
+//! `candidates.tsv`, and `dada2.clusters.txt` (v1.0 layout, so `twain annotate` runs unchanged).
 
 use crate::store::{self, StoredAmplicon};
 use anyhow::{Context, Result};
@@ -63,7 +63,7 @@ pub struct Options {
     pub threads: usize,
     /// Pass 2 with the run-level error model (`pass2.rs`) instead of the read/share thresholds.
     pub model: Option<crate::pass2::Params>,
-    /// Pinned run calibration (`teaparty calibrate-run`): makes each sample's calls independent of
+    /// Pinned run calibration (`twain calibrate-run`): makes each sample's calls independent of
     /// what else is in the batch (caller.md R7).
     pub calibration: Option<PathBuf>,
     /// Call only the named sample(s) (empty = all samples).
@@ -530,7 +530,7 @@ fn load_evidence(
     }
 }
 
-/// `teaparty calibrate-run`: fits the run-level error model and writes it to a pinned file (R7).
+/// `twain calibrate-run`: fits the run-level error model and writes it to a pinned file (R7).
 pub fn calibrate_run(opts: &CalibrateOptions) -> Result<()> {
     let (run, names, results) = load_evidence(
         opts.derep_dir.as_deref(),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify R7 batch invariance (docs/design/evaluation.md):
-# 1. Calibrate a run with `teaparty calibrate-run`.
+# 1. Calibrate a run with `twain calibrate-run`.
 # 2. Call the full run with `--calibration` and verify identical calls.tsv / samples.tsv to
 #    in-run `call --model` (no --calibration).
 # 3. Call several individual samples alone (`--sample <S> --calibration`) and verify bit-for-bit
@@ -10,8 +10,10 @@ set -euo pipefail
 RUN="${1:-HFS22}"
 KAPPA="${2:-0.15}"
 B="${BENCH_DIR:-$HOME/data/mad4hatter_bench}"
-IN="$HOME/Workspace/teaparty/bench/chpc/inputs_D1R1R2"
-TP="$HOME/Workspace/teaparty/target/release/teaparty"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+IN="$REPO/bench/chpc/inputs_D1R1R2"
+TARGET_DIR="$(cargo metadata --manifest-path "$REPO/Cargo.toml" --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+TP="$TARGET_DIR/release/twain"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 

@@ -2,7 +2,7 @@
 
 Everything here supports the next major mad4hatter release: replacing the slow cutadapt and
 DADA2 steps, and deciding how alleles (especially minority clones) should be called.
-Code lives in this repository (teaparty); it started as branch `rewrite/demux` of mad4hatter.
+Code lives in this repository (twain); it started as branch `rewrite/demux` of mad4hatter.
 
 ## 1. Pipeline rewrite (done)
 
@@ -224,7 +224,7 @@ What this means for the error model:
 
 ## 7. Caller milestones
 
-**M0, skeleton** (`teaparty call`, `bench/run_caller.sh`, label `tp-m0`). Pass 1 merges each
+**M0, skeleton** (`twain call`, `bench/run_caller.sh`, label `tp-m0`). Pass 1 merges each
 read pair into one haplotype. The overlap comes from the most common read pair, which needs
 ≥ 12 bases, exact below 30. Where the two reads disagree, the higher-quality base wins.
 Pass 2 is a placeholder: ≥ 10 read pairs and ≥ 1% of the locus.
@@ -240,9 +240,9 @@ Pass 2 is a placeholder: ≥ 10 read pairs and ≥ 1% of the locus.
   sequences.
 - Other-strain contamination drops to zero in most ENV mixtures (≥ 10 reads and ≥ 1%).
 - CoreHPC: `bench/chpc/benchmark_run.sh` runs one sequencing run end to end (demux, DADA2 in
-  the mad4hatter v1.0.0 image, `teaparty call`, annotate), reading FASTQs from the lab share.
+  the mad4hatter v1.0.0 image, `twain call`, annotate), reading FASTQs from the lab share.
   SEQ_051520_SA (80 samples) took 4 min on 16 cores: demux 49 s, DADA2 3 min, call 7 s. DADA2's
-  peak memory was 28 GB at 16 cores and 11 GB at 6. `teaparty call` output is identical to
+  peak memory was 28 GB at 16 cores and 11 GB at 6. `twain call` output is identical to
   the Mac's; DADA2's differs in 3 of 17,158 calls (platform, not core count).
 - `annotate` runs with `--no-collapse` for caller runs. v1.0's collapse of N-joined reads can
   produce a sequence that isn't one of its inputs and stop.
@@ -275,7 +275,7 @@ label `tp-m1p`):
   The user then ruled out clone structure in the caller (R9).
 
 **Scorer fixes** (2026-11-29). ISGlobal: DADA2 joins non-overlapping reads with one N,
-teaparty with ten, and the scorer counted each joined locus as a miss plus a false allele.
+twain with ten, and the scorer counted each joined locus as a miss plus a false allele.
 ENV: masks are [start, end) and the test dropped the base after each mask (33 fake dropouts
 for DADA2 default); one locus has strain-specific masks, now unioned; false alleles are now
 counted at dropout loci too. Numbers above this line predate the fixes.
@@ -317,7 +317,7 @@ cd slides
 .venv/bin/python build_deck.py dada2_deck_src.html dada2_walkthrough_deck.html
 ```
 
-**M1b, level 1** (`teaparty call --level1-dir`). Pass-1 evidence as Parquet: 8–73 MB per run,
+**M1b, level 1** (`twain call --level1-dir`). Pass-1 evidence as Parquet: 8–73 MB per run,
 60–150× smaller than the gzipped FASTQs. Placeholder scores unchanged.
 
 **M1c, first fit of the jackpot model** (`bench/model/errors_from_level1.py`,
@@ -342,7 +342,7 @@ covered**, and 70–85% are at loci with < 1,000 read pairs. They are MiSeq sequ
 outside the overlap, mostly at low-depth loci, not jackpots. The run calibration of
 single-read error sites (caller.md, stage 3) is therefore the main lever, ahead of *N*.
 
-**Pass 2 in Rust** (`teaparty call --model`, `src/pass2.rs`; label `tp-m1rs`). Port of the
+**Pass 2 in Rust** (`twain call --model`, `src/pass2.rs`; label `tp-m1rs`). Port of the
 level-1 prototype: rates split by whether one read or both saw the base, empirical-Bayes
 per-edit rates with leave-one-out, parents from 50 pairs. Identical calls to the Python
 reference; 11–216 s per run including pass 1 and annotate (Python: 3–30+ min).
@@ -431,7 +431,7 @@ Disk note: the caller runs had written ~1.2 GB of evidence TSVs per label and fi
 disk; they were deleted (except `tp-m0`, `tp-m0b`) and `run_caller.sh` now writes them only with
 `EVIDENCE=1`.
 
-**Allele database, first version** (`teaparty db-build`, `call --db`; `src/db.rs`). Built from
+**Allele database, first version** (`twain db-build`, `call --db`; `src/db.rs`). Built from
 level 1, not from calls: odds rise only with major-allele evidence (≥ 20% share, ≥ 50 pairs;
 log10 odds = log10(1 + major samples), capped at 2), and fall for haplotypes never major but
 seen at low share in ≥ 3 samples (−1 to −2). The snapshot used for scoring comes from
@@ -443,8 +443,8 @@ Built in 23 s. A call is made when the null tail is below 10^−(6 − log10 odd
 |---|---|---|---|---|
 | DADA2 default (pseudo-pooling) | 50 / 71 / 73% | 4 | 89 / 94 / 89% | 5 |
 | DADA2 `pool=false` | 13 / 22 / 29% | 6 | 45 / 68 / 57% | 9 |
-| teaparty, neutral prior | 27 / 48 / 62% | 13 | 74 / 94 / 88% | 5 |
-| teaparty + field database | 39 / 62 / 70% | 13 | 76 / 96 / 88% | 3 |
+| twain, neutral prior | 27 / 48 / 62% | 13 | 74 / 94 / 88% | 5 |
+| twain + field database | 39 / 62 / 70% | 13 | 76 / 96 / 88% | 3 |
 
 ISGlobal with the database: SNP recovery 1% 36 → 41%, 2% 62 → 68%; BOH22 false 89 → 68 per
 mixture, HFS22 6.
@@ -513,12 +513,12 @@ level 1 with `call --from-level1`; field database from AAD1017ZANZ; the sr confi
 | | 10/µL | 100/µL | 1,000/µL | 10,000/µL |
 |---|---|---|---|---|
 | DADA2 default | 18% | 86% | 99% | 97% |
-| teaparty sr 10⁻⁴ | 16% | 78% | 93% | 96% |
+| twain sr 10⁻⁴ | 16% | 78% | 93% | 96% |
 
 (Correction: an earlier version of this table gave DADA2 12/40/78/93%; those were the
-teaparty db 10⁻⁸ numbers, misread from a truncated score output.)
+twain db 10⁻⁸ numbers, misread from a truncated score output.)
 
-But teaparty made ~73 novel calls per pure 3D7 control (ours at ~1% share). 91% were length changes: read pairs joined with the 10-N spacer at loci whose reads
+But twain made ~73 novel calls per pure 3D7 control (ours at ~1% share). 91% were length changes: read pairs joined with the 10-N spacer at loci whose reads
 normally overlap. On this NextSeq 2000 run some reads are trimmed short (poly-G trimming), and
 pass 1 decided overlap per pair. Fixed in pass 1 (level 1 version 2): overlap is decided per
 locus by the majority of pairs, and short pairs at overlapping loci are dropped. The training
@@ -531,10 +531,10 @@ settings chosen on training runs, never tuned on NICD):
 | | W2 2% recovery 10 / 100 / 1K / 10K per µL | novel per mixture | novel per pure 3D7 sample, 10 / 100 / 1K / 10K per µL | water negatives (calls) |
 |---|---|---|---|---|
 | DADA2 default | 18 / 86 / 99 / 97% | 10.5 / 73 / 64 / 43 | 31 / 59 / 35 / 60 | 373 / 263 / 116 |
-| teaparty sr 10⁻⁴ | 16 / 78 / 93 / 96% | 21 / 3.5 / 0.5 / 2 | 17.5 / 6.5 / 1 / 0 | 252 / 153 / 27 |
-| teaparty db 10⁻⁸ | 12 / 40 / 78 / 93% | 2 / 1 / 0 / 0.5 | 2 / 0 / 0 / 0 | 251 / 152 / 27 |
+| twain sr 10⁻⁴ | 16 / 78 / 93 / 96% | 21 / 3.5 / 0.5 / 2 | 17.5 / 6.5 / 1 / 0 | 252 / 153 / 27 |
+| twain db 10⁻⁸ | 12 / 40 / 78 / 93% | 2 / 1 / 0 / 0.5 | 2 / 0 / 0 / 0 | 251 / 152 / 27 |
 
-- On a run never used for tuning, teaparty gets within 1–8 points of DADA2's 2% recovery at
+- On a run never used for tuning, twain gets within 1–8 points of DADA2's 2% recovery at
   100–10,000/µL, with 20–100× fewer false alleles (DADA2's pseudo-pooling also has every
   other DS4-DC2 sample on the plate as an oracle for W2's alleles).
 - Low-input samples (1–10/µL) still carry 17–30 novel calls per pure 3D7 sample at 10⁻⁴; the
@@ -578,7 +578,7 @@ same strains, so it is opt-in (`--plate-match`) for field plates; the best match
 reported in `contamination.tsv`.
 
 **Hold-out 2: AAD1017ZANZ** (`bench/aad/score_aad.py`; 653 samples: field samples, 63 coded
-lab mixtures at 10/100/1,000/µL, water negatives; never used for tuning). teaparty with the
+lab mixtures at 10/100/1,000/µL, water negatives; never used for tuning). twain with the
 defaults, pass 2 from level 1, database from a different field run (AE_RND3, 178 field samples,
 controls excluded: 1,363 alleles, 41,213 artifacts), contamination step. DADA2 default
 (pseudo-pooling over this plate) for comparison. Recovery by expected fraction ≤1 / 2 / 5 / 10%,
@@ -587,10 +587,10 @@ and novel / other-strain alleles per mixture:
 | | 10/µL | | 100/µL | | 1,000/µL | |
 |---|---|---|---|---|---|---|
 | DADA2 default | 1/2/24/38% | 6 / 3 | 15/22/43/63% | 14 / 4 | 68/76/94/97% | 10 / 5 |
-| teaparty | 1/0/19/34% | 3 / 0 | 13/22/44/63% | 17 / 1 | 63/76/93/98% | 5 / 0 |
+| twain | 1/0/19/34% | 3 / 0 | 13/22/44/63% | 17 / 1 | 63/76/93/98% | 5 / 0 |
 
 - On a field plate the two callers recover the same minors at 100–1,000/µL (DADA2 a few
-  points ahead at ≤1% and at 10/µL). teaparty makes half the novel alleles at 1,000/µL and
+  points ahead at ≤1% and at 10/µL). twain makes half the novel alleles at 1,000/µL and
   10/µL (17 vs 14 at 100/µL), and almost no other-strain alleles (0–1 vs 3–5 per mixture).
 - Negatives: 459 calls (DADA2 844), almost all in two contaminated wells (29,080 and 1,945
   pairs); the cross-talk rate from the other negatives is 1.9×10⁻⁷, so only 3 are flagged.
@@ -604,7 +604,7 @@ and novel / other-strain alleles per mixture:
 **Non-overlapping loci from fixed segments (M4, R5; level 1 version 3).** At the 9 loci whose
 reads never overlap (inserts 232–249 bases), the joined allele is now the forward read's first 100
 bases, 10 Ns and the reverse read's last 100 bases (pairs with a shorter read dropped). 3D7's
-alleles at joined loci are identical in BOH22 and HFS22 at 6/6 loci (DADA2: 1/6; teaparty before:
+alleles at joined loci are identical in BOH22 and HFS22 at 6/6 loci (DADA2: 1/6; twain before:
 1/5), and at all 232 loci overall. Cost: joined-locus minor recovery 75% → 65% (informative loci
 135 → 123), because strain differences in the 33–49 unread middle bases can't be seen and pairs
 with a read under 100 bases are dropped. SNP, indel and ENV scores are unchanged. The ISGlobal
@@ -658,7 +658,7 @@ of 1% and 2% misses as undetectable (*N·f* < 1), and expected Poisson template 
 176.2 vs 177 misses at 2%). At 10,000/µL, detectable recovery (*N·f* ≥ 1) is 95% at 5% and 89%
 at 10%.
 
-**Separate run calibration and batch invariance (R7)** (`teaparty calibrate-run`,
+**Separate run calibration and batch invariance (R7)** (`twain calibrate-run`,
 `call --calibration`, `--sample`, `bench/check_batch_invariance.sh`). `calibrate-run` writes a
 content-hashed TSV of class rates, run alleles with parent totals, and per-edit error pairs and
 sample recurrence counts (no sample IDs; 5.9 MB for HFS22, 11 MB for ENV_MixtureCTRL, 26 MB for

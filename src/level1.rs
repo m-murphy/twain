@@ -5,7 +5,7 @@
 //!
 //! | file | one row per | columns |
 //! |---|---|---|
-//! | `run.parquet` | run | run, pass1_version, teaparty_version, samples |
+//! | `run.parquet` | run | run, pass1_version, twain_version, samples |
 //! | `locus.parquet` | sample × locus | sample, locus, ref_len, pairs_in, pairs_dropped, pairs_joined, haplotypes |
 //! | `haplotype.parquet` | sample × locus × haplotype | sample, locus, hap, seq, pairs, pairs_resolved |
 //! | `span.parquet` | haplotype × overlap interval | sample, locus, hap, ov_start, ov_end, pairs |
@@ -71,7 +71,7 @@ impl Table {
         ));
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-            .set_created_by(format!("teaparty {}", env!("CARGO_PKG_VERSION")))
+            .set_created_by(format!("twain {}", env!("CARGO_PKG_VERSION")))
             .build();
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         Ok(Table { schema: schema.clone(), writer: ArrowWriter::try_new(file, schema, Some(props))? })
@@ -112,7 +112,7 @@ pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvi
 
     let mut run_t = Table::create(
         &tmp.join("run.parquet"),
-        &[("run", Str, false), ("pass1_version", Str, false), ("teaparty_version", Str, false), ("samples", U32, false)],
+        &[("run", Str, false), ("pass1_version", Str, false), ("twain_version", Str, false), ("samples", U32, false)],
     )?;
     run_t.write(vec![
         Col::Str(vec![run.to_string()]),

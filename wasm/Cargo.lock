@@ -167,7 +167,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "teaparty"
+name = "twain"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -175,13 +175,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "teaparty-wasm"
+name = "twain-wasm"
 version = "0.1.0"
 dependencies = [
  "js-sys",
  "serde",
  "serde_json",
- "teaparty",
+ "twain",
  "wasm-bindgen",
 ]
 

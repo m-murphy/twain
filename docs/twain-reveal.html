@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>teaparty — A Physical Error Model for MAD4HatTeR Allele Calling</title>
+  <title>twain — A Physical Error Model for MAD4HatTeR Allele Calling</title>
 
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/white.css" id="theme" />
@@ -458,7 +458,7 @@
     <!-- SLIDE 1: TITLE -->
     <section class="dark-slide title-slide" data-background-color="#16233a">
       <p class="eyebrow">MAD4HatTeR Allele Calling · Rust Pipeline</p>
-      <h1>teaparty: A Physical Error Model<br/>for Malaria Amplicon Calling</h1>
+      <h1>twain: A Physical Error Model<br/>for Malaria Amplicon Calling</h1>
       <p class="subtitle">
         Replacing DADA2's plate-dependent clustering with a generative model of paired-read overlap,
         PCR template jackpots, DNA damage, and cross-run population priors — built to recover 1–10%
@@ -497,10 +497,10 @@
       </div>
 
       <aside class="notes">
-        Welcome! Today we'll walk through teaparty, our new Rust allele caller for the MAD4HatTeR panel.
+        Welcome! Today we'll walk through twain, our new Rust allele caller for the MAD4HatTeR panel.
         The core thesis is simple: instead of repurposing a 16S microbiome denoiser (DADA2) that relies on plate-wide pseudo-pooling,
         we explicitly model the physical error processes we measured in our benchmarks — paired-read overlap, early-cycle PCR jackpots,
-        pre-PCR DNA damage, and cross-run population priors. On two held-out runs we never tuned on, teaparty matches DADA2's 2% minor
+        pre-PCR DNA damage, and cross-run population priors. On two held-out runs we never tuned on, twain matches DADA2's 2% minor
         sensitivity while cutting false alleles by 14–64× on NICD and eliminating plate contamination leakage.
       </aside>
     </section>
@@ -578,7 +578,7 @@
       </p>
 
       <div class="card white" style="padding: 10px 14px;">
-        <svg viewBox="0 0 1160 350" width="100%" height="285" role="img" aria-label="teaparty layered architecture diagram">
+        <svg viewBox="0 0 1160 350" width="100%" height="285" role="img" aria-label="twain layered architecture diagram">
           <defs>
             <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
@@ -615,13 +615,13 @@
           <line x1="756" y1="55" x2="824" y2="55" stroke="#d97706" stroke-width="2.2" marker-end="url(#a-amber)" />
 
           <rect x="828" y="14" width="316" height="82" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2" />
-          <text x="986" y="42" text-anchor="middle" font-size="16" font-weight="700" class="mono" fill="#b45309">teaparty calibrate-run</text>
+          <text x="986" y="42" text-anchor="middle" font-size="16" font-weight="700" class="mono" fill="#b45309">twain calibrate-run</text>
           <text x="986" y="64" text-anchor="middle" font-size="13.5" fill="#525c6a">Pinned run calibration TSV (6–26 MB)</text>
           <text x="986" y="83" text-anchor="middle" font-size="12.5" fill="#78716c">content-hashed · zero sample IDs</text>
 
           <!-- Left Inputs -->
           <rect x="14" y="152" width="295" height="82" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2" />
-          <text x="161" y="180" text-anchor="middle" font-size="16" font-weight="700" class="mono" fill="#6d28d9">teaparty db-build</text>
+          <text x="161" y="180" text-anchor="middle" font-size="16" font-weight="700" class="mono" fill="#6d28d9">twain db-build</text>
           <text x="161" y="202" text-anchor="middle" font-size="13.5" fill="#525c6a">Cross-run field allele database</text>
           <text x="161" y="221" text-anchor="middle" font-size="12.5" fill="#64748b">major priors + recurring-artifact penalties</text>
 
@@ -826,7 +826,7 @@
         <span class="down-cue">↓ Press Down for interactive jackpot intuition across N = 20 / 50 / 300</span>
 
         <aside class="notes">
-          This is the heart of teaparty. Instead of fitting a flat per-base error rate, we model all three physical stages.
+          This is the heart of twain. Instead of fitting a flat per-base error rate, we model all three physical stages.
           In Stage 1, a parent enters PCR with T templates. In Stage 2, an error made before cycle 1 (DNA damage) or in early PCR cycles c=1..8
           gets amplified into a macroscopic fraction 1/(2T(1+eta)^c) of the parent's reads. Integrating out the early-cycle Poisson counts
           and Gamma(8,8) amplification noise yields a fast, closed-form mixture of Negative Binomials.
@@ -873,7 +873,7 @@
       <h2>Estimating $N$, DNA Damage ($\delta$) &amp; Detectability</h2>
       <p class="subtitle">
         Individual libraries vary widely even at identical qPCR density (ENV 1K/µL dropout-measured $N$
-        has median 26, IQR 9–54). <code>teaparty</code> refines $N$ and $\delta$ from each sample's own transition tail.
+        has median 26, IQR 9–54). <code>twain</code> refines $N$ and $\delta$ from each sample's own transition tail.
       </p>
 
       <div class="grid-2">
@@ -961,7 +961,7 @@
 
       <div class="grid-2">
         <div class="card accent-blue">
-          <h3>How <code>teaparty db-build</code> Works</h3>
+          <h3>How <code>twain db-build</code> Works</h3>
           <ul>
             <li><strong>Built from Level 1, not calls:</strong> Prevents errors from reinforcing themselves over successive snapshots.</li>
             <li><strong>Positive odds (real alleles):</strong> Only major-allele sightings ($\ge 20\%$ share, $\ge 50$ pairs) raise odds:
@@ -973,13 +973,13 @@
         </div>
 
         <div class="card white">
-          <h3>DADA2 Pseudo-Pooling vs teaparty DB</h3>
+          <h3>DADA2 Pseudo-Pooling vs twain DB</h3>
           <table class="clean-table">
             <thead>
               <tr>
                 <th>Property</th>
                 <th>DADA2 Pseudo</th>
-                <th>teaparty DB</th>
+                <th>twain DB</th>
               </tr>
             </thead>
             <tbody>
@@ -1029,7 +1029,7 @@
       </div>
 
       <aside class="notes">
-        To replace DADA2's pseudo-pooling without losing sensitivity on known population alleles, teaparty builds a versioned
+        To replace DADA2's pseudo-pooling without losing sensitivity on known population alleles, twain builds a versioned
         allele database directly from Level-1 evidence of field runs (with control samples excluded and the scored run held out).
         Only major-allele evidence can raise prior odds, and recurring low-share errors get negative odds.
         This lifts 2–5% recovery at 1,000/µL by 12–14 percentage points with zero increase in false alleles — and zero help to plate contaminants.
@@ -1144,7 +1144,7 @@
           <div class="card white">
             <h3>W2 2% Minor Recovery (%)</h3>
             <div class="legend-row">
-              <span><span class="legend-dot" style="background:#0d9488;"></span>teaparty (no plate oracle)</span>
+              <span><span class="legend-dot" style="background:#0d9488;"></span>twain (no plate oracle)</span>
               <span><span class="legend-dot" style="background:#2563eb;"></span>DADA2 default (plate oracle)</span>
             </div>
             <svg viewBox="0 0 500 260" width="100%" height="240">
@@ -1192,7 +1192,7 @@
           <div class="card white">
             <h3>Novel False Alleles per Mixture (Lower is Better)</h3>
             <div class="legend-row">
-              <span><span class="legend-dot" style="background:#0d9488;"></span>teaparty</span>
+              <span><span class="legend-dot" style="background:#0d9488;"></span>twain</span>
               <span><span class="legend-dot" style="background:#e05a2b;"></span>DADA2 default</span>
             </div>
             <svg viewBox="0 0 500 260" width="100%" height="240">
@@ -1240,14 +1240,14 @@
 
         <div class="takeaway mt-16">
           <strong>Pure 3D7 dilution series (10 / 100 / 1K / 10K per µL):</strong>
-          <code>teaparty</code> makes <strong>12 / 7 / 1 / 0</strong> novel false alleles per sample vs
+          <code>twain</code> makes <strong>12 / 7 / 1 / 0</strong> novel false alleles per sample vs
           DADA2's <strong>31 / 59 / 35 / 60</strong>.
         </div>
         <span class="down-cue">↓ Press Down for Hold-out 2 (AAD1017ZANZ) &amp; Training Summary</span>
 
         <aside class="notes">
           This is our first unseen hold-out run from NICD on a NextSeq 2000. Without touching a single parameter on NICD,
-          teaparty reaches 95% and 97% 2% minor recovery at 1K and 10K/µL (matching DADA2's 97% at 10K/µL), while making
+          twain reaches 95% and 97% 2% minor recovery at 1K and 10K/µL (matching DADA2's 97% at 10K/µL), while making
           14–64× fewer false alleles (1 vs 64 at 1K/µL; 3 vs 43 at 10K/µL). Pure 3D7 controls drop to 0–1 novel false calls at 1K–10K/µL vs DADA2's 35–60.
           Press Down for Hold-out 2: our 653-sample real field plate from Zanzibar.
         </aside>
@@ -1284,7 +1284,7 @@
                 <td class="num">6</td><td class="num">3</td>
               </tr>
               <tr>
-                <td><strong>teaparty</strong></td>
+                <td><strong>twain</strong></td>
                 <td class="num">1%</td><td class="num">0%</td><td class="num">19%</td><td class="num">34%</td>
                 <td class="num good">2</td><td class="num good">0</td>
               </tr>
@@ -1295,7 +1295,7 @@
                 <td class="num">14</td><td class="num">4</td>
               </tr>
               <tr>
-                <td><strong>teaparty</strong></td>
+                <td><strong>twain</strong></td>
                 <td class="num">13%</td><td class="num">22%</td><td class="num">44%</td><td class="num">62%</td>
                 <td class="num good">9</td><td class="num good">1</td>
               </tr>
@@ -1306,7 +1306,7 @@
                 <td class="num">10</td><td class="num">5</td>
               </tr>
               <tr>
-                <td><strong>teaparty</strong></td>
+                <td><strong>twain</strong></td>
                 <td class="num">63%</td><td class="num">76%</td><td class="num">93%</td><td class="num">98%</td>
                 <td class="num">10</td><td class="num good">0</td>
               </tr>
@@ -1331,7 +1331,7 @@
 
         <aside class="notes">
           AAD1017ZANZ is our closest test to routine surveillance: 559 real field samples mixed with 63 coded mixtures and water blanks.
-          Using a completely independent field database from AE_RND3, teaparty matches DADA2's recovery at 100 and 1,000/µL,
+          Using a completely independent field database from AE_RND3, twain matches DADA2's recovery at 100 and 1,000/µL,
           cuts novel false alleles at 10 and 100/µL (2 vs 6; 9 vs 14), and virtually eliminates other-strain contamination (0–1 vs 3–5 per mixture).
         </aside>
       </section>
@@ -1374,7 +1374,7 @@
                 <td class="num">1 / 6</td>
               </tr>
               <tr>
-                <td><strong>teaparty (v3 defaults)</strong></td>
+                <td><strong>twain (v3 defaults)</strong></td>
                 <td class="num good">81 / 96 / 90%</td>
                 <td class="num good">2</td>
                 <td class="num">44 / 68 / 81%</td>
@@ -1386,7 +1386,7 @@
         </div>
 
         <div class="takeaway mt-20">
-          At 10,000/µL and on ISGlobal, <code>teaparty</code> approaches DADA2's plate-oracle recovery with
+          At 10,000/µL and on ISGlobal, <code>twain</code> approaches DADA2's plate-oracle recovery with
           <strong>2.5× fewer false alleles</strong>, recovers <strong>+12 points more indel-only minors</strong>,
           and makes joined-locus alleles consistent across runs (<strong>6/6</strong> vs <strong>1/6</strong>).
         </div>
@@ -1404,23 +1404,23 @@
       <h2>Fast, Deterministic, Drop-In Compatible</h2>
       <p class="subtitle">
         Single Rust binary · deterministic across thread counts &amp; CPU architectures (x86_64 Linux &amp; arm64 macOS) ·
-        v1.0-compatible outputs for <code>teaparty annotate</code>, <code>moire</code>, and <code>pfaser</code>.
+        v1.0-compatible outputs for <code>twain annotate</code>, <code>moire</code>, and <code>pfaser</code>.
       </p>
 
       <pre><code class="language-bash"># 1. Pass 1: merge pairs &amp; write immutable Level-1 Parquet once
-teaparty call --derep-dir derep/ --amplicon-info amplicon_info.tsv --reference reference.fasta \
+twain call --derep-dir derep/ --amplicon-info amplicon_info.tsv --reference reference.fasta \
   --level1-dir level1/ --run-name RUN_01 -t 8
 
 # 2. Fit pinned run calibration (content-hashed, no sample IDs)
-teaparty calibrate-run --from-level1 level1/ --run-name RUN_01 -o calibration.tsv -t 8
+twain calibrate-run --from-level1 level1/ --run-name RUN_01 -o calibration.tsv -t 8
 
 # 3. Call samples (batch-invariant: full run or single --sample)
-teaparty call --from-level1 level1/ --run-name RUN_01 --amplicon-info amplicon_info.tsv \
+twain call --from-level1 level1/ --run-name RUN_01 --amplicon-info amplicon_info.tsv \
   --model --calibration calibration.tsv --db field_db.tsv --densities qpcr.tsv \
   --contamination -o dada2.clusters.txt -t 8
 
 # 4. Downstream annotation unchanged
-teaparty annotate --clusters dada2.clusters.txt --reference reference.fasta --amplicon-info amplicon_info.tsv</code></pre>
+twain annotate --clusters dada2.clusters.txt --reference reference.fasta --amplicon-info amplicon_info.tsv</code></pre>
 
       <div class="grid-3 mt-16">
         <div class="card">

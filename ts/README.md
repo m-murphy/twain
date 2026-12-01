@@ -1,6 +1,6 @@
-# `teaparty-ts`
+# `twain-ts`
 
-Local-first streaming TypeScript SDK for `teaparty` MAD4HatTeR amplicon allele calling
+Local-first streaming TypeScript SDK for `twain` MAD4HatTeR amplicon allele calling
 (WebAssembly + Web Workers + OPFS). Matches the toolchain conventions of `pmotools-ts` and
 `pmo-builder` (`pnpm`, ESM, TypeScript 7 strict mode, Vitest, Vite 8).
 
@@ -12,7 +12,7 @@ pnpm install
 pnpm build:wasm   # compiles ../wasm -> ./wasm/ (~665 KB / ~280 KB gzipped)
 pnpm typecheck
 pnpm build        # compiles ./src -> ./dist/
-pnpm test         # unit tests + 8-file byte-for-byte parity test vs native teaparty
+pnpm test         # unit tests + 8-file byte-for-byte parity test vs native twain
 ```
 
 ## Browser usage (`pmo-builder` / Vite 8)
@@ -27,7 +27,7 @@ import {
   parseAlleleDataTsv,
   parseCallsTsv,
   parseSamplesTsv,
-} from "teaparty-ts";
+} from "twain-ts";
 
 const runner = createBrowserRunner({ workers: 4 });
 const samples = pairFastqFiles(selectedFiles);
@@ -56,10 +56,10 @@ await session.dispose(); // deletes OPFS scratch blobs
 runner.terminate();
 ```
 
-## Node.js usage (`teaparty-ts/node`)
+## Node.js usage (`twain-ts/node`)
 
 ```ts
-import { createNodeRunner, openFastqChunkSource } from "teaparty-ts/node";
+import { createNodeRunner, openFastqChunkSource } from "twain-ts/node";
 
 const runner = await createNodeRunner();
 const session = await runner.runPlate({

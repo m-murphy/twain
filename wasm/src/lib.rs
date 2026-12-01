@@ -1,4 +1,4 @@
-//! WebAssembly bindings for local-first streaming `teaparty` execution in browsers and Node.js.
+//! WebAssembly bindings for local-first streaming `twain` execution in browsers and Node.js.
 //!
 //! Designed for Web Workers with `FileReaderSync` (chunked `std::io::Read` over arbitrarily large
 //! `.fastq.gz` files) and OPFS scratch storage for compact per-sample Pass-1 evidence blobs.
@@ -7,7 +7,7 @@ use js_sys::{Function, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use teaparty::{annotate, call, contam, demux, filter, pass2};
+use twain::{annotate, call, contam, demux, filter, pass2};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -202,7 +202,7 @@ impl WasmCalibrationBuilder {
     }
 
     /// Consumes the builder and returns the pinned `calibration.tsv` text (bit-for-bit identical to
-    /// native `teaparty calibrate-run`).
+    /// native `twain calibrate-run`).
     pub fn finish(self) -> Result<String, JsValue> {
         self.inner.finish().to_tsv().map_err(js_err)
     }

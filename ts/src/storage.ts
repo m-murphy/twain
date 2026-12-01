@@ -33,7 +33,7 @@ export class MemoryEvidenceStore implements EvidenceStore {
 export class OpfsEvidenceStore implements EvidenceStore {
   private readonly namespace: string;
 
-  constructor(namespace = "teaparty-ts") {
+  constructor(namespace = "twain-ts") {
     this.namespace = namespace;
   }
 

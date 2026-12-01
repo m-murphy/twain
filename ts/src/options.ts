@@ -68,7 +68,7 @@ export function serializeAnnotateOptions(opts?: AnnotateOptions): string | undef
 
 export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new Error("Teaparty operation aborted");
+    throw signal.reason instanceof Error ? signal.reason : new Error("Twain operation aborted");
   }
 }
 

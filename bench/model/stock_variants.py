@@ -7,7 +7,7 @@ For each distinct false allele, the child/parent read ratio in every ENV sample 
 parent has >= 200 pairs. A stock variant keeps a steady ratio; a jackpot is near 0 in most samples.
 """
 import sys, os, csv, statistics
-sys.path.insert(0, os.path.expanduser("~/Workspace/teaparty/bench/envmix"))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../envmix")))
 import score_envmix as E
 import duckdb
 from collections import defaultdict

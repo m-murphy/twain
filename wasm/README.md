@@ -1,6 +1,6 @@
-# `teaparty-wasm`
+# `twain-wasm`
 
-WebAssembly bindings for running the full `teaparty` MAD4HatTeR allele-calling pipeline locally in
+WebAssembly bindings for running the full `twain` MAD4HatTeR allele-calling pipeline locally in
 the browser (or Node.js) with **constant-memory chunked streaming** and **OPFS scratch storage**.
 
 ## Build
@@ -20,7 +20,7 @@ The optimized release binary is ~618 KB uncompressed (~261 KB gzipped) with zero
 ## End-to-end parity & benchmark test (Node.js)
 
 Streams real paired-end `.fastq.gz` files in chunks via `fs.readSync`, runs the full pipeline in
-WASM, and asserts byte-for-byte identity against the native `teaparty` CLI on `calibration.tsv`,
+WASM, and asserts byte-for-byte identity against the native `twain` CLI on `calibration.tsv`,
 `samples.tsv`, `calls.tsv`, `allele_data.txt`, `allele_data_collapsed.txt`, and
 `masked.alignments.txt`:
 

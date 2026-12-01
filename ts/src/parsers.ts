@@ -44,7 +44,7 @@ export function pairFastqFiles(files: Iterable<File>): Array<{ sample: string; r
 }
 
 /**
- * Ensures `amplicon_info.tsv` has a `pool` column (required by `teaparty annotate` when joining
+ * Ensures `amplicon_info.tsv` has a `pool` column (required by `twain annotate` when joining
  * pool names into `allele_data.txt`).
  */
 export function ensurePoolColumn(ampliconInfoTsv: string, defaultPool = "panel"): string {

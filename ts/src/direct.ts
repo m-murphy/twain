@@ -8,7 +8,7 @@ import init, {
   WasmCaller,
   WasmContamBuilder,
   type InitInput,
-} from "../wasm/teaparty_wasm.js";
+} from "../wasm/twain_wasm.js";
 import {
   normalizeDensities,
   serializeAnnotateOptions,
@@ -35,15 +35,15 @@ import type {
   PlateRunOptions,
   PlateSession,
   RecallOptions,
-  TeapartyRunner,
+  TwainRunner,
 } from "./types.js";
 
 let initPromise: Promise<unknown> | null = null;
 
 /**
- * Initializes the `teaparty-wasm` module once.
- * - In browsers/Vite, call with no arguments (loads `teaparty_wasm_bg.wasm` via `import.meta.url`).
- * - In Node.js, pass the `.wasm` `Buffer`/`Uint8Array` (or use `initNodeWasm()` from `teaparty-ts/node`).
+ * Initializes the `twain-wasm` module once.
+ * - In browsers/Vite, call with no arguments (loads `twain_wasm_bg.wasm` via `import.meta.url`).
+ * - In Node.js, pass the `.wasm` `Buffer`/`Uint8Array` (or use `initNodeWasm()` from `twain-ts/node`).
  */
 export async function initWasm(source?: InitInput | Promise<InitInput>): Promise<void> {
   if (!initPromise) {
@@ -128,7 +128,7 @@ export interface DirectRunnerOptions {
  * Single-threaded direct runner (works in Node.js, Vitest, Deno, or inside a single Web Worker).
  * For multi-core browser apps (like `pmo-builder`), prefer `createBrowserRunner()`.
  */
-export function createDirectRunner(config: DirectRunnerOptions = {}): TeapartyRunner {
+export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunner {
   const store = config.store ?? new MemoryEvidenceStore();
 
   async function runPass2(

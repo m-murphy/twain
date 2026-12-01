@@ -9,7 +9,7 @@ Usage: uv run --with duckdb false_alleles_by_origin.py
    Also split by locus depth.
 """
 import sys, csv, os
-sys.path.insert(0, os.path.expanduser("~/Workspace/teaparty/bench/envmix"))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../envmix")))
 import score_envmix as E
 from collections import defaultdict
 import duckdb

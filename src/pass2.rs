@@ -742,7 +742,7 @@ pub fn fit(evidence: &[Vec<LocusEvidence>], names: &[String], p: &Params, thread
     m
 }
 
-/// Pinned run-level calibration (`teaparty calibrate-run`, caller.md R7).
+/// Pinned run-level calibration (`twain calibrate-run`, caller.md R7).
 ///
 /// Holds no sample identifiers: only class error rates, run alleles with total parent pairs, and
 /// per-edit error pairs + sample recurrence counts. Calling a single sample with its run's
@@ -914,7 +914,7 @@ impl Calibration {
         let body = self.format_body();
         let hash = format!("{:016x}", fnv1a64(body.as_bytes()));
         let mut out = String::new();
-        writeln!(out, "# teaparty run calibration (teaparty {})", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "# twain run calibration (twain {})", env!("CARGO_PKG_VERSION"))?;
         writeln!(out, "# pass1_version: {}", crate::call::PASS1_VERSION)?;
         writeln!(out, "# run: {}", self.run_name)?;
         writeln!(out, "# samples: {}", self.n_samples)?;
@@ -1147,7 +1147,7 @@ pub fn parse_densities_str(text: &str) -> HashMap<String, f64> {
     out
 }
 
-/// Builds a calling model from a pinned run calibration (`teaparty calibrate-run`), computing each
+/// Builds a calling model from a pinned run calibration (`twain calibrate-run`), computing each
 /// sample's own error tail, N and damage independently (batch-invariant, R7).
 pub fn from_calibration(
     cal: Calibration,
@@ -2020,7 +2020,7 @@ mod tests {
         };
         let full = fit(&ev, &names, &params, 1);
         let cal = Calibration::fit(&ev, &names, "test_run", params.min_parent, 1);
-        let tmp = std::env::temp_dir().join("teaparty_test_cal.tsv");
+        let tmp = std::env::temp_dir().join("twain_test_cal.tsv");
         cal.write(&tmp).unwrap();
         let cal2 = Calibration::read(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);

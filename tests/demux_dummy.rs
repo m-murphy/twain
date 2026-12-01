@@ -1,4 +1,4 @@
-//! End-to-end check of `teaparty demux` on the pipeline's small cutadapt test sample: the same
+//! End-to-end check of `twain demux` on the pipeline's small cutadapt test sample: the same
 //! expectations the pipeline's DEMULTIPLEX_AMPLICONS nf-test made of the cutadapt step.
 
 use flate2::read::MultiGzDecoder;
@@ -20,11 +20,11 @@ fn sequences(path: &Path) -> Vec<String> {
 #[test]
 fn demux_matches_cutadapt_on_dummy_sample() {
     let ex = example_dir();
-    let work = std::env::temp_dir().join(format!("teaparty-demux-dummy-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("twain-demux-dummy-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).unwrap();
 
-    let status = Command::new(env!("CARGO_BIN_EXE_teaparty"))
+    let status = Command::new(env!("CARGO_BIN_EXE_twain"))
         .current_dir(&work)
         .args(["demux", "-m", "5", "-o", "demultiplexed_fastqs"])
         .arg("-1")

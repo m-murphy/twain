@@ -208,7 +208,7 @@ pub fn run(names: &[String], evidence: &[Vec<LocusEvidence>], chosen: &[Vec<Vec<
     Report { rate, negatives: neg.len(), flags, best_match, crosstalk_p, plate_match_frac }
 }
 
-/// Output of `StreamingContam::finish`: byte-for-byte identical to `teaparty call --model --contamination`.
+/// Output of `StreamingContam::finish`: byte-for-byte identical to `twain call --model --contamination`.
 pub struct StreamingContamOutput {
     pub rate: f64,
     pub negatives: usize,
@@ -234,7 +234,7 @@ struct StoredCallRow {
 ///
 /// Holds only major alleles (~1-3k keys) and called rows in memory instead of the full plate's
 /// `LocusEvidence`, while producing byte-for-byte identical `calls.tsv`, `flags.tsv`, and
-/// `contamination.tsv` to `teaparty call --model --contamination`.
+/// `contamination.tsv` to `twain call --model --contamination`.
 pub struct StreamingContam {
     params: Params,
     names: Vec<String>,

@@ -4,7 +4,7 @@
 Usage: by_density.py <label> [<label> ...]   (QC exclusions decided on the first label)
 """
 import sys, os, re
-sys.path.insert(0, os.path.expanduser("~/Workspace/teaparty/bench/envmix"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import score_envmix as E
 from statistics import median
 truth, masks = E.load_truth(); strains, pcts = E.load_key()

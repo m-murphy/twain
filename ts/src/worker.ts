@@ -1,5 +1,5 @@
 /**
- * Dedicated module Web Worker for `teaparty-ts`.
+ * Dedicated module Web Worker for `twain-ts`.
  *
  * Uses `FileReaderSync` for constant-memory chunked streaming of `.fastq.gz` files and
  * `OpfsEvidenceStore` (`createSyncAccessHandle`) for compact per-sample Pass-1 scratch storage.
@@ -13,7 +13,7 @@ import init, {
   WasmCalibrationBuilder,
   WasmCaller,
   WasmContamBuilder,
-} from "../wasm/teaparty_wasm.js";
+} from "../wasm/twain_wasm.js";
 import { OpfsEvidenceStore } from "./storage.js";
 
 let ready: Promise<unknown> | null = null;
