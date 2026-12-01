@@ -189,11 +189,72 @@ fn normalize_ins(parent: &[u8], mut p: usize, x: &[u8]) -> Edit {
     Edit::Ins { pos: p as u32, seq: x }
 }
 
+/// Fast exact check: returns false if unit-cost Levenshtein distance between `a` and `b`
+/// exceeds `max_dist` (zero heap allocation, banded + row-min early exit).
+fn within_edit_dist(a: &[u8], b: &[u8], max_dist: usize) -> bool {
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > max_dist {
+        return false;
+    }
+    const MAX_BAND: usize = 2 * (MAX_EDITS * 2) + 3;
+    let inf = (max_dist + 1) as u32;
+    let mut prev = [inf; MAX_BAND];
+    let mut curr = [inf; MAX_BAND];
+    // For row i, column j in [i - max_dist, i + max_dist] maps to slot (j + max_dist - i).
+    for j in 0..=m.min(max_dist) {
+        prev[j + max_dist] = j as u32;
+    }
+    for i in 1..=n {
+        let j_lo = i.saturating_sub(max_dist);
+        let j_hi = (i + max_dist).min(m);
+        curr.fill(inf);
+        let mut row_min = inf;
+        let ai = a[i - 1];
+        for j in j_lo..=j_hi {
+            let slot = j + max_dist - i;
+            let mut v = inf;
+            // Deletion from a: (i-1, j) is at prev[slot + 1]
+            let del = prev[slot + 1].saturating_add(1);
+            if del < v {
+                v = del;
+            }
+            if j > 0 {
+                // Substitution/match: (i-1, j-1) is at prev[slot]
+                let sub = prev[slot] + (ai != b[j - 1]) as u32;
+                if sub < v {
+                    v = sub;
+                }
+                // Insertion into a: (i, j-1) is at curr[slot - 1]
+                if slot > 0 {
+                    let ins = curr[slot - 1].saturating_add(1);
+                    if ins < v {
+                        v = ins;
+                    }
+                }
+            } else {
+                v = i as u32;
+            }
+            curr[slot] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max_dist as u32 {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[m + max_dist - n] <= max_dist as u32
+}
+
 /// Unit-cost global alignment of the differing middles `a` (parent) and `b`; -> edits, or
 /// None if the difference is too large or too complex.
 fn align_edits(parent: &[u8], offset: usize, a: &[u8], b: &[u8]) -> Option<Vec<Edit>> {
     let (n, m) = (a.len(), b.len());
     if n.abs_diff(m) > MAX_INDEL || n * m > 90_000 {
+        return None;
+    }
+    if !within_edit_dist(a, b, MAX_EDITS * 2) {
         return None;
     }
     let w = m + 1;
@@ -1402,7 +1463,7 @@ impl Model {
     }
 }
 
-fn lgamma(x: f64) -> f64 {
+pub(crate) fn lgamma(x: f64) -> f64 {
     // Lanczos approximation (g = 7, n = 9), accurate to ~1e-13 for x > 0.
     const G: [f64; 9] = [
         0.999_999_999_999_809_9,
@@ -1990,5 +2051,57 @@ mod tests {
             assert_eq!(a.flags, b.flags);
             assert!((a.log10_tail.is_nan() && b.log10_tail.is_nan()) || (a.log10_tail - b.log10_tail).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn within_edit_dist_matches_full_dp() {
+        let full_dist = |a: &[u8], b: &[u8]| -> usize {
+            let (n, m) = (a.len(), b.len());
+            let w = m + 1;
+            let mut d = vec![0usize; (n + 1) * w];
+            for i in 0..=n { d[i * w] = i; }
+            for j in 0..=m { d[j] = j; }
+            for i in 1..=n {
+                for j in 1..=m {
+                    let sub = d[(i - 1) * w + j - 1] + (a[i - 1] != b[j - 1]) as usize;
+                    d[i * w + j] = sub.min(d[(i - 1) * w + j] + 1).min(d[i * w + j - 1] + 1);
+                }
+            }
+            d[n * w + m]
+        };
+        let bases = b"ACGT";
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        let k = MAX_EDITS * 2;
+        for _ in 0..500 {
+            let len = next() % 45;
+            let a: Vec<u8> = (0..len).map(|_| bases[next() % 4]).collect();
+            let mut b = a.clone();
+            let n_mut = next() % 20;
+            for _ in 0..n_mut {
+                match next() % 3 {
+                    0 if !b.is_empty() => {
+                        let p = next() % b.len();
+                        b[p] = bases[next() % 4];
+                    }
+                    1 if !b.is_empty() => {
+                        let p = next() % b.len();
+                        b.remove(p);
+                    }
+                    _ => {
+                        let p = next() % (b.len() + 1);
+                        b.insert(p, bases[next() % 4]);
+                    }
+                }
+            }
+            let exact = full_dist(&a, &b) <= k;
+            assert_eq!(within_edit_dist(&a, &b, k), exact, "len {} vs {}", a.len(), b.len());
+        }
+        assert!(within_edit_dist(b"", b"", k));
+        assert!(within_edit_dist(b"ACGT", b"", k));
+        assert!(!within_edit_dist(b"ACGTACGTACGTACGT", b"", k));
     }
 }

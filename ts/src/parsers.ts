@@ -1,0 +1,227 @@
+import type {
+  AlleleRow,
+  CallRecord,
+  CollapsedAlleleRow,
+  ContamMatchRecord,
+  DemuxSummary,
+  FlagRecord,
+  ReadCountByStageRow,
+  SampleQcRecord,
+} from "./types.js";
+
+/**
+ * Extracts `sampleID` from a FASTQ filename using the exact mad4hatter v1.0 rule
+ * (strip `_R1` or `_R2` and everything after it from the basename).
+ */
+export function sampleIdFromFilename(filename: string): string | null {
+  const base = filename.split(/[/\\]/).pop() ?? filename;
+  const idx = base.search(/_R[12](?:[._]|$)/);
+  if (idx <= 0) return null;
+  return base.slice(0, idx);
+}
+
+/**
+ * Pairs R1 and R2 browser `File` objects by `sampleIdFromFilename`, sorted alphabetically by sample ID.
+ */
+export function pairFastqFiles(files: Iterable<File>): Array<{ sample: string; r1: File; r2: File }> {
+  const map = new Map<string, { sample: string; r1?: File; r2?: File }>();
+  for (const file of files) {
+    const sample = sampleIdFromFilename(file.name);
+    if (!sample) continue;
+    const entry = map.get(sample) ?? { sample };
+    if (/_R1(?:[._]|$)/.test(file.name)) entry.r1 = file;
+    else if (/_R2(?:[._]|$)/.test(file.name)) entry.r2 = file;
+    map.set(sample, entry);
+  }
+  const paired: Array<{ sample: string; r1: File; r2: File }> = [];
+  for (const entry of map.values()) {
+    if (entry.r1 && entry.r2) {
+      paired.push({ sample: entry.sample, r1: entry.r1, r2: entry.r2 });
+    }
+  }
+  paired.sort((a, b) => a.sample.localeCompare(b.sample));
+  return paired;
+}
+
+/**
+ * Ensures `amplicon_info.tsv` has a `pool` column (required by `teaparty annotate` when joining
+ * pool names into `allele_data.txt`).
+ */
+export function ensurePoolColumn(ampliconInfoTsv: string, defaultPool = "panel"): string {
+  const trimmed = ampliconInfoTsv.trimEnd();
+  if (!trimmed) return ampliconInfoTsv;
+  const lines = trimmed.split(/\r?\n/);
+  const header = (lines[0] ?? "").split(/\s+/);
+  if (header.includes("pool")) return ampliconInfoTsv;
+  return lines.map((line, i) => (i === 0 ? `${line}\tpool` : `${line}\t${defaultPool}`)).join("\n") + "\n";
+}
+
+/** Parses a two-column `sample\tdensity` TSV into a `Map<string, number>`. */
+export function parseDensities(tsv: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const line of tsv.split(/\r?\n/)) {
+    if (!line || line.startsWith("#")) continue;
+    const cols = line.split("\t");
+    const sample = cols[0];
+    const val = Number(cols[1]);
+    if (sample && Number.isFinite(val) && val > 0) {
+      out.set(sample, val);
+    }
+  }
+  return out;
+}
+
+function parseOptionalNumber(raw: string | undefined): number | null {
+  if (!raw || raw === "NA" || raw === "major") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function dataLines(tsv: string): string[] {
+  return tsv
+    .split(/\r?\n/)
+    .filter((l) => l.length > 0 && !l.startsWith("#"))
+    .slice(1);
+}
+
+/** Parses `calls.tsv` into strongly typed `CallRecord` objects. */
+export function parseCallsTsv(tsv: string): CallRecord[] {
+  const out: CallRecord[] = [];
+  for (const line of dataLines(tsv)) {
+    const c = line.split("\t");
+    if (c.length < 16) continue;
+    const flagsRaw = c[15] ?? "";
+    out.push({
+      sample: c[0] ?? "",
+      locus: c[1] ?? "",
+      asv: c[2] ?? "",
+      reads: Number(c[3]),
+      share: Number(c[4]),
+      log10Tail: parseOptionalNumber(c[5]),
+      log10Odds: Number(c[6]),
+      needsPrior: c[7] === "true",
+      expectedTemplates: parseOptionalNumber(c[8]),
+      chimeraScore: Number(c[9]),
+      stutterRate: Number(c[10]),
+      damageDelta: Number(c[11]),
+      singleReadRatio: Number(c[12]),
+      crosstalkP: parseOptionalNumber(c[13]),
+      plateMatchFrac: parseOptionalNumber(c[14]),
+      flags: flagsRaw ? flagsRaw.split(";") : [],
+    });
+  }
+  return out;
+}
+
+/** Parses `samples.tsv` into strongly typed `SampleQcRecord` objects. */
+export function parseSamplesTsv(tsv: string): SampleQcRecord[] {
+  const out: SampleQcRecord[] = [];
+  for (const line of dataLines(tsv)) {
+    const c = line.split("\t");
+    if (c.length < 7) continue;
+    out.push({
+      sample: c[0] ?? "",
+      pairs: Number(c[1]),
+      lociCalled: Number(c[2]),
+      priorGenomes: parseOptionalNumber(c[3]),
+      genomes: Number(c[4]),
+      damage: Number(c[5]),
+      detectionShare: Number(c[6]),
+    });
+  }
+  return out;
+}
+
+/** Parses `flags.tsv` into strongly typed `FlagRecord` objects. */
+export function parseFlagsTsv(tsv: string): FlagRecord[] {
+  const out: FlagRecord[] = [];
+  for (const line of dataLines(tsv)) {
+    const c = line.split("\t");
+    if (c.length < 5) continue;
+    out.push({
+      sample: c[0] ?? "",
+      locus: c[1] ?? "",
+      asv: c[2] ?? "",
+      reads: Number(c[3]),
+      flag: c[4] ?? "",
+    });
+  }
+  return out;
+}
+
+/** Parses `contamination.tsv` into strongly typed `ContamMatchRecord` objects. */
+export function parseContaminationTsv(tsv: string): ContamMatchRecord[] {
+  const out: ContamMatchRecord[] = [];
+  for (const line of dataLines(tsv)) {
+    const c = line.split("\t");
+    if (c.length < 1) continue;
+    out.push({
+      sample: c[0] ?? "",
+      bestMatch: c[1] ? c[1] : null,
+      matchFraction: parseOptionalNumber(c[2]),
+      informativeLoci: parseOptionalNumber(c[3]),
+    });
+  }
+  return out;
+}
+
+/** Parses `allele_data.txt` into strongly typed `AlleleRow` objects. */
+export function parseAlleleDataTsv(tsv: string): AlleleRow[] {
+  const out: AlleleRow[] = [];
+  for (const line of dataLines(tsv)) {
+    const c = line.split("\t");
+    if (c.length < 8) continue;
+    out.push({
+      sampleName: c[0] ?? "",
+      targetName: c[1] ?? "",
+      asv: c[2] ?? "",
+      pseudocigarUnmasked: c[3] ?? "",
+      asvMasked: c[4] ?? "",
+      pseudocigarMasked: c[5] ?? "",
+      reads: Number(c[6]),
+      pool: c[7] ?? "NA",
+    });
+  }
+  return out;
+}
+
+/** Parses `allele_data_collapsed.txt` into strongly typed `CollapsedAlleleRow` objects. */
+export function parseCollapsedAlleleDataTsv(tsv: string): CollapsedAlleleRow[] {
+  const out: CollapsedAlleleRow[] = [];
+  for (const line of dataLines(tsv)) {
+    const c = line.split("\t");
+    if (c.length < 6) continue;
+    out.push({
+      sampleName: c[0] ?? "",
+      targetName: c[1] ?? "",
+      asvMasked: c[2] ?? "",
+      pseudocigarMasked: c[3] ?? "",
+      reads: Number(c[4]),
+      pool: c[5] ?? "NA",
+    });
+  }
+  return out;
+}
+
+/**
+ * Builds per-sample read counts across stages (demux → filter → merge → called) from a plate run's
+ * demux summaries and `calls.tsv`, ready to map into PMO `read_counts_by_stage`.
+ */
+export function buildReadCountsByStage(
+  demuxSummaries: readonly DemuxSummary[],
+  callsTsv: string
+): ReadCountByStageRow[] {
+  const calledBySample = new Map<string, number>();
+  for (const row of parseCallsTsv(callsTsv)) {
+    calledBySample.set(row.sample, (calledBySample.get(row.sample) ?? 0) + row.reads);
+  }
+  return demuxSummaries.map((d) => ({
+    sample: d.sample,
+    inputPairs: d.inputPairs,
+    noDimers: d.noDimers,
+    ampliconPairs: d.ampliconPairs,
+    filteredPairs: d.filteredPairs,
+    mergedPairs: d.mergedPairs,
+    calledPairs: calledBySample.get(d.sample) ?? 0,
+  }));
+}

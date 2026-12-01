@@ -19,7 +19,21 @@ const require = createRequire(import.meta.url);
 const wasm = require('./pkg-node/teaparty_wasm.js');
 
 const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const NATIVE_BIN = path.join(REPO, 'target/release/teaparty');
+function resolveNativeBin() {
+  try {
+    const meta = JSON.parse(
+      execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { cwd: REPO, encoding: 'utf8' })
+    );
+    if (meta.target_directory) {
+      const p = path.join(meta.target_directory, 'release/teaparty');
+      if (fs.existsSync(p)) return p;
+    }
+  } catch {
+    // fallback below
+  }
+  return path.join(process.env.CARGO_TARGET_DIR || path.join(REPO, 'target'), 'release/teaparty');
+}
+const NATIVE_BIN = resolveNativeBin();
 const AMPLICON_INFO_SRC = path.join(REPO, 'panel/D1.1/D1.1_amplicon_info.tsv');
 const REFERENCE_FASTA = path.join(REPO, 'panel/D1.1/D1.1_reference.fasta');
 

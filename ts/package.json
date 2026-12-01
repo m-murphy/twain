@@ -1,0 +1,58 @@
+{
+  "name": "teaparty-ts",
+  "version": "0.1.0",
+  "description": "Local-first streaming TypeScript SDK for teaparty MAD4HatTeR amplicon allele calling (WebAssembly + Web Workers + OPFS)",
+  "keywords": [
+    "teaparty",
+    "mad4hatter",
+    "microhaplotype",
+    "pmo",
+    "malaria",
+    "plasmodium",
+    "genomics",
+    "wasm",
+    "webassembly"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./wasm": {
+      "types": "./wasm/teaparty_wasm.d.ts",
+      "default": "./wasm/teaparty_wasm.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.11.2",
+  "scripts": {
+    "build:wasm": "wasm-pack build ../wasm --release --target web --out-dir ../ts/wasm && rm -f wasm/.gitignore wasm/package.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "pnpm build:wasm && pnpm build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}

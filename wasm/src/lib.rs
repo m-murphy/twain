@@ -7,7 +7,7 @@ use js_sys::{Function, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use teaparty::{annotate, call, demux, filter, pass2};
+use teaparty::{annotate, call, contam, demux, filter, pass2};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -456,4 +456,112 @@ pub fn annotate_clusters(
         alignments_filename: out.alignments_filename,
         alignments: out.alignments,
     })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ContamOptsJson {
+    negative_patterns: Option<Vec<String>>,
+    default_rate: Option<f64>,
+    match_fraction: Option<f64>,
+    rate_quantile: Option<f64>,
+    max_negative_fraction: Option<f64>,
+    plate_match: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ContamSummaryJson {
+    rate: f64,
+    negatives: usize,
+    n_flags: usize,
+}
+
+#[wasm_bindgen]
+pub struct ContamOutput {
+    calls_tsv: String,
+    flags_tsv: String,
+    contamination_tsv: String,
+    summary: String,
+}
+
+#[wasm_bindgen]
+impl ContamOutput {
+    #[wasm_bindgen(getter)]
+    pub fn calls_tsv(&self) -> String {
+        self.calls_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn flags_tsv(&self) -> String {
+        self.flags_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn contamination_tsv(&self) -> String {
+        self.contamination_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn summary_json(&self) -> String {
+        self.summary.clone()
+    }
+}
+
+/// Two-pass streaming plate-level contamination detector (`cross_talk` + `plate_match`).
+#[wasm_bindgen]
+pub struct WasmContamBuilder {
+    inner: contam::StreamingContam,
+}
+
+#[wasm_bindgen]
+impl WasmContamBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(options_json: Option<String>) -> Result<WasmContamBuilder, JsValue> {
+        let o: ContamOptsJson = match options_json.as_deref() {
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
+            _ => ContamOptsJson::default(),
+        };
+        let params = contam::Params {
+            negative_patterns: o
+                .negative_patterns
+                .unwrap_or_else(|| vec!["neg".into(), "blank".into(), "water".into(), "ntc".into()])
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+            default_rate: o.default_rate.unwrap_or(1e-5),
+            match_fraction: o.match_fraction.unwrap_or(0.5),
+            rate_quantile: o.rate_quantile.unwrap_or(0.75),
+            max_negative_fraction: o.max_negative_fraction.unwrap_or(1e-4),
+            plate_match: o.plate_match.unwrap_or(false),
+        };
+        Ok(Self { inner: contam::StreamingContam::new(params) })
+    }
+
+    /// Pass 1: observe one sample's evidence blob and its `calls_rows` (without header).
+    pub fn observe_sample(&mut self, sample: &str, evidence_bytes: &[u8], calls_rows: &str) -> Result<(), JsValue> {
+        let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
+        self.inner.observe_sample(sample, &ev, calls_rows);
+        Ok(())
+    }
+
+    /// Pass 2: sum plate-wide read totals for alleles that are major in at least one sample.
+    pub fn observe_totals(&mut self, evidence_bytes: &[u8]) -> Result<(), JsValue> {
+        let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
+        self.inner.observe_totals(&ev);
+        Ok(())
+    }
+
+    /// Consumes the builder and returns enriched `calls.tsv`, `flags.tsv`, and `contamination.tsv`.
+    pub fn finish(self) -> Result<ContamOutput, JsValue> {
+        let out = self.inner.finish().map_err(js_err)?;
+        let summary = serde_json::to_string(&ContamSummaryJson {
+            rate: out.rate,
+            negatives: out.negatives,
+            n_flags: out.n_flags,
+        })
+        .map_err(js_err)?;
+        Ok(ContamOutput {
+            calls_tsv: out.calls_tsv,
+            flags_tsv: out.flags_tsv,
+            contamination_tsv: out.contamination_tsv,
+            summary,
+        })
+    }
 }
