@@ -239,8 +239,8 @@ pub struct StreamingContam {
     params: Params,
     names: Vec<String>,
     sample_pairs: Vec<u64>,
-    majors: HashMap<(String, Vec<u8>), Vec<usize>>,
-    total: HashMap<(String, Vec<u8>), u64>,
+    majors: HashMap<String, HashMap<Vec<u8>, Vec<usize>>>,
+    total: HashMap<String, HashMap<Vec<u8>, u64>>,
     top: Vec<HashMap<String, Vec<u8>>>,
     calls: Vec<Vec<StoredCallRow>>,
 }
@@ -258,21 +258,25 @@ impl StreamingContam {
         }
     }
 
-    /// Pass 1: observe one sample's Pass-1 evidence and its `calls_rows` (without header).
-    pub fn observe_sample(&mut self, sample: &str, ev: &[LocusEvidence], calls_rows: &str) {
+    fn record_sample_evidence(&mut self, sample: &str, ev: &[LocusEvidence]) -> usize {
         let s = self.names.len();
         self.names.push(sample.to_string());
         let pairs: u64 = ev.iter().flat_map(|l| &l.haplotypes).map(|h| h.reads).sum();
         self.sample_pairs.push(pairs);
 
         let mut top_s: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut locus_hap_idx: HashMap<(&str, &[u8]), (usize, usize)> = HashMap::new();
-        for (li, l) in ev.iter().enumerate() {
+        for l in ev {
             let tot: u64 = l.haplotypes.iter().map(|h| h.reads).sum();
             for (k, h) in l.haplotypes.iter().enumerate() {
-                locus_hap_idx.insert((l.locus.as_str(), h.seq.as_slice()), (li, k));
                 if h.reads >= 50 && h.reads as f64 >= 0.2 * tot as f64 {
-                    self.majors.entry((l.locus.clone(), h.seq.clone())).or_default().push(s);
+                    let by_seq = self.majors.entry(l.locus.clone()).or_default();
+                    match by_seq.get_mut(&h.seq) {
+                        Some(v) => v.push(s),
+                        None => {
+                            by_seq.insert(h.seq.clone(), vec![s]);
+                            self.total.entry(l.locus.clone()).or_default().entry(h.seq.clone()).or_insert(0);
+                        }
+                    }
                 }
                 if k == 0 && h.reads >= 100 && h.reads as f64 >= 0.5 * tot as f64 {
                     top_s.insert(l.locus.clone(), h.seq.clone());
@@ -280,6 +284,45 @@ impl StreamingContam {
             }
         }
         self.top.push(top_s);
+        s
+    }
+
+    /// Pass 1 (structured native path): observe one sample's Pass-1 evidence and already-formatted
+    /// called rows (avoiding string parsing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_sample_rows(
+        &mut self,
+        sample: &str,
+        ev: &[LocusEvidence],
+        rows: Vec<(String, Vec<u8>, u64, usize, usize, bool, String, String)>,
+    ) {
+        self.record_sample_evidence(sample, ev);
+        let sample_calls = rows
+            .into_iter()
+            .map(|(locus, seq, reads, locus_idx, hap_idx, is_minor, prefix, existing_flags)| StoredCallRow {
+                locus,
+                seq,
+                reads,
+                locus_idx,
+                hap_idx,
+                is_minor,
+                prefix,
+                existing_flags,
+            })
+            .collect();
+        self.calls.push(sample_calls);
+    }
+
+    /// Pass 1 (WASM / TSV path): observe one sample's Pass-1 evidence and its `calls_rows` (without header).
+    pub fn observe_sample(&mut self, sample: &str, ev: &[LocusEvidence], calls_rows: &str) {
+        self.record_sample_evidence(sample, ev);
+
+        let mut locus_hap_idx: HashMap<(&str, &[u8]), (usize, usize)> = HashMap::new();
+        for (li, l) in ev.iter().enumerate() {
+            for (k, h) in l.haplotypes.iter().enumerate() {
+                locus_hap_idx.insert((l.locus.as_str(), h.seq.as_slice()), (li, k));
+            }
+        }
 
         let mut sample_calls = Vec::new();
         let mut seen_locus: HashMap<String, usize> = HashMap::new();
@@ -314,21 +357,37 @@ impl StreamingContam {
         self.calls.push(sample_calls);
     }
 
+    /// Pass 2 (zero-allocation): add `reads` to the plate-wide total if `(locus, seq)` is a major
+    /// allele in at least one sample.
+    pub fn observe_haplotype_total(&mut self, locus: &str, seq: &[u8], reads: u64) {
+        if let Some(by_seq) = self.total.get_mut(locus) {
+            if let Some(c) = by_seq.get_mut(seq) {
+                *c += reads;
+            }
+        }
+    }
+
     /// Pass 2: accumulate total read pairs across the plate ONLY for alleles present in `majors`.
     pub fn observe_totals(&mut self, ev: &[LocusEvidence]) {
         for l in ev {
-            for h in &l.haplotypes {
-                let key = (l.locus.clone(), h.seq.clone());
-                if self.majors.contains_key(&key) {
-                    *self.total.entry(key).or_insert(0) += h.reads;
+            if let Some(by_seq) = self.total.get_mut(l.locus.as_str()) {
+                for h in &l.haplotypes {
+                    if let Some(c) = by_seq.get_mut(h.seq.as_slice()) {
+                        *c += h.reads;
+                    }
                 }
             }
         }
     }
 
-    pub fn finish(self) -> anyhow::Result<StreamingContamOutput> {
-        use std::fmt::Write as _;
-
+    /// Computes contamination flags/scores and streams `calls.tsv`, `flags.tsv`, and
+    /// `contamination.tsv` directly to the provided writers (no giant in-memory Strings).
+    pub fn finish_to_writers<W1: std::io::Write, W2: std::io::Write, W3: std::io::Write>(
+        self,
+        calls_w: &mut W1,
+        flags_w: &mut W2,
+        contam_w: &mut W3,
+    ) -> anyhow::Result<(f64, usize, usize)> {
         let p = &self.params;
         let is_negative = |n: &str| {
             let n = n.to_ascii_lowercase();
@@ -348,25 +407,35 @@ impl StreamingContam {
         };
 
         // (sample_idx, locus_idx, hap_idx, flag, locus, seq, reads)
-        let mut raw_flags: Vec<(usize, usize, usize, String, String, Vec<u8>, u64)> = Vec::new();
+        let mut raw_flags: Vec<(usize, usize, usize, String, &str, &[u8], u64)> = Vec::new();
         let mut flags_of: HashMap<(usize, usize, usize), Vec<String>> = HashMap::new();
         let mut crosstalk_p: HashMap<(usize, usize, usize), f64> = HashMap::new();
         let mut plate_match_frac: HashMap<(usize, usize, usize), f64> = HashMap::new();
 
         for (s, rows) in self.calls.iter().enumerate() {
             for r in rows {
-                let key = (r.locus.clone(), r.seq.clone());
-                if !self.majors.get(&key).is_some_and(|v| v.iter().any(|&t| t != s)) {
+                let is_major_elsewhere = self
+                    .majors
+                    .get(r.locus.as_str())
+                    .and_then(|m| m.get(r.seq.as_slice()))
+                    .is_some_and(|v| v.iter().any(|&t| t != s));
+                if !is_major_elsewhere {
                     continue;
                 }
-                let elsewhere = self.total.get(&key).copied().unwrap_or(r.reads).saturating_sub(r.reads);
+                let tot = self
+                    .total
+                    .get(r.locus.as_str())
+                    .and_then(|m| m.get(r.seq.as_slice()))
+                    .copied()
+                    .unwrap_or(r.reads);
+                let elsewhere = tot.saturating_sub(r.reads);
                 let lam = rate * elsewhere as f64;
                 let pval = poisson_upper(r.reads, lam);
                 crosstalk_p.insert((s, r.locus_idx, r.hap_idx), pval);
                 if pval > 1e-3 {
                     let msg = format!("cross_talk(expected {lam:.2} pairs)");
                     flags_of.entry((s, r.locus_idx, r.hap_idx)).or_default().push(msg.clone());
-                    raw_flags.push((s, r.locus_idx, r.hap_idx, msg, r.locus.clone(), r.seq.clone(), r.reads));
+                    raw_flags.push((s, r.locus_idx, r.hap_idx, msg, r.locus.as_str(), r.seq.as_slice(), r.reads));
                 }
             }
         }
@@ -414,7 +483,7 @@ impl StreamingContam {
                         if p.plate_match && f >= p.match_fraction {
                             let msg = format!("matches_plate_sample({}, {:.0}% of loci)", self.names[t], 100.0 * f);
                             flags_of.entry((s, r.locus_idx, r.hap_idx)).or_default().push(msg.clone());
-                            raw_flags.push((s, r.locus_idx, r.hap_idx, msg, r.locus.clone(), r.seq.clone(), r.reads));
+                            raw_flags.push((s, r.locus_idx, r.hap_idx, msg, r.locus.as_str(), r.seq.as_slice(), r.reads));
                         }
                     }
                 }
@@ -423,24 +492,25 @@ impl StreamingContam {
 
         let n_flags = raw_flags.len();
         raw_flags.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
-        let mut flags_tsv = String::from("sample\tlocus\tasv\treads\tflag\n");
+        flags_w.write_all(b"sample\tlocus\tasv\treads\tflag\n")?;
         for (si, _, _, flag, locus, seq, reads) in &raw_flags {
-            writeln!(flags_tsv, "{}\t{locus}\t{}\t{reads}\t{flag}", self.names[*si], String::from_utf8_lossy(seq))?;
+            writeln!(flags_w, "{}\t{locus}\t{}\t{reads}\t{flag}", self.names[*si], String::from_utf8_lossy(seq))?;
         }
 
-        let mut contamination_tsv = format!(
-            "# cross-talk rate {:.3e} from {} negative controls\nsample\tbest_match\tmatch_fraction\tinformative_loci\n",
+        writeln!(
+            contam_w,
+            "# cross-talk rate {:.3e} from {} negative controls\nsample\tbest_match\tmatch_fraction\tinformative_loci",
             rate,
             neg.len()
-        );
+        )?;
         for (i, name) in self.names.iter().enumerate() {
             match best_match[i] {
-                Some((t, frac, k)) => writeln!(contamination_tsv, "{name}\t{}\t{frac:.3}\t{k}", self.names[t])?,
-                None => writeln!(contamination_tsv, "{name}\t\t\t")?,
+                Some((t, frac, k)) => writeln!(contam_w, "{name}\t{}\t{frac:.3}\t{k}", self.names[t])?,
+                None => writeln!(contam_w, "{name}\t\t\t")?,
             }
         }
 
-        let mut calls_tsv = String::from(crate::call::CALLS_HEADER);
+        calls_w.write_all(crate::call::CALLS_HEADER.as_bytes())?;
         for (s, rows) in self.calls.iter().enumerate() {
             for r in rows {
                 let key = (s, r.locus_idx, r.hap_idx);
@@ -455,17 +525,25 @@ impl StreamingContam {
                         all_flags.push(f.as_str());
                     }
                 }
-                writeln!(calls_tsv, "{}\t{xtalk_s}\t{pm_s}\t{}", r.prefix, all_flags.join(";"))?;
+                writeln!(calls_w, "{}\t{xtalk_s}\t{pm_s}\t{}", r.prefix, all_flags.join(";"))?;
             }
         }
 
+        Ok((rate, neg.len(), n_flags))
+    }
+
+    pub fn finish(self) -> anyhow::Result<StreamingContamOutput> {
+        let mut calls_buf = Vec::new();
+        let mut flags_buf = Vec::new();
+        let mut contam_buf = Vec::new();
+        let (rate, negatives, n_flags) = self.finish_to_writers(&mut calls_buf, &mut flags_buf, &mut contam_buf)?;
         Ok(StreamingContamOutput {
             rate,
-            negatives: neg.len(),
+            negatives,
             n_flags,
-            calls_tsv,
-            flags_tsv,
-            contamination_tsv,
+            calls_tsv: String::from_utf8(calls_buf)?,
+            flags_tsv: String::from_utf8(flags_buf)?,
+            contamination_tsv: String::from_utf8(contam_buf)?,
         })
     }
 }

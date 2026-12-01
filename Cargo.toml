@@ -20,6 +20,7 @@ arrow-array = { version = "53", optional = true }
 arrow-schema = { version = "53", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hashbrown = "0.15"
 parquet = { version = "53", default-features = false, features = ["arrow", "zstd"], optional = true }
 
 [profile.release]

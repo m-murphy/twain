@@ -272,13 +272,13 @@ impl CallOutput {
     }
 }
 
-/// Reusable calibrated caller (holds pinned `Calibration` and optional `db.tsv` once per worker,
-/// calls any number of samples independently with exact R7 batch invariance).
+/// Reusable calibrated caller (holds pinned `CalibratedContext` and optional `db.tsv` once per
+/// worker, calls any number of samples independently with exact R7 batch invariance and zero
+/// per-sample cloning of `Calibration` or `db`).
 #[wasm_bindgen]
 pub struct WasmCaller {
-    cal: pass2::Calibration,
+    ctx: pass2::CalibratedContext,
     params: pass2::Params,
-    leave_one_out: bool,
 }
 
 #[wasm_bindgen]
@@ -299,6 +299,7 @@ impl WasmCaller {
             _ => CallOptsJson::default(),
         };
         let sigma_val = o.sigma_n.unwrap_or(0.7);
+        let site_rates = !o.no_site_rates.unwrap_or(false);
         let jackpot = pass2::Jackpot {
             kappa: o.kappa.unwrap_or(0.03),
             eta: o.eta.unwrap_or(0.9),
@@ -308,7 +309,7 @@ impl WasmCaller {
             max_depth_ratio: o.max_depth_ratio.unwrap_or(1.0),
             min_depth_ratio: o.min_depth_ratio.unwrap_or(1.0),
             sigma_n: (sigma_val > 0.0).then_some(sigma_val),
-            site_rates: !o.no_site_rates.unwrap_or(false),
+            site_rates,
             densities: HashMap::new(),
         };
         let params = pass2::Params {
@@ -323,33 +324,26 @@ impl WasmCaller {
             db,
             db_weight: o.db_weight.unwrap_or(1.0),
         };
-        Ok(Self { cal, params, leave_one_out: o.leave_one_out.unwrap_or(true) })
+        let ctx = pass2::CalibratedContext::new(cal, o.leave_one_out.unwrap_or(true), site_rates);
+        Ok(Self { ctx, params })
     }
 
     pub fn call_sample(
-        &self,
+        &mut self,
         sample: &str,
         evidence_bytes: &[u8],
         density: Option<f64>,
     ) -> Result<CallOutput, JsValue> {
         let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
-        let mut densities = HashMap::new();
-        if let Some(d) = density {
-            if d.is_finite() && d > 0.0 {
-                densities.insert(sample.to_string(), d);
+        if let Some(j) = &mut self.params.jackpot {
+            j.densities.clear();
+            if let Some(d) = density {
+                if d.is_finite() && d > 0.0 {
+                    j.densities.insert(sample.to_string(), d);
+                }
             }
         }
-        let jackpot = self.params.jackpot.as_ref().map(|j| pass2::Jackpot {
-            densities,
-            ..*j
-        });
-        let params = pass2::Params {
-            jackpot,
-            db: self.params.db.clone(),
-            ..self.params
-        };
-        let res = call::call_sample_with_calibration(sample, ev, self.cal.clone(), &params, self.leave_one_out)
-            .map_err(js_err)?;
+        let res = call::call_sample_with_context(sample, &ev, &self.ctx, &self.params).map_err(js_err)?;
         let summary = serde_json::to_string(&CallSummaryJson {
             sample: sample.to_string(),
             pairs: res.pairs,

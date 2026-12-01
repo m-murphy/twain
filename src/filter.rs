@@ -168,6 +168,51 @@ fn expected_errors(qual: &[u8]) -> f64 {
     qual.iter().fold(0.0f64, |ee, &q| ee + p[q as usize])
 }
 
+/// Reason a pair was rejected by `filter_pair_detailed` (checked in deterministic priority order:
+/// `Short` -> `AmbiguousBase` -> `MaxEe` -> `Phix`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterReject {
+    /// Too short after `trimLeft` / `truncQ` truncation (`< min_len`).
+    Short,
+    /// Contains a non-ACGT (e.g. `N`) base after trimming.
+    AmbiguousBase,
+    /// Expected errors exceeded `max_ee`.
+    MaxEe,
+    /// Matched the phiX174 control genome.
+    Phix,
+}
+
+/// Filters one pair and returns either the kept `(start, stop)` windows for both reads or the
+/// reason the pair was rejected. Every test is a pair AND, so the kept set is independent of
+/// test order and bit-identical to `dada2::filterAndTrim`.
+pub fn filter_pair_detailed(
+    seq1: &[u8],
+    qual1: &[u8],
+    seq2: &[u8],
+    qual2: &[u8],
+    p: &FilterParams,
+    phix: &PhixIndex,
+) -> Result<((usize, usize), (usize, usize)), FilterReject> {
+    let w1 = trim_read(qual1, p).ok_or(FilterReject::Short)?;
+    let w2 = trim_read(qual2, p).ok_or(FilterReject::Short)?;
+    let (s1, q1) = (&seq1[w1.0..w1.1], &qual1[w1.0..w1.1]);
+    let (s2, q2) = (&seq2[w2.0..w2.1], &qual2[w2.0..w2.1]);
+    if s1.len() < p.min_len || s2.len() < p.min_len {
+        return Err(FilterReject::Short);
+    }
+    let acgt = |s: &[u8]| s.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'));
+    if !acgt(s1) || !acgt(s2) {
+        return Err(FilterReject::AmbiguousBase);
+    }
+    if expected_errors(q1) > p.max_ee || expected_errors(q2) > p.max_ee {
+        return Err(FilterReject::MaxEe);
+    }
+    if p.rm_phix && (phix.is_phix(s1) || phix.is_phix(s2)) {
+        return Err(FilterReject::Phix);
+    }
+    Ok((w1, w2))
+}
+
 /// Filters one pair. Returns the kept windows for both reads, or `None` if the pair is dropped.
 /// Every test is a pair AND, so the order of tests doesn't change which pairs survive.
 pub fn filter_pair(
@@ -178,22 +223,7 @@ pub fn filter_pair(
     p: &FilterParams,
     phix: &PhixIndex,
 ) -> Option<((usize, usize), (usize, usize))> {
-    let w1 = trim_read(qual1, p)?;
-    let w2 = trim_read(qual2, p)?;
-    let ok = |s: &[u8], q: &[u8]| {
-        s.len() >= p.min_len
-            && s.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
-            && expected_errors(q) <= p.max_ee
-    };
-    let (s1, q1) = (&seq1[w1.0..w1.1], &qual1[w1.0..w1.1]);
-    let (s2, q2) = (&seq2[w2.0..w2.1], &qual2[w2.0..w2.1]);
-    if !ok(s1, q1) || !ok(s2, q2) {
-        return None;
-    }
-    if p.rm_phix && (phix.is_phix(s1) || phix.is_phix(s2)) {
-        return None;
-    }
-    Some((w1, w2))
+    filter_pair_detailed(seq1, qual1, seq2, qual2, p, phix).ok()
 }
 
 #[cfg(test)]
@@ -284,5 +314,45 @@ mod tests {
         let idx = PhixIndex::new();
         let read = &genome[1000..1032];
         assert_eq!(PhixIndex::hits(&idx.fwd, read, u32::MAX), 1);
+    }
+
+    #[test]
+    fn filter_pair_detailed_classifies_rejections() {
+        let idx = PhixIndex::new();
+        let p = FilterParams { trim_left: 1, trunc_q: 5, min_len: 40, max_ee: 2.0, rm_phix: true };
+        let good_seq = vec![b'A'; 60];
+        let good_q = q(&[30; 60]);
+        assert!(filter_pair_detailed(&good_seq, &good_q, &good_seq, &good_q, &p, &idx).is_ok());
+
+        // Too short after trimLeft
+        let short_seq = vec![b'A'; 30];
+        let short_q = q(&[30; 30]);
+        assert_eq!(
+            filter_pair_detailed(&good_seq, &good_q, &short_seq, &short_q, &p, &idx),
+            Err(FilterReject::Short)
+        );
+
+        // Ambiguous N base
+        let mut n_seq = good_seq.clone();
+        n_seq[10] = b'N';
+        assert_eq!(
+            filter_pair_detailed(&n_seq, &good_q, &good_seq, &good_q, &p, &idx),
+            Err(FilterReject::AmbiguousBase)
+        );
+
+        // High expected errors (Q=6 -> 0.251 per base; 59 bases -> ~14.8 EE > 2.0)
+        let bad_q = q(&[6; 60]);
+        assert_eq!(
+            filter_pair_detailed(&good_seq, &bad_q, &good_seq, &good_q, &p, &idx),
+            Err(FilterReject::MaxEe)
+        );
+
+        // PhiX sequence
+        let genome: Vec<u8> = PHIX_FASTA.lines().skip(1).flat_map(|l| l.trim().bytes()).collect();
+        let phix_seq = &genome[100..160];
+        assert_eq!(
+            filter_pair_detailed(phix_seq, &good_q, &good_seq, &good_q, &p, &idx),
+            Err(FilterReject::Phix)
+        );
     }
 }

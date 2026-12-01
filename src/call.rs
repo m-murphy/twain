@@ -9,15 +9,21 @@
 
 use crate::store::{self, StoredAmplicon};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use hashbrown::HashTable;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Bumped whenever pass 1 changes what it writes; level 1 is regenerated from the demux stores.
 /// 2: overlap decided per locus (majority of pairs); short pairs at overlapping loci dropped.
 /// 3: non-overlapping loci joined from fixed 100-base segments (caller.md R5).
-pub const PASS1_VERSION: &str = "3";
+/// 4: modal overlap span (`ov_start`, `ov_end`) stored directly on `haplotype.parquet` so Pass 2
+///    doesn't need to read `span.parquet`, with 128K row groups for finer sample pruning.
+pub const PASS1_VERSION: &str = "4";
 
 /// Shortest forward/reverse overlap accepted when merging (DADA2 mergePairs minOverlap).
 const MIN_OVERLAP: usize = 12;
@@ -83,6 +89,119 @@ pub struct CalibrateOptions {
     pub threads: usize,
 }
 
+/// Compact overlap-span counts for one haplotype.
+///
+/// Over 95% of haplotypes (and every haplotype loaded from level 1 for Pass 2) hold a single
+/// overlap interval, so storing one entry inline avoids a per-haplotype heap allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Spans {
+    #[default]
+    Empty,
+    One((u32, u32), u64),
+    Many(Box<Vec<((u32, u32), u64)>>),
+}
+
+impl Spans {
+    pub fn add(&mut self, span: (u32, u32), count: u64) {
+        match self {
+            Spans::Empty => *self = Spans::One(span, count),
+            Spans::One(s, c) if *s == span => *c += count,
+            Spans::One(s, c) => *self = Spans::Many(Box::new(vec![(*s, *c), (span, count)])),
+            Spans::Many(v) => {
+                if let Some((_, c)) = v.iter_mut().find(|(s, _)| *s == span) {
+                    *c += count;
+                } else {
+                    v.push((span, count));
+                }
+            }
+        }
+    }
+
+    /// Overlap interval of most pairs (ties broken by smallest `(start, end)`), or `None` if empty.
+    pub fn modal_opt(&self) -> Option<(u32, u32)> {
+        match self {
+            Spans::Empty => None,
+            Spans::One(s, _) => Some(*s),
+            Spans::Many(v) => v
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+                .map(|(s, _)| *s),
+        }
+    }
+
+    /// Overlap interval of most pairs (ties broken by smallest `(start, end)`).
+    pub fn modal(&self) -> (u32, u32) {
+        self.modal_opt().unwrap_or((0, 0))
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Spans::Empty => 0,
+            Spans::One(_, _) => 1,
+            Spans::Many(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Spans::Empty)
+    }
+
+    pub fn for_each_sorted(&self, mut f: impl FnMut((u32, u32), u64)) {
+        match self {
+            Spans::Empty => {}
+            Spans::One(s, c) => f(*s, *c),
+            Spans::Many(v) => {
+                let mut sorted = (**v).clone();
+                sorted.sort_unstable();
+                for (s, c) in sorted {
+                    f(s, c);
+                }
+            }
+        }
+    }
+}
+
+/// Compact resolved-disagreement counts for one haplotype (zero heap allocation when empty).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Disagreements(Option<Box<Vec<((u32, u8, u8, u8), u64)>>>);
+
+impl Disagreements {
+    pub fn add(&mut self, key: (u32, u8, u8, u8), count: u64) {
+        match &mut self.0 {
+            None => self.0 = Some(Box::new(vec![(key, count)])),
+            Some(v) => {
+                if let Some((_, c)) = v.iter_mut().find(|(k, _)| *k == key) {
+                    *c += count;
+                } else {
+                    v.push((key, count));
+                }
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |v| v.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn for_each_sorted(&self, mut f: impl FnMut((u32, u8, u8, u8), u64)) {
+        if let Some(v) = &self.0 {
+            if v.len() == 1 {
+                f(v[0].0, v[0].1);
+            } else {
+                let mut sorted = (**v).clone();
+                sorted.sort_unstable();
+                for (k, c) in sorted {
+                    f(k, c);
+                }
+            }
+        }
+    }
+}
+
 /// One distinct haplotype at one locus in one sample.
 pub struct Haplotype {
     pub seq: Vec<u8>,
@@ -92,9 +211,9 @@ pub struct Haplotype {
     /// Read pairs by overlap interval [start, end) in this haplotype's coordinates: the bases
     /// both reads covered. Joined (non-overlapping) pairs have an empty interval at the end of
     /// the forward segment.
-    pub spans: HashMap<(u32, u32), u64>,
+    pub spans: Spans,
     /// Read pairs by resolved disagreement: (position, forward base, reverse base, chosen base).
-    pub disagreements: HashMap<(u32, u8, u8, u8), u64>,
+    pub disagreements: Disagreements,
 }
 
 pub struct LocusEvidence {
@@ -336,27 +455,34 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
         merged.push((m, c));
     }
     ev.overlapping = ev.pairs_joined < ev.pairs_in - ev.pairs_dropped;
-    let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+    let hasher = hashbrown::DefaultHashBuilder::default();
+    let hash_seq = |s: &[u8]| std::hash::BuildHasher::hash_one(&hasher, s);
+    let mut index: HashTable<usize> = HashTable::new();
     for (mut m, c) in merged {
         resolve(&mut m.seq, &m.dz, &agreeing);
-        let k = *index.entry(m.seq.clone()).or_insert_with(|| {
+        let h_val = hash_seq(&m.seq);
+        let k = if let Some(&k) = index.find(h_val, |&idx| ev.haplotypes[idx].seq == m.seq) {
+            k
+        } else {
+            let k = ev.haplotypes.len();
             ev.haplotypes.push(Haplotype {
-                seq: m.seq.clone(),
+                seq: m.seq,
                 reads: 0,
                 pairs_with_disagreement: 0,
-                spans: HashMap::new(),
-                disagreements: HashMap::new(),
+                spans: Spans::Empty,
+                disagreements: Disagreements::default(),
             });
-            ev.haplotypes.len() - 1
-        });
+            index.insert_unique(h_val, k, |&idx| hash_seq(&ev.haplotypes[idx].seq));
+            k
+        };
         let h = &mut ev.haplotypes[k];
         h.reads += c;
         let span = if m.overlap == 0 { (m.start as u32, m.start as u32) } else { (m.start as u32, (m.start + m.overlap) as u32) };
-        *h.spans.entry(span).or_insert(0) += c;
+        h.spans.add(span, c);
         if !m.dz.is_empty() {
             h.pairs_with_disagreement += c;
             for d in &m.dz {
-                *h.disagreements.entry((d.pos as u32, d.f_base, d.r_base, m.seq[d.pos])).or_insert(0) += c;
+                h.disagreements.add((d.pos as u32, d.f_base, d.r_base, h.seq[d.pos]), c);
             }
         }
     }
@@ -417,20 +543,21 @@ fn samples(dir: &Path) -> Result<Vec<String>> {
 fn sample_evidence(
     dir: &Path,
     sample: &str,
-    targets: &[String],
+    targets: &HashSet<String>,
     ref_lens: &HashMap<String, usize>,
 ) -> Result<Vec<LocusEvidence>> {
     let suffix = format!("_{sample}_trimmed");
     let mut out = Vec::new();
-    for a in store::read(dir, sample)? {
+    store::for_each_amplicon(dir, sample, |a| {
         let Some(locus) = a.name.strip_suffix(&suffix) else {
-            continue;
+            return Ok(());
         };
-        if !targets.iter().any(|t| t == locus) {
-            continue;
+        if !targets.contains(locus) {
+            return Ok(());
         }
         out.push(evidence(locus, &a, ref_lens.get(locus).copied()));
-    }
+        Ok(())
+    })?;
     out.sort_by(|x, y| x.locus.cmp(&y.locus));
     Ok(out)
 }
@@ -459,6 +586,16 @@ fn write_evidence(dir: &Path, sample: &str, ev: &[LocusEvidence]) -> Result<()> 
     Ok(())
 }
 
+fn load_ref_lens(reference: Option<&Path>) -> Result<HashMap<String, usize>> {
+    match reference {
+        Some(p) => Ok(crate::annotate::read_fasta(p)?
+            .into_iter()
+            .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
+            .collect()),
+        None => Ok(HashMap::new()),
+    }
+}
+
 fn load_evidence(
     derep_dir: Option<&Path>,
     from_level1: Option<&Path>,
@@ -482,14 +619,10 @@ fn load_evidence(
             }
         }
         (Some(derep_dir), None) => {
-            let targets = target_names(amplicon_info.context("--derep-dir needs --amplicon-info")?)?;
-            let ref_lens: HashMap<String, usize> = match reference {
-                Some(p) => crate::annotate::read_fasta(p)?
-                    .into_iter()
-                    .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
-                    .collect(),
-                None => HashMap::new(),
-            };
+            let targets: HashSet<String> = target_names(amplicon_info.context("--derep-dir needs --amplicon-info")?)?
+                .into_iter()
+                .collect();
+            let ref_lens = load_ref_lens(reference)?;
             let names = samples(derep_dir)?;
             let threads = threads.max(1);
             let results: Vec<Result<Vec<LocusEvidence>>> = {
@@ -530,17 +663,221 @@ fn load_evidence(
     }
 }
 
+/// Processes `names` from `derep_dir` in parallel with a strictly bounded in-flight window
+/// (`<= max(2 * threads, 4)` samples), invoking `on_sample(sample, ev)` strictly in `names` order.
+fn stream_derep_ordered<F>(
+    derep_dir: &Path,
+    names: &[String],
+    targets: &HashSet<String>,
+    ref_lens: &HashMap<String, usize>,
+    threads: usize,
+    mut on_sample: F,
+) -> Result<()>
+where
+    F: FnMut(&str, Vec<LocusEvidence>) -> Result<()>,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let threads = threads.max(1).min(names.len().max(1));
+        if threads == 1 {
+            for s in names {
+                let ev = sample_evidence(derep_dir, s, targets, ref_lens)?;
+                on_sample(s, ev)?;
+            }
+            return Ok(());
+        }
+
+        let max_in_flight = (threads * 2).max(4);
+        let next_idx = AtomicUsize::new(0);
+        struct Shared {
+            next_to_write: usize,
+            ready: BTreeMap<usize, Result<Vec<LocusEvidence>>>,
+            abort: bool,
+        }
+        struct AbortGuard<'a>(&'a Mutex<Shared>, &'a Condvar);
+        impl Drop for AbortGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.abort = true;
+                self.1.notify_all();
+            }
+        }
+        let shared = Mutex::new(Shared { next_to_write: 0, ready: BTreeMap::new(), abort: false });
+        let cv_space = Condvar::new();
+        let cv_ready = Condvar::new();
+
+        std::thread::scope(|scope| -> Result<()> {
+            for _ in 0..threads {
+                let (next_idx, shared, cv_space, cv_ready) = (&next_idx, &shared, &cv_space, &cv_ready);
+                scope.spawn(move || loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= names.len() {
+                        break;
+                    }
+                    {
+                        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.abort && idx >= st.next_to_write + max_in_flight {
+                            st = cv_space.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.abort {
+                            break;
+                        }
+                    }
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sample_evidence(derep_dir, &names[idx], targets, ref_lens)
+                    })) {
+                        Ok(r) => r,
+                        Err(payload) => {
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unknown panic");
+                            Err(anyhow::anyhow!("worker panicked on sample {}: {msg}", names[idx]))
+                        }
+                    };
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.abort {
+                        break;
+                    }
+                    let is_err = res.is_err();
+                    st.ready.insert(idx, res);
+                    if is_err {
+                        st.abort = true;
+                        cv_space.notify_all();
+                    }
+                    cv_ready.notify_one();
+                    if is_err {
+                        break;
+                    }
+                });
+            }
+
+            let _guard = AbortGuard(&shared, &cv_space);
+            let mut err: Option<anyhow::Error> = None;
+            for expected in 0..names.len() {
+                let res = {
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    while !st.ready.contains_key(&expected) && !st.abort {
+                        st = cv_ready.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if let Some(item) = st.ready.remove(&expected) {
+                        st.next_to_write = expected + 1;
+                        cv_space.notify_all();
+                        item
+                    } else {
+                        // A worker aborted on a later index; surface its error cleanly.
+                        let worker_err = st
+                            .ready
+                            .values()
+                            .find_map(|r| r.as_ref().err().map(|e| anyhow::anyhow!("{e:#}")))
+                            .unwrap_or_else(|| anyhow::anyhow!("pass-1 worker aborted unexpectedly"));
+                        Err(worker_err)
+                    }
+                };
+                match res.and_then(|ev| on_sample(&names[expected], ev)) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        st.abort = true;
+                        cv_space.notify_all();
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        for s in names {
+            let ev = sample_evidence(derep_dir, s, targets, ref_lens)?;
+            on_sample(s, ev)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native")]
+fn calibrate_from_level1(
+    l1: &Path,
+    run: &str,
+    min_parent: u64,
+    wanted: Option<&HashSet<String>>,
+    threads: usize,
+) -> Result<crate::pass2::Calibration> {
+    let mut cb = crate::pass2::CalibrationBuilder::new(run.to_string(), min_parent);
+    crate::level1::for_each_major_haplotype(l1, run, min_parent, wanted, |_, loc, seq, reads| {
+        cb.observe_major(loc, seq, reads);
+    })?;
+    cb.begin_counts();
+    let chunk_size = (threads.max(1) * 2).max(4);
+    let mut reader = crate::level1::SampleReader::open_filtered(l1, run, wanted.cloned())?;
+    loop {
+        let chunk = reader.next_chunk(chunk_size)?;
+        if chunk.is_empty() {
+            break;
+        }
+        let batch_ev: Vec<Vec<LocusEvidence>> = chunk.into_iter().map(|(_, ev)| ev).collect();
+        cb.observe_counts_batch(&batch_ev, threads);
+    }
+    Ok(cb.finish())
+}
+
 /// `twain calibrate-run`: fits the run-level error model and writes it to a pinned file (R7).
 pub fn calibrate_run(opts: &CalibrateOptions) -> Result<()> {
-    let (run, names, results) = load_evidence(
-        opts.derep_dir.as_deref(),
-        opts.from_level1.as_deref(),
-        opts.amplicon_info.as_deref(),
-        opts.reference.as_deref(),
-        opts.run_name.as_deref(),
-        opts.threads,
-    )?;
-    let cal = crate::pass2::Calibration::fit(&results, &names, &run, opts.min_parent, opts.threads);
+    let (run, cal) = match (opts.derep_dir.as_deref(), opts.from_level1.as_deref()) {
+        (_, Some(l1)) => {
+            #[cfg(feature = "native")]
+            {
+                let run = opts.run_name.as_deref().context("--from-level1 needs --run-name")?;
+                let cal = calibrate_from_level1(l1, run, opts.min_parent, None, opts.threads)?;
+                (run.to_string(), cal)
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = l1;
+                anyhow::bail!("--from-level1 requires the `native` feature (Parquet support)")
+            }
+        }
+        (Some(derep_dir), None) => {
+            let targets: HashSet<String> = target_names(opts.amplicon_info.as_deref().context("--derep-dir needs --amplicon-info")?)?
+                .into_iter()
+                .collect();
+            let ref_lens = load_ref_lens(opts.reference.as_deref())?;
+            let names = samples(derep_dir)?;
+            let run = opts.run_name.clone().unwrap_or_else(|| default_run_name(derep_dir));
+            let mut cb = crate::pass2::CalibrationBuilder::new(run.clone(), opts.min_parent);
+            stream_derep_ordered(derep_dir, &names, &targets, &ref_lens, opts.threads, |_, ev| {
+                cb.observe_majors(&ev);
+                Ok(())
+            })?;
+            cb.begin_counts();
+            let chunk_size = (opts.threads.max(1) * 2).max(4);
+            let mut buf: Vec<Vec<LocusEvidence>> = Vec::with_capacity(chunk_size);
+            stream_derep_ordered(derep_dir, &names, &targets, &ref_lens, opts.threads, |_, ev| {
+                buf.push(ev);
+                if buf.len() >= chunk_size {
+                    cb.observe_counts_batch(&buf, opts.threads);
+                    buf.clear();
+                }
+                Ok(())
+            })?;
+            if !buf.is_empty() {
+                cb.observe_counts_batch(&buf, opts.threads);
+            }
+            (run, cb.finish())
+        }
+        (None, None) => anyhow::bail!("give --derep-dir or --from-level1"),
+    };
     cal.write(&opts.out)?;
     eprintln!(
         "calibrated run {run} ({} samples, hash {}) -> {}",
@@ -551,7 +888,442 @@ pub fn calibrate_run(opts: &CalibrateOptions) -> Result<()> {
     Ok(())
 }
 
+fn write_cluster_rows<W: std::io::Write>(
+    w: &mut W,
+    sample: &str,
+    ev: &[LocusEvidence],
+    chosen: &[Vec<usize>],
+    allele_ids: &mut HashMap<(String, Vec<u8>), String>,
+    per_locus: &mut HashMap<String, usize>,
+) -> Result<()> {
+    for (l, idx) in ev.iter().zip(chosen) {
+        let calls: Vec<&Haplotype> = idx.iter().map(|&k| &l.haplotypes[k]).collect();
+        let total: u64 = calls.iter().map(|h| h.reads).sum();
+        for h in &calls {
+            let id = allele_ids
+                .entry((l.locus.clone(), h.seq.clone()))
+                .or_insert_with(|| {
+                    let n = per_locus.entry(l.locus.clone()).or_insert(0);
+                    *n += 1;
+                    format!("{}.{}", l.locus, n)
+                });
+            writeln!(
+                w,
+                "{sample}\t{}\t{}\t{}\t{id}\t{}\t{}",
+                l.locus,
+                String::from_utf8_lossy(&h.seq),
+                h.reads,
+                h.reads as f64 / total as f64,
+                calls.len()
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Streaming Pass 1 from `--derep-dir`: processes samples in parallel with bounded in-flight RAM,
+/// streaming Level-1 Parquet and (when `write_placeholder`) `dada2.clusters.txt` in sorted sample
+/// order, dropping each sample's `LocusEvidence` immediately. Returns `(run_name, all_sample_names)`.
+fn run_derep_pass1_streaming(opts: &Options, derep_dir: &Path, write_placeholder: bool) -> Result<(String, Vec<String>)> {
+    let targets: HashSet<String> = target_names(&opts.amplicon_info)?.into_iter().collect();
+    let ref_lens = load_ref_lens(opts.reference.as_deref())?;
+    let mut names = samples(derep_dir)?;
+    let run = opts.run_name.clone().unwrap_or_else(|| default_run_name(derep_dir));
+    let wanted: Option<HashSet<String>> = (!opts.samples.is_empty()).then(|| opts.samples.iter().cloned().collect());
+
+    if let Some(w) = &wanted {
+        for req in &opts.samples {
+            if !names.iter().any(|n| n == req) {
+                anyhow::bail!("--sample {req} not found in run {run}");
+            }
+        }
+        // Only filter before Pass 1 when not writing a full run's Level-1 partition.
+        if opts.level1_dir.is_none() {
+            names.retain(|n| w.contains(n));
+        }
+    }
+
+    #[cfg(feature = "native")]
+    let mut l1_writer = match &opts.level1_dir {
+        Some(dir) => Some(crate::level1::Level1Writer::create(dir, &run)?),
+        None => None,
+    };
+
+    let tmp_out = write_placeholder.then(|| {
+        let mut p = opts.out.as_os_str().to_os_string();
+        p.push(format!(".tmp.{}", std::process::id()));
+        PathBuf::from(p)
+    });
+    let mut out_w = match &tmp_out {
+        Some(p) => {
+            let mut w = BufWriter::with_capacity(256 * 1024, File::create(p)?);
+            w.write_all(CLUSTERS_HEADER.as_bytes())?;
+            Some(w)
+        }
+        None => None,
+    };
+    let mut allele_ids: HashMap<(String, Vec<u8>), String> = HashMap::new();
+    let mut per_locus: HashMap<String, usize> = HashMap::new();
+
+    let stream_res = stream_derep_ordered(derep_dir, &names, &targets, &ref_lens, opts.threads, |sample, ev| {
+        #[cfg(feature = "native")]
+        if let Some(w) = &mut l1_writer {
+            w.write_sample(sample, &ev)?;
+        }
+        if write_placeholder && wanted.as_ref().map_or(true, |w| w.contains(sample)) {
+            if let Some(dir) = &opts.evidence_dir {
+                write_evidence(dir, sample, &ev)?;
+            }
+            let chosen: Vec<Vec<usize>> = ev.iter().map(|l| decide(l, opts)).collect();
+            if let Some(w) = &mut out_w {
+                write_cluster_rows(w, sample, &ev, &chosen, &mut allele_ids, &mut per_locus)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = stream_res {
+        drop(out_w);
+        if let Some(p) = &tmp_out {
+            let _ = fs::remove_file(p);
+        }
+        return Err(e);
+    }
+
+    #[cfg(feature = "native")]
+    if let Some(w) = l1_writer {
+        w.finish()?;
+    }
+    if let Some(mut w) = out_w {
+        w.flush()?;
+        drop(w);
+        if let Some(p) = &tmp_out {
+            fs::rename(p, &opts.out)?;
+        }
+    }
+    Ok((run, names))
+}
+
+#[cfg(feature = "native")]
+/// Wraps `level1::SampleReader` and optionally merges in any zero-locus samples from `all_names`
+/// (sorted) so combined `--derep-dir --level1-dir --model` runs preserve empty samples identically
+/// to in-memory `load_evidence`.
+struct MergedSampleStream {
+    reader: crate::level1::SampleReader,
+    pending: Option<(String, Vec<LocusEvidence>)>,
+    all_names: Option<Vec<String>>,
+    all_idx: usize,
+    wanted: Option<HashSet<String>>,
+}
+
+#[cfg(feature = "native")]
+impl MergedSampleStream {
+    fn open(l1: &Path, run: &str, wanted: Option<HashSet<String>>, all_names: Option<Vec<String>>) -> Result<Self> {
+        let mut reader = crate::level1::SampleReader::open_filtered(l1, run, wanted.clone())?;
+        let pending = reader.next_sample()?;
+        Ok(Self { reader, pending, all_names, all_idx: 0, wanted })
+    }
+
+    fn next_sample(&mut self) -> Result<Option<(String, Vec<LocusEvidence>)>> {
+        let Some(names) = &self.all_names else {
+            let cur = self.pending.take();
+            if cur.is_some() {
+                self.pending = self.reader.next_sample()?;
+            }
+            return Ok(cur);
+        };
+        while self.all_idx < names.len() {
+            let name = &names[self.all_idx];
+            self.all_idx += 1;
+            if self.wanted.as_ref().is_some_and(|w| !w.contains(name)) {
+                continue;
+            }
+            if self.pending.as_ref().is_some_and(|(s, _)| s == name) {
+                let cur = self.pending.take().unwrap();
+                self.pending = self.reader.next_sample()?;
+                return Ok(Some(cur));
+            }
+            return Ok(Some((name.clone(), Vec::new())));
+        }
+        Ok(None)
+    }
+
+    fn next_chunk(&mut self, limit: usize) -> Result<Vec<(String, Vec<LocusEvidence>)>> {
+        let mut out = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            match self.next_sample()? {
+                Some(item) => out.push(item),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "native")]
+fn run_from_level1_streaming(opts: &Options, l1: &Path, run: &str, all_names: Option<Vec<String>>) -> Result<()> {
+    let wanted: Option<HashSet<String>> = (!opts.samples.is_empty()).then(|| opts.samples.iter().cloned().collect());
+    // Validate requested `--sample` names before opening/truncating any output files.
+    if !opts.samples.is_empty() {
+        let available: HashSet<String> = match &all_names {
+            Some(names) => names.iter().cloned().collect(),
+            None => crate::level1::list_samples(l1, run, wanted.as_ref())?,
+        };
+        for w in &opts.samples {
+            if !available.contains(w) {
+                anyhow::bail!("--sample {w} not found in run {run}");
+            }
+        }
+    }
+
+    let Some(params) = &opts.model else {
+        let mut out_w = BufWriter::with_capacity(256 * 1024, File::create(&opts.out)?);
+        out_w.write_all(CLUSTERS_HEADER.as_bytes())?;
+        let mut allele_ids: HashMap<(String, Vec<u8>), String> = HashMap::new();
+        let mut per_locus: HashMap<String, usize> = HashMap::new();
+        let mut stream = MergedSampleStream::open(l1, run, wanted, all_names)?;
+        while let Some((sample, ev)) = stream.next_sample()? {
+            if let Some(dir) = &opts.evidence_dir {
+                write_evidence(dir, &sample, &ev)?;
+            }
+            let chosen: Vec<Vec<usize>> = ev.iter().map(|l| decide(l, opts)).collect();
+            write_cluster_rows(&mut out_w, &sample, &ev, &chosen, &mut allele_ids, &mut per_locus)?;
+        }
+        out_w.flush()?;
+        return Ok(());
+    };
+
+    let threads = opts.threads.max(1);
+    let (cal, loo) = match &opts.calibration {
+        Some(path) => {
+            let cal = crate::pass2::Calibration::read(path)?;
+            let loo = !cal.run_name.is_empty() && cal.run_name == run;
+            (cal, loo)
+        }
+        None => {
+            let cal = calibrate_from_level1(l1, run, params.min_parent, wanted.as_ref(), threads)?;
+            (cal, true)
+        }
+    };
+    let site_rates = params.jackpot.as_ref().is_some_and(|j| j.site_rates);
+    let ctx = crate::pass2::CalibratedContext::new(cal, loo, site_rates);
+
+    let mut out_w = BufWriter::with_capacity(256 * 1024, File::create(&opts.out)?);
+    out_w.write_all(CLUSTERS_HEADER.as_bytes())?;
+    let mut cands_w = BufWriter::with_capacity(256 * 1024, File::create(opts.out.with_file_name("candidates.tsv"))?);
+    cands_w.write_all(b"sample\tlocus\tasv\tpairs\tlocus_pairs\tlog10_tail\tlog10_odds\tedits\tgenomes\tcalled\n")?;
+    let mut samples_w = BufWriter::with_capacity(64 * 1024, File::create(opts.out.with_file_name("samples.tsv"))?);
+    samples_w.write_all(SAMPLES_HEADER.as_bytes())?;
+    let mut genomes_w = if params.jackpot.is_some() {
+        let mut w = BufWriter::with_capacity(64 * 1024, File::create(opts.out.with_file_name("genomes.tsv"))?);
+        w.write_all(b"sample\tgenomes\tdamage\n")?;
+        Some(w)
+    } else {
+        None
+    };
+
+    let mut contam_stream = opts.contamination.as_ref().map(|cp| {
+        crate::contam::StreamingContam::new(crate::contam::Params {
+            negative_patterns: cp.negative_patterns.clone(),
+            default_rate: cp.default_rate,
+            match_fraction: cp.match_fraction,
+            rate_quantile: cp.rate_quantile,
+            max_negative_fraction: cp.max_negative_fraction,
+            plate_match: cp.plate_match,
+        })
+    });
+    let mut direct_calls_w = if contam_stream.is_none() {
+        let mut w = BufWriter::with_capacity(256 * 1024, File::create(opts.out.with_file_name("calls.tsv"))?);
+        w.write_all(CALLS_HEADER.as_bytes())?;
+        Some(w)
+    } else {
+        None
+    };
+
+    let mut allele_ids: HashMap<(String, Vec<u8>), String> = HashMap::new();
+    let mut per_locus: HashMap<String, usize> = HashMap::new();
+    let chunk_size = (threads * 2).max(4);
+    let mut stream = MergedSampleStream::open(l1, run, wanted.clone(), all_names)?;
+
+    loop {
+        let chunk = stream.next_chunk(chunk_size)?;
+        if chunk.is_empty() {
+            break;
+        }
+        let called_chunk: Vec<crate::pass2::SampleCallResult> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            if threads > 1 && chunk.len() > 1 {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let next = AtomicUsize::new(0);
+                let n = chunk.len();
+                let mut pairs: Vec<(usize, crate::pass2::SampleCallResult)> = std::thread::scope(|scope| {
+                    let (chunk, ctx, params, next) = (&chunk, &ctx, params, &next);
+                    let handles: Vec<_> = (0..threads.min(n))
+                        .map(|_| {
+                            scope.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let i = next.fetch_add(1, Ordering::Relaxed);
+                                    if i >= n {
+                                        break;
+                                    }
+                                    let (name, ev) = &chunk[i];
+                                    local.push((i, crate::pass2::call_sample_calibrated(ctx, ev, name, params)));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                });
+                pairs.sort_by_key(|(i, _)| *i);
+                pairs.into_iter().map(|(_, r)| r).collect()
+            } else {
+                chunk
+                    .iter()
+                    .map(|(name, ev)| crate::pass2::call_sample_calibrated(&ctx, ev, name, params))
+                    .collect()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                chunk
+                    .iter()
+                    .map(|(name, ev)| crate::pass2::call_sample_calibrated(&ctx, ev, name, params))
+                    .collect()
+            }
+        };
+
+        for ((sample, ev), res) in chunk.into_iter().zip(called_chunk) {
+            let (prior, n, dmg) = (res.prior_genomes, res.genomes, res.damage);
+            if let Some(w) = &mut genomes_w {
+                writeln!(w, "{sample}\t{n:.1}\t{dmg:.2e}")?;
+            }
+            if let Some(dir) = &opts.evidence_dir {
+                write_evidence(dir, &sample, &ev)?;
+            }
+
+            let mut loci_called = 0usize;
+            let mut chosen: Vec<Vec<usize>> = Vec::with_capacity(ev.len());
+            let mut contam_rows = Vec::new();
+
+            for (li, (l, cs)) in ev.iter().zip(&res.candidates).enumerate() {
+                let tot: u64 = l.haplotypes.iter().map(|h| h.reads).sum();
+                let mut called_idx = Vec::new();
+                for c in cs {
+                    let h = &l.haplotypes[c.hap];
+                    writeln!(
+                        cands_w,
+                        "{sample}\t{}\t{}\t{}\t{tot}\t{:.3}\t{:.3}\t{}\t{n:.1}\t{}",
+                        l.locus,
+                        String::from_utf8_lossy(&h.seq),
+                        h.reads,
+                        c.log10_tail,
+                        c.log10_odds,
+                        c.edits,
+                        c.called as u8
+                    )?;
+                    if c.called {
+                        let is_minor = !called_idx.is_empty();
+                        called_idx.push(c.hap);
+                        let share = h.reads as f64 / tot as f64;
+                        let needs_prior = !c.log10_tail.is_nan() && c.log10_tail >= -params.log10p;
+                        let exp_tpl = if n.is_finite() { format!("{:.2}", share * n) } else { "NA".to_string() };
+                        let tail_s = if c.log10_tail.is_nan() { "major".to_string() } else { format!("{:.3}", c.log10_tail) };
+                        let fl = c.flags.join(";");
+                        if contam_stream.is_some() {
+                            let prefix = format!(
+                                "{sample}\t{}\t{}\t{}\t{share:.4}\t{tail_s}\t{:.3}\t{needs_prior}\t{exp_tpl}\t{:.2}\t{:.2e}\t{:.3}\t{:.2}",
+                                l.locus,
+                                String::from_utf8_lossy(&h.seq),
+                                h.reads,
+                                c.log10_odds,
+                                c.scores.chimera_score,
+                                c.scores.stutter_rate,
+                                c.scores.damage_delta,
+                                c.scores.single_read_ratio,
+                            );
+                            contam_rows.push((l.locus.clone(), h.seq.clone(), h.reads, li, c.hap, is_minor, prefix, fl));
+                        } else if let Some(cw) = &mut direct_calls_w {
+                            writeln!(
+                                cw,
+                                "{sample}\t{}\t{}\t{}\t{share:.4}\t{tail_s}\t{:.3}\t{needs_prior}\t{exp_tpl}\t{:.2}\t{:.2e}\t{:.3}\t{:.2}\tNA\tNA\t{fl}",
+                                l.locus,
+                                String::from_utf8_lossy(&h.seq),
+                                h.reads,
+                                c.log10_odds,
+                                c.scores.chimera_score,
+                                c.scores.stutter_rate,
+                                c.scores.damage_delta,
+                                c.scores.single_read_ratio,
+                            )?;
+                        }
+                    }
+                }
+                loci_called += !called_idx.is_empty() as usize;
+                chosen.push(called_idx);
+            }
+
+            let pairs: u64 = ev.iter().flat_map(|l| &l.haplotypes).map(|h| h.reads).sum();
+            let prior_s = prior.map_or_else(|| "NA".to_string(), |p| format!("{p:.1}"));
+            let det = if n.is_finite() { (1.0 / n).min(1.0) } else { f64::NAN };
+            writeln!(samples_w, "{sample}\t{pairs}\t{loci_called}\t{prior_s}\t{n:.1}\t{dmg:.2e}\t{det:.4}")?;
+            write_cluster_rows(&mut out_w, &sample, &ev, &chosen, &mut allele_ids, &mut per_locus)?;
+
+            if let Some(sc) = &mut contam_stream {
+                sc.observe_sample_rows(&sample, &ev, contam_rows);
+            }
+        }
+    }
+
+    out_w.flush()?;
+    cands_w.flush()?;
+    samples_w.flush()?;
+    if let Some(mut w) = genomes_w {
+        w.flush()?;
+    }
+    if let Some(mut w) = direct_calls_w {
+        w.flush()?;
+    }
+
+    if let Some(mut sc) = contam_stream {
+        crate::level1::for_each_haplotype_reads(l1, run, wanted.as_ref(), |_, locus, seq, pairs| {
+            sc.observe_haplotype_total(locus, seq, pairs);
+        })?;
+        let mut calls_w = BufWriter::with_capacity(256 * 1024, File::create(opts.out.with_file_name("calls.tsv"))?);
+        let mut flags_w = BufWriter::with_capacity(64 * 1024, File::create(opts.out.with_file_name("flags.tsv"))?);
+        let mut contam_w = BufWriter::with_capacity(64 * 1024, File::create(opts.out.with_file_name("contamination.tsv"))?);
+        sc.finish_to_writers(&mut calls_w, &mut flags_w, &mut contam_w)?;
+        calls_w.flush()?;
+        flags_w.flush()?;
+        contam_w.flush()?;
+    }
+
+    Ok(())
+}
+
 pub fn run(opts: &Options) -> Result<()> {
+    // Fast streaming path 1: `--from-level1` (for `--model`, or placeholder without `--contamination`).
+    #[cfg(feature = "native")]
+    if let Some(l1) = opts.from_level1.as_deref() {
+        if opts.model.is_some() || opts.contamination.is_none() {
+            let run = opts.run_name.as_deref().context("--from-level1 needs --run-name")?;
+            return run_from_level1_streaming(opts, l1, run, None);
+        }
+    }
+
+    // Fast streaming path 2: `--derep-dir` without `--model` or `--contamination` (Stage 1 Pass 1 -> Level-1 Parquet).
+    if let (Some(derep_dir), None, None) = (opts.derep_dir.as_deref(), &opts.model, &opts.contamination) {
+        run_derep_pass1_streaming(opts, derep_dir, true)?;
+        return Ok(());
+    }
+
+    // Fast streaming path 3: `--derep-dir` + `--level1-dir` + `--model` (stream Pass 1 to disk,
+    // then stream Pass 2 back from the newly written Level-1 Parquet, preserving zero-locus samples).
+    #[cfg(feature = "native")]
+    if let (Some(derep_dir), Some(l1_dir), Some(_)) = (opts.derep_dir.as_deref(), opts.level1_dir.as_deref(), &opts.model) {
+        let (run, all_names) = run_derep_pass1_streaming(opts, derep_dir, false)?;
+        return run_from_level1_streaming(opts, l1_dir, &run, Some(all_names));
+    }
+
     let (run, mut names, mut results) = load_evidence(
         opts.derep_dir.as_deref(),
         opts.from_level1.as_deref(),
@@ -839,24 +1611,20 @@ pub fn encode_evidence(ev: &[LocusEvidence]) -> Result<Vec<u8>> {
             raw.extend_from_slice(&h.seq);
             raw.extend_from_slice(&h.reads.to_le_bytes());
             raw.extend_from_slice(&h.pairs_with_disagreement.to_le_bytes());
-            let mut spans: Vec<_> = h.spans.iter().map(|(&k, &v)| (k, v)).collect();
-            spans.sort_unstable();
-            raw.extend_from_slice(&(spans.len() as u32).to_le_bytes());
-            for ((s, e), c) in spans {
+            raw.extend_from_slice(&(h.spans.len() as u32).to_le_bytes());
+            h.spans.for_each_sorted(|(s, e), c| {
                 raw.extend_from_slice(&s.to_le_bytes());
                 raw.extend_from_slice(&e.to_le_bytes());
                 raw.extend_from_slice(&c.to_le_bytes());
-            }
-            let mut dz: Vec<_> = h.disagreements.iter().map(|(&k, &v)| (k, v)).collect();
-            dz.sort_unstable();
-            raw.extend_from_slice(&(dz.len() as u32).to_le_bytes());
-            for ((pos, fb, rb, ch), c) in dz {
+            });
+            raw.extend_from_slice(&(h.disagreements.len() as u32).to_le_bytes());
+            h.disagreements.for_each_sorted(|(pos, fb, rb, ch), c| {
                 raw.extend_from_slice(&pos.to_le_bytes());
                 raw.push(fb);
                 raw.push(rb);
                 raw.push(ch);
                 raw.extend_from_slice(&c.to_le_bytes());
-            }
+            });
         }
     }
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(1));
@@ -905,20 +1673,20 @@ pub fn decode_evidence(bytes: &[u8]) -> Result<Vec<LocusEvidence>> {
             let reads = u64_le(&mut pos)?;
             let pairs_with_disagreement = u64_le(&mut pos)?;
             let n_spans = u32_le(&mut pos)? as usize;
-            let mut spans = HashMap::with_capacity(n_spans);
+            let mut spans = Spans::Empty;
             for _ in 0..n_spans {
                 let s = u32_le(&mut pos)?;
                 let e = u32_le(&mut pos)?;
                 let c = u64_le(&mut pos)?;
-                spans.insert((s, e), c);
+                spans.add((s, e), c);
             }
             let n_dz = u32_le(&mut pos)? as usize;
-            let mut disagreements = HashMap::with_capacity(n_dz);
+            let mut disagreements = Disagreements::default();
             for _ in 0..n_dz {
                 let p = u32_le(&mut pos)?;
                 let b = take(&mut pos, 3)?;
                 let c = u64_le(&mut pos)?;
-                disagreements.insert((p, b[0], b[1], b[2]), c);
+                disagreements.add((p, b[0], b[1], b[2]), c);
             }
             haplotypes.push(Haplotype { seq, reads, pairs_with_disagreement, spans, disagreements });
         }
@@ -945,22 +1713,19 @@ pub struct SingleSampleCall {
     pub detection_share: f64,
 }
 
-/// Calls one sample independently against a pinned `Calibration` (R7 batch-invariant), emitting
-/// exact `dada2.clusters.txt`, `calls.tsv`, and `samples.tsv` rows with zero disk I/O.
-pub fn call_sample_with_calibration(
+/// Calls one sample independently against a shared `CalibratedContext` (R7 batch-invariant),
+/// emitting exact `dada2.clusters.txt`, `calls.tsv`, and `samples.tsv` rows with zero disk I/O
+/// and zero cloning of `Calibration` or `db`.
+pub fn call_sample_with_context(
     sample: &str,
-    ev: Vec<LocusEvidence>,
-    cal: crate::pass2::Calibration,
+    ev: &[LocusEvidence],
+    ctx: &crate::pass2::CalibratedContext,
     params: &crate::pass2::Params,
-    leave_one_out: bool,
 ) -> Result<SingleSampleCall> {
-    let names = vec![sample.to_string()];
-    let results = vec![ev];
-    let model = crate::pass2::from_calibration(cal, &results, &names, params, leave_one_out, 1);
-    let prior = model.prior_genomes(0);
-    let n = model.genomes(0);
-    let dmg = model.damage(0);
-    let ev = &results[0];
+    let res = crate::pass2::call_sample_calibrated(ctx, ev, sample, params);
+    let prior = res.prior_genomes;
+    let n = res.genomes;
+    let dmg = res.damage;
 
     let mut clusters_rows = String::new();
     let mut calls_rows = String::new();
@@ -968,8 +1733,7 @@ pub fn call_sample_with_calibration(
     let mut total_calls = 0usize;
     let mut minor_calls = 0usize;
 
-    for l in ev {
-        let cs = crate::pass2::call_locus(l, 0, &model, params);
+    for (l, cs) in ev.iter().zip(&res.candidates) {
         let called: Vec<&crate::pass2::Candidate> = cs.iter().filter(|c| c.called).collect();
         if called.is_empty() {
             continue;
@@ -1031,6 +1795,20 @@ pub fn call_sample_with_calibration(
         damage: dmg,
         detection_share: det,
     })
+}
+
+/// Calls one sample independently against a pinned `Calibration` (R7 batch-invariant), emitting
+/// exact `dada2.clusters.txt`, `calls.tsv`, and `samples.tsv` rows with zero disk I/O.
+pub fn call_sample_with_calibration(
+    sample: &str,
+    ev: Vec<LocusEvidence>,
+    cal: crate::pass2::Calibration,
+    params: &crate::pass2::Params,
+    leave_one_out: bool,
+) -> Result<SingleSampleCall> {
+    let site_rates = params.jackpot.as_ref().is_some_and(|j| j.site_rates);
+    let ctx = crate::pass2::CalibratedContext::new(cal, leave_one_out, site_rates);
+    call_sample_with_context(sample, &ev, &ctx, params)
 }
 
 #[cfg(test)]

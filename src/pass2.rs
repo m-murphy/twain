@@ -497,14 +497,20 @@ fn haps(l: &LocusEvidence) -> Vec<Hap<'_>> {
         .map(|h| Hap {
             seq: &h.seq,
             pairs: h.reads,
-            span: h
-                .spans
-                .iter()
-                .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
-                .map(|(s, _)| *s)
-                .unwrap_or((0, 0)),
+            span: h.spans.modal(),
         })
         .collect()
+}
+
+/// Read-only view of run-level rates for calling and per-sample N/damage estimation.
+trait RateModel {
+    fn cls_rate(&self, c: &Class) -> Option<f64>;
+    fn rate_by_id(&self, locus: &str, id: u32, e: &Edit, floor: f64, sample: u32) -> f64;
+    fn rate(&self, locus: &str, parent: &[u8], span: (u32, u32), e: &Edit, sample: u32) -> f64;
+    fn others_recurrent(&self, key: &(String, u32, Edit), sample: u32) -> usize;
+    fn templates(&self, sample: u32, tot: u64, pairs: u64, j: &Jackpot) -> f64;
+    fn sample_damage(&self, sample: u32) -> f64;
+    fn sample_genomes(&self, sample: u32) -> f64;
 }
 
 /// Run-level error model, with per-sample counts kept for leave-one-out rates.
@@ -604,12 +610,67 @@ struct SampleCounts {
     tail: Tail,
 }
 
+impl RateModel for Model {
+    fn cls_rate(&self, c: &Class) -> Option<f64> {
+        self.cls.get(c).copied()
+    }
+
+    fn rate_by_id(&self, locus: &str, id: u32, e: &Edit, floor: f64, sample: u32) -> f64 {
+        Model::rate_by_id(self, locus, id, e, floor, sample)
+    }
+
+    fn rate(&self, locus: &str, parent: &[u8], span: (u32, u32), e: &Edit, sample: u32) -> f64 {
+        Model::rate(self, locus, parent, span, e, sample)
+    }
+
+    fn others_recurrent(&self, key: &(String, u32, Edit), sample: u32) -> usize {
+        if let Some(rec) = &self.recurrent {
+            let total = *rec.get(key).unwrap_or(&0) as usize;
+            if self.leave_one_out {
+                let own_y = self.y.get(key).map_or(0, |v| own(v, sample));
+                let own_n = self.n.get(&(key.0.clone(), key.1)).map_or(0, |v| own(v, sample));
+                let is_own = (own_y > 0 && (own_y as f64) >= 0.001 * own_n.max(1) as f64) as usize;
+                total.saturating_sub(is_own)
+            } else {
+                total
+            }
+        } else {
+            self.y.get(key).map_or(0, |v| {
+                let nv = &self.n[&(key.0.clone(), key.1)];
+                v.1.iter().filter(|(o, y)| *o != sample && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
+            })
+        }
+    }
+
+    fn templates(&self, sample: u32, tot: u64, pairs: u64, j: &Jackpot) -> f64 {
+        Model::templates(self, sample, tot, pairs, j)
+    }
+
+    fn sample_damage(&self, sample: u32) -> f64 {
+        self.damage[sample as usize]
+    }
+
+    fn sample_genomes(&self, sample: u32) -> f64 {
+        self.n_genomes[sample as usize]
+    }
+}
+
 /// Parent pairs, one-edit error pairs (each charged to its most abundant one-edit parent), class
 /// opportunities and, with jackpots, the error tail, for one sample.
 fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect: bool) -> SampleCounts {
+    sample_counts_for(ev, m.median_depth[si], &m.alleles, p, collect)
+}
+
+fn sample_counts_for(
+    ev: &[LocusEvidence],
+    median_depth: f64,
+    alleles: &HashMap<String, HashMap<Vec<u8>, u32>>,
+    p: &Params,
+    collect: bool,
+) -> SampleCounts {
     let mut c = SampleCounts { n: Vec::new(), y: Vec::new(), cls_y: HashMap::new(), cls_opp: HashMap::new(), tail: Tail::default() };
     for l in ev {
-        let Some(real) = m.alleles.get(&l.locus) else { continue };
+        let Some(real) = alleles.get(&l.locus) else { continue };
         let hs = haps(l);
         let parents: Vec<(&Hap, u32)> =
             hs.iter().filter(|h| h.pairs >= p.min_parent).filter_map(|h| real.get(h.seq).map(|&id| (h, id))).collect();
@@ -617,7 +678,7 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
             continue;
         }
         let depth: u64 = hs.iter().map(|h| h.pairs).sum();
-        let ratio = p.jackpot.as_ref().map_or(1.0, |j| (depth as f64 / m.median_depth[si]).clamp(j.min_depth_ratio, j.max_depth_ratio));
+        let ratio = p.jackpot.as_ref().map_or(1.0, |j| (depth as f64 / median_depth).clamp(j.min_depth_ratio, j.max_depth_ratio));
         for (h, id) in &parents {
             c.n.push(((l.locus.clone(), *id), h.pairs));
             opportunities(h.seq, h.span, &mut c.cls_opp, h.pairs as f64);
@@ -675,19 +736,18 @@ fn sample_counts(ev: &[LocusEvidence], si: usize, m: &Model, p: &Params, collect
     c
 }
 
-fn median_depths(evidence: &[Vec<LocusEvidence>]) -> Vec<f64> {
-    evidence
+fn sample_median_depth(ev: &[LocusEvidence]) -> f64 {
+    let mut d: Vec<u64> = ev
         .iter()
-        .map(|ev| {
-            let mut d: Vec<u64> = ev
-                .iter()
-                .map(|l| l.haplotypes.iter().map(|h| h.reads).sum())
-                .filter(|&x| x > 0)
-                .collect();
-            d.sort();
-            d.get(d.len() / 2).copied().unwrap_or(1) as f64
-        })
-        .collect()
+        .map(|l| l.haplotypes.iter().map(|h| h.reads).sum())
+        .filter(|&x| x > 0)
+        .collect();
+    d.sort();
+    d.get(d.len() / 2).copied().unwrap_or(1) as f64
+}
+
+fn median_depths(evidence: &[Vec<LocusEvidence>]) -> Vec<f64> {
+    evidence.iter().map(|ev| sample_median_depth(ev)).collect()
 }
 
 fn run_indexed<T: Send, F: Fn(usize) -> T + Sync>(len: usize, threads: usize, f: F) -> Vec<(usize, T)> {
@@ -1083,15 +1143,22 @@ impl CalibrationBuilder {
         }
     }
 
+    /// Pass 1 (single-row): register a rank-0 major haplotype directly from a level-1 scan.
+    pub fn observe_major(&mut self, locus: &str, seq: &[u8], reads: u64) {
+        if reads >= self.min_parent {
+            let a = self.alleles.entry(locus.to_string()).or_default();
+            if !a.contains_key(seq) {
+                let k = a.len() as u32;
+                a.insert(seq.to_vec(), k);
+            }
+        }
+    }
+
     /// Pass 1: register any major allele (`reads >= min_parent`) from one sample.
     pub fn observe_majors(&mut self, ev: &[LocusEvidence]) {
         for l in ev {
             if let Some(h) = l.haplotypes.first() {
-                if h.reads >= self.min_parent {
-                    let a = self.alleles.entry(l.locus.clone()).or_default();
-                    let k = a.len() as u32;
-                    a.entry(h.seq.clone()).or_insert(k);
-                }
+                self.observe_major(&l.locus, &h.seq, h.reads);
             }
         }
     }
@@ -1113,14 +1180,7 @@ impl CalibrationBuilder {
         });
     }
 
-    /// Pass 2: accumulate parent pairs, error pairs, recurrence counts, and class opportunities
-    /// from one sample, then drop the sample.
-    pub fn observe_counts(&mut self, ev: &[LocusEvidence]) {
-        if self.stub.is_none() {
-            self.begin_counts();
-        }
-        let m = self.stub.as_ref().unwrap();
-        let c = sample_counts(ev, 0, m, &self.params, false);
+    fn merge_sample_counts(&mut self, c: SampleCounts) {
         self.n_samples += 1;
         let mut own_n: HashMap<(String, u32), u64> = HashMap::new();
         for (k, x) in c.n {
@@ -1143,6 +1203,34 @@ impl CalibrationBuilder {
         }
         for (k, x) in c.cls_opp {
             *self.cls_opp.entry(k).or_insert(0.0) += x;
+        }
+    }
+
+    /// Pass 2: accumulate parent pairs, error pairs, recurrence counts, and class opportunities
+    /// from one sample, then drop the sample.
+    pub fn observe_counts(&mut self, ev: &[LocusEvidence]) {
+        if self.stub.is_none() {
+            self.begin_counts();
+        }
+        let m = self.stub.as_ref().unwrap();
+        let c = sample_counts(ev, 0, m, &self.params, false);
+        self.merge_sample_counts(c);
+    }
+
+    /// Pass 2 (parallel chunk): accumulate a bounded batch of samples in parallel across
+    /// `threads`, merging in batch order for exact bit-for-bit reproducibility.
+    pub fn observe_counts_batch(&mut self, batch: &[Vec<LocusEvidence>], threads: usize) {
+        if batch.is_empty() {
+            return;
+        }
+        if self.stub.is_none() {
+            self.begin_counts();
+        }
+        let m = self.stub.as_ref().unwrap();
+        let params = &self.params;
+        let per_sample = run_indexed(batch.len(), threads.max(1), |i| sample_counts(&batch[i], 0, m, params, false));
+        for (_, c) in per_sample {
+            self.merge_sample_counts(c);
         }
     }
 
@@ -1252,13 +1340,165 @@ fn is_damage(from: u8, to: u8) -> bool {
     matches!((from, to), (b'C', b'T') | (b'G', b'A'))
 }
 
+/// Shared read-only context for streaming per-sample calling against a pinned `Calibration` (R7).
+///
+/// Built once per run/worker and shared immutably across threads without cloning `Calibration` or
+/// mutating global per-sample count tables.
+pub struct CalibratedContext {
+    pub cal: Calibration,
+    pub leave_one_out: bool,
+    site_edits: Option<HashMap<(String, u32), Vec<Edit>>>,
+}
+
+impl CalibratedContext {
+    pub fn new(cal: Calibration, leave_one_out: bool, site_rates: bool) -> Self {
+        let site_edits = site_rates.then(|| {
+            let mut idx: HashMap<(String, u32), Vec<Edit>> = HashMap::new();
+            for (locus, id, e) in cal.y_total.keys() {
+                idx.entry((locus.clone(), *id)).or_default().push(e.clone());
+            }
+            for v in idx.values_mut() {
+                v.sort();
+            }
+            idx
+        });
+        Self { cal, leave_one_out, site_edits }
+    }
+}
+
+/// Output of calling one sample against a shared `CalibratedContext`.
+pub struct SampleCallResult {
+    pub prior_genomes: Option<f64>,
+    pub genomes: f64,
+    pub damage: f64,
+    pub candidates: Vec<Vec<Candidate>>,
+}
+
+struct SampleView<'a> {
+    pseudo: f64,
+    cal: &'a Calibration,
+    leave_one_out: bool,
+    own_n: HashMap<(String, u32), u64>,
+    own_y: HashMap<(String, u32, Edit), u64>,
+    n_genomes: f64,
+    median_depth: f64,
+    damage: f64,
+}
+
+impl<'a> RateModel for SampleView<'a> {
+    fn cls_rate(&self, c: &Class) -> Option<f64> {
+        self.cal.cls.get(c).copied()
+    }
+
+    fn rate_by_id(&self, locus: &str, id: u32, e: &Edit, floor: f64, _sample: u32) -> f64 {
+        let nk = (locus.to_string(), id);
+        let Some(&nt) = self.cal.n_total.get(&nk) else { return floor };
+        let yk = (nk.0.clone(), id, e.clone());
+        let yt = self.cal.y_total.get(&yk).copied().unwrap_or(0);
+        let y = (if self.leave_one_out { yt.saturating_sub(self.own_y.get(&yk).copied().unwrap_or(0)) } else { yt }) as f64;
+        let n = (if self.leave_one_out { nt.saturating_sub(self.own_n.get(&nk).copied().unwrap_or(0)) } else { nt }) as f64;
+        (y + self.pseudo * floor) / (n + self.pseudo)
+    }
+
+    fn rate(&self, locus: &str, parent: &[u8], span: (u32, u32), e: &Edit, sample: u32) -> f64 {
+        let floor = *self.cal.cls.get(&edit_class(parent, span, e)).unwrap_or(&DEFAULT_RATE);
+        let Some(&id) = self.cal.alleles.get(locus).and_then(|a| a.get(parent)) else {
+            return floor;
+        };
+        self.rate_by_id(locus, id, e, floor, sample)
+    }
+
+    fn others_recurrent(&self, key: &(String, u32, Edit), _sample: u32) -> usize {
+        let total = self.cal.recurrent.get(key).copied().unwrap_or(0) as usize;
+        if self.leave_one_out {
+            let own_y = self.own_y.get(key).copied().unwrap_or(0);
+            let own_n = self.own_n.get(&(key.0.clone(), key.1)).copied().unwrap_or(0);
+            let is_own = (own_y > 0 && (own_y as f64) >= 0.001 * own_n.max(1) as f64) as usize;
+            total.saturating_sub(is_own)
+        } else {
+            total
+        }
+    }
+
+    fn templates(&self, _sample: u32, tot: u64, pairs: u64, j: &Jackpot) -> f64 {
+        let ratio = (tot as f64 / self.median_depth).clamp(j.min_depth_ratio, j.max_depth_ratio);
+        (self.n_genomes * ratio * pairs as f64 / tot as f64).max(1.0)
+    }
+
+    fn sample_damage(&self, _sample: u32) -> f64 {
+        self.damage
+    }
+
+    fn sample_genomes(&self, _sample: u32) -> f64 {
+        self.n_genomes
+    }
+}
+
+/// Calls one sample independently against a shared `CalibratedContext` (bit-for-bit identical to
+/// `from_calibration` + `call_locus`, with O(1 sample) memory and zero cloning of `Calibration`).
+pub fn call_sample_calibrated(
+    ctx: &CalibratedContext,
+    ev: &[LocusEvidence],
+    sample_name: &str,
+    p: &Params,
+) -> SampleCallResult {
+    let median_depth = sample_median_depth(ev);
+    let collect = p.jackpot.is_some();
+    let c = sample_counts_for(ev, median_depth, &ctx.cal.alleles, p, collect);
+    let mut own_n: HashMap<(String, u32), u64> = HashMap::new();
+    let mut own_y: HashMap<(String, u32, Edit), u64> = HashMap::new();
+    if ctx.leave_one_out {
+        for (k, x) in c.n {
+            if ctx.cal.n_total.contains_key(&k) {
+                *own_n.entry(k).or_insert(0) += x;
+            }
+        }
+        for (k, x) in c.y {
+            if ctx.cal.y_total.contains_key(&k) {
+                *own_y.entry(k).or_insert(0) += x;
+            }
+        }
+    }
+    let mut view = SampleView {
+        pseudo: p.pseudo,
+        cal: &ctx.cal,
+        leave_one_out: ctx.leave_one_out,
+        own_n,
+        own_y,
+        n_genomes: f64::INFINITY,
+        median_depth,
+        damage: 0.0,
+    };
+    let prior_genomes = if let Some(j) = &p.jackpot {
+        let prior = j.densities.get(sample_name).map(|&d| (j.kappa * d).max(1.0));
+        let site_edits = if j.site_rates { ctx.site_edits.as_ref() } else { None };
+        let n = match (prior, j.sigma_n) {
+            (Some(n0), None) => n0,
+            (prior, sigma) => estimate_genomes(&c.tail, 0, &view, j, prior.zip(sigma), site_edits),
+        };
+        let d = estimate_damage(&c.tail, 0, n, &view, j);
+        view.n_genomes = n;
+        view.damage = d;
+        prior
+    } else {
+        None
+    };
+    let candidates = ev.iter().map(|l| call_locus_with(l, 0, &view, p)).collect();
+    SampleCallResult {
+        prior_genomes,
+        genomes: view.n_genomes,
+        damage: view.damage,
+        candidates,
+    }
+}
+
 /// Observed counts in [1%, 2%) and [2%, 20%) of the sample's non-recurrent transition errors of
 /// the selected kinds (>= TAIL_MIN_READS), and per parent (templates per unit N, parent read pairs,
 /// per-cycle polymerase rate x sites, damage-eligible sites).
-fn tail_counts(
+fn tail_counts<M: RateModel>(
     t: &Tail,
     si: u32,
-    m: &Model,
+    m: &M,
     j: &Jackpot,
     kinds: &[usize],
     site_edits: Option<&HashMap<(String, u32), Vec<Edit>>>,
@@ -1274,29 +1514,13 @@ fn tail_counts(
             continue;
         }
         // recurrent changes (>= 0.1% in >= 3 other samples) are hotspots, not jackpots
-        let others = if let Some(rec) = &m.recurrent {
-            let total = *rec.get(key).unwrap_or(&0) as usize;
-            if m.leave_one_out {
-                let own_y = m.y.get(key).map_or(0, |v| own(v, si));
-                let own_n = m.n.get(&(key.0.clone(), key.1)).map_or(0, |v| own(v, si));
-                let is_own = (own_y > 0 && (own_y as f64) >= 0.001 * own_n.max(1) as f64) as usize;
-                total.saturating_sub(is_own)
-            } else {
-                total
-            }
-        } else {
-            m.y.get(key).map_or(0, |v| {
-                let nv = &m.n[&(key.0.clone(), key.1)];
-                v.1.iter().filter(|(o, y)| *o != si && (*y as f64) >= 0.001 * own(nv, *o).max(1) as f64).count()
-            })
-        };
-        if others < 3 {
+        if m.others_recurrent(key, si) < 3 {
             observed[(*x >= 0.02) as usize] += 1.0;
         }
     }
     let mu: Vec<f64> = TRANSITIONS
         .iter()
-        .map(|&(f, to)| m.cls.get(&Class::Sub(Region::Both, f, to)).copied().unwrap_or(0.0) * (1.0 + j.eta) / j.cycles)
+        .map(|&(f, to)| m.cls_rate(&Class::Sub(Region::Both, f, to)).unwrap_or(0.0) * (1.0 + j.eta) / j.cycles)
         .collect();
     let units = t
         .units
@@ -1310,7 +1534,7 @@ fn tail_counts(
                     if let Edit::Sub { pos, from, to } = e {
                         if let (Some(k), Region::Both) = (transition_index(*from, *to), region(*span, *pos as usize)) {
                             if kinds.contains(&k) {
-                                let floor = m.cls.get(&Class::Sub(Region::Both, *from, *to)).copied().unwrap_or(DEFAULT_RATE);
+                                let floor = m.cls_rate(&Class::Sub(Region::Both, *from, *to)).unwrap_or(DEFAULT_RATE);
                                 let r = m.rate_by_id(locus, *id, e, floor, si);
                                 mu_opp += (r - floor).max(0.0) * (1.0 + j.eta) / j.cycles;
                             }
@@ -1386,7 +1610,7 @@ fn poisson_loglik(observed: &[f64; 2], e: &[f64; 2]) -> f64 {
 /// The sample's damage rate: the delta that best explains its non-recurrent C>T/G>A errors at
 /// 1-2% and 2-20%, given its N and the run's polymerase rates (grid ML; 0 when polymerase
 /// errors explain them).
-fn estimate_damage(t: &Tail, si: u32, n: f64, m: &Model, j: &Jackpot) -> f64 {
+fn estimate_damage<M: RateModel>(t: &Tail, si: u32, n: f64, m: &M, j: &Jackpot) -> f64 {
     if !n.is_finite() {
         return 0.0;
     }
@@ -1472,10 +1696,10 @@ fn reg_inc_beta(a: f64, b: f64, x: f64, omx: f64) -> f64 {
 /// the qPCR prior log N ~ Normal(log(kappa x density), sigma^2) is added (MAP); without, a weak
 /// regulariser keeps zero-error samples from drifting to the top of the grid, and uninformative
 /// ultra-low-depth samples fall back to the prior (or conservative N = 2).
-fn estimate_genomes(
+fn estimate_genomes<M: RateModel>(
     t: &Tail,
     si: u32,
-    m: &Model,
+    m: &M,
     j: &Jackpot,
     prior: Option<(f64, f64)>,
     site_edits: Option<&HashMap<(String, u32), Vec<Edit>>>,
@@ -1684,6 +1908,10 @@ pub struct Candidate {
 
 /// Calls one locus of sample `sample`: every haplotype tested, with its evidence and decision.
 pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<Candidate> {
+    call_locus_with(l, sample, m, p)
+}
+
+fn call_locus_with<M: RateModel>(l: &LocusEvidence, sample: u32, m: &M, p: &Params) -> Vec<Candidate> {
     let hs = haps(l);
     let Some(first) = hs.first() else { return Vec::new() };
     if first.pairs < p.min_reads {
@@ -1740,7 +1968,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                     Region::Both => re,
                     Region::One => {
                         let both = (par.span.0.min(e.pos() as u32), (e.pos() + 1) as u32);
-                        re.min(*m.cls.get(&edit_class(par.seq, both, e)).unwrap_or(&0.0))
+                        re.min(m.cls_rate(&edit_class(par.seq, both, e)).unwrap_or(0.0))
                     }
                 })
                 .collect();
@@ -1749,7 +1977,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
             let term = if let ([e], [mo]) = (es.as_slice(), mol.as_slice()) {
                 lam += np * (r - mo);
                 let delta = match e {
-                    Edit::Sub { from, to, .. } if is_damage(*from, *to) => m.damage[sample as usize],
+                    Edit::Sub { from, to, .. } if is_damage(*from, *to) => m.sample_damage(sample),
                     _ => 0.0,
                 };
                 JackpotTerm {
@@ -1814,7 +2042,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
                     let ratio = es
                         .iter()
                         .map(|e| {
-                            let floor = *m.cls.get(&edit_class(par.seq, par.span, e)).unwrap_or(&DEFAULT_RATE);
+                            let floor = m.cls_rate(&edit_class(par.seq, par.span, e)).unwrap_or(DEFAULT_RATE);
                             if floor > 0.0 {
                                 m.rate(&l.locus, par.seq, par.span, e, sample) / floor
                             } else {
@@ -1843,7 +2071,7 @@ pub fn call_locus(l: &LocusEvidence, sample: u32, m: &Model, p: &Params) -> Vec<
             if single_read {
                 flags.push("single_read_site");
             }
-            let n_gen = m.n_genomes[sample as usize];
+            let n_gen = m.sample_genomes(sample);
             if tail > -(p.log10p + 2.0) && (share * n_gen < 2.0 || tail >= -p.log10p) {
                 flags.push("low_confidence");
             }
@@ -2007,13 +2235,13 @@ mod tests {
 
     #[test]
     fn calibration_roundtrip_and_batch_invariance() {
-        use crate::call::Haplotype;
+        use crate::call::{Disagreements, Haplotype, Spans};
         let mk = |seq: &[u8], reads: u64, span: (u32, u32)| Haplotype {
             seq: seq.to_vec(),
             reads,
             pairs_with_disagreement: 0,
-            spans: HashMap::from([(span, reads)]),
-            disagreements: HashMap::new(),
+            spans: Spans::One(span, reads),
+            disagreements: Disagreements::default(),
         };
         let parent = b"ACGTACGTACGTACGTACGTACGTACGT";
         let err1 = b"ACGTACGTACGAACGTACGTACGTACGT"; // T>A in overlap
@@ -2089,18 +2317,28 @@ mod tests {
         assert_eq!(cal.content_hash, cal_stream.content_hash);
         assert_eq!(cal.to_tsv().unwrap(), cal_stream.to_tsv().unwrap());
         // Call sample 0 alone against the saved calibration: must match the full-run model identically.
+        let ctx = CalibratedContext::new(cal2.clone(), true, true);
+        let solo_ctx = call_sample_calibrated(&ctx, &ev[0], &names[0], &params);
         let solo = from_calibration(cal2, &ev[0..1], &names[0..1], &params, true, 1);
         assert_eq!(full.genomes(0), solo.genomes(0));
         assert_eq!(full.damage(0), solo.damage(0));
         assert_eq!(full.prior_genomes(0), solo.prior_genomes(0));
+        assert_eq!(full.genomes(0), solo_ctx.genomes);
+        assert_eq!(full.damage(0), solo_ctx.damage);
+        assert_eq!(full.prior_genomes(0), solo_ctx.prior_genomes);
         let c_full = call_locus(&ev[0][0], 0, &full, &params);
         let c_solo = call_locus(&ev[0][0], 0, &solo, &params);
         assert_eq!(c_full.len(), c_solo.len());
-        for (a, b) in c_full.iter().zip(&c_solo) {
+        assert_eq!(c_full.len(), solo_ctx.candidates[0].len());
+        for ((a, b), c) in c_full.iter().zip(&c_solo).zip(&solo_ctx.candidates[0]) {
             assert_eq!(a.hap, b.hap);
             assert_eq!(a.called, b.called);
             assert_eq!(a.flags, b.flags);
             assert!((a.log10_tail.is_nan() && b.log10_tail.is_nan()) || (a.log10_tail - b.log10_tail).abs() < 1e-12);
+            assert_eq!(a.hap, c.hap);
+            assert_eq!(a.called, c.called);
+            assert_eq!(a.flags, c.flags);
+            assert!((a.log10_tail.is_nan() && c.log10_tail.is_nan()) || (a.log10_tail - c.log10_tail).abs() < 1e-12);
         }
     }
 

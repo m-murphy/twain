@@ -6,8 +6,9 @@
 //! | file | one row per | columns |
 //! |---|---|---|
 //! | `run.parquet` | run | run, pass1_version, twain_version, samples |
+//! | `sample.parquet` | sample | sample, input_pairs, dropped_dimer, no_dimers, dropped_no_fwd_primer, dropped_no_rev_primer, dropped_short_after_trim, demuxed_pairs, filter_dropped_short, filter_dropped_n, filter_dropped_ee, filter_dropped_phix, pairs_in, pairs_merged, pairs_dropped, pairs_joined, loci_with_reads, haplotypes |
 //! | `locus.parquet` | sample × locus | sample, locus, ref_len, pairs_in, pairs_dropped, pairs_joined, haplotypes |
-//! | `haplotype.parquet` | sample × locus × haplotype | sample, locus, hap, seq, pairs, pairs_resolved |
+//! | `haplotype.parquet` | sample × locus × haplotype | sample, locus, hap, seq, pairs, pairs_resolved, ov_start, ov_end |
 //! | `span.parquet` | haplotype × overlap interval | sample, locus, hap, ov_start, ov_end, pairs |
 //! | `disagreement.parquet` | haplotype × resolved disagreement | sample, locus, hap, pos, f_base, r_base, chosen, pairs |
 //!
@@ -19,42 +20,46 @@
 //! Rows are sorted, so the same input always gives byte-identical files. Read with DuckDB, e.g.
 //! `SELECT * FROM 'level1/pass1=*/run=*/haplotype.parquet'` (hive partitioning).
 
-use crate::call::LocusEvidence;
-use anyhow::{Context, Result};
-use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
+use crate::call::{Disagreements, Haplotype, LocusEvidence, Spans};
+use crate::demux::DemuxStats;
+use anyhow::{bail, Context, Result};
+use arrow_array::builder::StringBuilder;
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
+use parquet::file::statistics::Statistics;
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use crate::call::PASS1_VERSION;
 
-enum Col {
-    Str(Vec<String>),
-    U32(Vec<u32>),
-    OptU32(Vec<Option<u32>>),
-    U64(Vec<u64>),
-}
+/// Rows decoded per Arrow `RecordBatch` when streaming Level-1 Parquet tables.
+/// Smaller batches bound transient Arrow `StringArray` decode buffers (~8x lower than 65,536).
+pub(crate) const READ_BATCH_SIZE: usize = 8_192;
 
-impl Col {
-    fn data_type(&self) -> DataType {
-        match self {
-            Col::Str(_) => DataType::Utf8,
-            Col::U32(_) | Col::OptU32(_) => DataType::UInt32,
-            Col::U64(_) => DataType::UInt64,
+/// Rows per Parquet row group when writing `pass1=4` tables (8x finer sample min/max pruning
+/// than the 1M default, with negligible compression overhead).
+const WRITE_ROW_GROUP_SIZE: usize = 128 * 1024;
+
+pub(crate) fn partition_dir(dir: &Path, run: &str) -> Result<PathBuf> {
+    let cur = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
+    if !cur.exists() {
+        let old = dir.join("pass1=3").join(format!("run={run}"));
+        if old.exists() {
+            bail!(
+                "{} not found (found older pass1=3 partition at {}; regenerate level-1 for pass1={PASS1_VERSION})",
+                cur.display(),
+                old.display()
+            );
         }
     }
-    fn array(self) -> ArrayRef {
-        match self {
-            Col::Str(v) => Arc::new(StringArray::from(v)),
-            Col::U32(v) => Arc::new(UInt32Array::from(v)),
-            Col::OptU32(v) => Arc::new(UInt32Array::from(v)),
-            Col::U64(v) => Arc::new(UInt64Array::from(v)),
-        }
-    }
+    Ok(cur)
 }
 
 /// One Parquet file, written a batch at a time (one batch per sample keeps every Arrow string
@@ -71,119 +76,233 @@ impl Table {
         ));
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+            .set_max_row_group_size(WRITE_ROW_GROUP_SIZE)
             .set_created_by(format!("twain {}", env!("CARGO_PKG_VERSION")))
             .build();
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         Ok(Table { schema: schema.clone(), writer: ArrowWriter::try_new(file, schema, Some(props))? })
     }
-    fn write(&mut self, cols: Vec<Col>) -> Result<()> {
-        debug_assert!(cols.iter().zip(self.schema.fields()).all(|(c, f)| &c.data_type() == f.data_type()));
-        let arrays: Vec<ArrayRef> = cols.into_iter().map(Col::array).collect();
+
+    fn write_arrays(&mut self, arrays: Vec<ArrayRef>) -> Result<()> {
         if arrays.first().map_or(true, |a| a.len() == 0) {
             return Ok(());
         }
         self.writer.write(&RecordBatch::try_new(self.schema.clone(), arrays)?)?;
         Ok(())
     }
+
     fn close(self) -> Result<()> {
         self.writer.close()?;
         Ok(())
     }
 }
 
-fn base(b: u8) -> String {
-    (b as char).to_string()
+struct StreamTables {
+    locus_t: Table,
+    hap_t: Table,
+    span_t: Table,
+    dis_t: Table,
 }
 
-/// Writes one run's level 1. `samples[i]` owns `evidence[i]`. Refuses to overwrite an existing
-/// partition: level 1 is write-once. Files appear only when complete (written to a temporary
-/// directory, then renamed).
-pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvidence>]) -> Result<()> {
-    use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
-    let part = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
-    if part.exists() {
-        anyhow::bail!("{} exists; level 1 is write-once (remove it to regenerate)", part.display());
-    }
-    let tmp = dir.join(format!(".tmp-pass1={PASS1_VERSION}-run={run}"));
-    if tmp.exists() {
-        fs::remove_dir_all(&tmp)?;
-    }
-    fs::create_dir_all(&tmp)?;
+struct SampleRow {
+    sample: String,
+    demux: Option<DemuxStats>,
+    pairs_in: u64,
+    pairs_merged: u64,
+    pairs_dropped: u64,
+    pairs_joined: u64,
+    loci_with_reads: u32,
+    haplotypes: u32,
+}
 
-    let mut run_t = Table::create(
-        &tmp.join("run.parquet"),
-        &[("run", Str, false), ("pass1_version", Str, false), ("twain_version", Str, false), ("samples", U32, false)],
-    )?;
-    run_t.write(vec![
-        Col::Str(vec![run.to_string()]),
-        Col::Str(vec![PASS1_VERSION.to_string()]),
-        Col::Str(vec![env!("CARGO_PKG_VERSION").to_string()]),
-        Col::U32(vec![samples.len() as u32]),
-    ])?;
-    run_t.close()?;
-    let mut locus_t = Table::create(
-        &tmp.join("locus.parquet"),
-        &[
-            ("sample", Str, false),
-            ("locus", Str, false),
-            ("ref_len", U32, true),
-            ("pairs_in", U64, false),
-            ("pairs_dropped", U64, false),
-            ("pairs_joined", U64, false),
-            ("haplotypes", U32, false),
-        ],
-    )?;
-    let mut hap_t = Table::create(
-        &tmp.join("haplotype.parquet"),
-        &[
-            ("sample", Str, false),
-            ("locus", Str, false),
-            ("hap", U32, false),
-            ("seq", Str, false),
-            ("pairs", U64, false),
-            ("pairs_resolved", U64, false),
-        ],
-    )?;
-    let mut span_t = Table::create(
-        &tmp.join("span.parquet"),
-        &[
-            ("sample", Str, false),
-            ("locus", Str, false),
-            ("hap", U32, false),
-            ("ov_start", U32, false),
-            ("ov_end", U32, false),
-            ("pairs", U64, false),
-        ],
-    )?;
-    let mut dis_t = Table::create(
-        &tmp.join("disagreement.parquet"),
-        &[
-            ("sample", Str, false),
-            ("locus", Str, false),
-            ("hap", U32, false),
-            ("pos", U32, false),
-            ("f_base", Str, false),
-            ("r_base", Str, false),
-            ("chosen", Str, false),
-            ("pairs", U64, false),
-        ],
-    )?;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let mut order: Vec<usize> = (0..samples.len()).collect();
-    order.sort_by(|&a, &b| samples[a].cmp(&samples[b]));
-    for &i in &order {
-        let s = &samples[i];
-        let (mut ls, mut ll, mut lref, mut lin, mut ldrop, mut ljoin, mut lhap) =
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        let (mut hs, mut hl, mut hh, mut hseq, mut hp, mut hr) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-        let (mut ss, mut sl, mut sh, mut s0, mut s1, mut sp) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-        let (mut ds, mut dl, mut dh, mut dpos, mut df, mut dr, mut dc, mut dp) =
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        let mut loci: Vec<&LocusEvidence> = evidence[i].iter().collect();
+/// Streaming writer for one run's level-1 Parquet partition.
+///
+/// Call `write_sample` (or `write_sample_with_stats`) in sorted sample-name order, then `finish`
+/// to flush and atomically rename the temporary directory into place. If dropped before `finish`
+/// succeeds, the temporary directory is cleaned up automatically.
+pub struct Level1Writer {
+    run: String,
+    part: PathBuf,
+    tmp: PathBuf,
+    n_samples: u32,
+    last_sample: Option<String>,
+    sample_rows: Vec<SampleRow>,
+    tables: Option<StreamTables>,
+    finished: bool,
+}
+
+impl Drop for Level1Writer {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tables = None;
+            let _ = fs::remove_dir_all(&self.tmp);
+        }
+    }
+}
+
+impl Level1Writer {
+    pub fn create(dir: &Path, run: &str) -> Result<Self> {
+        use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
+        let part = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
+        if part.exists() {
+            anyhow::bail!("{} exists; level 1 is write-once (remove it to regenerate)", part.display());
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".tmp-pass1={PASS1_VERSION}-run={run}-{}-{seq}", std::process::id()));
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp)?;
+        }
+        fs::create_dir_all(&tmp)?;
+
+        let locus_t = Table::create(
+            &tmp.join("locus.parquet"),
+            &[
+                ("sample", Str, false),
+                ("locus", Str, false),
+                ("ref_len", U32, true),
+                ("pairs_in", U64, false),
+                ("pairs_dropped", U64, false),
+                ("pairs_joined", U64, false),
+                ("haplotypes", U32, false),
+            ],
+        )?;
+        let hap_t = Table::create(
+            &tmp.join("haplotype.parquet"),
+            &[
+                ("sample", Str, false),
+                ("locus", Str, false),
+                ("hap", U32, false),
+                ("seq", Str, false),
+                ("pairs", U64, false),
+                ("pairs_resolved", U64, false),
+                ("ov_start", U32, true),
+                ("ov_end", U32, true),
+            ],
+        )?;
+        let span_t = Table::create(
+            &tmp.join("span.parquet"),
+            &[
+                ("sample", Str, false),
+                ("locus", Str, false),
+                ("hap", U32, false),
+                ("ov_start", U32, false),
+                ("ov_end", U32, false),
+                ("pairs", U64, false),
+            ],
+        )?;
+        let dis_t = Table::create(
+            &tmp.join("disagreement.parquet"),
+            &[
+                ("sample", Str, false),
+                ("locus", Str, false),
+                ("hap", U32, false),
+                ("pos", U32, false),
+                ("f_base", Str, false),
+                ("r_base", Str, false),
+                ("chosen", Str, false),
+                ("pairs", U64, false),
+            ],
+        )?;
+
+        Ok(Self {
+            run: run.to_string(),
+            part,
+            tmp,
+            n_samples: 0,
+            last_sample: None,
+            sample_rows: Vec::new(),
+            tables: Some(StreamTables { locus_t, hap_t, span_t, dis_t }),
+            finished: false,
+        })
+    }
+
+    /// Writes one sample's `LocusEvidence` as a single RecordBatch per table (without demux stats).
+    /// Callers must pass samples in strictly ascending sample-name order.
+    pub fn write_sample(&mut self, sample: &str, evidence: &[LocusEvidence]) -> Result<()> {
+        self.write_sample_with_stats(sample, evidence, None)
+    }
+
+    /// Writes one sample's `LocusEvidence` and optional `DemuxStats` read-loss funnel.
+    /// Callers must pass samples in strictly ascending sample-name order.
+    pub fn write_sample_with_stats(
+        &mut self,
+        sample: &str,
+        evidence: &[LocusEvidence],
+        demux: Option<DemuxStats>,
+    ) -> Result<()> {
+        if let Some(prev) = &self.last_sample {
+            if sample <= prev.as_str() {
+                bail!("Level1Writer::write_sample called out of order: {sample} after {prev}");
+            }
+        }
+        self.last_sample = Some(sample.to_string());
+        self.n_samples += 1;
+
+        let n_loci = evidence.len();
+        let n_haps: usize = evidence.iter().map(|l| l.haplotypes.len()).sum();
+
+        let (mut pairs_in_sum, mut pairs_merged_sum, mut pairs_dropped_sum, mut pairs_joined_sum) =
+            (0u64, 0u64, 0u64, 0u64);
+        for l in evidence {
+            pairs_in_sum += l.pairs_in;
+            pairs_dropped_sum += l.pairs_dropped;
+            pairs_joined_sum += l.pairs_joined;
+            pairs_merged_sum += l.pairs_in.saturating_sub(l.pairs_dropped);
+        }
+        self.sample_rows.push(SampleRow {
+            sample: sample.to_string(),
+            demux,
+            pairs_in: pairs_in_sum,
+            pairs_merged: pairs_merged_sum,
+            pairs_dropped: pairs_dropped_sum,
+            pairs_joined: pairs_joined_sum,
+            loci_with_reads: n_loci as u32,
+            haplotypes: n_haps as u32,
+        });
+
+        let mut ls = StringBuilder::with_capacity(n_loci, n_loci * sample.len());
+        let mut ll = StringBuilder::with_capacity(n_loci, n_loci * 24);
+        let mut lref: Vec<Option<u32>> = Vec::with_capacity(n_loci);
+        let mut lin: Vec<u64> = Vec::with_capacity(n_loci);
+        let mut ldrop: Vec<u64> = Vec::with_capacity(n_loci);
+        let mut ljoin: Vec<u64> = Vec::with_capacity(n_loci);
+        let mut lhap: Vec<u32> = Vec::with_capacity(n_loci);
+
+        let mut hs = StringBuilder::with_capacity(n_haps, n_haps * sample.len());
+        let mut hl = StringBuilder::with_capacity(n_haps, n_haps * 24);
+        let mut hh: Vec<u32> = Vec::with_capacity(n_haps);
+        let mut hseq = StringBuilder::with_capacity(n_haps, n_haps * 200);
+        let mut hp: Vec<u64> = Vec::with_capacity(n_haps);
+        let mut hr: Vec<u64> = Vec::with_capacity(n_haps);
+        let mut hov0: Vec<Option<u32>> = Vec::with_capacity(n_haps);
+        let mut hov1: Vec<Option<u32>> = Vec::with_capacity(n_haps);
+
+        let mut ss = StringBuilder::with_capacity(n_haps, n_haps * sample.len());
+        let mut sl = StringBuilder::with_capacity(n_haps, n_haps * 24);
+        let mut sh: Vec<u32> = Vec::with_capacity(n_haps);
+        let mut s0: Vec<u32> = Vec::with_capacity(n_haps);
+        let mut s1: Vec<u32> = Vec::with_capacity(n_haps);
+        let mut sp: Vec<u64> = Vec::with_capacity(n_haps);
+
+        let mut ds = StringBuilder::new();
+        let mut dl = StringBuilder::new();
+        let mut dh: Vec<u32> = Vec::new();
+        let mut dpos: Vec<u32> = Vec::new();
+        let mut df = StringBuilder::new();
+        let mut dr = StringBuilder::new();
+        let mut dc = StringBuilder::new();
+        let mut dp: Vec<u64> = Vec::new();
+
+        let mut loci: Vec<&LocusEvidence> = evidence.iter().collect();
         loci.sort_by(|a, b| a.locus.cmp(&b.locus));
+
+        let mut ch_buf = [0u8; 4];
         for l in loci {
-            ls.push(s.clone());
-            ll.push(l.locus.clone());
+            let loc = l.locus.as_str();
+            ls.append_value(sample);
+            ll.append_value(loc);
             lref.push(l.ref_len.map(|x| x as u32));
             lin.push(l.pairs_in);
             ldrop.push(l.pairs_dropped);
@@ -192,152 +311,717 @@ pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvi
             // haplotypes are already sorted by (pairs desc, seq)
             for (k, h) in l.haplotypes.iter().enumerate() {
                 let k = k as u32;
-                hs.push(s.clone());
-                hl.push(l.locus.clone());
+                hs.append_value(sample);
+                hl.append_value(loc);
                 hh.push(k);
-                hseq.push(String::from_utf8_lossy(&h.seq).into_owned());
+                match std::str::from_utf8(&h.seq) {
+                    Ok(s) => hseq.append_value(s),
+                    Err(_) => hseq.append_value(&String::from_utf8_lossy(&h.seq)),
+                }
                 hp.push(h.reads);
                 hr.push(h.pairs_with_disagreement);
-                let mut spans: Vec<_> = h.spans.iter().collect();
-                spans.sort();
-                for (&(a, b), &n) in spans {
-                    ss.push(s.clone());
-                    sl.push(l.locus.clone());
+                let modal = h.spans.modal_opt();
+                hov0.push(modal.map(|(a, _)| a));
+                hov1.push(modal.map(|(_, b)| b));
+                h.spans.for_each_sorted(|(a, b), n| {
+                    ss.append_value(sample);
+                    sl.append_value(loc);
                     sh.push(k);
                     s0.push(a);
                     s1.push(b);
                     sp.push(n);
-                }
-                let mut dz: Vec<_> = h.disagreements.iter().collect();
-                dz.sort();
-                for (&(pos, f, r, c), &n) in dz {
-                    ds.push(s.clone());
-                    dl.push(l.locus.clone());
+                });
+                h.disagreements.for_each_sorted(|(pos, f, r, c), n| {
+                    ds.append_value(sample);
+                    dl.append_value(loc);
                     dh.push(k);
                     dpos.push(pos);
-                    df.push(base(f));
-                    dr.push(base(r));
-                    dc.push(base(c));
+                    df.append_value((f as char).encode_utf8(&mut ch_buf));
+                    dr.append_value((r as char).encode_utf8(&mut ch_buf));
+                    dc.append_value((c as char).encode_utf8(&mut ch_buf));
                     dp.push(n);
+                });
+            }
+        }
+
+        let tables = self.tables.as_mut().expect("Level1Writer tables open");
+        tables.locus_t.write_arrays(vec![
+            Arc::new(ls.finish()),
+            Arc::new(ll.finish()),
+            Arc::new(UInt32Array::from(lref)),
+            Arc::new(UInt64Array::from(lin)),
+            Arc::new(UInt64Array::from(ldrop)),
+            Arc::new(UInt64Array::from(ljoin)),
+            Arc::new(UInt32Array::from(lhap)),
+        ])?;
+        tables.hap_t.write_arrays(vec![
+            Arc::new(hs.finish()),
+            Arc::new(hl.finish()),
+            Arc::new(UInt32Array::from(hh)),
+            Arc::new(hseq.finish()),
+            Arc::new(UInt64Array::from(hp)),
+            Arc::new(UInt64Array::from(hr)),
+            Arc::new(UInt32Array::from(hov0)),
+            Arc::new(UInt32Array::from(hov1)),
+        ])?;
+        tables.span_t.write_arrays(vec![
+            Arc::new(ss.finish()),
+            Arc::new(sl.finish()),
+            Arc::new(UInt32Array::from(sh)),
+            Arc::new(UInt32Array::from(s0)),
+            Arc::new(UInt32Array::from(s1)),
+            Arc::new(UInt64Array::from(sp)),
+        ])?;
+        tables.dis_t.write_arrays(vec![
+            Arc::new(ds.finish()),
+            Arc::new(dl.finish()),
+            Arc::new(UInt32Array::from(dh)),
+            Arc::new(UInt32Array::from(dpos)),
+            Arc::new(df.finish()),
+            Arc::new(dr.finish()),
+            Arc::new(dc.finish()),
+            Arc::new(UInt64Array::from(dp)),
+        ])?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
+        let mut run_t = Table::create(
+            &self.tmp.join("run.parquet"),
+            &[("run", Str, false), ("pass1_version", Str, false), ("twain_version", Str, false), ("samples", U32, false)],
+        )?;
+        run_t.write_arrays(vec![
+            Arc::new(StringArray::from(vec![self.run.as_str()])),
+            Arc::new(StringArray::from(vec![PASS1_VERSION])),
+            Arc::new(StringArray::from(vec![env!("CARGO_PKG_VERSION")])),
+            Arc::new(UInt32Array::from(vec![self.n_samples])),
+        ])?;
+        run_t.close()?;
+
+        let mut sample_t = Table::create(
+            &self.tmp.join("sample.parquet"),
+            &[
+                ("sample", Str, false),
+                ("input_pairs", U64, true),
+                ("dropped_dimer", U64, true),
+                ("no_dimers", U64, true),
+                ("dropped_no_fwd_primer", U64, true),
+                ("dropped_no_rev_primer", U64, true),
+                ("dropped_short_after_trim", U64, true),
+                ("demuxed_pairs", U64, true),
+                ("filter_dropped_short", U64, true),
+                ("filter_dropped_n", U64, true),
+                ("filter_dropped_ee", U64, true),
+                ("filter_dropped_phix", U64, true),
+                ("pairs_in", U64, false),
+                ("pairs_merged", U64, false),
+                ("pairs_dropped", U64, false),
+                ("pairs_joined", U64, false),
+                ("loci_with_reads", U32, false),
+                ("haplotypes", U32, false),
+            ],
+        )?;
+        if !self.sample_rows.is_empty() {
+            let mut s_name = StringBuilder::with_capacity(self.sample_rows.len(), self.sample_rows.len() * 32);
+            for r in &self.sample_rows {
+                s_name.append_value(&r.sample);
+            }
+            sample_t.write_arrays(vec![
+                Arc::new(s_name.finish()),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.input_pairs)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_dimer)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.no_dimers)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_no_fwd_primer)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_no_rev_primer)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_short_after_trim)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.demuxed_pairs)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_short)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_n)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_ee)))),
+                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_phix)))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_in))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_merged))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_dropped))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_joined))),
+                Arc::new(UInt32Array::from_iter_values(self.sample_rows.iter().map(|r| r.loci_with_reads))),
+                Arc::new(UInt32Array::from_iter_values(self.sample_rows.iter().map(|r| r.haplotypes))),
+            ])?;
+        }
+        sample_t.close()?;
+
+        if let Some(tables) = self.tables.take() {
+            for t in [tables.locus_t, tables.hap_t, tables.span_t, tables.dis_t] {
+                t.close()?;
+            }
+        }
+        fs::create_dir_all(self.part.parent().unwrap())?;
+        fs::rename(&self.tmp, &self.part).with_context(|| format!("moving level 1 into {}", self.part.display()))?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Writes one run's level 1. `samples[i]` owns `evidence[i]`. Refuses to overwrite an existing
+/// partition: level 1 is write-once. Files appear only when complete (written to a temporary
+/// directory, then renamed).
+pub fn write(dir: &Path, run: &str, samples: &[String], evidence: &[Vec<LocusEvidence>]) -> Result<()> {
+    let mut writer = Level1Writer::create(dir, run)?;
+    let mut order: Vec<usize> = (0..samples.len()).collect();
+    order.sort_by(|&a, &b| samples[a].cmp(&samples[b]));
+    for &i in &order {
+        writer.write_sample(&samples[i], &evidence[i])?;
+    }
+    writer.finish()
+}
+
+fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> Result<&'a T> {
+    b.column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<T>())
+        .with_context(|| format!("level 1 column {name}"))
+}
+
+fn open_reader(
+    path: &Path,
+    columns: &[&str],
+    wanted_samples: Option<&HashSet<String>>,
+) -> Result<ParquetRecordBatchReader> {
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(f)?;
+    if let Some(wanted) = wanted_samples {
+        if let Ok(sample_idx) = builder.schema().index_of("sample") {
+            let kept: Vec<usize> = builder
+                .metadata()
+                .row_groups()
+                .iter()
+                .enumerate()
+                .filter(|(_, rg)| {
+                    if wanted.is_empty() {
+                        return false;
+                    }
+                    let Some(Statistics::ByteArray(stats)) = rg.column(sample_idx).statistics() else {
+                        return true;
+                    };
+                    let (Some(min_b), Some(max_b)) = (stats.min_bytes_opt(), stats.max_bytes_opt()) else {
+                        return true;
+                    };
+                    wanted.iter().any(|w| {
+                        let b = w.as_bytes();
+                        b >= min_b && b <= max_b
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            builder = builder.with_row_groups(kept);
+        }
+    }
+    let indices: Vec<usize> = columns
+        .iter()
+        .map(|name| builder.schema().index_of(name).with_context(|| format!("level 1 column {name} in {}", path.display())))
+        .collect::<Result<_>>()?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+    Ok(builder.with_projection(mask).with_batch_size(READ_BATCH_SIZE).build()?)
+}
+
+/// Streaming cursor over a Parquet table, holding only one `RecordBatch` at a time.
+struct BatchCursor {
+    reader: ParquetRecordBatchReader,
+    batch: Option<RecordBatch>,
+    row: usize,
+}
+
+impl BatchCursor {
+    fn open(path: &Path, columns: &[&str], wanted_samples: Option<&HashSet<String>>) -> Result<Self> {
+        let mut c = Self { reader: open_reader(path, columns, wanted_samples)?, batch: None, row: 0 };
+        c.ensure_batch()?;
+        Ok(c)
+    }
+
+    fn ensure_batch(&mut self) -> Result<bool> {
+        loop {
+            if let Some(b) = &self.batch {
+                if self.row < b.num_rows() {
+                    return Ok(true);
+                }
+            }
+            match self.reader.next() {
+                Some(res) => {
+                    let b = res?;
+                    self.row = 0;
+                    self.batch = Some(b);
+                }
+                None => {
+                    self.batch = None;
+                    self.row = 0;
+                    return Ok(false);
                 }
             }
         }
-        locus_t.write(vec![
-            Col::Str(ls),
-            Col::Str(ll),
-            Col::OptU32(lref),
-            Col::U64(lin),
-            Col::U64(ldrop),
-            Col::U64(ljoin),
-            Col::U32(lhap),
-        ])?;
-        hap_t.write(vec![Col::Str(hs), Col::Str(hl), Col::U32(hh), Col::Str(hseq), Col::U64(hp), Col::U64(hr)])?;
-        span_t.write(vec![Col::Str(ss), Col::Str(sl), Col::U32(sh), Col::U32(s0), Col::U32(s1), Col::U64(sp)])?;
-        dis_t.write(vec![
-            Col::Str(ds),
-            Col::Str(dl),
-            Col::U32(dh),
-            Col::U32(dpos),
-            Col::Str(df),
-            Col::Str(dr),
-            Col::Str(dc),
-            Col::U64(dp),
-        ])?;
     }
-    for t in [locus_t, hap_t, span_t, dis_t] {
-        t.close()?;
+
+    fn current(&self) -> Option<(&RecordBatch, usize)> {
+        self.batch.as_ref().filter(|b| self.row < b.num_rows()).map(|b| (b, self.row))
     }
-    fs::create_dir_all(part.parent().unwrap())?;
-    fs::rename(&tmp, &part).with_context(|| format!("moving level 1 into {}", part.display()))?;
+
+    fn advance(&mut self) -> Result<()> {
+        self.row += 1;
+        self.ensure_batch()?;
+        Ok(())
+    }
+}
+
+/// Streaming 2-cursor reader over a run's `locus.parquet` + `haplotype.parquet` (reading modal
+/// `ov_start`/`ov_end` directly from `haplotype.parquet` without touching `span.parquet`),
+/// yielding one sample's `Vec<LocusEvidence>` at a time in sorted sample order.
+pub struct SampleReader {
+    locus: BatchCursor,
+    hap: BatchCursor,
+    wanted: Option<HashSet<String>>,
+}
+
+impl SampleReader {
+    pub fn open(dir: &Path, run: &str) -> Result<Self> {
+        Self::open_filtered(dir, run, None)
+    }
+
+    pub fn open_filtered(dir: &Path, run: &str, wanted: Option<HashSet<String>>) -> Result<Self> {
+        let part = partition_dir(dir, run)?;
+        let w = wanted.as_ref();
+        let locus = BatchCursor::open(
+            &part.join("locus.parquet"),
+            &["sample", "locus", "ref_len", "pairs_in", "pairs_dropped", "pairs_joined", "haplotypes"],
+            w,
+        )?;
+        let hap = BatchCursor::open(
+            &part.join("haplotype.parquet"),
+            &["sample", "locus", "hap", "seq", "pairs", "pairs_resolved", "ov_start", "ov_end"],
+            w,
+        )?;
+        Ok(Self { locus, hap, wanted })
+    }
+
+    fn skip_cursor_sample(cur: &mut BatchCursor, sample: &str) -> Result<()> {
+        while let Some((b, row)) = cur.current() {
+            if col::<StringArray>(b, "sample")?.value(row) != sample {
+                break;
+            }
+            cur.advance()?;
+        }
+        Ok(())
+    }
+
+    /// Advances a sorted cursor past any samples lexicographically smaller than `target_sample`.
+    /// Required when row-group pruning starts `locus` and `hap` at different samples.
+    fn advance_cursor_to(cur: &mut BatchCursor, target_sample: &str) -> Result<()> {
+        while let Some((b, row)) = cur.current() {
+            if col::<StringArray>(b, "sample")?.value(row) >= target_sample {
+                break;
+            }
+            cur.advance()?;
+        }
+        Ok(())
+    }
+
+    /// Reads the next sample (skipping any not in `wanted`). Returns `None` at EOF.
+    pub fn next_sample(&mut self) -> Result<Option<(String, Vec<LocusEvidence>)>> {
+        loop {
+            let Some((lb, lrow)) = self.locus.current() else {
+                return Ok(None);
+            };
+            let sample = col::<StringArray>(lb, "sample")?.value(lrow).to_string();
+            let keep = self.wanted.as_ref().map_or(true, |w| w.contains(&sample));
+            if !keep {
+                Self::skip_cursor_sample(&mut self.locus, &sample)?;
+                continue;
+            }
+            Self::advance_cursor_to(&mut self.hap, &sample)?;
+
+            let mut loci: Vec<LocusEvidence> = Vec::new();
+            while let Some((lb, lrow)) = self.locus.current() {
+                if col::<StringArray>(lb, "sample")?.value(lrow) != sample {
+                    break;
+                }
+                let loc = col::<StringArray>(lb, "locus")?.value(lrow).to_string();
+                let rl = col::<UInt32Array>(lb, "ref_len")?;
+                let ref_len = (!rl.is_null(lrow)).then(|| rl.value(lrow) as usize);
+                let pairs_in = col::<UInt64Array>(lb, "pairs_in")?.value(lrow);
+                let pairs_dropped = col::<UInt64Array>(lb, "pairs_dropped")?.value(lrow);
+                let pairs_joined = col::<UInt64Array>(lb, "pairs_joined")?.value(lrow);
+                let n_haps = col::<UInt32Array>(lb, "haplotypes")?.value(lrow) as usize;
+                self.locus.advance()?;
+
+                let mut haplotypes = Vec::with_capacity(n_haps);
+                while let Some((hb, hrow)) = self.hap.current() {
+                    if col::<StringArray>(hb, "sample")?.value(hrow) != sample
+                        || col::<StringArray>(hb, "locus")?.value(hrow) != loc
+                    {
+                        break;
+                    }
+                    let hap_idx = col::<UInt32Array>(hb, "hap")?.value(hrow);
+                    let seq = col::<StringArray>(hb, "seq")?.value(hrow).as_bytes().to_vec();
+                    let reads = col::<UInt64Array>(hb, "pairs")?.value(hrow);
+                    let pairs_resolved = col::<UInt64Array>(hb, "pairs_resolved")?.value(hrow);
+                    let ov0 = col::<UInt32Array>(hb, "ov_start")?;
+                    let ov1 = col::<UInt32Array>(hb, "ov_end")?;
+                    let spans = if !ov0.is_null(hrow) && !ov1.is_null(hrow) {
+                        Spans::One((ov0.value(hrow), ov1.value(hrow)), reads)
+                    } else {
+                        Spans::Empty
+                    };
+                    self.hap.advance()?;
+
+                    if haplotypes.len() != hap_idx as usize {
+                        bail!(
+                            "level-1 haplotype rank mismatch for {sample}/{loc}: expected {}, got {hap_idx}",
+                            haplotypes.len()
+                        );
+                    }
+
+                    haplotypes.push(Haplotype {
+                        seq,
+                        reads,
+                        pairs_with_disagreement: pairs_resolved,
+                        spans,
+                        disagreements: Disagreements::default(),
+                    });
+                }
+
+                if haplotypes.len() != n_haps {
+                    bail!(
+                        "level-1 haplotype count mismatch for {sample}/{loc}: locus table has {n_haps}, haplotype table has {}",
+                        haplotypes.len()
+                    );
+                }
+
+                loci.push(LocusEvidence {
+                    locus: loc,
+                    ref_len,
+                    overlapping: pairs_joined < pairs_in - pairs_dropped,
+                    pairs_in,
+                    pairs_dropped,
+                    pairs_joined,
+                    haplotypes,
+                });
+            }
+            return Ok(Some((sample, loci)));
+        }
+    }
+
+    /// Reads up to `limit` samples into a chunk (used for bounded parallel processing).
+    pub fn next_chunk(&mut self, limit: usize) -> Result<Vec<(String, Vec<LocusEvidence>)>> {
+        let mut out = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            match self.next_sample()? {
+                Some(item) => out.push(item),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Streams only rank-0 (`hap == 0`) haplotypes with `pairs >= min_parent` from `haplotype.parquet`
+/// in sorted `(sample, locus)` order (pruning row groups when `wanted` is given).
+pub fn for_each_major_haplotype<F>(
+    dir: &Path,
+    run: &str,
+    min_parent: u64,
+    wanted: Option<&HashSet<String>>,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(&str, &str, &[u8], u64),
+{
+    let path = partition_dir(dir, run)?.join("haplotype.parquet");
+    let reader = open_reader(&path, &["sample", "locus", "hap", "seq", "pairs"], wanted)?;
+    for batch in reader {
+        let b = batch?;
+        let sample = col::<StringArray>(&b, "sample")?;
+        let locus = col::<StringArray>(&b, "locus")?;
+        let hap = col::<UInt32Array>(&b, "hap")?;
+        let seq = col::<StringArray>(&b, "seq")?;
+        let pairs = col::<UInt64Array>(&b, "pairs")?;
+        for i in 0..b.num_rows() {
+            if hap.value(i) == 0 && pairs.value(i) >= min_parent {
+                let s = sample.value(i);
+                if wanted.map_or(true, |w| w.contains(s)) {
+                    f(s, locus.value(i), seq.value(i).as_bytes(), pairs.value(i));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// Streams `(sample, locus, seq, pairs)` from `haplotype.parquet` with zero per-row allocations
+/// (pruning row groups when `wanted` is given). Used by streaming contamination Pass 2.
+pub fn for_each_haplotype_reads<F>(
+    dir: &Path,
+    run: &str,
+    wanted: Option<&HashSet<String>>,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(&str, &str, &[u8], u64),
+{
+    let path = partition_dir(dir, run)?.join("haplotype.parquet");
+    let reader = open_reader(&path, &["sample", "locus", "seq", "pairs"], wanted)?;
+    for batch in reader {
+        let b = batch?;
+        let sample = col::<StringArray>(&b, "sample")?;
+        let locus = col::<StringArray>(&b, "locus")?;
+        let seq = col::<StringArray>(&b, "seq")?;
+        let pairs = col::<UInt64Array>(&b, "pairs")?;
+        for i in 0..b.num_rows() {
+            let s = sample.value(i);
+            if wanted.map_or(true, |w| w.contains(s)) {
+                f(s, locus.value(i), seq.value(i).as_bytes(), pairs.value(i));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the distinct sample names present in `locus.parquet` (pruning row groups when `wanted`
+/// is given, for fast `--sample` validation).
+pub fn list_samples(dir: &Path, run: &str, wanted: Option<&HashSet<String>>) -> Result<HashSet<String>> {
+    let path = partition_dir(dir, run)?.join("locus.parquet");
+    let reader = open_reader(&path, &["sample"], wanted)?;
+    let mut out = HashSet::new();
+    let mut last = String::new();
+    for batch in reader {
+        let b = batch?;
+        let s = col::<StringArray>(&b, "sample")?;
+        for i in 0..b.num_rows() {
+            let cur = s.value(i);
+            if cur != last {
+                last.clear();
+                last.push_str(cur);
+                if wanted.map_or(true, |w| w.contains(cur)) {
+                    out.insert(cur.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Reads one run's level 1 back into pass-1 evidence: (sample names, evidence per sample), both
 /// in sample-name order. Resolved disagreements are not read (pass 2 doesn't use them).
 pub fn read(dir: &Path, run: &str) -> Result<(Vec<String>, Vec<Vec<LocusEvidence>>)> {
-    use crate::call::Haplotype;
-    use arrow_array::Array;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use std::collections::{BTreeMap, HashMap};
-
-    let part = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
-    let batches = |name: &str| -> Result<Vec<RecordBatch>> {
-        let path = part.join(name);
-        let f = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        Ok(ParquetRecordBatchReaderBuilder::try_new(f)?.with_batch_size(65_536).build()?.collect::<Result<Vec<_>, _>>()?)
-    };
-    fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> Result<&'a T> {
-        b.column_by_name(name).and_then(|c| c.as_any().downcast_ref::<T>()).with_context(|| format!("level 1 column {name}"))
+    let mut reader = SampleReader::open(dir, run)?;
+    let mut names = Vec::new();
+    let mut evidence = Vec::new();
+    while let Some((name, loci)) = reader.next_sample()? {
+        names.push(name);
+        evidence.push(loci);
     }
-    // sample -> locus -> evidence
-    let mut ev: BTreeMap<String, BTreeMap<String, LocusEvidence>> = BTreeMap::new();
-    for b in batches("locus.parquet")? {
-        let (s, l, rl, pin, pd, pj) = (
-            col::<StringArray>(&b, "sample")?,
-            col::<StringArray>(&b, "locus")?,
-            col::<UInt32Array>(&b, "ref_len")?,
-            col::<UInt64Array>(&b, "pairs_in")?,
-            col::<UInt64Array>(&b, "pairs_dropped")?,
-            col::<UInt64Array>(&b, "pairs_joined")?,
-        );
-        for i in 0..b.num_rows() {
-            ev.entry(s.value(i).to_string()).or_default().insert(
-                l.value(i).to_string(),
+    Ok((names, evidence))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_roundtrip_and_modal_span_tiebreak() {
+        let dir = std::env::temp_dir().join(format!("twain_l1_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut sp1 = Spans::default();
+        sp1.add((10, 50), 20);
+        sp1.add((5, 45), 20); // tie: (5, 45) < (10, 50) must win
+        sp1.add((12, 52), 5);
+
+        let mut sp2 = Spans::default();
+        sp2.add((8, 40), 10);
+
+        let mut dz1 = Disagreements::default();
+        dz1.add((15, b'A', b'G', b'A'), 3);
+
+        let samples = vec!["sB".to_string(), "sA".to_string()];
+        let ev = vec![
+            vec![LocusEvidence {
+                locus: "loc2".into(),
+                ref_len: Some(60),
+                overlapping: true,
+                pairs_in: 10,
+                pairs_dropped: 0,
+                pairs_joined: 0,
+                haplotypes: vec![Haplotype {
+                    seq: b"ACGTACGT".to_vec(),
+                    reads: 10,
+                    pairs_with_disagreement: 0,
+                    spans: sp2,
+                    disagreements: Disagreements::default(),
+                }],
+            }],
+            vec![
                 LocusEvidence {
-                    locus: l.value(i).to_string(),
-                    ref_len: (!rl.is_null(i)).then(|| rl.value(i) as usize),
-                    overlapping: pj.value(i) < pin.value(i) - pd.value(i),
-                    pairs_in: pin.value(i),
-                    pairs_dropped: pd.value(i),
-                    pairs_joined: pj.value(i),
+                    locus: "loc1".into(),
+                    ref_len: Some(60),
+                    overlapping: true,
+                    pairs_in: 50,
+                    pairs_dropped: 5,
+                    pairs_joined: 0,
+                    haplotypes: vec![Haplotype {
+                        seq: b"TTTTAAAA".to_vec(),
+                        reads: 45,
+                        pairs_with_disagreement: 3,
+                        spans: sp1,
+                        disagreements: dz1,
+                    }],
+                },
+                LocusEvidence {
+                    locus: "loc_empty".into(),
+                    ref_len: Some(60),
+                    overlapping: false,
+                    pairs_in: 5,
+                    pairs_dropped: 5,
+                    pairs_joined: 0,
                     haplotypes: Vec::new(),
                 },
-            );
-        }
+            ],
+        ];
+
+        write(&dir, "R1", &samples, &ev).unwrap();
+        // pass1=4 stores modal (ov_start, ov_end) inline on haplotype.parquet, so SampleReader
+        // must succeed without even opening span.parquet!
+        fs::remove_file(dir.join(format!("pass1={PASS1_VERSION}")).join("run=R1").join("span.parquet")).unwrap();
+        let (names, loaded) = read(&dir, "R1").unwrap();
+        assert_eq!(names, vec!["sA", "sB"]);
+        assert_eq!(loaded[0].len(), 2);
+        assert_eq!(loaded[0][0].locus, "loc1");
+        assert_eq!(loaded[0][0].haplotypes[0].spans.modal(), (5, 45));
+        assert_eq!(loaded[0][1].locus, "loc_empty");
+        assert!(loaded[0][1].haplotypes.is_empty());
+        assert_eq!(loaded[1][0].locus, "loc2");
+        assert_eq!(loaded[1][0].haplotypes[0].spans.modal(), (8, 40));
+
+        // Filtered read for only sB
+        let wanted = HashSet::from(["sB".to_string()]);
+        let mut sr = SampleReader::open_filtered(&dir, "R1", Some(wanted)).unwrap();
+        let (n, l) = sr.next_sample().unwrap().unwrap();
+        assert_eq!(n, "sB");
+        assert_eq!(l.len(), 1);
+        assert!(sr.next_sample().unwrap().is_none());
+
+        // Major scanner
+        let mut majors = Vec::new();
+        for_each_major_haplotype(&dir, "R1", 20, None, |s, loc, seq, n| {
+            majors.push((s.to_string(), loc.to_string(), seq.to_vec(), n));
+        })
+        .unwrap();
+        assert_eq!(majors, vec![("sA".to_string(), "loc1".to_string(), b"TTTTAAAA".to_vec(), 45)]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
-    let mut spans: HashMap<(String, String, u32), HashMap<(u32, u32), u64>> = HashMap::new();
-    for b in batches("span.parquet")? {
-        let (s, l, h, a, e, n) = (
-            col::<StringArray>(&b, "sample")?,
-            col::<StringArray>(&b, "locus")?,
-            col::<UInt32Array>(&b, "hap")?,
-            col::<UInt32Array>(&b, "ov_start")?,
-            col::<UInt32Array>(&b, "ov_end")?,
-            col::<UInt64Array>(&b, "pairs")?,
+
+    #[test]
+    fn row_group_pruning_handles_misaligned_row_groups() {
+        let dir = std::env::temp_dir().join(format!("twain_l1_rg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let part = dir.join(format!("pass1={PASS1_VERSION}")).join("run=RG");
+        fs::create_dir_all(&part).unwrap();
+
+        // Create misaligned row groups across the 2 tables read by SampleReader:
+        // - locus.parquet: 1 row group (all 6 samples)
+        // - haplotype.parquet: max_row_group_size = 2 (3 row groups: [s0..s1], [s2..s3], [s4..s5])
+        let write_table = |name: &str, cols: &[(&str, DataType, bool)], max_rg: usize, batches: Vec<Vec<ArrayRef>>| {
+            let schema = Arc::new(Schema::new(
+                cols.iter().map(|(n, t, null)| Field::new(*n, t.clone(), *null)).collect::<Vec<_>>(),
+            ));
+            let props = WriterProperties::builder().set_max_row_group_size(max_rg).build();
+            let mut w = ArrowWriter::try_new(File::create(part.join(name)).unwrap(), schema.clone(), Some(props)).unwrap();
+            for arrays in batches {
+                w.write(&RecordBatch::try_new(schema.clone(), arrays).unwrap()).unwrap();
+            }
+            w.close().unwrap();
+        };
+
+        use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
+        let samples = ["s0", "s1", "s2", "s3", "s4", "s5"];
+        let loc_batches: Vec<Vec<ArrayRef>> = samples
+            .iter()
+            .map(|&s| {
+                vec![
+                    Arc::new(StringArray::from(vec![s])) as ArrayRef,
+                    Arc::new(StringArray::from(vec!["L1"])),
+                    Arc::new(UInt32Array::from(vec![Some(8u32)])),
+                    Arc::new(UInt64Array::from(vec![100u64])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
+                    Arc::new(UInt32Array::from(vec![1u32])),
+                ]
+            })
+            .collect();
+        write_table(
+            "locus.parquet",
+            &[
+                ("sample", Str, false),
+                ("locus", Str, false),
+                ("ref_len", U32, true),
+                ("pairs_in", U64, false),
+                ("pairs_dropped", U64, false),
+                ("pairs_joined", U64, false),
+                ("haplotypes", U32, false),
+            ],
+            100,
+            loc_batches,
         );
-        for i in 0..b.num_rows() {
-            spans
-                .entry((s.value(i).to_string(), l.value(i).to_string(), h.value(i)))
-                .or_default()
-                .insert((a.value(i), e.value(i)), n.value(i));
-        }
-    }
-    for b in batches("haplotype.parquet")? {
-        let (s, l, h, q, n, r) = (
-            col::<StringArray>(&b, "sample")?,
-            col::<StringArray>(&b, "locus")?,
-            col::<UInt32Array>(&b, "hap")?,
-            col::<StringArray>(&b, "seq")?,
-            col::<UInt64Array>(&b, "pairs")?,
-            col::<UInt64Array>(&b, "pairs_resolved")?,
+
+        let hap_batches: Vec<Vec<ArrayRef>> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let seq = format!("ACGTACG{}", (b'A' + (i as u8 % 4)) as char);
+                vec![
+                    Arc::new(StringArray::from(vec![s])) as ArrayRef,
+                    Arc::new(StringArray::from(vec!["L1"])),
+                    Arc::new(UInt32Array::from(vec![0u32])),
+                    Arc::new(StringArray::from(vec![seq.as_str()])),
+                    Arc::new(UInt64Array::from(vec![100u64 + i as u64])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
+                    Arc::new(UInt32Array::from(vec![Some(i as u32)])),
+                    Arc::new(UInt32Array::from(vec![Some(i as u32 + 5)])),
+                ]
+            })
+            .collect();
+        write_table(
+            "haplotype.parquet",
+            &[
+                ("sample", Str, false),
+                ("locus", Str, false),
+                ("hap", U32, false),
+                ("seq", Str, false),
+                ("pairs", U64, false),
+                ("pairs_resolved", U64, false),
+                ("ov_start", U32, true),
+                ("ov_end", U32, true),
+            ],
+            2,
+            hap_batches,
         );
-        for i in 0..b.num_rows() {
-            let key = (s.value(i).to_string(), l.value(i).to_string(), h.value(i));
-            let locus = ev
-                .get_mut(&key.0)
-                .and_then(|m| m.get_mut(&key.1))
-                .with_context(|| format!("haplotype of {}/{} has no locus row", key.0, key.1))?;
-            debug_assert_eq!(locus.haplotypes.len(), key.2 as usize, "haplotypes are stored in rank order");
-            locus.haplotypes.push(Haplotype {
-                seq: q.value(i).as_bytes().to_vec(),
-                reads: n.value(i),
-                pairs_with_disagreement: r.value(i),
-                spans: spans.remove(&key).unwrap_or_default(),
-                disagreements: HashMap::new(),
-            });
-        }
+
+        // Query non-adjacent samples s3 and s5 (spanning distinct pruned row groups!)
+        let wanted = HashSet::from(["s3".to_string(), "s5".to_string()]);
+        let mut sr = SampleReader::open_filtered(&dir, "RG", Some(wanted.clone())).unwrap();
+        let (n3, l3) = sr.next_sample().unwrap().unwrap();
+        assert_eq!(n3, "s3");
+        assert_eq!(l3[0].haplotypes[0].reads, 103);
+        assert_eq!(l3[0].haplotypes[0].spans.modal(), (3, 8));
+        let (n5, l5) = sr.next_sample().unwrap().unwrap();
+        assert_eq!(n5, "s5");
+        assert_eq!(l5[0].haplotypes[0].reads, 105);
+        assert_eq!(l5[0].haplotypes[0].spans.modal(), (5, 10));
+        assert!(sr.next_sample().unwrap().is_none());
+
+        // Missing sample must return empty cleanly
+        let missing = HashSet::from(["s99".to_string()]);
+        assert!(list_samples(&dir, "RG", Some(&missing)).unwrap().is_empty());
+        let mut sr_empty = SampleReader::open_filtered(&dir, "RG", Some(missing)).unwrap();
+        assert!(sr_empty.next_sample().unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
-    let names: Vec<String> = ev.keys().cloned().collect();
-    let evidence = ev.into_values().map(|m| m.into_values().collect()).collect();
-    Ok((names, evidence))
 }

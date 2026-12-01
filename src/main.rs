@@ -55,19 +55,40 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         min_locus_pairs: u64,
     },
-    /// Remove adapter dimers, demultiplex by primer pair and trim one sample's read pairs.
+    /// Demultiplex, trim, filter, and (with `--level1-dir`) fuse Pass 1 straight to Level-1 Parquet.
     ///
-    /// Replaces the cutadapt-based bin/cutadapt_process.sh of mad4hatter v1.0. Writes
-    /// <out>/<amplicon>_<sample>_trimmed_R{1,2}.fastq.gz plus <sample>.SAMPLEsummary.txt and
-    /// <sample>.AMPLICONsummary.txt in the working directory.
+    /// Accepts either a single pair (`-1`/`-2`) or a multi-sample TSV manifest (`--manifest`,
+    /// `r1\tr2[\tsample_id]`) processed in parallel across `-t` threads with bounded memory.
+    /// DADA2/cutadapt compatibility outputs (`--write-fastq` and `--derep-dir`) are opt-in when
+    /// running fused `--level1-dir` or `--manifest` mode.
     Demux {
-        #[arg(short = '1', long)]
-        r1: PathBuf,
-        #[arg(short = '2', long)]
-        r2: PathBuf,
+        #[arg(short = '1', long, required_unless_present = "manifest", requires = "r2", conflicts_with = "manifest")]
+        r1: Option<PathBuf>,
+        #[arg(short = '2', long, requires = "r1", conflicts_with = "manifest")]
+        r2: Option<PathBuf>,
+        /// Tab-separated manifest (`r1_path\tr2_path[\tsample_id]`) for multi-sample parallel
+        /// execution with shared primer matchers and bounded memory.
+        #[arg(long, conflicts_with_all = ["r1", "r2"])]
+        manifest: Option<PathBuf>,
         /// Amplicon table with target_name, fwd_primer and rev_primer columns.
         #[arg(short = 'a', long)]
         amplicon_info: PathBuf,
+        /// Panel reference FASTA (insert sequences per target, used by fused `--level1-dir`).
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// Fused Pass 1: write `pass1=4` Level-1 Parquet directly from FASTQs without writing
+        /// intermediate `.derep.{bin,tsv}` stores or per-amplicon FASTQs.
+        #[arg(long)]
+        level1_dir: Option<PathBuf>,
+        /// Run name for `--level1-dir` partition (required with `-1/-2`; defaults to manifest
+        /// parent directory name in `--manifest` mode).
+        #[arg(long)]
+        run_name: Option<String>,
+        /// Directory for `<sample>.SAMPLEsummary.txt` and `<sample>.AMPLICONsummary.txt`
+        /// (defaults to current directory in `-1/-2` mode; optional in `--manifest` mode).
+        #[arg(long)]
+        summary_dir: Option<PathBuf>,
+        /// Output directory for per-amplicon FASTQs when `--write-fastq` is enabled.
         #[arg(short = 'o', long, default_value = "demultiplexed_fastqs")]
         out_dir: PathBuf,
         /// Discard pairs where either read is shorter than this after trimming.
@@ -83,12 +104,16 @@ enum Command {
         /// Mismatches only.
         #[arg(short = 'e', long, default_value_t = 0.0)]
         errors: f64,
-        /// Also filter (as DADA2's filterAndTrim) and dereplicate each amplicon's pairs, writing
-        /// <sample>.derep.bin and its index <sample>.derep.tsv to this directory.
+        /// Opt-in DADA2 compatibility: also write `<sample>.derep.{bin,tsv}` stores here
+        /// (for `R/dada_overlaps.R` or `twain call --derep-dir`).
         #[arg(long)]
         derep_dir: Option<PathBuf>,
-        /// Don't write the per-amplicon FASTQs (the summaries and --derep-dir output still are).
-        #[arg(long)]
+        /// Opt-in cutadapt/DADA2 compatibility: write per-amplicon `.fastq.gz` files to `-o`.
+        #[arg(long, conflicts_with = "no_fastq")]
+        write_fastq: bool,
+        /// Don't write per-amplicon FASTQs (default whenever `--level1-dir`, `--derep-dir`, or
+        /// `--manifest` is set; kept for script compatibility).
+        #[arg(long, conflicts_with = "write_fastq")]
         no_fastq: bool,
         /// filterAndTrim trimLeft: bases removed from the start of each read.
         #[arg(long, default_value_t = 1)]
@@ -105,6 +130,13 @@ enum Command {
         /// Keep reads that match the phiX genome (filterAndTrim rm.phix = FALSE).
         #[arg(long)]
         keep_phix: bool,
+        /// Worker threads for `--manifest` mode.
+        #[arg(short = 't', long, default_value_t = 1)]
+        threads: usize,
+        /// Soft cap (MiB) on concurrent compressed R1+R2 FASTQ bytes in flight across `--manifest`
+        /// workers (0 = unlimited; default 4096 MiB).
+        #[arg(long, default_value_t = demux::DEFAULT_MAX_INFLIGHT_MB)]
+        max_inflight_mb: u64,
     },
     /// Align denoised ASVs to their references, mask low-complexity regions, build
     /// pseudo-CIGARs and write the allele tables.
@@ -485,38 +517,78 @@ fn main() -> Result<()> {
         Command::Demux {
             r1,
             r2,
+            manifest,
             amplicon_info,
+            reference,
+            level1_dir,
+            run_name,
+            summary_dir,
             out_dir,
             min_len,
             quality,
             nextseq,
             errors,
             derep_dir,
+            write_fastq,
             no_fastq,
             trim_left,
             trunc_q,
             filter_min_len,
             max_ee,
             keep_phix,
-        } => demux::run(&demux::Options {
-            r1,
-            r2,
-            amplicon_info,
-            out_dir,
-            min_len,
-            quality,
-            nextseq,
-            errors,
-            derep_dir,
-            write_fastq: !no_fastq,
-            filter: filter::FilterParams {
+            threads,
+            max_inflight_mb,
+        } => {
+            let filter = filter::FilterParams {
                 trim_left,
                 trunc_q,
                 min_len: filter_min_len,
                 max_ee,
                 rm_phix: !keep_phix,
-            },
-        }),
+            };
+            if let Some(manifest) = manifest {
+                // In batch/manifest mode, DADA2 FASTQ output is strictly opt-in via `--write-fastq`.
+                demux::run_batch(&demux::BatchOptions {
+                    manifest,
+                    amplicon_info,
+                    reference,
+                    out_dir,
+                    summary_dir,
+                    min_len,
+                    quality,
+                    nextseq,
+                    errors,
+                    derep_dir,
+                    level1_dir,
+                    run_name,
+                    write_fastq,
+                    filter,
+                    threads,
+                    max_inflight_bytes: max_inflight_mb.saturating_mul(1024 * 1024),
+                })
+            } else {
+                // Single-sample `-1/-2`: DADA2 FASTQs are opt-in whenever `--level1-dir` or
+                // `--derep-dir` is given; kept on by default only for standalone cutadapt replacement.
+                let emit_fastq = write_fastq || (!no_fastq && level1_dir.is_none() && derep_dir.is_none());
+                demux::run(&demux::Options {
+                    r1: r1.expect("clap requires -1 unless --manifest is set"),
+                    r2: r2.expect("clap requires -2 with -1"),
+                    amplicon_info,
+                    reference,
+                    out_dir,
+                    summary_dir,
+                    min_len,
+                    quality,
+                    nextseq,
+                    errors,
+                    derep_dir,
+                    level1_dir,
+                    run_name,
+                    write_fastq: emit_fastq,
+                    filter,
+                })
+            }
+        }
         Command::Annotate {
             clusters,
             reference,

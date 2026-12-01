@@ -25,12 +25,13 @@
 //! appearance among the filtered read pairs.
 
 use crate::derep::{Derep, PairTable};
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
+use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 pub struct AmpliconReads<'a> {
@@ -42,47 +43,103 @@ pub struct AmpliconReads<'a> {
     pub pairs: &'a PairTable,
 }
 
+/// Owned per-amplicon derep state so `write_iter` can drop each amplicon immediately after
+/// compressing and flushing its block to disk.
+pub struct OwnedAmpliconReads {
+    pub sample_name: String,
+    pub reads_in: u64,
+    pub reads_out: u64,
+    pub fwd: Derep,
+    pub rev: Derep,
+    pub pairs: PairTable,
+}
+
+struct CountingWriter<'a, W: io::Write> {
+    inner: &'a mut W,
+    written: usize,
+}
+
+impl<W: io::Write> io::Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[inline]
 fn push_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-/// Serialises one amplicon's reads; returns the block and its index fields.
-fn encode(a: &AmpliconReads) -> (Vec<u8>, [u64; 7]) {
-    let (ord_f, rank_f) = a.fwd.order();
-    let (ord_r, rank_r) = a.rev.order();
+/// Encodes one amplicon's block into the reused `scratch` buffer and compresses it in a single
+/// `write_all` directly to `bin_out`, keeping `.derep.bin` byte-for-byte identical to the
+/// original one-shot zlib path while eliminating the full-sample `bin` buffer in RAM.
+fn write_compressed_block<W: io::Write>(
+    fwd: &Derep,
+    rev: &Derep,
+    pairs: &PairTable,
+    scratch: &mut Vec<u8>,
+    bin_out: &mut W,
+) -> Result<(usize, [u64; 7])> {
+    let (ord_f, rank_f) = fwd.order();
+    let (ord_r, rank_r) = rev.order();
     let len = |d: &Derep, ord: &[u32]| ord.iter().map(|&i| d.seq(i).len() as u64).sum::<u64>();
     let bases = |d: &Derep, ord: &[u32]| ord.iter().map(|&i| d.count(i) as u64 * d.seq(i).len() as u64).sum::<u64>();
-    let (len_f, len_r) = (len(a.fwd, &ord_f), len(a.rev, &ord_r));
+    let (len_f, len_r) = (len(fwd, &ord_f), len(rev, &ord_r));
 
-    let mut buf = Vec::new();
-    for v in [ord_f.len() as u64, ord_r.len() as u64, a.pairs.pairs.len() as u64, len_f, len_r] {
-        push_u32(&mut buf, v as u32);
+    let total_bytes = 4 * (5 + 2 * ord_f.len() + 2 * ord_r.len() + len_f as usize + len_r as usize + 3 * pairs.pairs.len())
+        + len_f as usize
+        + len_r as usize;
+    scratch.clear();
+    scratch.reserve(total_bytes);
+    for v in [ord_f.len() as u64, ord_r.len() as u64, pairs.pairs.len() as u64, len_f, len_r] {
+        push_u32(scratch, v as u32);
     }
-    for (d, ord) in [(a.fwd, &ord_f), (a.rev, &ord_r)] {
-        ord.iter().for_each(|&i| push_u32(&mut buf, d.count(i)));
-        ord.iter().for_each(|&i| push_u32(&mut buf, d.seq(i).len() as u32));
-    }
-    for (d, ord) in [(a.fwd, &ord_f), (a.rev, &ord_r)] {
-        for &i in ord.iter() {
-            d.qual_sums(i).iter().for_each(|&q| push_u32(&mut buf, q));
+    for (d, ord) in [(fwd, &ord_f), (rev, &ord_r)] {
+        for &i in ord {
+            push_u32(scratch, d.count(i));
+        }
+        for &i in ord {
+            push_u32(scratch, d.seq(i).len() as u32);
         }
     }
-    a.pairs.pairs.iter().for_each(|&(f, _)| push_u32(&mut buf, rank_f[f as usize]));
-    a.pairs.pairs.iter().for_each(|&(_, r)| push_u32(&mut buf, rank_r[r as usize]));
-    a.pairs.counts.iter().for_each(|&c| push_u32(&mut buf, c));
-    for (d, ord) in [(a.fwd, &ord_f), (a.rev, &ord_r)] {
-        ord.iter().for_each(|&i| buf.extend_from_slice(d.seq(i)));
+    for (d, ord) in [(fwd, &ord_f), (rev, &ord_r)] {
+        for &i in ord {
+            d.write_qual_sums_le(i, scratch)?;
+        }
     }
+    for &(f, _) in &pairs.pairs {
+        push_u32(scratch, rank_f[f as usize]);
+    }
+    for &(_, r) in &pairs.pairs {
+        push_u32(scratch, rank_r[r as usize]);
+    }
+    for &c in &pairs.counts {
+        push_u32(scratch, c);
+    }
+    for (d, ord) in [(fwd, &ord_f), (rev, &ord_r)] {
+        for &i in ord {
+            scratch.extend_from_slice(d.seq(i));
+        }
+    }
+
+    let mut enc = ZlibEncoder::new(CountingWriter { inner: bin_out, written: 0 }, Compression::new(1));
+    enc.write_all(scratch)?;
+    let cw = enc.finish()?;
     let fields = [
         ord_f.len() as u64,
         ord_r.len() as u64,
-        a.pairs.pairs.len() as u64,
+        pairs.pairs.len() as u64,
         len_f,
         len_r,
-        bases(a.fwd, &ord_f),
-        bases(a.rev, &ord_r),
+        bases(fwd, &ord_f),
+        bases(rev, &ord_r),
     ];
-    (buf, fields)
+    Ok((cw.written, fields))
 }
 
 /// One amplicon's block, as read back from the store.
@@ -107,9 +164,8 @@ pub fn to_stored(a: &AmpliconReads) -> StoredAmplicon {
         let mut seqs = Vec::with_capacity(ord.len());
         let mut quals = Vec::with_capacity(ord.len());
         for &i in ord {
-            let c = d.count(i).max(1) as f32;
             seqs.push(d.seq(i).to_vec());
-            quals.push(d.qual_sums(i).iter().map(|&q| q as f32 / c).collect());
+            quals.push(d.mean_quals(i));
         }
         (seqs, quals)
     };
@@ -125,94 +181,268 @@ pub fn to_stored(a: &AmpliconReads) -> StoredAmplicon {
     StoredAmplicon { name: a.sample_name.clone(), f_seqs, f_quals, r_seqs, r_quals, pairs }
 }
 
-/// Reads every non-empty amplicon block of one sample's store.
-pub fn read(dir: &Path, sample: &str) -> Result<Vec<StoredAmplicon>> {
-    use anyhow::{bail, Context};
-    use flate2::read::ZlibDecoder;
-    use std::io::Read as _;
+#[inline]
+fn read_u32_le(raw: &[u8], byte_off: usize) -> u32 {
+    u32::from_le_bytes(raw[byte_off..byte_off + 4].try_into().unwrap())
+}
 
+fn decode_block(name: &str, raw: &[u8]) -> Result<StoredAmplicon> {
+    if raw.len() < 20 {
+        bail!("truncated block for {name}");
+    }
+    let n_f = read_u32_le(raw, 0) as usize;
+    let n_r = read_u32_le(raw, 4) as usize;
+    let n_pairs = read_u32_le(raw, 8) as usize;
+    let len_f = read_u32_le(raw, 12) as usize;
+    let len_r = read_u32_le(raw, 16) as usize;
+
+    let adv = |off: usize, count: usize, width: usize| -> Result<usize> {
+        count
+            .checked_mul(width)
+            .and_then(|b| off.checked_add(b))
+            .filter(|&end| end <= raw.len())
+            .with_context(|| format!("truncated block for {name}"))
+    };
+
+    let off_f_counts = 20usize;
+    let off_f_lens = adv(off_f_counts, n_f, 4)?;
+    let off_r_counts = adv(off_f_lens, n_f, 4)?;
+    let off_r_lens = adv(off_r_counts, n_r, 4)?;
+    let off_fq = adv(off_r_lens, n_r, 4)?;
+    let off_rq = adv(off_fq, len_f, 4)?;
+    let off_pf = adv(off_rq, len_r, 4)?;
+    let off_pr = adv(off_pf, n_pairs, 4)?;
+    let off_pc = adv(off_pr, n_pairs, 4)?;
+    let off_seqs = adv(off_pc, n_pairs, 4)?;
+    let _end_seqs = adv(adv(off_seqs, len_f, 1)?, len_r, 1)?;
+
+    let seqs = &raw[off_seqs..];
+    let split = |n: usize, off_lens: usize, off_counts: usize, off_quals: usize, seq_start: usize, expected_len: usize| -> Result<(Vec<Vec<u8>>, Vec<Vec<f32>>)> {
+        let mut s = Vec::with_capacity(n);
+        let mut q = Vec::with_capacity(n);
+        let (mut at, mut qa) = (seq_start, 0usize);
+        let seq_limit = seq_start + expected_len;
+        for i in 0..n {
+            let l = read_u32_le(raw, off_lens + 4 * i) as usize;
+            let next_at = at.checked_add(l).filter(|&end| end <= seq_limit).with_context(|| format!("corrupt sequence length in {name}"))?;
+            let c = read_u32_le(raw, off_counts + 4 * i).max(1) as f32;
+            s.push(seqs[at..next_at].to_vec());
+            let mut qv = Vec::with_capacity(l);
+            for j in 0..l {
+                qv.push(read_u32_le(raw, off_quals + 4 * (qa + j)) as f32 / c);
+            }
+            q.push(qv);
+            at = next_at;
+            qa += l;
+        }
+        if qa != expected_len {
+            bail!("corrupt length sum in {name}: got {qa}, expected {expected_len}");
+        }
+        Ok((s, q))
+    };
+    let (f_seqs, f_quals) = split(n_f, off_f_lens, off_f_counts, off_fq, 0, len_f)?;
+    let (r_seqs, r_quals) = split(n_r, off_r_lens, off_r_counts, off_rq, len_f, len_r)?;
+    let mut pairs = Vec::with_capacity(n_pairs);
+    for i in 0..n_pairs {
+        let fi = read_u32_le(raw, off_pf + 4 * i)
+            .checked_sub(1)
+            .filter(|&idx| (idx as usize) < n_f)
+            .with_context(|| format!("corrupt forward pair index in {name}"))?;
+        let ri = read_u32_le(raw, off_pr + 4 * i)
+            .checked_sub(1)
+            .filter(|&idx| (idx as usize) < n_r)
+            .with_context(|| format!("corrupt reverse pair index in {name}"))?;
+        pairs.push((fi, ri, read_u32_le(raw, off_pc + 4 * i)));
+    }
+    Ok(StoredAmplicon { name: name.to_string(), f_seqs, f_quals, r_seqs, r_quals, pairs })
+}
+
+/// Streams each non-empty amplicon block of one sample's store one at a time, reusing the
+/// compressed and decompressed scratch buffers so at most one target is live in memory.
+pub fn for_each_amplicon<F>(dir: &Path, sample: &str, mut f: F) -> Result<()>
+where
+    F: FnMut(StoredAmplicon) -> Result<()>,
+{
     let index = fs::read_to_string(dir.join(format!("{sample}.derep.tsv")))
         .with_context(|| format!("reading the store index for {sample}"))?;
-    let bin = fs::read(dir.join(format!("{sample}.derep.bin")))?;
+    let bin_path = dir.join(format!("{sample}.derep.bin"));
+    let mut bin_file = File::open(&bin_path).with_context(|| format!("opening {}", bin_path.display()))?;
+    let bin_len = bin_file.metadata()?.len();
     let mut lines = index.lines();
     let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
     let col = |n: &str| header.iter().position(|h| *h == n).with_context(|| format!("column {n}"));
     let (c_name, c_off, c_size) = (col("sample_name")?, col("offset")?, col("size")?);
-    let mut out = Vec::new();
+
+    let mut compressed = Vec::new();
+    let mut raw = Vec::new();
+    let mut cursor = 0u64;
     for line in lines {
-        let f: Vec<&str> = line.split('\t').collect();
-        let (off, size): (usize, usize) = (f[c_off].parse()?, f[c_size].parse()?);
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (off, size): (u64, usize) = (fields[c_off].parse()?, fields[c_size].parse()?);
         if size == 0 {
             continue;
         }
-        let mut raw = Vec::new();
-        ZlibDecoder::new(&bin[off..off + size]).read_to_end(&mut raw)?;
-        let mut pos = 0usize;
-        let mut u32s = |n: usize| -> Result<Vec<u32>> {
-            if pos + 4 * n > raw.len() {
-                bail!("truncated block for {}", f[c_name]);
-            }
-            let v = raw[pos..pos + 4 * n].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-            pos += 4 * n;
-            Ok(v)
-        };
-        let h = u32s(5)?;
-        let (n_f, n_r, n_pairs, len_f, len_r) = (h[0] as usize, h[1] as usize, h[2] as usize, h[3] as usize, h[4] as usize);
-        let (f_counts, f_lens) = (u32s(n_f)?, u32s(n_f)?);
-        let (r_counts, r_lens) = (u32s(n_r)?, u32s(n_r)?);
-        let (fq, rq) = (u32s(len_f)?, u32s(len_r)?);
-        let (pf, pr, pc) = (u32s(n_pairs)?, u32s(n_pairs)?, u32s(n_pairs)?);
-        let seqs = &raw[pos..];
-        let split = |lens: &[u32], counts: &[u32], quals: &[u32], start: usize| {
-            let (mut s, mut q, mut at, mut qa) = (Vec::new(), Vec::new(), start, 0usize);
-            for (&l, &c) in lens.iter().zip(counts) {
-                let l = l as usize;
-                s.push(seqs[at..at + l].to_vec());
-                q.push(quals[qa..qa + l].iter().map(|&x| x as f32 / c.max(1) as f32).collect());
-                at += l;
-                qa += l;
-            }
-            (s, q)
-        };
-        let (f_seqs, f_quals) = split(&f_lens, &f_counts, &fq, 0);
-        let (r_seqs, r_quals) = split(&r_lens, &r_counts, &rq, len_f);
-        out.push(StoredAmplicon {
-            name: f[c_name].to_string(),
-            f_seqs,
-            f_quals,
-            r_seqs,
-            r_quals,
-            pairs: pf.iter().zip(&pr).zip(&pc).map(|((&a, &b), &c)| (a - 1, b - 1, c)).collect(),
-        });
+        if off.checked_add(size as u64).map_or(true, |end| end > bin_len) {
+            bail!("corrupt index entry for {} (offset {off} + size {size} > file length {bin_len})", fields[c_name]);
+        }
+        if off != cursor {
+            bin_file.seek(SeekFrom::Start(off))?;
+            cursor = off;
+        }
+        compressed.resize(size, 0);
+        bin_file.read_exact(&mut compressed)?;
+        cursor += size as u64;
+        raw.clear();
+        ZlibDecoder::new(compressed.as_slice()).read_to_end(&mut raw)?;
+        let amp = decode_block(fields[c_name], &raw)?;
+        f(amp)?;
     }
+    Ok(())
+}
+
+/// Reads every non-empty amplicon block of one sample's store.
+pub fn read(dir: &Path, sample: &str) -> Result<Vec<StoredAmplicon>> {
+    let mut out = Vec::new();
+    for_each_amplicon(dir, sample, |amp| {
+        out.push(amp);
+        Ok(())
+    })?;
     Ok(out)
 }
 
-pub fn write(dir: &Path, sample: &str, amplicons: &[AmpliconReads]) -> Result<()> {
+fn write_stream<T, I, F>(dir: &Path, sample: &str, items: I, mut fields_of: F) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    F: FnMut(&T) -> (&str, u64, u64, &Derep, &Derep, &PairTable),
+{
     fs::create_dir_all(dir)?;
-    let mut bin = Vec::new();
+    let bin_path = dir.join(format!("{sample}.derep.bin"));
+    let mut bin_out = BufWriter::with_capacity(256 * 1024, File::create(&bin_path)?);
+    let mut scratch = Vec::new();
+    let mut offset = 0usize;
     let mut index = String::from(
         "sample_name\treads_in\treads_out\toffset\tsize\tn_f\tn_r\tn_pairs\tlen_f\tlen_r\tbases_f\tbases_r\n",
     );
-    for a in amplicons {
-        let (offset, size, fields) = if a.reads_out == 0 {
+    for item in items {
+        let (sample_name, reads_in, reads_out, fwd, rev, pairs) = fields_of(&item);
+        let (blk_off, size, fields) = if reads_out == 0 {
             (0, 0, [0u64; 7])
         } else {
-            let (block, fields) = encode(a);
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(1));
-            enc.write_all(&block)?;
-            let compressed = enc.finish()?;
-            let offset = bin.len();
-            bin.extend_from_slice(&compressed);
-            (offset, compressed.len(), fields)
+            let (size, fields) = write_compressed_block(fwd, rev, pairs, &mut scratch, &mut bin_out)?;
+            let blk_off = offset;
+            offset += size;
+            (blk_off, size, fields)
         };
-        write!(index, "{}\t{}\t{}\t{offset}\t{size}", a.sample_name, a.reads_in, a.reads_out)?;
+        write!(index, "{sample_name}\t{reads_in}\t{reads_out}\t{blk_off}\t{size}")?;
         for f in fields {
             write!(index, "\t{f}")?;
         }
         index.push('\n');
     }
-    fs::write(dir.join(format!("{sample}.derep.bin")), bin)?;
+    bin_out.flush()?;
     fs::write(dir.join(format!("{sample}.derep.tsv")), index)?;
     Ok(())
+}
+
+/// Streams each owned amplicon's compressed block directly to `<sample>.derep.bin` and drops it
+/// immediately before moving to the next amplicon, avoiding any full-sample `.bin` buffer in RAM.
+pub fn write_iter<I>(dir: &Path, sample: &str, amplicons: I) -> Result<()>
+where
+    I: IntoIterator<Item = OwnedAmpliconReads>,
+{
+    write_stream(dir, sample, amplicons, |a| {
+        (&a.sample_name, a.reads_in, a.reads_out, &a.fwd, &a.rev, &a.pairs)
+    })
+}
+
+pub fn write(dir: &Path, sample: &str, amplicons: &[AmpliconReads]) -> Result<()> {
+    write_stream(dir, sample, amplicons, |a| {
+        (&a.sample_name, a.reads_in, a.reads_out, a.fwd, a.rev, a.pairs)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_write_and_for_each_amplicon_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("twain_store_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mk = || {
+            let mut f = Derep::default();
+            let mut r = Derep::default();
+            let mut p = PairTable::default();
+            // Trigger u8 -> u32 promotion on the first unique
+            for _ in 0..10 {
+                let fi = f.push(b"ACGTACGT", b"IIIIIIII");
+                let ri = r.push(b"TGCATGCA", b"GGGGGGGG");
+                p.push(fi, ri);
+            }
+            let fi2 = f.push(b"AAAAAAAA", b"55555555");
+            let ri2 = r.push(b"TTTTTTTT", b"########");
+            p.push(fi2, ri2);
+            (f, r, p)
+        };
+
+        let (f1, r1, p1) = mk();
+        let (f2, r2, p2) = mk();
+        let empty = (Derep::default(), Derep::default(), PairTable::default());
+
+        let ref_list = vec![
+            AmpliconReads {
+                sample_name: "loc1_S1_trimmed".into(),
+                reads_in: 12,
+                reads_out: 11,
+                fwd: &f1,
+                rev: &r1,
+                pairs: &p1,
+            },
+            AmpliconReads {
+                sample_name: "loc_empty_S1_trimmed".into(),
+                reads_in: 3,
+                reads_out: 0,
+                fwd: &empty.0,
+                rev: &empty.1,
+                pairs: &empty.2,
+            },
+        ];
+        let direct = to_stored(&ref_list[0]);
+        write(&dir, "S1", &ref_list).unwrap();
+
+        let owned_list = vec![
+            OwnedAmpliconReads {
+                sample_name: "loc1_S1_trimmed".into(),
+                reads_in: 12,
+                reads_out: 11,
+                fwd: f2,
+                rev: r2,
+                pairs: p2,
+            },
+            OwnedAmpliconReads {
+                sample_name: "loc_empty_S1_trimmed".into(),
+                reads_in: 3,
+                reads_out: 0,
+                fwd: Derep::default(),
+                rev: Derep::default(),
+                pairs: PairTable::default(),
+            },
+        ];
+        write_iter(&dir, "S1_iter", owned_list).unwrap();
+
+        assert_eq!(fs::read(dir.join("S1.derep.bin")).unwrap(), fs::read(dir.join("S1_iter.derep.bin")).unwrap());
+        assert_eq!(fs::read(dir.join("S1.derep.tsv")).unwrap(), fs::read(dir.join("S1_iter.derep.tsv")).unwrap());
+
+        let loaded = read(&dir, "S1_iter").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, direct.name);
+        assert_eq!(loaded[0].f_seqs, direct.f_seqs);
+        assert_eq!(loaded[0].f_quals, direct.f_quals);
+        assert_eq!(loaded[0].r_seqs, direct.r_seqs);
+        assert_eq!(loaded[0].r_quals, direct.r_quals);
+        assert_eq!(loaded[0].pairs, direct.pairs);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
