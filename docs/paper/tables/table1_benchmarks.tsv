@@ -1,0 +1,26 @@
+Dataset	Role	Platform	Caller	Sensitivity	False_Alleles	Notes
+ISGlobal (BOH22+HFS22)	Train (malaria)	NextSeq 500	DADA2 pseudo (1e-120)	SNP 47/72/82/97% | Indel 66% | Joined 52%	10.0 med (6.0 >=1%) | Neg: 482	1/6 joined 3D7 identity
+ISGlobal (BOH22+HFS22)	Train (malaria)	NextSeq 500	VSEARCH UNOISE3	SNP 10/23/36/62% | Indel 27% | Joined 0%	11.0 med (7.0 >=1%) | Neg: 13	234/430 false are 1-indel
+ISGlobal (BOH22+HFS22)	Train (malaria)	NextSeq 500	SeekDeep v3.0.1	SNP 43/71/82/98% | Indel 79% | Joined 0%	281.0 med (128.0 >=1%) | Neg: 199	9,065 1-SNP + 869 1-indel
+ISGlobal (BOH22+HFS22)	Train (malaria)	NextSeq 500	twain (log10p=5.0)	SNP 44/68/81/99% | Indel 78% | Joined 67%	16.0 med (max 46) | Neg: 37	6/6 joined 3D7 identity
+ENV+SEQ (2/3/7-strain)	Train (malaria)	MiSeq	DADA2 pseudo (1e-120)	10K 2/5/10%: 89/94/89% | 1K: 50/71/73% | 7S 5%: 78%	10K: 5.0 novel, 4.0 other | 1K: 4.0 novel, 2.0 other	Plate oracle; up to 97 blank calls
+ENV+SEQ (2/3/7-strain)	Train (malaria)	MiSeq	DADA2 pool=false (1e-40)	10K 2/5/10%: 45/68/57% | 1K: 13/22/29% | 7S 5%: 55%	10K: 9.0 novel | 1K: 6.0 novel	No plate oracle
+ENV+SEQ (2/3/7-strain)	Train (malaria)	MiSeq	VSEARCH UNOISE3	10K 2/5/10%: 30/45/57% | 1K: 13/36/51% | 7S 5%: 55%	10K: 3.0 novel | 1K: 5.0 novel	Collapses <12.5% minors
+ENV+SEQ (2/3/7-strain)	Train (malaria)	MiSeq	SeekDeep v3.0.1	10K 2/5/10%: 93/95/82% | 1K: 46/62/70% | 7S 5%: 80%	10K: 228.0 novel | 1K: 139.0 novel	No replicates -> 114x false at 10K
+ENV+SEQ (2/3/7-strain)	Train (malaria)	MiSeq	twain (log10p=5.0)	10K 2/5/10%: 81/96/90% | 1K: 44/65/71% | 7S 5%: 85%	10K: 2.0 novel, 0 other | 1K: 15.0 novel, 0 other	Field DB (no controls); R7 invariant
+NICD 230131_VH00728	Hold-out (malaria)	NextSeq 2000	DADA2 pseudo (1e-120)	W2 2% (10/100/1K/10K): 18/86/99/97%	Mix: 10.5/73/64/43 | Pure 3D7: 31/59/35/60	Water negs: 373/263/116
+NICD 230131_VH00728	Hold-out (malaria)	NextSeq 2000	VSEARCH UNOISE3	W2 2% (10/100/1K/10K): 9/31/28/28%	Mix: 7.5/6/3/0 | Pure 3D7: 3.5/0.5/1/5	Water negs: 251/99/11
+NICD 230131_VH00728	Hold-out (malaria)	NextSeq 2000	SeekDeep v3.0.1	W2 2% (10/100/1K/10K): 11/84/99/99%	Mix: 85.5/275/47.5/39.5 | Pure 3D7: 271/314/35/27	Water negs: 273/190/83
+NICD 230131_VH00728	Hold-out (malaria)	NextSeq 2000	twain (log10p=5.0)	W2 2% (10/100/1K/10K): 16/74/95/97%	Mix: 14.5/3/1/3 | Pure 3D7: 12/7/1/0	14-92x fewer false; untuned
+AAD1017ZANZ (653 samp)	Hold-out (field plate)	NovaSeq/NextSeq	DADA2 pseudo (1e-120)	100/µL: 15/22/43/63% | 1K/µL: 68/76/94/97%	Novel 6/14/10 | Other 3/4/5 | Neg: 844	Field poly 96.0%, med 15 het loci
+AAD1017ZANZ (653 samp)	Hold-out (field plate)	NovaSeq/NextSeq	twain (log10p=5.0)	100/µL: 13/22/44/62% | 1K/µL: 63/76/93/98%	Novel 2/9/10 | Other 0/1/0 | Neg: 464	Field poly 84.4% uf, med 4 het loci
+Karstens SRP155048	Cross-domain (16S)	MiSeq	DADA2 pool=false / pseudo	9/9 D0-D6 (8/9 D7 pf; 9/9 ps); Blank 3/9 / 5/9	Non-Zymo D0-D3: 8/14/106/158 (pf) | 24/41/188/190 (ps)	834.4s wall time (6 cores)
+Karstens SRP155048	Cross-domain (16S)	MiSeq	VSEARCH UNOISE3	9/9 D0-D6 (8/9 D7); Blank 3/9	Non-Zymo D0-D3: 15/16/261/332 | Blank: 1,228	11.3s wall time
+Karstens SRP155048	Cross-domain (16S)	MiSeq	twain (unflagged, 0.1%)	9/9 D0-D7, 8/9 D8; Blank 1/9	Non-Zymo D0-D3: 0/0/0/2 | Blank: 79	1.96s wall; blind N 796->31.7
+HIV-1 5VM SRR961514	Cross-domain (viral)	MiSeq	DADA2 pool=false / pseudo	142/155 full; 137-141/155 sub-1k (+10 stock)	11 non-ref (10 stock + 1 FP)	31 conserved 170-230bp windows
+HIV-1 5VM SRR961514	Cross-domain (viral)	MiSeq	VSEARCH UNOISE3	144/155 full; 144-145/155 sub-1k	30 non-ref (10 stock + 20 FP)	4.8s wall time
+HIV-1 5VM SRR961514	Cross-domain (viral)	MiSeq	twain (unflagged)	143/155 full (144 all); 141-143/155 sub-1k	29 non-ref uf (77/106 flagged chimera/lc)	0.20s wall, 61 MB RSS
+Callahan 2016 Balanced	Cross-domain (16S)	MiSeq	DADA2 1.28	55/57 strains (57 Ref, 29 Exact)	1 OneOff, 0 Other (3 reads)	Single-sample 493k pairs
+Callahan 2016 Balanced	Cross-domain (16S)	MiSeq	twain mr3 (!chim / uf)	55/57 strains (55 Ref, 34 Exact; 53/57 uf)	2 OneOff, 3 Other (1+2 uf, 9 reads)	Full NCBI BLAST: +5 Exact; 25.4s
+Callahan 2016 Extreme	Cross-domain (16S)	MiSeq	DADA2 1.28	21/27 strains (4/10 at 1e-5)	0 OneOff, 0 Other	Single-sample 1.18M pairs
+Callahan 2016 Extreme	Cross-domain (16S)	MiSeq	twain mr2 / mr3 (!chim&!lc)	25/27 mr2 (8/10 at 1e-5) | 22/27 mr3 (5/10)	mr3 uf: 10 OneOff, 6 Other (0.044% reads)	Boundary: 1-sample, --min-share 0
