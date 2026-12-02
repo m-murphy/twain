@@ -1,0 +1,1259 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>How twain Works — Step-by-Step Visual Walkthrough</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/white.css" id="theme" />
+
+  <style>
+    :root {
+      --navy: #0f1d33;
+      --ink: #111827;
+      --muted: #525c6a;
+      --blue: #2563eb;
+      --teal: #0f766e;
+      --orange: #e05a2b;
+      --amber: #d97706;
+      --purple: #7c3aed;
+      --red: #dc2626;
+      --tint: #f4f6f9;
+      --border: #dfe4ec;
+      --r-main-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --r-heading-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --r-code-font: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --r-main-color: var(--ink);
+      --r-heading-color: var(--navy);
+      --r-link-color: var(--blue);
+      --r-heading-text-transform: none;
+      --r-heading-font-weight: 700;
+      --r-main-font-size: 24px;
+    }
+
+    .reveal .slides { text-align: left; }
+    .reveal .slides section { padding: 18px 38px 18px; box-sizing: border-box; }
+    .reveal .slides section.title-slide { padding-top: 48px; }
+    .reveal .controls { bottom: 14px; right: 12px; transform: scale(0.76); transform-origin: bottom right; }
+    .reveal .slide-number {
+      left: 16px !important; right: auto !important; bottom: 10px !important;
+      font-family: var(--r-code-font); font-size: 13px; padding: 4px 8px; border-radius: 6px;
+    }
+
+    .reveal h1 { font-size: 2.0em; line-height: 1.1; letter-spacing: -0.025em; margin: 0 0 10px 0; }
+    .reveal h2 { font-size: 1.32em; line-height: 1.15; letter-spacing: -0.015em; margin: 0 0 5px 0; }
+    .reveal h3 { font-size: 0.78em; font-weight: 750; margin: 0 0 6px 0; color: var(--navy); }
+
+    .eyebrow {
+      font-family: var(--r-code-font); font-size: 0.50em; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.1em; color: var(--blue); margin: 0 0 4px 0;
+    }
+    .subtitle {
+      font-size: 0.70em; color: var(--muted); margin: 0 0 12px 0; line-height: 1.35; max-width: 1040px;
+    }
+
+    section.dark-slide h1, section.dark-slide h2, section.dark-slide h3,
+    section.dark-slide p, section.dark-slide li { color: #f8fafc; }
+    section.dark-slide .eyebrow { color: #5eead4; }
+    section.dark-slide .subtitle { color: #cbd5e1; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .grid-split { display: grid; grid-template-columns: 1.14fr 0.86fr; gap: 14px; }
+    .grid-split-r { display: grid; grid-template-columns: 0.86fr 1.14fr; gap: 14px; }
+
+    .card {
+      background: var(--tint); border: 1px solid var(--border);
+      border-radius: 11px; padding: 12px 15px; overflow: hidden;
+    }
+    .card.white { background: #ffffff; }
+    .card.tight { padding: 9px 13px; }
+    .card.accent-blue { background: #eff6ff; border-color: #93c5fd; }
+    .card.accent-teal { background: #f0fdfa; border-color: #99f6e4; }
+    .card.accent-amber { background: #fffbeb; border-color: #fde68a; }
+    .card.accent-purple { background: #f5f3ff; border-color: #c4b5fd; }
+    .card.accent-red { background: #fef2f2; border-color: #fecaca; }
+
+    section.dark-slide .card {
+      background: rgba(255, 255, 255, 0.065);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .card p, .card li { font-size: 0.61em; line-height: 1.36; color: var(--muted); margin: 0; }
+    .card ul { margin: 0; padding-left: 1.1em; }
+    .card li { margin-bottom: 4px; }
+    .card li:last-child { margin-bottom: 0; }
+    .card strong { color: var(--ink); }
+    section.dark-slide .card p, section.dark-slide .card li { color: #cbd5e1; }
+    section.dark-slide .card strong { color: #ffffff; }
+
+    .reveal code {
+      font-family: var(--r-code-font); font-size: 0.86em;
+      background: rgba(15, 23, 42, 0.07); padding: 1px 5px; border-radius: 4px; color: var(--navy);
+    }
+    section.dark-slide code { background: rgba(255, 255, 255, 0.14); color: #f8fafc; }
+
+    .pill {
+      display: inline-block; font-family: var(--r-code-font); font-size: 0.55em; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; border: 1.5px solid var(--border);
+      background: #fff; color: var(--navy); white-space: nowrap;
+    }
+    .pill.blue { border-color: var(--blue); color: var(--blue); background: #eff6ff; }
+    .pill.teal { border-color: var(--teal); color: var(--teal); background: #f0fdfa; }
+    .pill.orange { border-color: var(--orange); color: var(--orange); background: #fff7ed; }
+    .pill.amber { border-color: var(--amber); color: var(--amber); background: #fffbeb; }
+    .pill.purple { border-color: var(--purple); color: var(--purple); background: #f5f3ff; }
+    .pill.red { border-color: var(--red); color: var(--red); background: #fef2f2; }
+
+    .takeaway {
+      margin-top: 10px; padding: 8px 14px; border-radius: 9px;
+      background: #eff6ff; border-left: 4px solid var(--blue);
+      font-size: 0.61em; color: var(--navy); line-height: 1.35;
+    }
+    .takeaway.teal { background: #f0fdfa; border-left-color: var(--teal); }
+    .takeaway.amber { background: #fffbeb; border-left-color: var(--amber); }
+
+    .mt-10 { margin-top: 10px; }
+    .mt-14 { margin-top: 14px; }
+
+    .case-controls { display: flex; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+    .case-btn {
+      font-family: var(--r-code-font); font-size: 0.62em; font-weight: 700;
+      padding: 7px 14px; border-radius: 8px; border: 1.5px solid var(--border);
+      background: #fff; color: var(--muted); cursor: pointer; transition: all 0.15s ease;
+    }
+    .case-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+
+    .hint-bar {
+      margin-top: 18px; font-family: var(--r-code-font); font-size: 0.52em;
+      color: #94a3b8; display: flex; gap: 18px; flex-wrap: wrap;
+    }
+    .down-cue {
+      display: inline-block; margin-top: 8px; font-family: var(--r-code-font); font-size: 0.54em;
+      color: var(--blue); background: #eff6ff; padding: 3px 10px;
+      border-radius: 999px; border: 1px solid #bfdbfe;
+    }
+
+    svg text { font-family: var(--r-main-font); }
+    svg text.mono { font-family: var(--r-code-font); }
+  </style>
+</head>
+<body>
+<div class="reveal">
+  <div class="slides">
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 1: TITLE & 7-STEP LIFECYCLE MAP                            -->
+    <!-- ================================================================ -->
+    <section class="dark-slide title-slide" data-background-color="#0f1d33">
+      <p class="eyebrow">Algorithm &amp; Pipeline Walkthrough · twain (pass1=5)</p>
+      <h1>How <code>twain</code> Works:<br/>From Paired FASTQs to Allele Calls</h1>
+      <p class="subtitle">
+        A visual 7-step tour following paired-end reads through chemistry detection, pre-calling overlap resolution,
+        pinned run calibration, cross-run priors, the 3-stage physical error model, and downstream annotation.
+      </p>
+
+      <!-- Full-width 7-step lifecycle SVG -->
+      <div class="card" style="padding: 16px 14px; margin-top: 18px;">
+        <svg viewBox="0 0 1160 226" width="100%" height="218" role="img" aria-label="Seven-step lifecycle of reads through twain">
+          <defs>
+            <marker id="w-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+            </marker>
+          </defs>
+
+          <!-- Scope legend pills -->
+          <rect x="12" y="4" width="12" height="12" rx="3" fill="#2dd4bf"/><text x="30" y="14" font-size="12" fill="#cbd5e1">Per-sample (independent)</text>
+          <rect x="210" y="4" width="12" height="12" rx="3" fill="#fbbf24"/><text x="228" y="14" font-size="12" fill="#cbd5e1">Run-level (sample-ID-free or QC only)</text>
+          <rect x="498" y="4" width="12" height="12" rx="3" fill="#c084fc"/><text x="516" y="14" font-size="12" fill="#cbd5e1">Cross-run (other field runs)</text>
+          <rect x="720" y="4" width="12" height="12" rx="3" fill="#60a5fa"/><text x="738" y="14" font-size="12" fill="#cbd5e1">Postprocessing &amp; provenance</text>
+
+          <!-- Step 1 -->
+          <rect x="12" y="34" width="142" height="114" rx="10" fill="rgba(45,212,191,0.12)" stroke="#2dd4bf" stroke-width="1.8"/>
+          <circle cx="34" cy="56" r="12" fill="#2dd4bf"/><text x="34" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">1</text>
+          <text x="54" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Demux</text>
+          <text x="22" y="84" font-size="11.5" fill="#cbd5e1">Auto-chemistry</text>
+          <text x="22" y="102" font-size="11.5" fill="#cbd5e1">Joint F+R (1 mm)</text>
+          <text x="22" y="120" font-size="11.5" fill="#cbd5e1">Read-through + Q</text>
+          <text x="22" y="138" font-size="10.5" class="mono" fill="#5eead4">twain demux</text>
+
+          <line x1="154" y1="91" x2="174" y2="91" stroke="#94a3b8" stroke-width="2" marker-end="url(#w-arr)"/>
+
+          <!-- Step 2 -->
+          <rect x="178" y="34" width="142" height="114" rx="10" fill="rgba(45,212,191,0.12)" stroke="#2dd4bf" stroke-width="1.8"/>
+          <circle cx="200" cy="56" r="12" fill="#2dd4bf"/><text x="200" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">2</text>
+          <text x="220" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Pass 1</text>
+          <text x="188" y="84" font-size="11.5" fill="#cbd5e1">±40 bp overlap</text>
+          <text x="188" y="102" font-size="11.5" fill="#cbd5e1">Overlap-aware EE</text>
+          <text x="188" y="120" font-size="11.5" fill="#cbd5e1">2ᵏ resolve + joins</text>
+          <text x="188" y="138" font-size="10.5" class="mono" fill="#5eead4">Level 1 (v5)</text>
+
+          <line x1="320" y1="91" x2="340" y2="91" stroke="#94a3b8" stroke-width="2" marker-end="url(#w-arr)"/>
+
+          <!-- Step 3 -->
+          <rect x="344" y="34" width="142" height="114" rx="10" fill="rgba(251,191,36,0.12)" stroke="#fbbf24" stroke-width="1.8"/>
+          <circle cx="366" cy="56" r="12" fill="#fbbf24"/><text x="366" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">3</text>
+          <text x="386" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Calibrate</text>
+          <text x="354" y="84" font-size="11.5" fill="#cbd5e1">Banded DP edits</text>
+          <text x="354" y="102" font-size="11.5" fill="#cbd5e1">Both vs One sites</text>
+          <text x="354" y="120" font-size="11.5" fill="#cbd5e1">No sample IDs</text>
+          <text x="354" y="138" font-size="10.5" class="mono" fill="#fbbf24">calibrate-run</text>
+
+          <line x1="486" y1="91" x2="506" y2="91" stroke="#94a3b8" stroke-width="2" marker-end="url(#w-arr)"/>
+
+          <!-- Step 4 -->
+          <rect x="510" y="34" width="142" height="114" rx="10" fill="rgba(192,132,252,0.12)" stroke="#c084fc" stroke-width="1.8"/>
+          <circle cx="532" cy="56" r="12" fill="#c084fc"/><text x="532" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">4</text>
+          <text x="552" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Priors DB</text>
+          <text x="520" y="84" font-size="11.5" fill="#cbd5e1">Other field runs</text>
+          <text x="520" y="102" font-size="11.5" fill="#cbd5e1">Majors → +2.0</text>
+          <text x="520" y="120" font-size="11.5" fill="#cbd5e1">Artifacts → −2.0</text>
+          <text x="520" y="138" font-size="10.5" class="mono" fill="#c084fc">db-bundle/merge</text>
+
+          <line x1="652" y1="91" x2="672" y2="91" stroke="#94a3b8" stroke-width="2" marker-end="url(#w-arr)"/>
+
+          <!-- Step 5 -->
+          <rect x="676" y="34" width="142" height="114" rx="10" fill="rgba(45,212,191,0.18)" stroke="#2dd4bf" stroke-width="2.4"/>
+          <circle cx="698" cy="56" r="12" fill="#2dd4bf"/><text x="698" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">5</text>
+          <text x="718" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Pass 2</text>
+          <text x="686" y="84" font-size="11.5" fill="#e2e8f0">LOO site rates</text>
+          <text x="686" y="102" font-size="11.5" fill="#e2e8f0">Fit N̂ₛ &amp; δ̂ₛ</text>
+          <text x="686" y="120" font-size="11.5" fill="#e2e8f0">3-stage NB null</text>
+          <text x="686" y="138" font-size="10.5" class="mono" fill="#5eead4">call --model</text>
+
+          <line x1="818" y1="91" x2="838" y2="91" stroke="#94a3b8" stroke-width="2" marker-end="url(#w-arr)"/>
+
+          <!-- Step 6 -->
+          <rect x="842" y="34" width="142" height="114" rx="10" fill="rgba(251,191,36,0.12)" stroke="#fbbf24" stroke-width="1.8"/>
+          <circle cx="864" cy="56" r="12" fill="#fbbf24"/><text x="864" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">6</text>
+          <text x="884" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Contam QC</text>
+          <text x="852" y="84" font-size="11.5" fill="#cbd5e1">Fit ρ on blanks</text>
+          <text x="852" y="102" font-size="11.5" fill="#cbd5e1">cross_talk flag</text>
+          <text x="852" y="120" font-size="11.5" fill="#cbd5e1">plate_match flag</text>
+          <text x="852" y="138" font-size="10.5" class="mono" fill="#fbbf24">--contamination</text>
+
+          <line x1="984" y1="91" x2="1004" y2="91" stroke="#94a3b8" stroke-width="2" marker-end="url(#w-arr)"/>
+
+          <!-- Step 7 -->
+          <rect x="1008" y="34" width="140" height="114" rx="10" fill="rgba(96,165,250,0.14)" stroke="#60a5fa" stroke-width="1.8"/>
+          <circle cx="1030" cy="56" r="12" fill="#60a5fa"/><text x="1030" y="60.5" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">7</text>
+          <text x="1050" y="60" font-size="13.5" font-weight="800" fill="#f8fafc">Annotate</text>
+          <text x="1018" y="84" font-size="11.5" fill="#cbd5e1">Align + mask</text>
+          <text x="1018" y="102" font-size="11.5" fill="#cbd5e1">Pseudo-CIGARs</text>
+          <text x="1018" y="120" font-size="11.5" fill="#cbd5e1">Provenance JSON</text>
+          <text x="1018" y="138" font-size="10.5" class="mono" fill="#93c5fd">twain annotate</text>
+
+          <!-- Bottom invariant bar -->
+          <rect x="12" y="166" width="1136" height="48" rx="8" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.15)"/>
+          <text x="580" y="186" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5eead4">
+            Key Architectural Guarantee: Steps 1–2 run once into immutable Level-1 Parquet; Step 5 calls every sample independently
+          </text>
+          <text x="580" y="205" text-anchor="middle" font-size="11.5" fill="#cbd5e1">
+            Bit-for-bit identical across thread counts, macOS arm64 vs. Linux x86_64, solo vs. 384-sample plate, and native CLI vs. Browser WASM
+          </text>
+        </svg>
+      </div>
+
+      <div class="hint-bar">
+        <span>→ Next step</span>
+        <span>↓ Interactive worked example (Slide 8)</span>
+        <span>S Presenter notes (bulleted)</span>
+        <span>O Overview</span>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li>This deck walks through the mechanics of <strong>twain</strong> step by step — following paired-end reads from raw FASTQs to annotated alleles.</li>
+          <li>Color coding highlights data scope: teal = strictly per-sample (batch-invariant), amber = run-level summaries (sample-ID-free calibration or flag-only QC), purple = cross-run field priors.</li>
+          <li>Steps 1 and 2 can run fused straight from FASTQ to immutable Level-1 Parquet so Steps 3–7 never re-read raw FASTQs.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 2: STEP 1 — CHEMISTRY, DEMUX & FILTERING                   -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 1 · twain demux (src/chemistry.rs · src/demux.rs · src/filter.rs)</p>
+      <h2>Chemistry Auto-Detection, Demultiplexing &amp; Read-Loss Funnel</h2>
+      <p class="subtitle">
+        Automatically detects 2-color vs. 4-color chemistry per file and streams directly from <code>.fastq.gz</code> into Pass 1 under bounded memory.
+      </p>
+
+      <div class="grid-split-r">
+        <!-- Left: Auto-chemistry decision tree -->
+        <div class="card white">
+          <h3>A. Per-File Chemistry &amp; Run Detection</h3>
+          <svg viewBox="0 0 470 345" width="100%" height="332" role="img" aria-label="Per-file chemistry auto-detection flowchart">
+            <defs>
+              <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/></marker>
+              <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/></marker>
+              <marker id="arr-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/></marker>
+            </defs>
+
+            <rect x="85" y="8" width="300" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+            <text x="235" y="29" text-anchor="middle" font-size="13" font-weight="800" fill="#1e40af">Inspect Read 1 Header (0 buffering)</text>
+            <text x="235" y="46" text-anchor="middle" font-size="10.5" class="mono" fill="#475569">@instrument:run:flowcell:lane:tile...</text>
+
+            <line x1="150" y1="56" x2="112" y2="92" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arr-t)"/>
+            <text x="95" y="76" font-size="10" font-weight="700" fill="#0f766e">Illumina / AVITI</text>
+
+            <line x1="320" y1="56" x2="352" y2="92" stroke="#d97706" stroke-width="1.8" marker-end="url(#arr-g)"/>
+            <text x="355" y="76" font-size="10" font-weight="700" fill="#b45309">Stripped (@SRR)</text>
+
+            <!-- Known instrument -->
+            <rect x="10" y="96" width="206" height="84" rx="8" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.6"/>
+            <text x="113" y="117" text-anchor="middle" font-size="12" font-weight="800" fill="#0f766e">Parse Platform &amp; Run Key</text>
+            <text x="22" y="137" font-size="10.5" fill="#334155">• <tspan class="mono">VH / NDX / A / LH</tspan> → <tspan font-weight="800">2-color</tspan></text>
+            <text x="22" y="154" font-size="10.5" fill="#334155">• <tspan class="mono">M / HWI / D</tspan> → <tspan font-weight="800">4-color</tspan></text>
+            <text x="22" y="171" font-size="10" fill="#64748b">Extracts <tspan class="mono">inst:run:flowcell</tspan></text>
+
+            <!-- Stripped fallback -->
+            <rect x="236" y="96" width="224" height="84" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.6"/>
+            <text x="348" y="117" text-anchor="middle" font-size="12" font-weight="800" fill="#b45309">Content Probe (≤500 pairs)</text>
+            <text x="248" y="137" font-size="10.5" fill="#334155">Check RTA3/4 4-bin Q alphabet</text>
+            <text x="248" y="154" font-size="10.5" fill="#334155">or 3′ high-Q poly-G tail enrichment</text>
+            <text x="248" y="171" font-size="10" fill="#78350f">Decides 2-color vs. 4-color safely</text>
+
+            <!-- Merge to trimming decision -->
+            <path d="M 113 180 L 113 210 L 235 210 L 235 224 M 348 180 L 348 210 L 235 210" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+            <rect x="20" y="228" width="206" height="58" rx="8" fill="#eff6ff" stroke="#2563eb"/>
+            <text x="123" y="249" text-anchor="middle" font-size="12" font-weight="800" fill="#1e40af">2-Color (NextSeq/NovaSeq)</text>
+            <text x="123" y="268" text-anchor="middle" font-size="10.5" fill="#334155">Q20 trim + <tspan font-weight="800">3′ poly-G trim</tspan></text>
+
+            <rect x="244" y="228" width="206" height="58" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+            <text x="347" y="249" text-anchor="middle" font-size="12" font-weight="800" fill="#0f1d33">4-Color (MiSeq / HiSeq)</text>
+            <text x="347" y="268" text-anchor="middle" font-size="10.5" fill="#334155">Standard 3′ Q20 quality trim</text>
+
+            <rect x="20" y="298" width="430" height="38" rx="7" fill="#f0fdfa" stroke="#5eead4"/>
+            <text x="235" y="321" text-anchor="middle" font-size="11" font-weight="700" fill="#0f766e">
+              Identical Rust logic in native CLI &amp; Browser WASM (override via --chemistry)
+            </text>
+          </svg>
+        </div>
+
+        <!-- Right: native read-loss funnel -->
+        <div class="card white">
+          <h3>B. Native Paired Demux &amp; Funnel (Logged in <code>sample.parquet</code>)</h3>
+          <svg viewBox="0 0 620 345" width="100%" height="332" role="img" aria-label="Native paired demux and read-loss funnel">
+            <!-- Funnel trapezoids -->
+            <polygon points="10,10 410,10 398,56 22,56" fill="#2563eb"/>
+            <text x="210" y="30" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Joint (R1_fwd, R2_rev) Primer Demux</text>
+            <text x="210" y="47" text-anchor="middle" font-size="10" fill="#dbeafe">4-bit IUPAC · 1 mismatch default · shared-primer safe</text>
+            <text x="418" y="25" font-size="9.8" fill="#dc2626">→ no_fwd / no_rev_primer</text>
+            <text x="418" y="40" font-size="9.8" fill="#dc2626">→ mismatched_primers</text>
+            <text x="418" y="54" font-size="9.8" fill="#dc2626">→ ambiguous_primer</text>
+
+            <polygon points="24,62 396,62 382,112 38,112" fill="#1d4ed8"/>
+            <text x="210" y="83" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Read-Through &amp; Single Quality Trim</text>
+            <text x="210" y="101" text-anchor="middle" font-size="9.8" fill="#dbeafe">3′ opposite-primer cut (kit-agnostic) · Q20/poly-G · trim_n</text>
+            <text x="404" y="84" font-size="10" fill="#0f766e">→ trimmed_readthrough</text>
+            <text x="404" y="100" font-size="9.8" fill="#64748b">(no trimLeft=1 · no truncQ)</text>
+
+            <polygon points="40,118 380,118 366,174 54,174" fill="#0f766e"/>
+            <text x="210" y="140" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Length &amp; Fast PhiX Screen</text>
+            <text x="210" y="159" text-anchor="middle" font-size="9.8" fill="#ccfbf1">--min-len 50 (dimers collapse to 0) · 2²⁰-bit phiX prefilter</text>
+            <text x="388" y="139" font-size="10.2" fill="#dc2626">→ dropped_short</text>
+            <text x="388" y="157" font-size="10.2" fill="#dc2626">→ dropped_phix</text>
+
+            <polygon points="56,180 364,180 352,232 68,232" fill="#0d9488"/>
+            <text x="210" y="203" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Per-Amplicon Paired Dereplication</text>
+            <text x="210" y="220" text-anchor="middle" font-size="9.8" fill="#ccfbf1">Keeps single-mate Ns &amp; Qs for Pass-1 overlap-aware EE</text>
+            <text x="372" y="210" font-size="10.5" fill="#0f766e">→ Exact (R1, R2) uniques</text>
+
+            <!-- Arrow into Pass 1 -->
+            <line x1="210" y1="232" x2="210" y2="258" stroke="#0f766e" stroke-width="2.4" marker-end="url(#arr-t)"/>
+
+            <rect x="40" y="262" width="530" height="72" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="2"/>
+            <text x="305" y="286" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0f766e">Fused Mode: twain demux --manifest --level1-dir</text>
+            <text x="305" y="306" text-anchor="middle" font-size="11.5" fill="#334155">1.20× faster than cutadapt emulation · passes pairs straight into Pass 1</text>
+            <text x="305" y="324" text-anchor="middle" font-size="11" fill="#64748b">Zero intermediate FASTQs · bounded RAM · --derep-dir opt-in for benchmarks</text>
+          </svg>
+        </div>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><strong>Step 1 is fully native to <code>twain</code>:</strong> joint 4-bit IUPAC <code>(fwd, rev)</code> primer matching (~1.42 M pairs/s, default 1 mismatch, shared-primer safe) replaces 3-pass cutadapt + DADA2 <code>filterAndTrim</code>.</li>
+          <li><strong>Kit-agnostic read-through trimming:</strong> cuts 3′ opposite-primer sequence on short amplicons and collapses primer-dimers to length &lt; <code>min_len</code> across TruSeq, Nextera, and Element AVITI.</li>
+          <li><strong>No <code>trimLeft=1</code> or <code>truncQ=5</code>:</strong> single chemistry-aware Q20 trim preserves full inserts and hands per-base qualities + single-mate <code>N</code>s to Pass 1 for overlap-aware EE filtering.</li>
+          <li><strong>Exact accounting:</strong> every drop reason is logged in <code>sample.parquet</code> and <code>demux.provenance.json</code> (schema v2).</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 3: STEP 2a — PASS 1 OVERLAP & ±40 BP INDEL SEARCH          -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 2a · Pass 1 Merging (src/call.rs)</p>
+      <h2>Reference-Guided Overlap &amp; $\pm 40\text{ bp}$ Indel Placement</h2>
+      <p class="subtitle">
+        Before any statistical calling, each read pair is merged into a single molecule haplotype — tracking exactly which bases were confirmed by both mates.
+      </p>
+
+      <div class="card white" style="padding: 14px 16px;">
+        <svg viewBox="0 0 1160 355" width="100%" height="340" role="img" aria-label="Step 2a reference-guided overlap placement with +-40 bp indel shift">
+          <!-- Panel 1: Reference sets expected insert length -->
+          <text x="12" y="22" font-size="15.5" font-weight="800" fill="#0f1d33">1. Reference Insert Sets Expected R2 Offset (shift Δ = 0)</text>
+          <rect x="20" y="34" width="840" height="22" rx="5" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+          <text x="440" y="49" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">Panel Reference Insert (length L_ref, e.g. 210 bp)</text>
+          <rect x="880" y="32" width="264" height="46" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+          <text x="1012" y="51" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1e40af">Shift search window:</text>
+          <text x="1012" y="69" text-anchor="middle" font-size="12" class="mono" font-weight="800" fill="#0f1d33">Δ ∈ [−40 bp, +40 bp]</text>
+
+          <!-- Panel 2: Deletion shifts R2 left -->
+          <text x="12" y="102" font-size="15.5" font-weight="800" fill="#0f1d33">2. Example: 18-bp Deletion Shifts R2 Left (Δ = −18 bp)</text>
+          <!-- R1 -->
+          <rect x="20" y="114" width="600" height="24" rx="5" fill="#2563eb"/>
+          <text x="34" y="130" font-size="12.5" font-weight="700" fill="#fff">R1 (forward, 150 bp) →</text>
+          <!-- R2 expected ghost -->
+          <rect x="260" y="146" width="600" height="20" rx="5" fill="none" stroke="#94a3b8" stroke-dasharray="5 3" stroke-width="1.5"/>
+          <text x="848" y="160" text-anchor="end" font-size="11" fill="#64748b">expected R2 (Δ = 0)</text>
+          <!-- R2 shifted actual -->
+          <rect x="188" y="144" width="600" height="24" rx="5" fill="#7c3aed"/>
+          <text x="774" y="160" text-anchor="end" font-size="12.5" font-weight="700" fill="#fff">← R2 rev-comp (best shift Δ = −18 bp)</text>
+          <!-- Shift arrow -->
+          <line x1="256" y1="156" x2="196" y2="156" stroke="#dc2626" stroke-width="2.2"/>
+          <rect x="880" y="114" width="264" height="58" rx="7" fill="#fffbeb" stroke="#fcd34d"/>
+          <text x="1012" y="133" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">AT-rich safety gates:</text>
+          <text x="1012" y="150" text-anchor="middle" font-size="10.8" fill="#78350f">|Δ| &gt; 8 bp requires ≥30 bp overlap</text>
+          <text x="1012" y="165" text-anchor="middle" font-size="10.8" fill="#78350f">Overlap mismatch &gt;20% → drop pair</text>
+
+          <!-- Divider -->
+          <line x1="12" y1="194" x2="1148" y2="194" stroke="#cbd5e1" stroke-dasharray="6 4"/>
+
+          <!-- Panel 3: Output molecule tagged with Region::One vs Region::Both -->
+          <text x="12" y="220" font-size="15.5" font-weight="800" fill="#0f1d33">3. Merged Haplotype Tagged With Exact Overlap Coordinates [ov_start, ov_end)</text>
+
+          <rect x="20" y="236" width="164" height="44" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.8"/>
+          <text x="102" y="255" text-anchor="middle" font-size="12.5" font-weight="800" fill="#b45309">Region::One</text>
+          <text x="102" y="272" text-anchor="middle" font-size="10.8" fill="#78350f">R1 only (seq + mol)</text>
+
+          <rect x="190" y="236" width="430" height="44" rx="7" fill="#f0fdfa" stroke="#0f766e" stroke-width="2.2"/>
+          <text x="405" y="255" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0f766e">Region::Both · [ov_start, ov_end)</text>
+          <text x="405" y="272" text-anchor="middle" font-size="11" fill="#115e59">Confirmed by both mates → molecule errors only</text>
+
+          <rect x="626" y="236" width="162" height="44" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.8"/>
+          <text x="707" y="255" text-anchor="middle" font-size="12.5" font-weight="800" fill="#b45309">Region::One</text>
+          <text x="707" y="272" text-anchor="middle" font-size="10.8" fill="#78350f">R2 only (seq + mol)</text>
+
+          <!-- Majority-per-locus gate box -->
+          <rect x="820" y="232" width="324" height="106" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
+          <text x="982" y="254" text-anchor="middle" font-size="12.5" font-weight="800" fill="#0f1d33">Majority-Per-Locus Gate</text>
+          <text x="834" y="276" font-size="11.2" fill="#334155">• Locus classified once by majority of pairs</text>
+          <text x="834" y="296" font-size="11.2" fill="#334155">• At overlapping loci, abnormally short</text>
+          <text x="834" y="312" font-size="11.2" fill="#334155">  non-overlapping pairs are <tspan font-weight="800">dropped</tspan></text>
+          <text x="834" y="330" font-size="10.5" fill="#0f766e">  (blocks NextSeq 2000 poly-G spacer artifacts)</text>
+
+          <!-- Bottom coordinate markers -->
+          <text x="190" y="302" text-anchor="middle" font-size="11.5" class="mono" font-weight="700" fill="#0f766e">ov_start</text>
+          <text x="620" y="302" text-anchor="middle" font-size="11.5" class="mono" font-weight="700" fill="#0f766e">ov_end</text>
+          <text x="20" y="332" font-size="11.5" fill="#475569">
+            Without <tspan class="mono">--reference</tspan>, the sample's most abundant pair sets the locus overlap automatically.
+          </text>
+        </svg>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li>Pass 1 runs strictly per sample and per locus before any cross-sample statistics exist.</li>
+          <li><strong>±40 bp indel search:</strong> places R2 from reference insert length and scans ±40 bp shifts; shifts &gt;8 bp require ≥30 bp overlap so AT-rich repeats don't match by chance.</li>
+          <li><strong>Region tagging:</strong> recording <code>[ov_start, ov_end)</code> directly on every merged haplotype lets Pass 2 treat single-read overhangs separately from both-read molecule sequence.</li>
+          <li><strong>Majority-per-locus gate:</strong> prevents poly-G trimmed short reads at an overlapping locus from turning into bogus 10-N joined haplotypes.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 4: STEP 2b — DISAGREEMENTS, NON-OVERLAPPING & LEVEL 1      -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 2b · Pass 1 Resolution &amp; Level-1 Parquet (src/call.rs · src/level1.rs)</p>
+      <h2>Resolving Disagreements, Overlap-Aware EE &amp; Writing <code>pass1=5</code></h2>
+      <p class="subtitle">
+        Overlap disagreements &amp; single-mate <code>N</code>s resolve from mate evidence, and expected-error filtering runs <em>after</em> merging.
+      </p>
+
+      <div class="grid-2">
+        <!-- Left: Worked 2^k disagreement resolution -->
+        <div class="card white">
+          <h3>A. Haplotype-Aware Disagreement Resolution ($k \le 4$)</h3>
+          <svg viewBox="0 0 540 330" width="100%" height="316" role="img" aria-label="Worked example of 2^k overlap disagreement resolution">
+            <!-- Input disagreeing pair -->
+            <rect x="10" y="8" width="520" height="74" rx="8" fill="#fef2f2" stroke="#fca5a5"/>
+            <text x="22" y="27" font-size="12" font-weight="800" fill="#991b1b">Overlap disagrees at k = 1 site (both mates report Q37!)</text>
+            <text x="22" y="49" font-size="13" class="mono" fill="#1e293b">R1:  ...GCT<tspan font-weight="800" fill="#2563eb">A</tspan>TGC...   <tspan font-size="11" fill="#64748b">(Q1 = 37)</tspan></text>
+            <text x="22" y="69" font-size="13" class="mono" fill="#1e293b">R2:  ...GCT<tspan font-weight="800" fill="#dc2626">G</tspan>TGC...   <tspan font-size="11" fill="#64748b">(Q2 = 37)</tspan></text>
+
+            <!-- Branch arrows to 2^k candidates -->
+            <line x1="150" y1="82" x2="128" y2="112" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+            <line x1="390" y1="82" x2="412" y2="112" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-g)"/>
+            <text x="270" y="102" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Evaluate all 2ᵏ candidates</text>
+
+            <!-- Candidate 1 (winner) -->
+            <rect x="10" y="116" width="248" height="104" rx="9" fill="#f0fdfa" stroke="#0f766e" stroke-width="2.2"/>
+            <text x="24" y="136" font-size="12" font-weight="800" fill="#0f766e">Candidate 1: ...GCT<tspan class="mono">A</tspan>TGC...</text>
+            <text x="24" y="158" font-size="11.5" fill="#334155">Agreeing pairs in sample: <tspan font-weight="800">420</tspan></text>
+            <text x="24" y="177" font-size="11" class="mono" fill="#0f766e">ln(420 + 0.5) + ln P(Q) = −2.4</text>
+            <rect x="24" y="188" width="142" height="22" rx="11" fill="#0f766e"/>
+            <text x="95" y="203" text-anchor="middle" font-size="10.5" font-weight="800" fill="#fff">CHOSEN (kept!)</text>
+
+            <!-- Candidate 2 (loser) -->
+            <rect x="282" y="116" width="248" height="104" rx="9" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="296" y="136" font-size="12" font-weight="700" fill="#64748b">Candidate 2: ...GCT<tspan class="mono">G</tspan>TGC...</text>
+            <text x="296" y="158" font-size="11.5" fill="#64748b">Agreeing pairs in sample: <tspan font-weight="800">0</tspan></text>
+            <text x="296" y="177" font-size="11" class="mono" fill="#64748b">ln(0 + 0.5) + ln P(Q) = −9.1</text>
+            <rect x="296" y="188" width="128" height="22" rx="11" fill="#e2e8f0"/>
+            <text x="360" y="203" text-anchor="middle" font-size="10.5" font-weight="700" fill="#64748b">Rejected</text>
+
+            <!-- Explanation bar -->
+            <rect x="10" y="234" width="520" height="86" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+            <text x="22" y="254" font-size="12" font-weight="800" fill="#1e40af">Overlap-Aware Expected Errors (--max-ee 3.0) &amp; N Resolution:</text>
+            <text x="22" y="274" font-size="11" fill="#334155">• Agreeing overlap: <tspan class="mono">p₁·p₂/3</tspan> · Disagreement: <tspan class="mono">min(p₁,p₂)</tspan> · Overhang: <tspan class="mono">pᵢ</tspan></text>
+            <text x="22" y="292" font-size="11" fill="#334155">• Single-mate <tspan class="mono">N</tspan> inside overlap resolves to the non-N mate (both-N/overhang drops).</text>
+            <text x="22" y="310" font-size="11" fill="#334155">• 6-way accounting: <tspan class="mono">merged + joined + short + overlap + n + ee = pairs_in</tspan>.</text>
+          </svg>
+        </div>
+
+        <!-- Right: Canonical non-overlapping + Level-1 Parquet schema -->
+        <div class="card white">
+          <h3>B. Non-Overlapping Joins (R5) &amp; Level-1 Store (<code>pass1=5</code>)</h3>
+          <svg viewBox="0 0 540 330" width="100%" height="316" role="img" aria-label="Fixed 100-bp non-overlapping joins and pass1=5 Parquet tables">
+            <!-- Fixed 100-bp schematic -->
+            <rect x="10" y="8" width="520" height="108" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="22" y="28" font-size="12" font-weight="800" fill="#0f1d33">Non-overlapping loci: fixed 100 bp from each primer end</text>
+            <rect x="22" y="40" width="194" height="26" rx="5" fill="#2563eb"/>
+            <text x="119" y="57" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">First 100 bp of R1</text>
+            <rect x="222" y="40" width="96" height="26" rx="5" fill="#e2e8f0" stroke="#94a3b8" stroke-dasharray="4 2"/>
+            <text x="270" y="57" text-anchor="middle" font-size="11" class="mono" font-weight="700" fill="#475569">10 × N</text>
+            <rect x="324" y="40" width="194" height="26" rx="5" fill="#7c3aed"/>
+            <text x="421" y="57" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fff">Last 100 bp of R2 (rc)</text>
+            <text x="22" y="86" font-size="11" fill="#334155">• Pairs with R1 or R2 &lt; 100 bp are dropped and counted.</text>
+            <text x="22" y="104" font-size="11" font-weight="700" fill="#0f766e">• Identical sequence across runs (6/6 3D7 match vs DADA2 1/6).</text>
+
+            <!-- Level-1 Parquet schema cards -->
+            <text x="12" y="140" font-size="12.5" font-weight="800" fill="#0f1d33">Write-Once Parquet Layout (<tspan class="mono">level1/pass1=5/run=&lt;RUN&gt;/</tspan>)</text>
+
+            <rect x="10" y="150" width="254" height="54" rx="7" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.8"/>
+            <text x="22" y="170" font-size="12" class="mono" font-weight="800" fill="#0f766e">haplotype.parquet ★</text>
+            <text x="22" y="187" font-size="10.2" fill="#334155">sample, locus, hap, seq, pairs,</text>
+            <text x="22" y="199" font-size="10.2" font-weight="700" fill="#0f766e">inlined ov_start, ov_end (128K RG)</text>
+
+            <rect x="276" y="150" width="254" height="54" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+            <text x="288" y="170" font-size="12" class="mono" font-weight="800" fill="#1e40af">sample.parquet</text>
+            <text x="288" y="187" font-size="10.2" fill="#334155">Exact demux + Pass-1 6-way drop</text>
+            <text x="288" y="199" font-size="10.2" fill="#475569">funnel + chemistry metadata</text>
+
+            <rect x="10" y="214" width="166" height="46" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="20" y="233" font-size="11" class="mono" font-weight="700" fill="#0f1d33">locus.parquet</text>
+            <text x="20" y="249" font-size="9.8" fill="#64748b">per-locus depth/drops</text>
+
+            <rect x="187" y="214" width="166" height="46" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="197" y="233" font-size="11" class="mono" font-weight="700" fill="#0f1d33">span.parquet</text>
+            <text x="197" y="249" font-size="9.8" fill="#64748b">full span distribution</text>
+
+            <rect x="364" y="214" width="166" height="46" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="374" y="233" font-size="11" class="mono" font-weight="700" fill="#0f1d33">disagreement.pq</text>
+            <text x="374" y="249" font-size="9.8" fill="#64748b">resolved R1≠R2 bases</text>
+
+            <rect x="10" y="272" width="520" height="48" rx="7" fill="#fffbeb" stroke="#fcd34d"/>
+            <text x="270" y="292" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">
+              ★ Pass 2 only streams <tspan class="mono">haplotype.parquet</tspan> (sample-pruned 128K row groups)
+            </text>
+            <text x="270" y="310" text-anchor="middle" font-size="10.8" fill="#78350f">
+              Sorted rows + Zstd + DuckDB-queryable · 10–278 MB/run · never re-read FASTQs
+            </text>
+          </svg>
+        </div>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><strong>Disagreement resolution (left):</strong> for up to k = 4 mismatches in the overlap, twain evaluates all 2<sup>k</sup> candidates by agreeing-pair abundance plus Phred probabilities — rescuing real minor molecules instead of dropping them.</li>
+          <li><strong>Fixed 100-bp joins (top right):</strong> makes non-overlapping amplicons invariant to sequencing read length and trimming across runs.</li>
+          <li><strong>Level-1 Parquet v4 (bottom right):</strong> inlining modal <code>(ov_start, ov_end)</code> on <code>haplotype.parquet</code> with 128K row groups lets Pass 2 skip <code>span.parquet</code> entirely, slashing RAM by 11.7×.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 5: STEP 3 — PINNED RUN CALIBRATION                         -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 3 · twain calibrate-run (src/pass2.rs)</p>
+      <h2>Pinned Run Calibration &amp; Exact Leave-One-Out Site Rates</h2>
+      <p class="subtitle">
+        Learns run-specific substitution, homopolymer-stutter, and single-read hotspot rates once into a sample-ID-free file.
+      </p>
+
+      <div class="card white" style="padding: 12px 16px;">
+        <svg viewBox="0 0 1160 336" width="100%" height="320" role="img" aria-label="Run calibration pipeline from parents and banded DP to leave-one-out empirical Bayes rates">
+          <!-- Stage 1: Identify parents & banded DP -->
+          <rect x="10" y="14" width="276" height="196" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.8"/>
+          <text x="148" y="38" text-anchor="middle" font-size="14" font-weight="800" fill="#0f1d33">1. Parents &amp; Banded DP</text>
+          <text x="24" y="64" font-size="11.5" fill="#334155"><tspan font-weight="800">Parents:</tspan> #1 haplotype at a locus</text>
+          <text x="24" y="81" font-size="11.5" fill="#334155">in ≥1 sample with ≥50 pairs.</text>
+          <rect x="24" y="98" width="248" height="96" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+          <text x="36" y="118" font-size="11.5" font-weight="700" fill="#1e40af">Exact Banded DP Alignment</text>
+          <text x="36" y="137" font-size="11" class="mono" fill="#1e293b">Sub: pos, from → to</text>
+          <text x="36" y="155" font-size="11" class="mono" fill="#1e293b">Del / Ins: ≤8 bp (left-norm)</text>
+          <text x="36" y="173" font-size="11" class="mono" fill="#1e293b">Up to 6 edits/haplotype</text>
+          <text x="36" y="188" font-size="10" fill="#475569">(Fast-path scan for 1-SNP/1-indel)</text>
+
+          <line x1="286" y1="112" x2="322" y2="112" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-b)"/>
+
+          <!-- Stage 2: Split-Region Tally Matrix -->
+          <rect x="328" y="14" width="460" height="196" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+          <text x="558" y="38" text-anchor="middle" font-size="14.5" font-weight="800" fill="#b45309">2. Split-Region Class &amp; Site Tallies</text>
+
+          <!-- Two region columns inside -->
+          <rect x="344" y="52" width="208" height="142" rx="8" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.6"/>
+          <text x="448" y="72" text-anchor="middle" font-size="12.5" font-weight="800" fill="#0f766e">Region::Both</text>
+          <text x="448" y="90" text-anchor="middle" font-size="10.5" fill="#115e59">(inside [ov_start, ov_end))</text>
+          <text x="356" y="114" font-size="11" fill="#334155">• 12 substitution classes</text>
+          <text x="356" y="133" font-size="11" fill="#334155">• Homopolymer 1–12 bp</text>
+          <text x="356" y="152" font-size="11" fill="#334155">• Non-HP indels</text>
+          <text x="356" y="176" font-size="10.5" font-weight="700" fill="#0f766e">→ Polymerase + stutter only</text>
+
+          <rect x="564" y="52" width="208" height="142" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.6"/>
+          <text x="668" y="72" text-anchor="middle" font-size="12.5" font-weight="800" fill="#b45309">Region::One</text>
+          <text x="668" y="90" text-anchor="middle" font-size="10.5" fill="#92400e">(outside overlap)</text>
+          <text x="576" y="114" font-size="11" fill="#334155">• Same edit classes</text>
+          <text x="576" y="133" font-size="11" fill="#334155">• Captures fixed 8–9%</text>
+          <text x="576" y="149" font-size="11" fill="#334155">  NextSeq/NovaSeq sites</text>
+          <text x="576" y="176" font-size="10.5" font-weight="700" fill="#b45309">→ Molecule + seq hotspots</text>
+
+          <line x1="788" y1="112" x2="824" y2="112" stroke="#d97706" stroke-width="2.2" marker-end="url(#arr-g)"/>
+
+          <!-- Stage 3: Pinned calibration TSV -->
+          <rect x="830" y="14" width="318" height="196" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+          <text x="989" y="38" text-anchor="middle" font-size="14" font-weight="800" fill="#1e40af">3. Pinned <tspan class="mono">calibration.tsv</tspan></text>
+          <text x="846" y="64" font-size="11.5" fill="#334155">• Class rates μ_class(Both / One)</text>
+          <text x="846" y="84" font-size="11.5" fill="#334155">• Per-site totals (y_run, n_run)</text>
+          <text x="846" y="104" font-size="11.5" fill="#334155">• Recurrence counts per site</text>
+          <text x="846" y="124" font-size="11.5" fill="#334155">• Content hash (FNV-1a64)</text>
+          <rect x="846" y="142" width="286" height="52" rx="7" fill="#ffffff" stroke="#93c5fd"/>
+          <text x="989" y="164" text-anchor="middle" font-size="12" font-weight="800" fill="#0f766e">Zero Sample Identifiers</text>
+          <text x="989" y="182" text-anchor="middle" font-size="10.8" fill="#475569">Compact 6–26 MB plain TSV</text>
+
+          <!-- Bottom box: Exact Leave-One-Out at Call Time -->
+          <rect x="10" y="232" width="1138" height="94" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="2"/>
+          <text x="28" y="258" font-size="14" font-weight="800" fill="#0f766e">Exact Leave-One-Out Subtraction During Pass 2 (Why Solo = Full Plate, R7)</text>
+          <text x="28" y="286" font-size="14.5" class="mono" font-weight="800" fill="#0f1d33">
+            μ̂_(l,e)  =  ( (y_run − y_s) + 2000 · μ_class )  /  ( (n_run − n_s) + 2000 )
+          </text>
+          <text x="28" y="311" font-size="11.8" fill="#334155">
+            Sample s subtracts its own error pairs (y_s) and parent pairs (n_s) on the fly → a real minor allele in sample s can never inflate its own expected error rate.
+          </text>
+        </svg>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><code>calibrate-run</code> scans Level-1 parents (≥50 pairs) and decomposes candidate errors with exact banded DP (substitutions + left-normalized indels ≤8 bp).</li>
+          <li>Every tally is split strictly into <code>Region::Both</code> (molecule errors) vs <code>Region::One</code> (molecule + single-read hotspots) so NextSeq 8–9% single-read artifacts never contaminate overlap rates.</li>
+          <li>The output TSV is content-hashed and carries zero sample IDs.</li>
+          <li>At call time, each sample performs exact leave-one-out subtraction with an empirical-Bayes pseudocount of 2,000 pairs — guaranteeing bit-for-bit R7 batch invariance.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 6: STEP 4 — CROSS-RUN ALLELE DATABASE                      -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 4 · twain db-bundle &amp; twain db-merge (src/db.rs)</p>
+      <h2>Cross-Run Population Priors Without Self-Reinforcement</h2>
+      <p class="subtitle">
+        Replaces DADA2's plate-dependent pseudo-pooling using immutable, sample-ID-free evidence bundles built strictly from <em>other</em> field runs.
+      </p>
+
+      <div class="card white" style="padding: 14px 16px;">
+        <svg viewBox="0 0 1160 342" width="100%" height="328" role="img" aria-label="Cross-run allele bundle extraction, weighted merging, and bounded prior odds gates">
+          <!-- Top: Run sources -> db-bundle -> db-merge -> Prior table -->
+          <rect x="10" y="12" width="234" height="104" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
+          <text x="127" y="34" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0f1d33">Other Field Runs (L1)</text>
+          <text x="24" y="56" font-size="11.2" fill="#0f766e">✓ Field samples (Level-1)</text>
+          <text x="24" y="75" font-size="11.2" fill="#dc2626">✕ Controls (neg/pos/3D7/W2)</text>
+          <text x="24" y="94" font-size="11.2" fill="#dc2626">✕ Current plate excluded</text>
+
+          <line x1="244" y1="64" x2="286" y2="64" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arr-g)"/>
+
+          <rect x="290" y="12" width="248" height="104" rx="9" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"/>
+          <text x="414" y="36" text-anchor="middle" font-size="14" class="mono" font-weight="800" fill="#6d28d9">twain db-bundle</text>
+          <text x="304" y="58" font-size="11.2" fill="#334155">• Sample-ID-free summary TSV</text>
+          <text x="304" y="77" font-size="11.2" fill="#334155">• Tags: <tspan class="mono">region</tspan>, <tspan class="mono">lab</tspan>, <tspan class="mono">panel</tspan></text>
+          <text x="304" y="96" font-size="11.2" fill="#334155">• Exact locus coverage + counts</text>
+
+          <line x1="538" y1="64" x2="580" y2="64" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arr-g)"/>
+
+          <rect x="584" y="12" width="268" height="104" rx="9" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"/>
+          <text x="718" y="36" text-anchor="middle" font-size="14" class="mono" font-weight="800" fill="#6d28d9">twain db-merge</text>
+          <text x="598" y="58" font-size="11.2" fill="#334155">• Multi-group weighting &amp; caps</text>
+          <text x="598" y="77" font-size="11.2" fill="#334155">• <tspan class="mono">--exclude-runs</tspan> for LORO</text>
+          <text x="598" y="96" font-size="11.2" fill="#334155">• Unweighted artifact pooling</text>
+
+          <line x1="852" y1="64" x2="894" y2="64" stroke="#0f766e" stroke-width="2.2" marker-end="url(#arr-t)"/>
+
+          <rect x="898" y="12" width="250" height="104" rx="9" fill="#f0fdfa" stroke="#0f766e" stroke-width="2.2"/>
+          <text x="1023" y="36" text-anchor="middle" font-size="14" font-weight="800" fill="#0f766e">Pinned Prior Table</text>
+          <text x="912" y="58" font-size="11.2" fill="#334155">Map: (locus, seq) → log₁₀ odds</text>
+          <text x="912" y="78" font-size="11.2" font-weight="700" fill="#0f766e">Never built from calls!</text>
+          <text x="912" y="98" font-size="10.8" fill="#64748b">→ Zero self-reinforcing loop</text>
+
+          <!-- Divider -->
+          <line x1="10" y1="138" x2="1148" y2="138" stroke="#cbd5e1" stroke-dasharray="6 4"/>
+
+          <!-- Bottom: The 3 Prior Gates -->
+          <text x="14" y="164" font-size="14.5" font-weight="800" fill="#0f1d33">Three Disjoint Evidence Gates (Bounded to [−2.0, +2.0] vs. DADA2's &gt;100-Unit Cliff)</text>
+
+          <!-- Gate 1: Artifact -->
+          <rect x="10" y="180" width="358" height="148" rx="9" fill="#fef2f2" stroke="#f87171" stroke-width="1.8"/>
+          <rect x="24" y="194" width="144" height="24" rx="12" fill="#dc2626"/>
+          <text x="96" y="210" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">NEGATIVE: −2.0 max</text>
+          <text x="24" y="240" font-size="12.5" font-weight="800" fill="#991b1b">Recurring Never-Major Artifact</text>
+          <text x="24" y="262" font-size="11.2" fill="#334155">• <tspan font-weight="800">0</tspan> major sightings across bundles</text>
+          <text x="24" y="281" font-size="11.2" fill="#334155">• Seen at ≥0.1% share (≥2 pairs) in ≥3 samples</text>
+          <text x="24" y="302" font-size="11" font-weight="700" fill="#991b1b">→ Raises calling bar up to 100× harder</text>
+
+          <!-- Gate 2: Neutral -->
+          <rect x="386" y="180" width="358" height="148" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.8"/>
+          <rect x="400" y="194" width="126" height="24" rx="12" fill="#64748b"/>
+          <text x="463" y="210" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">NEUTRAL: 0.0</text>
+          <text x="400" y="240" font-size="12.5" font-weight="800" fill="#0f1d33">Novel Alleles &amp; Plate Contaminants</text>
+          <text x="400" y="262" font-size="11.2" fill="#334155">• Private/emerging strains never seen before</text>
+          <text x="400" y="281" font-size="11.2" fill="#334155">• Lab-control strains leaking on current plate</text>
+          <text x="400" y="302" font-size="11" font-weight="700" fill="#334155">→ Tested strictly at neutral 10⁻⁵ threshold</text>
+
+          <!-- Gate 3: Positive -->
+          <rect x="762" y="180" width="386" height="148" rx="9" fill="#f0fdfa" stroke="#0f766e" stroke-width="2"/>
+          <rect x="776" y="194" width="150" height="24" rx="12" fill="#0f766e"/>
+          <text x="851" y="210" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">POSITIVE: +2.0 max</text>
+          <text x="776" y="240" font-size="12.5" font-weight="800" fill="#0f766e">Known Population Allele</text>
+          <text x="776" y="262" font-size="11.2" fill="#334155">• Major allele (≥20% share, ≥50 pairs) in other runs</text>
+          <text x="776" y="282" font-size="11.5" class="mono" font-weight="700" fill="#0f1d33">odds = min(2.0, log₁₀(1 + majors))</text>
+          <text x="776" y="304" font-size="11" font-weight="700" fill="#0f766e">→ Audited via <tspan class="mono">needs_prior=true</tspan> if used</text>
+        </svg>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><code>db-bundle</code> converts each field run's Level-1 Parquet into a portable, sample-ID-free bundle (easy to share across labs).</li>
+          <li><code>db-merge</code> combines bundles with optional regional weighting/capping and <code>--exclude-runs</code> so the run being scored is never in its own database.</li>
+          <li>Because only major-allele sightings (≥20% share, ≥50 pairs) from Level 1 can raise prior odds, minor calls never feed back into future databases — eliminating self-reinforcing artifacts.</li>
+          <li>Capping odds at ±2.0 gives known population alleles up to a 100× boost while keeping plate contaminants strictly neutral (0.0).</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 7: STEP 5a — PER-SAMPLE N & DAMAGE FITTING                 -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 5a · Pass 2 Per-Sample Physics (src/pass2.rs)</p>
+      <h2>Inferring Input Genomes ($\hat{N}_s$) &amp; Pre-PCR DNA Damage ($\hat{\delta}_s$)</h2>
+      <p class="subtitle">
+        Before testing candidate alleles, Pass 2 measures each sample's own transition error tail to infer how many templates entered PCR and how damaged the DNA is.
+      </p>
+
+      <div class="card white" style="padding: 12px 16px;">
+        <svg viewBox="0 0 1160 342" width="100%" height="328" role="img" aria-label="Two-track per-sample estimation of effective genomes N and cycle-0 DNA damage delta">
+          <!-- Left input box: Sample's both-read 1-20% error tail -->
+          <rect x="10" y="18" width="236" height="222" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.8"/>
+          <text x="128" y="42" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0f1d33">Sample's Own Tail</text>
+          <text x="128" y="61" text-anchor="middle" font-size="11" fill="#64748b">Both-read 1-SNP errors</text>
+          <text x="128" y="77" text-anchor="middle" font-size="11" class="mono" font-weight="700" fill="#2563eb">1%–20% share · ≥4 pairs</text>
+
+          <rect x="24" y="96" width="208" height="44" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+          <text x="128" y="114" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1e40af">Track 1: A→G / T→C</text>
+          <text x="128" y="130" text-anchor="middle" font-size="10" fill="#475569">Polymerase jackpots (no DB alleles)</text>
+
+          <rect x="24" y="150" width="208" height="44" rx="6" fill="#fffbeb" stroke="#fcd34d"/>
+          <text x="128" y="168" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b45309">Track 2: C→T / G→A</text>
+          <text x="128" y="184" text-anchor="middle" font-size="10" fill="#78350f">Non-recurrent deamination</text>
+
+          <text x="128" y="220" text-anchor="middle" font-size="10" fill="#64748b">Empty-tail guard handles blanks</text>
+
+          <!-- Track 1 arrow -> MAP N -->
+          <line x1="246" y1="118" x2="294" y2="74" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-b)"/>
+
+          <!-- MAP N panel -->
+          <rect x="298" y="14" width="490" height="132" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+          <text x="316" y="38" font-size="14" font-weight="800" fill="#1e40af">1. MAP Estimate of Effective Genomes N̂ₛ</text>
+          <text x="316" y="59" font-size="11.2" fill="#334155">• Exact discrete NB read sampling at each parent's depth &amp; site rate</text>
+          <text x="316" y="78" font-size="11.2" fill="#334155">• Optional qPCR prior: <tspan class="mono">log N ~ N(log(κ · density), 0.7²)</tspan></text>
+          <text x="316" y="97" font-size="11.2" fill="#334155">• <tspan font-weight="800">Unclamped downward:</tspan> catches failed/bottlenecked preps automatically</text>
+          <text x="316" y="116" font-size="11.2" fill="#0f766e">• Works <tspan font-weight="800">blind</tspan> without qPCR (weak log-normal regularizer)</text>
+          <text x="316" y="135" font-size="10.5" fill="#64748b">Flat N̂ₛ across loci (deeper loci amplify faster, don't hold more genomes)</text>
+
+          <!-- Track 2 arrow + N_hat arrow -> Damage delta -->
+          <line x1="246" y1="172" x2="294" y2="206" stroke="#d97706" stroke-width="2.2" marker-end="url(#arr-g)"/>
+          <line x1="543" y1="146" x2="543" y2="168" stroke="#0f766e" stroke-width="2.2" marker-end="url(#arr-t)"/>
+
+          <!-- Damage delta panel -->
+          <rect x="298" y="172" width="490" height="82" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+          <text x="316" y="196" font-size="14" font-weight="800" fill="#b45309">2. Cycle-0 DNA Damage Rate δ̂ₛ (Given N̂ₛ)</text>
+          <text x="316" y="218" font-size="11.5" fill="#334155">Fits excess non-recurrent C→T / G→A transitions per C/G strand before PCR.</text>
+          <text x="316" y="238" font-size="11.2" fill="#78350f">Each pre-PCR lesion reaches <tspan font-weight="800">1/(2T)</tspan> → 25–30× more high-share errors per unit rate.</text>
+
+          <!-- Right: Visual schematic of MAP posterior pulling N down on bottleneck -->
+          <rect x="812" y="14" width="336" height="240" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
+          <text x="980" y="37" text-anchor="middle" font-size="13" font-weight="800" fill="#0f1d33">How Reads Catch a Bottleneck</text>
+          <line x1="834" y1="190" x2="1128" y2="190" stroke="#94a3b8" stroke-width="1.4"/>
+          <!-- qPCR prior curve (right, dashed blue) -->
+          <path d="M 960 190 C 990 190, 1020 75, 1055 75 C 1090 75, 1105 190, 1126 190" fill="#2563eb" fill-opacity="0.12" stroke="#2563eb" stroke-width="2" stroke-dasharray="5 3"/>
+          <text x="1058" y="65" text-anchor="middle" font-size="10.5" font-weight="700" fill="#2563eb">qPCR prior</text>
+          <text x="1058" y="206" text-anchor="middle" font-size="10.5" class="mono" fill="#2563eb">N₀ = 300</text>
+          <!-- Read likelihood + MAP posterior (left, solid teal) -->
+          <path d="M 840 190 C 862 190, 882 62, 912 62 C 942 62, 962 190, 990 190" fill="#0f766e" fill-opacity="0.18" stroke="#0f766e" stroke-width="2.5"/>
+          <text x="912" y="53" text-anchor="middle" font-size="11" font-weight="800" fill="#0f766e">MAP N̂ₛ</text>
+          <text x="912" y="206" text-anchor="middle" font-size="11" class="mono" font-weight="800" fill="#0f766e">N̂ ≈ 10</text>
+          <!-- Pull arrow -->
+          <line x1="1030" y1="125" x2="942" y2="125" stroke="#dc2626" stroke-width="2.2" marker-end="url(#arr-g)"/>
+          <text x="986" y="117" text-anchor="middle" font-size="10" font-weight="700" fill="#dc2626">error tail pulls down</text>
+          <text x="980" y="234" text-anchor="middle" font-size="10.5" fill="#475569">Protects failed preps from false SNPs</text>
+
+          <!-- Bottom: samples.tsv detectability bar -->
+          <rect x="10" y="272" width="1138" height="60" rx="9" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.8"/>
+          <text x="26" y="295" font-size="12.5" font-weight="800" fill="#0f766e">Emitted to <tspan class="mono">samples.tsv</tspan> (Physical Detectability Contract):</text>
+          <text x="26" y="317" font-size="12" class="mono" fill="#0f1d33">
+            prior_genomes · genomes (N̂ₛ) · damage (δ̂ₛ) · detection_share = 1 / N̂ₛ  <tspan font-family="sans-serif" fill="#475569">(below 1/N̂, expected templates N·f &lt; 1 → Poisson dropout)</tspan>
+          </text>
+        </svg>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><strong>Why separate the two transition tracks?</strong> Leaving C→T/G→A out of the N̂ fit prevents a damaged library from pretending to have tiny N̂; fitting N̂ first on A→G/T→C then lets excess C→T/G→A identify cycle-0 DNA damage cleanly.</li>
+          <li><strong>Why allow downward pull below qPCR?</strong> Real 10K/µL preps occasionally suffer extraction or amplification bottlenecks (e.g., N̂ ≈ 10); clamping N̂ to ±3σ of qPCR added +173 false SNPs.</li>
+          <li><strong>Works blind:</strong> when no qPCR sheet is available (as on Karstens 16S), a weak regularizer still tracks biomass collapse automatically (796 → 31.7).</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 8: STEP 5b — 3-STAGE NULL & GREEDY CALLING (+ INTERACTIVE) -->
+    <!-- ================================================================ -->
+    <section>
+      <!-- 8a: 3-stage physical generative null + greedy loop -->
+      <section>
+        <p class="eyebrow">Step 5b · Pass 2 Statistical Calling (src/pass2.rs)</p>
+        <h2>Three-Stage Generative Null &amp; Greedy Per-Locus Calling</h2>
+        <p class="subtitle">
+          At each locus independently (no COI leakage, R9), candidates are tested against every already-called parent using a closed-form NB mixture.
+        </p>
+
+        <div class="card white" style="padding: 12px 14px;">
+          <svg viewBox="0 0 1160 222" width="100%" height="210" role="img" aria-label="Three-stage physical generative null from templates through early PCR cycles to read counts">
+            <!-- Stage 1 -->
+            <rect x="8" y="8" width="256" height="206" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+            <rect x="22" y="20" width="144" height="22" rx="11" fill="#2563eb"/>
+            <text x="94" y="35" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">STAGE 1 · TEMPLATES</text>
+            <text x="22" y="64" font-size="12.5" class="mono" font-weight="800" fill="#0f1d33">T = N̂ₛ · parent share</text>
+            <text x="22" y="88" font-size="11.5" fill="#334155">Each allele enters PCR with:</text>
+            <text x="22" y="106" font-size="12" class="mono" fill="#1e40af">nₖ ~ Poisson(N̂ₛ · wₖ)</text>
+            <text x="22" y="132" font-size="11.5" fill="#334155">Post-PCR amplification noise:</text>
+            <text x="22" y="150" font-size="12" class="mono" fill="#1e40af">A ~ Gamma(α, 1/α), α=8</text>
+            <text x="22" y="178" font-size="10.8" fill="#64748b">Mean 1, variance 1/8 per</text>
+            <text x="22" y="194" font-size="10.8" fill="#64748b">amplifying lineage</text>
+
+            <line x1="264" y1="111" x2="294" y2="111" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-b)"/>
+
+            <!-- Stage 2 -->
+            <rect x="298" y="8" width="526" height="206" rx="10" fill="#fef2f2" stroke="#dc2626" stroke-width="2"/>
+            <rect x="312" y="20" width="242" height="22" rx="11" fill="#dc2626"/>
+            <text x="433" y="35" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">STAGE 2 · EARLY MOLECULE ERRORS</text>
+
+            <!-- Cycle table visual -->
+            <text x="314" y="66" font-size="11.5" font-weight="800" fill="#991b1b">Cycle 0 (damage)</text>
+            <rect x="448" y="54" width="166" height="16" rx="4" fill="#dc2626"/>
+            <text x="622" y="66" font-size="11" class="mono" font-weight="700" fill="#991b1b">share ≈ 1/(2T) · λ₀ = 2Tδ̂ₛ</text>
+
+            <text x="314" y="94" font-size="11.5" font-weight="800" fill="#c2410c">Cycle 1 (pol/stut)</text>
+            <rect x="448" y="82" width="88" height="16" rx="4" fill="#e05a2b"/>
+            <text x="544" y="94" font-size="11" class="mono" font-weight="700" fill="#c2410c">share ≈ 1/(2T(1+η)) · λ₁ = 2Tμ̂</text>
+
+            <text x="314" y="122" font-size="11.5" fill="#78350f">Cycles c = 2..8</text>
+            <rect x="448" y="110" width="46" height="16" rx="4" fill="#f59e0b"/>
+            <text x="502" y="122" font-size="11" class="mono" fill="#78350f">share ≈ 1/(2T(1+η)ᶜ) · η = 0.9</text>
+
+            <rect x="312" y="140" width="496" height="60" rx="7" fill="#ffffff" stroke="#fca5a5"/>
+            <text x="324" y="160" font-size="11.2" fill="#334155">• <tspan font-weight="800">2-edit children:</tspan> models 2-error lineages along one molecule (2c μ₁ μ₂)</text>
+            <text x="324" y="178" font-size="11.2" fill="#334155">• <tspan font-weight="800">High-rate homopolymers (λ_c &gt; 0.3):</tspan> switches to moment-matched NB</text>
+            <text x="324" y="194" font-size="10.5" fill="#64748b">• Closed-form NB mixture integrates out early Poisson counts &amp; Gamma noise</text>
+
+            <line x1="824" y1="111" x2="854" y2="111" stroke="#d97706" stroke-width="2.2" marker-end="url(#arr-g)"/>
+
+            <!-- Stage 3 -->
+            <rect x="858" y="8" width="294" height="206" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+            <rect x="872" y="20" width="182" height="22" rx="11" fill="#d97706"/>
+            <text x="963" y="35" text-anchor="middle" font-size="11" font-weight="800" fill="#fff">STAGE 3 · BACKGROUND</text>
+            <text x="872" y="66" font-size="11.5" fill="#334155">Late PCR cycles (c &gt; 8) +</text>
+            <text x="872" y="84" font-size="11.5" fill="#334155">single-read errors (<tspan class="mono">Region::One</tspan>)</text>
+            <rect x="872" y="100" width="266" height="44" rx="7" fill="#ffffff" stroke="#fcd34d"/>
+            <text x="1005" y="119" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">Overdispersed NB Background</text>
+            <text x="1005" y="136" text-anchor="middle" font-size="11" class="mono" fill="#78350f">φ = 0.25 · exact inc. beta tail</text>
+            <text x="872" y="170" font-size="11" fill="#334155">Worst-case (largest) tail across</text>
+            <text x="872" y="188" font-size="11" fill="#334155">all already-called parents → <tspan font-weight="800">P_null</tspan></text>
+          </svg>
+        </div>
+
+        <!-- Bottom: Greedy decision loop visual -->
+        <div class="card accent-teal mt-10" style="padding: 10px 14px;">
+          <svg viewBox="0 0 1140 78" width="100%" height="72" role="img" aria-label="Greedy calling loop">
+            <rect x="4" y="14" width="196" height="50" rx="8" fill="#ffffff" stroke="#0f766e"/>
+            <text x="102" y="35" text-anchor="middle" font-size="12" font-weight="800" fill="#0f766e">1. Sort by Read Pairs</text>
+            <text x="102" y="53" text-anchor="middle" font-size="10.8" fill="#334155">Call #1 (major) first</text>
+
+            <line x1="200" y1="39" x2="232" y2="39" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+
+            <rect x="236" y="14" width="224" height="50" rx="8" fill="#ffffff" stroke="#0f766e"/>
+            <text x="348" y="35" text-anchor="middle" font-size="12" font-weight="800" fill="#0f766e">2. Candidate Floors</text>
+            <text x="348" y="53" text-anchor="middle" font-size="10.8" class="mono" fill="#334155">≥3 pairs · ≥0.5% share</text>
+
+            <line x1="460" y1="39" x2="492" y2="39" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+
+            <rect x="496" y="14" width="276" height="50" rx="8" fill="#ffffff" stroke="#0f766e"/>
+            <text x="634" y="35" text-anchor="middle" font-size="12" font-weight="800" fill="#0f766e">3. Max Tail Over Called Parents</text>
+            <text x="634" y="53" text-anchor="middle" font-size="10.8" class="mono" fill="#334155">P_null = max_p P(Y ≥ y | p)</text>
+
+            <line x1="772" y1="39" x2="804" y2="39" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+
+            <rect x="808" y="10" width="328" height="58" rx="8" fill="#0f766e"/>
+            <text x="972" y="34" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">4. Call Decision (with DB Prior)</text>
+            <text x="972" y="55" text-anchor="middle" font-size="12" class="mono" font-weight="700" fill="#ccfbf1">log₁₀ P_null &lt; −(5.0 − log₁₀ odds)</text>
+          </svg>
+        </div>
+
+        <span class="down-cue">↓ Press Down for an interactive 3-case candidate walkthrough</span>
+
+        <aside class="notes">
+          <ul>
+            <li>Each locus is called greedily from most abundant to least abundant haplotype, strictly independently of all other loci (R9).</li>
+            <li>For every candidate passing the light floors (≥3 pairs, ≥0.5% share), twain computes its null tail against <em>every</em> already-called parent and takes the most conservative (largest) tail.</li>
+            <li>The closed-form NB mixture integrates Stage 1 template/Gamma noise, Stage 2 cycle 0–8 jackpots (plus 2-error lineages and moment-matched stutter), and Stage 3 overdispersed background.</li>
+            <li>Press <strong>Down</strong> to walk through three concrete candidate decisions side by side.</li>
+          </ul>
+        </aside>
+      </section>
+
+      <!-- 8b: Interactive Worked Candidate Walkthrough -->
+      <section>
+        <p class="eyebrow">Step 5b · Interactive Worked Examples</p>
+        <h2>Walking Three Real Candidates Through the Decision Rule</h2>
+        <p class="subtitle">
+          Same 1,000-read overlapping locus, 1-SNP away from the major parent ($\hat{\mu} = 3\times 10^{-4}$). Click a case:
+        </p>
+
+        <div class="case-controls" id="caseTabs">
+          <button class="case-btn active" type="button" data-case="jackpot">Case A: 2% Jackpot at N = 20</button>
+          <button class="case-btn" type="button" data-case="minor">Case B: 2% Real Minor at N = 200</button>
+          <button class="case-btn" type="button" data-case="db">Case C: 1.2% Known DB Allele at N = 40</button>
+        </div>
+
+        <div class="card white" id="caseStage" style="padding: 18px 22px;"></div>
+
+        <aside class="notes">
+          <ul>
+            <li><strong>Case A (Jackpot at N=20):</strong> 20 reads (2.0%) is plausible from a single cycle-1 error (mean 1.32%); neutral threshold −5.0 rejects it cleanly (tail −3.1).</li>
+            <li><strong>Case B (Real minor at N=200):</strong> same 20 reads, but cycle-1 errors stay near 0.13%, so the tail plunges to −14.2 — called with high confidence and zero prior needed.</li>
+            <li><strong>Case C (Known DB allele at N=40):</strong> 12 reads (1.2%) gives tail −4.1 (fails −5.0 alone), but +1.6 DB prior odds shifts the threshold to −3.4 — called and transparently tagged <code>needs_prior=true</code> &amp; <code>low_confidence</code>.</li>
+          </ul>
+        </aside>
+      </section>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 9: STEP 5c & STEP 6 — FLAGS, SCORES & CONTAMINATION QC     -->
+    <!-- ================================================================ -->
+    <section>
+      <p class="eyebrow">Step 5c &amp; Step 6 · Mechanism Scoring &amp; Plate Contamination (src/pass2.rs · src/contam.rs)</p>
+      <h2>Non-Destructive Mechanism Scores, Flags &amp; Contamination QC</h2>
+      <p class="subtitle">
+        <code>twain</code> never silently drops called alleles — every call is annotated with continuous mechanism scores and flags so downstream analyses stay transparent.
+      </p>
+
+      <div class="grid-split">
+        <!-- Left: Per-sample M2 evaluators -->
+        <div class="card white">
+          <h3>Step 5c · Per-Sample Mechanism Evaluators (M2 — Batch-Invariant)</h3>
+          <svg viewBox="0 0 640 330" width="100%" height="318" role="img" aria-label="Five per-sample non-destructive mechanism evaluators">
+            <!-- Incoming called minor -->
+            <rect x="8" y="130" width="114" height="68" rx="9" fill="#f0fdfa" stroke="#0f766e" stroke-width="2"/>
+            <text x="65" y="159" text-anchor="middle" font-size="12.5" font-weight="800" fill="#0f766e">Called Minor</text>
+            <text x="65" y="178" text-anchor="middle" font-size="10.5" fill="#115e59">(kept in table)</text>
+
+            <!-- Fan out lines -->
+            <path d="M 122 164 L 154 164 M 154 34 L 154 294 M 154 34 L 182 34 M 154 99 L 182 99 M 154 164 L 182 164 M 154 229 L 182 229 M 154 294 L 182 294"
+                  fill="none" stroke="#94a3b8" stroke-width="1.8"/>
+
+            <!-- 1. chimera -->
+            <rect x="184" y="10" width="446" height="48" rx="8" fill="#fef2f2" stroke="#fca5a5"/>
+            <rect x="196" y="22" width="84" height="22" rx="11" fill="#dc2626"/><text x="238" y="37" text-anchor="middle" font-size="10.5" class="mono" font-weight="800" fill="#fff">chimera</text>
+            <text x="292" y="30" font-size="11.5" font-weight="700" fill="#0f1d33">Exact prefix of parent A + suffix of parent B</text>
+            <text x="292" y="48" font-size="10.5" class="mono" fill="#991b1b">chimera_score = max min(reads_A, reads_B) / reads</text>
+
+            <!-- 2. stutter -->
+            <rect x="184" y="75" width="446" height="48" rx="8" fill="#fffbeb" stroke="#fcd34d"/>
+            <rect x="196" y="87" width="84" height="22" rx="11" fill="#d97706"/><text x="238" y="102" text-anchor="middle" font-size="10.5" class="mono" font-weight="800" fill="#fff">stutter</text>
+            <text x="292" y="95" font-size="11.5" font-weight="700" fill="#0f1d33">1 homopolymer (≥5 bp) or repeat (≤6 bp) indel, &lt;25%</text>
+            <text x="292" y="113" font-size="10.5" class="mono" fill="#92400e">stutter_rate = calibrated per-read stutter rate</text>
+
+            <!-- 3. damage -->
+            <rect x="184" y="140" width="446" height="48" rx="8" fill="#f5f3ff" stroke="#c4b5fd"/>
+            <rect x="196" y="152" width="84" height="22" rx="11" fill="#7c3aed"/><text x="238" y="167" text-anchor="middle" font-size="10.5" class="mono" font-weight="800" fill="#fff">damage</text>
+            <text x="292" y="160" font-size="11.5" font-weight="700" fill="#0f1d33">1 C→T / G→A where δ̂ raises null tail ≥0.5 log₁₀</text>
+            <text x="292" y="178" font-size="10.5" class="mono" fill="#6d28d9">damage_delta = tail(δ̂) − tail(0)  [tail &gt; −9.0]</text>
+
+            <!-- 4. single_read_site -->
+            <rect x="184" y="205" width="446" height="48" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+            <rect x="196" y="217" width="124" height="22" rx="11" fill="#2563eb"/><text x="258" y="232" text-anchor="middle" font-size="10" class="mono" font-weight="800" fill="#fff">single_read_site</text>
+            <text x="330" y="225" font-size="11.5" font-weight="700" fill="#0f1d33">1–2 Region::One edits &gt;2× class rate</text>
+            <text x="330" y="243" font-size="10.5" class="mono" fill="#1e40af">single_read_ratio = μ̂_site / μ_class  [tail &gt; −9.0]</text>
+
+            <!-- 5. low_confidence -->
+            <rect x="184" y="270" width="446" height="48" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+            <rect x="196" y="282" width="124" height="22" rx="11" fill="#475569"/><text x="258" y="297" text-anchor="middle" font-size="10" class="mono" font-weight="800" fill="#fff">low_confidence</text>
+            <text x="330" y="290" font-size="11.5" font-weight="700" fill="#0f1d33">Within 2 log₁₀ of bar &amp; (N·f &lt; 2 or needs_prior)</text>
+            <text x="330" y="308" font-size="10.5" class="mono" fill="#475569">expected_templates = N̂ₛ · share</text>
+          </svg>
+        </div>
+
+        <!-- Right: Step 6 Plate Contamination (M5) -->
+        <div class="card white">
+          <h3>Step 6 · Plate Contamination QC (<code>--contamination</code>)</h3>
+          <svg viewBox="0 0 460 330" width="100%" height="318" role="img" aria-label="Plate contamination module estimating cross-talk rate rho from clean negative controls">
+            <!-- Step A: Clean negatives -> rho -->
+            <rect x="10" y="10" width="440" height="84" rx="9" fill="#fff7ed" stroke="#e05a2b" stroke-width="1.8"/>
+            <text x="24" y="32" font-size="12.5" font-weight="800" fill="#c2410c">1. Fit Plate Cross-Talk Rate ρ from Negatives</text>
+            <text x="24" y="52" font-size="11" fill="#334155">• Select blanks (<tspan class="mono">neg,blank,water,ntc</tspan>)</text>
+            <text x="24" y="69" font-size="11" fill="#334155">• Drop grossly contaminated blanks (&gt;10⁻⁴ of run reads)</text>
+            <text x="24" y="86" font-size="11" font-weight="700" fill="#9a3412">• ρ = 75th percentile of clean blanks' read fraction</text>
+
+            <line x1="230" y1="94" x2="230" y2="118" stroke="#e05a2b" stroke-width="2" marker-end="url(#arr-g)"/>
+
+            <!-- Step B: cross_talk flag -->
+            <rect x="10" y="122" width="440" height="86" rx="9" fill="#fef2f2" stroke="#fca5a5"/>
+            <rect x="24" y="134" width="102" height="22" rx="11" fill="#e05a2b"/><text x="75" y="149" text-anchor="middle" font-size="10.5" class="mono" font-weight="800" fill="#fff">cross_talk</text>
+            <text x="136" y="149" font-size="12" font-weight="800" fill="#991b1b">Index Hopping / Negative Leakage</text>
+            <text x="24" y="174" font-size="11" fill="#334155">Flag any call that is a major elsewhere on the plate</text>
+            <text x="24" y="191" font-size="11" fill="#334155">whose read count is plausible under rate ρ (<tspan class="mono">crosstalk_p</tspan>).</text>
+
+            <line x1="230" y1="208" x2="230" y2="230" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+
+            <!-- Step C: opt-in plate_match -->
+            <rect x="10" y="234" width="440" height="86" rx="9" fill="#f0fdfa" stroke="#5eead4"/>
+            <rect x="24" y="246" width="108" height="22" rx="11" fill="#0f766e"/><text x="78" y="261" text-anchor="middle" font-size="10.5" class="mono" font-weight="800" fill="#fff">plate_match</text>
+            <text x="142" y="261" font-size="12" font-weight="800" fill="#0f766e">Cross-Well Donor Match (opt-in)</text>
+            <text x="24" y="286" font-size="11" fill="#334155">With <tspan class="mono">--plate-match</tspan> (field plates): flags calls matching</text>
+            <text x="24" y="303" font-size="11" fill="#334155">≥50% of another well's differing majors (<tspan class="mono">plate_match_frac</tspan>).</text>
+          </svg>
+        </div>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><strong>Why flag instead of delete?</strong> Real biology mimics artifacts in specific regimes (e.g., true mosaic recombinants in 7-strain infections or microsatellite indels in field parasites).</li>
+          <li><strong>Continuous scores + flags (Step 5c):</strong> every minor call gets both discrete flags and raw numeric scores in <code>calls.tsv</code> for custom filtering or probabilistic downstream weighting.</li>
+          <li><strong>Decoupled contamination (Step 6):</strong> runs post-calling so plate-wide checks never break per-sample calling invariance; writes <code>flags.tsv</code> and <code>contamination.tsv</code>.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- SLIDE 10: STEP 7 — ANNOTATE, PROVENANCE & PARITY                 -->
+    <!-- ================================================================ -->
+    <section class="dark-slide" data-background-color="#0f1d33">
+      <p class="eyebrow">Step 7 · twain annotate &amp; Deterministic Provenance (src/annotate.rs · src/provenance.rs)</p>
+      <h2>Postprocessing, Output Tables &amp; Bit-for-Bit Parity Everywhere</h2>
+      <p class="subtitle">
+        Drop-in compatible with <code>mad4hatter</code> v1.0 downstream pipelines, backed by deterministic content-hashed provenance and identical WASM execution.
+      </p>
+
+      <div class="card" style="padding: 14px 16px;">
+        <svg viewBox="0 0 1160 278" width="100%" height="266" role="img" aria-label="Step 7 annotation pipeline, output artifacts, provenance, and CLI-WASM parity">
+          <!-- Top row: dada2.clusters.txt -> twain annotate -> v1.0 allele tables -->
+          <rect x="10" y="14" width="218" height="92" rx="10" fill="rgba(45,212,191,0.12)" stroke="#2dd4bf" stroke-width="1.8"/>
+          <text x="119" y="38" text-anchor="middle" font-size="13.5" class="mono" font-weight="800" fill="#5eead4">dada2.clusters.txt</text>
+          <text x="119" y="59" text-anchor="middle" font-size="11.5" fill="#cbd5e1">Drop-in v1.0 cluster layout</text>
+          <text x="119" y="78" text-anchor="middle" font-size="11" fill="#94a3b8">+ calls.tsv · samples.tsv</text>
+          <text x="119" y="94" text-anchor="middle" font-size="11" fill="#94a3b8">+ candidates.tsv · flags.tsv</text>
+
+          <line x1="228" y1="60" x2="268" y2="60" stroke="#94a3b8" stroke-width="2.2" marker-end="url(#w-arr)"/>
+
+          <rect x="272" y="14" width="410" height="92" rx="10" fill="rgba(96,165,250,0.14)" stroke="#60a5fa" stroke-width="2"/>
+          <text x="477" y="38" text-anchor="middle" font-size="14.5" class="mono" font-weight="800" fill="#93c5fd">twain annotate</text>
+          <text x="290" y="60" font-size="11.5" fill="#e2e8f0">1. Collapse 10-N joins; overhang-clip full inserts vs pre-trimmed refs</text>
+          <text x="290" y="79" font-size="11.5" fill="#e2e8f0">2. Align (Biostrings-exact, score &gt; 60) + mask HP (&gt;5 bp) / TRF</text>
+          <text x="290" y="98" font-size="11.5" fill="#e2e8f0">3. Encode pseudo-CIGARs (exact "." on ref) &amp; collapse masked alleles</text>
+
+          <line x1="682" y1="60" x2="722" y2="60" stroke="#94a3b8" stroke-width="2.2" marker-end="url(#w-arr)"/>
+
+          <rect x="726" y="14" width="422" height="92" rx="10" fill="rgba(45,212,191,0.14)" stroke="#2dd4bf" stroke-width="2"/>
+          <text x="937" y="38" text-anchor="middle" font-size="14" font-weight="800" fill="#5eead4">Downstream-Ready Allele Tables</text>
+          <text x="742" y="60" font-size="11.5" class="mono" fill="#f8fafc">allele_data.txt · allele_data_collapsed.txt</text>
+          <text x="742" y="79" font-size="11.5" class="mono" fill="#f8fafc">masked.alignments.txt</text>
+          <text x="742" y="98" font-size="11" fill="#cbd5e1">Feeds resistance-marker module, <tspan class="mono">moire</tspan>, <tspan class="mono">pfaser</tspan> unchanged</text>
+
+          <!-- Bottom row: Provenance & Parity -->
+          <rect x="10" y="132" width="554" height="134" rx="10" fill="rgba(251,191,36,0.10)" stroke="#fbbf24" stroke-width="1.8"/>
+          <text x="28" y="158" font-size="14" font-weight="800" fill="#fbbf24">Deterministic Provenance (Schema v2 · Every Stage)</text>
+          <text x="28" y="182" font-size="11.8" class="mono" fill="#fef3c7">demux / call / annotate .provenance.json + Parquet metadata</text>
+          <text x="28" y="206" font-size="11.5" fill="#e2e8f0">• Records demux + pass1 params, binary + git SHA, <tspan class="mono">pass1=5</tspan></text>
+          <text x="28" y="226" font-size="11.5" fill="#e2e8f0">• FNV-1a64 digests of calibration, DB, reference &amp; amplicon inputs</text>
+          <text x="28" y="246" font-size="11.5" fill="#cbd5e1">• Omits timestamps, hostnames, paths &amp; threads → byte-identical logs</text>
+
+          <rect x="588" y="132" width="560" height="134" rx="10" fill="rgba(192,132,252,0.12)" stroke="#c084fc" stroke-width="1.8"/>
+          <text x="606" y="158" font-size="14" font-weight="800" fill="#d8b4fe">One Rust Core → Bit-for-Bit Parity Across Targets</text>
+          <rect x="606" y="174" width="244" height="74" rx="8" fill="rgba(255,255,255,0.07)" stroke="rgba(255,255,255,0.2)"/>
+          <text x="728" y="198" text-anchor="middle" font-size="12.5" font-weight="800" fill="#5eead4">Native Rust CLI</text>
+          <text x="728" y="218" text-anchor="middle" font-size="11" fill="#cbd5e1">macOS arm64 · Linux x86_64</text>
+          <text x="728" y="236" text-anchor="middle" font-size="10.5" fill="#94a3b8">HPC &amp; Nextflow pipelines</text>
+
+          <text x="868" y="217" text-anchor="middle" font-size="22" font-weight="800" fill="#5eead4">≡</text>
+
+          <rect x="886" y="174" width="244" height="74" rx="8" fill="rgba(255,255,255,0.07)" stroke="rgba(255,255,255,0.2)"/>
+          <text x="1008" y="198" text-anchor="middle" font-size="12.5" font-weight="800" fill="#93c5fd">WASM / Browser PWA</text>
+          <text x="1008" y="218" text-anchor="middle" font-size="11" fill="#cbd5e1"><tspan class="mono">twain-ts</tspan> · <tspan class="mono">twain.eppi.center</tspan></text>
+          <text x="1008" y="236" text-anchor="middle" font-size="10.5" fill="#94a3b8">~326 KB gz · zero data upload</text>
+        </svg>
+      </div>
+
+      <div class="grid-3 mt-14">
+        <div class="card tight">
+          <p><strong>No silent drift:</strong> 0 diffs across thread counts, OS architectures, or CLI vs. WASM.</p>
+        </div>
+        <div class="card tight">
+          <p><strong>Instant re-calling:</strong> Swap DB snapshots or <code>--log10p</code> in seconds from Level-1 Parquet or OPFS blobs.</p>
+        </div>
+        <div class="card tight">
+          <p><strong>Single binary:</strong> Replaces cutadapt + R/DADA2 + Biostrings + Python postprocessing in one tool.</p>
+        </div>
+      </div>
+
+      <aside class="notes">
+        <ul>
+          <li><strong>Step 7 (<code>twain annotate</code>):</strong> aligns called ASVs to panel references, applies homopolymer and optional TRF masking, encodes pseudo-CIGARs, and writes drop-in v1.0 tables for resistance markers and <code>moire</code>.</li>
+          <li><strong>Deterministic provenance:</strong> every command emits <code>*.provenance.json</code> with FNV-1a64 digests of all pinned inputs and zero volatile metadata (timestamps/paths/threads).</li>
+          <li><strong>CLI ≡ WASM parity:</strong> the exact same Rust core runs on HPC Linux clusters, macOS laptops, and locally inside browsers at <code>twain.eppi.center</code>.</li>
+        </ul>
+      </aside>
+    </section>
+
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/notes/notes.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/math/math.js"></script>
+<script>
+  Reveal.initialize({
+    width: 1280,
+    height: 720,
+    margin: 0.04,
+    hash: true,
+    slideNumber: 'c/t',
+    transition: 'slide',
+    backgroundTransition: 'fade',
+    center: false,
+    plugins: [RevealNotes, RevealMath.KaTeX]
+  });
+
+  // Slide 8b: Interactive 3-case candidate walkthrough
+  const cases = {
+    jackpot: {
+      title: 'Case A: 20 / 1,000 reads (2.0%) at N̂ = 20 · Neutral DB (0.0)',
+      obsPx: 200, c1Px: 132, c0Px: 250,
+      obsLbl: '2.0%', c1Lbl: '1.32%', c0Lbl: '2.50%',
+      tail: '−3.1', thresh: '−5.0',
+      badge: 'REJECTED (Plausible Cycle-1 Jackpot)', badgeBg: '#fef2f2', badgeBorder: '#dc2626', badgeColor: '#991b1b',
+      steps: [
+        '1. Parent templates: T = 20 × 0.98 ≈ 19.6 genomes.',
+        '2. Cycle-1 error mean is 1.32% (easily reaches 2.0% under Gamma(8, 1/8)).',
+        '3. Null tail log₁₀ P(Y ≥ 20) = −3.1 — does NOT beat neutral bar −5.0.'
+      ]
+    },
+    minor: {
+      title: 'Case B: 20 / 1,000 reads (2.0%) at N̂ = 200 · Neutral DB (0.0)',
+      obsPx: 200, c1Px: 13, c0Px: 25,
+      obsLbl: '2.0%', c1Lbl: '0.13%', c0Lbl: '0.25%',
+      tail: '−14.2', thresh: '−5.0',
+      badge: 'CALLED CLEAN (High Confidence)', badgeBg: '#f0fdfa', badgeBorder: '#0f766e', badgeColor: '#0f766e',
+      steps: [
+        '1. Parent templates: T = 200 × 0.98 ≈ 196 genomes.',
+        '2. Cycle-1 error stays at 0.13% — candidate is 15× larger than any early jackpot.',
+        '3. Null tail log₁₀ P(Y ≥ 20) = −14.2 ≪ −5.0; expected_templates = 4.0 → zero flags.'
+      ]
+    },
+    db: {
+      title: 'Case C: 12 / 1,000 reads (1.2%) at N̂ = 40 · Known DB Allele (+1.6 odds)',
+      obsPx: 120, c1Px: 66, c0Px: 125,
+      obsLbl: '1.2%', c1Lbl: '0.66%', c0Lbl: '1.25%',
+      tail: '−4.1', thresh: '−3.4  (−5.0 + 1.6)',
+      badge: 'CALLED · needs_prior=true · low_confidence', badgeBg: '#fffbeb', badgeBorder: '#d97706', badgeColor: '#92400e',
+      steps: [
+        '1. Null tail alone is −4.1 (would miss neutral −5.0 because N̂ = 40 is modest).',
+        '2. Seen as major in 39 other field samples → DB prior +1.6 shifts bar to −3.4.',
+        '3. Passes (−4.1 < −3.4), marked needs_prior=true & low_confidence (N·f = 0.48 < 2).'
+      ]
+    }
+  };
+
+  function renderCase(k) {
+    const c = cases[k];
+    document.getElementById('caseStage').innerHTML = `
+      <div style="font-size:0.74em;font-weight:800;color:var(--navy);margin-bottom:12px;">${c.title}</div>
+      <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:22px;align-items:center;">
+        <svg viewBox="0 0 470 142" width="100%" height="136">
+          <line x1="130" y1="10" x2="130" y2="122" stroke="#94a3b8" stroke-width="1.4"/>
+          <!-- Observed candidate vertical marker -->
+          <line x1="${130 + c.obsPx}" y1="6" x2="${130 + c.obsPx}" y2="124" stroke="#0f766e" stroke-width="2.2" stroke-dasharray="5 3"/>
+          <text x="${130 + c.obsPx}" y="137" text-anchor="middle" font-size="11.5" font-weight="800" fill="#0f766e">Observed ${c.obsLbl}</text>
+          <!-- Cycle 0 -->
+          <text x="122" y="38" text-anchor="end" font-size="12" font-weight="700" fill="#dc2626">Cycle 0 (damage)</text>
+          <rect x="130" y="23" width="${c.c0Px}" height="22" rx="4" fill="#dc2626" opacity="0.82"/>
+          <text x="${136 + c.c0Px}" y="38" font-size="11.5" class="mono" font-weight="700" fill="#991b1b">${c.c0Lbl}</text>
+          <!-- Cycle 1 -->
+          <text x="122" y="76" text-anchor="end" font-size="12" font-weight="700" fill="#e05a2b">Cycle 1 (pol)</text>
+          <rect x="130" y="61" width="${c.c1Px}" height="22" rx="4" fill="#e05a2b" opacity="0.88"/>
+          <text x="${136 + c.c1Px}" y="76" font-size="11.5" class="mono" font-weight="700" fill="#c2410c">${c.c1Lbl}</text>
+          <!-- Observed bar -->
+          <text x="122" y="112" text-anchor="end" font-size="12" font-weight="800" fill="#0f766e">Candidate</text>
+          <rect x="130" y="97" width="${c.obsPx}" height="20" rx="4" fill="#0f766e" opacity="0.25" stroke="#0f766e" stroke-width="1.6"/>
+        </svg>
+
+        <div>
+          <div style="display:flex;gap:16px;margin-bottom:10px;">
+            <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:8px 12px;flex:1;">
+              <div style="font-size:0.54em;color:var(--muted);">Null tail log₁₀ P</div>
+              <div style="font-family:var(--r-code-font);font-size:1.15em;font-weight:800;color:var(--navy);">${c.tail}</div>
+            </div>
+            <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:8px 12px;flex:1.2;">
+              <div style="font-size:0.54em;color:var(--muted);">Call threshold</div>
+              <div style="font-family:var(--r-code-font);font-size:0.95em;font-weight:800;color:var(--navy);margin-top:3px;">${c.thresh}</div>
+            </div>
+          </div>
+          <div style="display:inline-block;padding:6px 12px;border-radius:8px;font-family:var(--r-code-font);font-size:0.58em;font-weight:800;background:${c.badgeBg};border:1.5px solid ${c.badgeBorder};color:${c.badgeColor};margin-bottom:10px;">
+            ${c.badge}
+          </div>
+          <ul style="margin:0;padding-left:1.1em;font-size:0.60em;color:var(--muted);line-height:1.42;">
+            ${c.steps.map(s => `<li style="margin-bottom:3px;">${s}</li>`).join('')}
+          </ul>
+        </div>
+      </div>
+    `;
+  }
+
+  document.getElementById('caseTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('.case-btn');
+    if (!btn) return;
+    document.querySelectorAll('#caseTabs .case-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderCase(btn.dataset.case);
+  });
+  renderCase('jackpot');
+</script>
+</body>
+</html>
