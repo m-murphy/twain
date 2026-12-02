@@ -53,7 +53,7 @@ describe("twain-ts PlateResult.provenance", () => {
       ],
       panel: { ampliconInfoTsv, referenceFasta, trfMaskFasta },
       dbTsv,
-      demux: { minLen: 20, filterMinLen: 20, nextseq: true },
+      demux: { minLen: 20, chemistry: "2colour", maxEe: 4 },
       call: { log10p: 4.5, kappa: 0.15, minParent: 25 },
       contamination: { plateMatch: true },
       annotate: { alignmentThreshold: 10, homopolymerThreshold: 6 },
@@ -61,10 +61,10 @@ describe("twain-ts PlateResult.provenance", () => {
 
     try {
       const p = session.result.provenance;
-      expect(p.schema_version).toBe(1);
+      expect(p.schema_version).toBe(2);
       expect(p.run).toBe("TS_PROV");
       expect(p.twain.version).toBeTruthy();
-      expect(p.twain.pass1_version).toBe("4");
+      expect(p.twain.pass1_version).toBe("5");
       expect(p.inputs.amplicon_info.fnv1a64).toHaveLength(16);
       expect(p.inputs.reference.fnv1a64).toHaveLength(16);
       expect(p.inputs.trf_mask?.fnv1a64).toHaveLength(16);
@@ -75,9 +75,13 @@ describe("twain-ts PlateResult.provenance", () => {
       expect(p.inputs.calibration.min_parent).toBe(25);
       expect(p.inputs.calibration.content_hash).toHaveLength(16);
       expect(p.inputs.db).toEqual({ name: "db.tsv", content_hash: "deadbeefcafebabe" });
-      expect(p.demux.nextseq).toBe(true);
-      expect(p.demux.min_len).toBe(20);
-      expect(p.demux.filter.min_len).toBe(20);
+      expect(p.demux).toEqual({ chemistry: "2colour", primer_errors: 1, min_len: 20, quality: 20, rm_phix: true });
+      expect(p.pass1).toEqual({ max_ee: 4 });
+      for (const d of session.result.demuxSummaries) {
+        expect(d.filteredPairs).toBe(120);
+        expect(d.nextseqUsed).toBe(true);
+        expect(d.chemistrySource).toBe("explicit");
+      }
       expect(p.call.model?.log10p).toBe(4.5);
       expect(p.call.model?.jackpot?.kappa).toBe(0.15);
       expect(p.call.contamination?.plate_match).toBe(true);
@@ -98,6 +102,7 @@ describe("twain-ts PlateResult.provenance", () => {
       });
       const p2 = recalled.provenance;
       expect(p2.demux).toEqual(p.demux);
+      expect(p2.pass1).toEqual(p.pass1);
       expect(p2.inputs.calibration).toEqual(p.inputs.calibration);
       expect(p2.inputs.db).toBeNull();
       expect(p2.inputs.trf_mask).toBeNull();

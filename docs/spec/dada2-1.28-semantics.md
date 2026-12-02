@@ -1,5 +1,9 @@
 # dada2 1.28.0 behavioral spec for the mad4hatter DADA2 step
 
+> **Historical.** twain ≥ `pass1=5` no longer emulates cutadapt or `filterAndTrim`; kept for
+> reference and the mad4hatter v1.0 comparison. Current preprocessing is described in
+> [`docs/design/native-demux-pass1v5.md`](../design/native-demux-pass1v5.md).
+
 Scope: the exact calls in `mad4hatter/bin/dada_overlaps.R`. The goal is to let a Rust tool
 replace filtering and dereplication, hand derep objects to R `dada()`, and still reproduce
 current outputs bit-for-bit.

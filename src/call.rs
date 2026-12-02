@@ -8,7 +8,7 @@
 //! `candidates.tsv`, and `dada2.clusters.txt` (v1.0 layout, so `twain annotate` runs unchanged).
 
 #[cfg(feature = "native")]
-use crate::provenance::{Level1InputsProvenance, Level1Provenance};
+use crate::provenance::{Level1InputsProvenance, Level1Provenance, Pass1ParamsProvenance};
 use crate::provenance::{
     self, BuildInfo, CalibrationRef, CallInputsProvenance, CallParamsProvenance, CallProvenance,
     ContamParamsProvenance, DbRef, FileDigest, ModelParamsProvenance, PROVENANCE_SCHEMA_VERSION,
@@ -29,7 +29,35 @@ use std::path::{Path, PathBuf};
 /// 3: non-overlapping loci joined from fixed 100-base segments (caller.md R5).
 /// 4: modal overlap span (`ov_start`, `ov_end`) stored directly on `haplotype.parquet` so Pass 2
 ///    doesn't need to read `span.parquet`, with 128K row groups for finer sample pruning.
-pub const PASS1_VERSION: &str = "4";
+/// 5: native preprocessing (no trimLeft, joint primer-pair demux, read-through trimming, single
+///    quality trim); Pass 1 filters by overlap-aware expected errors and unresolved Ns with
+///    per-reason drop counters; ref_len from amplicon_info insert coordinates.
+pub const PASS1_VERSION: &str = "5";
+
+/// Default Pass-1 cap on a merged pair's overlap-aware expected errors (`--max-ee`).
+pub const DEFAULT_MAX_EE: f64 = 3.0;
+
+/// Pass-1 filter parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pass1Params {
+    /// Drop merged/joined pairs whose overlap-aware expected errors exceed this (strict >).
+    pub max_ee: f64,
+}
+
+impl Default for Pass1Params {
+    fn default() -> Self {
+        Self { max_ee: DEFAULT_MAX_EE }
+    }
+}
+
+/// Checks a `--max-ee` value: finite and > 0.
+pub fn validate_max_ee(v: f64) -> Result<f64> {
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        anyhow::bail!("--max-ee must be a finite number > 0")
+    }
+}
 
 /// Shortest forward/reverse overlap accepted when merging (DADA2 mergePairs minOverlap).
 const MIN_OVERLAP: usize = 12;
@@ -61,8 +89,8 @@ pub struct Options {
     /// Skip pass 1 and read this level-1 directory (run `run_name`) instead.
     pub from_level1: Option<PathBuf>,
     pub amplicon_info: PathBuf,
-    /// Insert sequences per target (annotate's reference.fasta). Sets each locus's expected
-    /// merged length, so the overlap comes from the panel, not from the sample's reads.
+    /// Panel reference FASTA (annotate's reference.fasta). Sets a locus's expected merged length
+    /// when amplicon_info has no `insert_start`/`insert_end` columns (§C5).
     pub reference: Option<PathBuf>,
     pub out: PathBuf,
     pub evidence_dir: Option<PathBuf>,
@@ -86,6 +114,8 @@ pub struct Options {
     pub densities_path: Option<PathBuf>,
     /// Optional loaded database snapshot reference (for deterministic provenance).
     pub db_ref: Option<DbRef>,
+    /// Pass-1 cap on overlap-aware expected errors (used with `derep_dir`).
+    pub max_ee: f64,
 }
 
 pub struct CalibrateOptions {
@@ -97,6 +127,8 @@ pub struct CalibrateOptions {
     pub out: PathBuf,
     pub min_parent: u64,
     pub threads: usize,
+    /// Pass-1 cap on overlap-aware expected errors (used with `derep_dir`).
+    pub max_ee: f64,
 }
 
 /// Compact overlap-span counts for one haplotype.
@@ -226,16 +258,101 @@ pub struct Haplotype {
     pub disagreements: Disagreements,
 }
 
+/// Pass 1's output for one locus in one sample. Every read pair is accounted for:
+/// `pairs_in == pairs_kept() + pairs_dropped()`.
 pub struct LocusEvidence {
     pub locus: String,
     /// Expected merged length from the panel reference, when given.
     pub ref_len: Option<usize>,
+    /// `pairs_merged > 0`.
     pub overlapping: bool,
     pub pairs_in: u64,
-    pub pairs_dropped: u64,
-    /// Pairs whose reads can't overlap at the reference length, joined with the spacer.
+    /// Pairs merged across an overlap (kept).
+    pub pairs_merged: u64,
+    /// Pairs joined with the spacer at a non-overlapping locus (kept).
     pub pairs_joined: u64,
+    /// Pairs too short to reach the overlap, or with a read shorter than SEGMENT when joined.
+    pub pairs_dropped_short: u64,
+    /// Pairs with no acceptable shift, or more than MAX_DISAGREE overlap disagreements.
+    pub pairs_dropped_overlap: u64,
+    /// Pairs with an `N` that neither mate resolves.
+    pub pairs_dropped_n: u64,
+    /// Pairs whose overlap-aware expected errors exceed `max_ee`.
+    pub pairs_dropped_ee: u64,
     pub haplotypes: Vec<Haplotype>,
+}
+
+impl LocusEvidence {
+    /// All counters 0, no haplotypes.
+    pub fn new(locus: &str, ref_len: Option<usize>) -> Self {
+        Self {
+            locus: locus.to_string(),
+            ref_len,
+            overlapping: false,
+            pairs_in: 0,
+            pairs_merged: 0,
+            pairs_joined: 0,
+            pairs_dropped_short: 0,
+            pairs_dropped_overlap: 0,
+            pairs_dropped_n: 0,
+            pairs_dropped_ee: 0,
+            haplotypes: Vec::new(),
+        }
+    }
+
+    /// Pairs merged or joined.
+    pub fn pairs_kept(&self) -> u64 {
+        self.pairs_merged + self.pairs_joined
+    }
+
+    /// Pairs dropped for any reason.
+    pub fn pairs_dropped(&self) -> u64 {
+        self.pairs_dropped_short + self.pairs_dropped_overlap + self.pairs_dropped_n + self.pairs_dropped_ee
+    }
+}
+
+/// Pass-1 counters summed over one sample's loci (the Pass-1 block of `sample.parquet`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass1Totals {
+    pub pairs_in: u64,
+    pub pairs_merged: u64,
+    pub pairs_joined: u64,
+    pub pairs_dropped_short: u64,
+    pub pairs_dropped_overlap: u64,
+    pub pairs_dropped_n: u64,
+    pub pairs_dropped_ee: u64,
+    /// Loci in the slice (evidence is only built for loci with reads).
+    pub loci_with_reads: u32,
+    /// Sum of `haplotypes.len()`.
+    pub haplotypes: u32,
+}
+
+impl Pass1Totals {
+    pub fn from_evidence(ev: &[LocusEvidence]) -> Self {
+        let mut t = Self { loci_with_reads: ev.len() as u32, ..Self::default() };
+        for l in ev {
+            t.pairs_in += l.pairs_in;
+            t.pairs_merged += l.pairs_merged;
+            t.pairs_joined += l.pairs_joined;
+            t.pairs_dropped_short += l.pairs_dropped_short;
+            t.pairs_dropped_overlap += l.pairs_dropped_overlap;
+            t.pairs_dropped_n += l.pairs_dropped_n;
+            t.pairs_dropped_ee += l.pairs_dropped_ee;
+            t.haplotypes += l.haplotypes.len() as u32;
+        }
+        t
+    }
+
+    /// `pairs_in == merged + joined + all four drops`.
+    pub fn is_consistent(&self) -> bool {
+        self.pairs_in
+            == self.pairs_merged
+                + self.pairs_joined
+                + self.pairs_dropped_short
+                + self.pairs_dropped_overlap
+                + self.pairs_dropped_n
+                + self.pairs_dropped_ee
+    }
 }
 
 fn revcomp(s: &[u8]) -> Vec<u8> {
@@ -291,12 +408,48 @@ struct Merged {
     /// Where the reverse read starts in `seq`, and how many bases both reads cover from there.
     start: usize,
     overlap: usize,
+    /// Overlap-aware expected errors of the merged sequence (rules at `overlap_base`).
+    ee: f64,
+    /// An `N` that neither mate resolves.
+    unresolved_n: bool,
+}
+
+/// Overlap-aware expected errors and N rules (spec §C4), per merged position:
+///
+/// | region | EE contribution | `N` |
+/// |---|---|---|
+/// | one read only | `p(q)` | unresolved |
+/// | overlap, bases agree | `p(fq)·p(rq)/3` (both wrong, to the same base) | — |
+/// | overlap, bases disagree | `min(p(fq), p(rq))` | — |
+/// | overlap, one `N` | `p(q)` of the other read, whose base is emitted | resolved |
+/// | overlap, both `N` | 0 | unresolved |
+///
+/// Qualities are the dereplicated unique read's mean Phred, so EE is evaluated per unique
+/// (forward, reverse) pair, not per read, and a mean of Phred values understates the mean error
+/// probability (Jensen). That is the price of filtering after dereplication.
+fn overlap_base(a: u8, qa: f32, b: u8, qb: f32) -> (u8, f64, bool) {
+    match (a == b'N', b == b'N') {
+        (true, true) => (b'N', 0.0, true),
+        (true, false) => (b, error_prob(qb), false),
+        (false, true) => (a, error_prob(qa), false),
+        (false, false) if a == b => (a, error_prob(qa) * error_prob(qb) / 3.0, false),
+        (false, false) => (if qa >= qb { a } else { b }, error_prob(qa).min(error_prob(qb)), false),
+    }
+}
+
+/// EE and unresolved-`N` contribution of bases read once.
+fn single_coverage(seq: &[u8], qual: &[f32], ee: &mut f64, unresolved_n: &mut bool) {
+    for (&b, &q) in seq.iter().zip(qual) {
+        *ee += error_prob(q);
+        *unresolved_n |= b == b'N';
+    }
 }
 
 /// Merges one read pair. `r` and `rq` are the reverse read already reverse-complemented.
 /// `start` is where `r` is expected to begin in the merged sequence. Tries shifts for indels,
-/// smallest first, and keeps the one with the fewest disagreements. At disagreements the merged
-/// sequence takes the higher-quality base; `resolve` may change that choice later.
+/// smallest first, and keeps the one with the fewest disagreements (an `N` disagrees with
+/// nothing). At disagreements the merged sequence takes the higher-quality base; `resolve` may
+/// change that choice later.
 fn merge_pair(f: &[u8], fq: &[f32], r: &[u8], rq: &[f32], start: isize) -> Option<Merged> {
     let mut best: Option<(usize, usize, usize)> = None; // (disagreements, overlap, start)
     for d in std::iter::once(0).chain((1..=MAX_SHIFT).flat_map(|k| [k, -k])) {
@@ -309,7 +462,9 @@ fn merge_pair(f: &[u8], fq: &[f32], r: &[u8], rq: &[f32], start: isize) -> Optio
         if ov < MIN_OVERLAP || (d.abs() > SMALL_SHIFT && ov < TOLERANT_OVERLAP) {
             continue;
         }
-        let dis = (0..ov).filter(|&j| f[s + j] != r[j]).count();
+        let dis = (0..ov)
+            .filter(|&j| f[s + j] != r[j] && f[s + j] != b'N' && r[j] != b'N')
+            .count();
         if best.map_or(true, |(b, _, _)| dis < b) {
             best = Some((dis, ov, s));
             if dis == 0 {
@@ -321,11 +476,14 @@ fn merge_pair(f: &[u8], fq: &[f32], r: &[u8], rq: &[f32], start: isize) -> Optio
     if dis as f64 > MAX_DISAGREE * ov as f64 {
         return None;
     }
+    let (mut ee, mut unresolved_n) = (0f64, false);
     let mut m = f[..s].to_vec();
+    single_coverage(&f[..s], &fq[..s], &mut ee, &mut unresolved_n);
     let mut dz = Vec::with_capacity(dis);
     for j in 0..ov {
         let (a, b) = (f[s + j], r[j]);
-        if a != b {
+        let (base, e, n) = overlap_base(a, fq[s + j], b, rq[j]);
+        if a != b && a != b'N' && b != b'N' {
             dz.push(Disagreement {
                 pos: s + j,
                 f_base: a,
@@ -334,13 +492,35 @@ fn merge_pair(f: &[u8], fq: &[f32], r: &[u8], rq: &[f32], start: isize) -> Optio
                 r_qual: rq[j],
             });
         }
-        m.push(if a == b || fq[s + j] >= rq[j] { a } else { b });
+        m.push(base);
+        ee += e;
+        unresolved_n |= n;
     }
     m.extend_from_slice(&r[ov..]);
+    single_coverage(&r[ov..], &rq[ov..], &mut ee, &mut unresolved_n);
     if s + ov < f.len() {
         m.extend_from_slice(&f[s + ov..]);
+        single_coverage(&f[s + ov..], &fq[s + ov..], &mut ee, &mut unresolved_n);
     }
-    Some(Merged { seq: m, dz, start: s, overlap: ov })
+    Some(Merged { seq: m, dz, start: s, overlap: ov, ee, unresolved_n })
+}
+
+/// Joins a non-overlapping pair from the first SEGMENT bases of each read, with the spacer
+/// between them (caller checks both reads are at least SEGMENT long). EE and `N`s count only
+/// over the 200 read bases; spacer `N`s are neither.
+fn join_pair(f: &[u8], fq: &[f32], r: &[u8], rq: &[f32]) -> Merged {
+    let rs = r.len() - SEGMENT;
+    let (mut ee, mut unresolved_n) = (0f64, false);
+    single_coverage(&f[..SEGMENT], &fq[..SEGMENT], &mut ee, &mut unresolved_n);
+    single_coverage(&r[rs..], &rq[rs..], &mut ee, &mut unresolved_n);
+    Merged {
+        seq: [&f[..SEGMENT], SPACER, &r[rs..]].concat(),
+        dz: Vec::new(),
+        start: SEGMENT,
+        overlap: 0,
+        ee,
+        unresolved_n,
+    }
 }
 
 fn error_prob(q: f32) -> f64 {
@@ -389,16 +569,12 @@ fn resolve(seq: &mut [u8], dz: &[Disagreement], agreeing: &HashMap<Vec<u8>, u64>
 /// With `ref_len` (the panel's insert length), each pair is placed where its reverse read would
 /// start in an insert of that length, and pairs whose reads are too short to overlap there are
 /// joined with the spacer. Without it, the overlap comes from the sample's most common read pair.
-pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> LocusEvidence {
-    let mut ev = LocusEvidence {
-        locus: locus.to_string(),
-        ref_len,
-        overlapping: false,
-        pairs_in: 0,
-        pairs_dropped: 0,
-        pairs_joined: 0,
-        haplotypes: Vec::new(),
-    };
+///
+/// Each unique pair is then kept, or dropped and counted by reason, in this order: too short to
+/// reach the overlap (or to join), merge failed, an unresolved `N`, expected errors above
+/// `params.max_ee` (see `overlap_base`).
+pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>, params: &Pass1Params) -> LocusEvidence {
+    let mut ev = LocusEvidence::new(locus, ref_len);
     // Where every reverse read ends in the merged sequence, or None if reads don't overlap.
     let end: Option<usize> = match ref_len {
         Some(l) => Some(l),
@@ -434,7 +610,7 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
         ev.pairs_in += c;
         let (f, r) = (&a.f_seqs[fi], &rcs[ri]);
         if locus_overlaps && !can(fi, ri) {
-            ev.pairs_dropped += c;
+            ev.pairs_dropped_short += c;
             continue;
         }
         let m = if locus_overlaps {
@@ -442,29 +618,36 @@ pub fn evidence(locus: &str, a: &StoredAmplicon, ref_len: Option<usize>) -> Locu
             match merge_pair(f, &a.f_quals[fi], r, &rqs[ri], start) {
                 Some(m) => m,
                 None => {
-                    ev.pairs_dropped += c;
+                    ev.pairs_dropped_overlap += c;
                     continue;
                 }
             }
         } else {
             if f.len() < SEGMENT || r.len() < SEGMENT {
-                ev.pairs_dropped += c;
+                ev.pairs_dropped_short += c;
                 continue;
             }
-            ev.pairs_joined += c;
-            Merged {
-                seq: [&f[..SEGMENT], SPACER, &r[r.len() - SEGMENT..]].concat(),
-                dz: Vec::new(),
-                start: SEGMENT,
-                overlap: 0,
-            }
+            join_pair(f, &a.f_quals[fi], r, &rqs[ri])
         };
+        if m.unresolved_n {
+            ev.pairs_dropped_n += c;
+            continue;
+        }
+        if m.ee > params.max_ee {
+            ev.pairs_dropped_ee += c;
+            continue;
+        }
+        if locus_overlaps {
+            ev.pairs_merged += c;
+        } else {
+            ev.pairs_joined += c;
+        }
         if m.dz.is_empty() {
             *agreeing.entry(m.seq.clone()).or_insert(0) += c;
         }
         merged.push((m, c));
     }
-    ev.overlapping = ev.pairs_joined < ev.pairs_in - ev.pairs_dropped;
+    ev.overlapping = ev.pairs_merged > 0;
     let hasher = hashbrown::DefaultHashBuilder::default();
     let hash_seq = |s: &[u8]| std::hash::BuildHasher::hash_one(&hasher, s);
     let mut index: HashTable<usize> = HashTable::new();
@@ -512,17 +695,24 @@ fn decide(ev: &LocusEvidence, opts: &Options) -> Vec<usize> {
         .collect()
 }
 
-fn target_names(path: &Path) -> Result<Vec<String>> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
-    let c = header
-        .iter()
-        .position(|h| *h == "target_name")
-        .context("no target_name column")?;
-    Ok(lines
-        .filter_map(|l| l.split('\t').nth(c).map(str::to_string))
-        .collect())
+/// Loads the panel (amplicon_info plus optional reference FASTA) for a CLI command and prints its
+/// `consistency_warnings` to stderr.
+pub fn load_panel(amplicon_info: &Path, reference: Option<&Path>) -> Result<crate::panel::Panel> {
+    let mut panel = crate::panel::Panel::from_path(amplicon_info)?;
+    if let Some(r) = reference {
+        panel = panel.with_reference_path(r)?;
+    }
+    for w in panel.consistency_warnings() {
+        eprintln!("warning: {w}");
+    }
+    Ok(panel)
+}
+
+/// Target names and expected insert lengths (§C5) for Pass 1 from a derep store.
+fn panel_targets(amplicon_info: &Path, reference: Option<&Path>) -> Result<(HashSet<String>, HashMap<String, usize>)> {
+    let panel = load_panel(amplicon_info, reference)?;
+    let targets = panel.targets.iter().map(|t| t.name.clone()).collect();
+    Ok((targets, panel.ref_lens()))
 }
 
 /// The derep directory's parent's name (…/<run>/derep), else the directory's own name.
@@ -550,12 +740,14 @@ fn samples(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn sample_evidence(
-    dir: &Path,
-    sample: &str,
-    targets: &HashSet<String>,
-    ref_lens: &HashMap<String, usize>,
-) -> Result<Vec<LocusEvidence>> {
+/// What Pass 1 needs besides the reads: each locus's expected insert length and the filters.
+#[derive(Clone, Copy)]
+struct Pass1Ctx<'a> {
+    ref_lens: &'a HashMap<String, usize>,
+    params: Pass1Params,
+}
+
+fn sample_evidence(dir: &Path, sample: &str, targets: &HashSet<String>, p1: Pass1Ctx<'_>) -> Result<Vec<LocusEvidence>> {
     let suffix = format!("_{sample}_trimmed");
     let mut out = Vec::new();
     store::for_each_amplicon(dir, sample, |a| {
@@ -565,7 +757,7 @@ fn sample_evidence(
         if !targets.contains(locus) {
             return Ok(());
         }
-        out.push(evidence(locus, &a, ref_lens.get(locus).copied()));
+        out.push(evidence(locus, &a, p1.ref_lens.get(locus).copied(), &p1.params));
         Ok(())
     })?;
     out.sort_by(|x, y| x.locus.cmp(&y.locus));
@@ -575,17 +767,22 @@ fn sample_evidence(
 fn write_evidence(dir: &Path, sample: &str, ev: &[LocusEvidence]) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut s = String::from(
-        "locus\toverlapping\tpairs_in\tpairs_dropped\thaplotype\treads\tpairs_with_disagreement\n",
+        "locus\toverlapping\tpairs_in\tpairs_merged\tpairs_joined\tpairs_dropped_short\tpairs_dropped_overlap\tpairs_dropped_n\tpairs_dropped_ee\thaplotype\treads\tpairs_with_disagreement\n",
     );
     for l in ev {
         for h in &l.haplotypes {
             writeln!(
                 s,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 l.locus,
                 l.overlapping,
                 l.pairs_in,
-                l.pairs_dropped,
+                l.pairs_merged,
+                l.pairs_joined,
+                l.pairs_dropped_short,
+                l.pairs_dropped_overlap,
+                l.pairs_dropped_n,
+                l.pairs_dropped_ee,
                 String::from_utf8_lossy(&h.seq),
                 h.reads,
                 h.pairs_with_disagreement
@@ -596,16 +793,6 @@ fn write_evidence(dir: &Path, sample: &str, ev: &[LocusEvidence]) -> Result<()> 
     Ok(())
 }
 
-fn load_ref_lens(reference: Option<&Path>) -> Result<HashMap<String, usize>> {
-    match reference {
-        Some(p) => Ok(crate::annotate::read_fasta(p)?
-            .into_iter()
-            .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
-            .collect()),
-        None => Ok(HashMap::new()),
-    }
-}
-
 fn load_evidence(
     derep_dir: Option<&Path>,
     from_level1: Option<&Path>,
@@ -613,6 +800,7 @@ fn load_evidence(
     reference: Option<&Path>,
     run_name: Option<&str>,
     threads: usize,
+    params: Pass1Params,
 ) -> Result<(String, Vec<String>, Vec<Vec<LocusEvidence>>)> {
     match (derep_dir, from_level1) {
         (_, Some(l1)) => {
@@ -629,10 +817,9 @@ fn load_evidence(
             }
         }
         (Some(derep_dir), None) => {
-            let targets: HashSet<String> = target_names(amplicon_info.context("--derep-dir needs --amplicon-info")?)?
-                .into_iter()
-                .collect();
-            let ref_lens = load_ref_lens(reference)?;
+            let (targets, ref_lens) =
+                panel_targets(amplicon_info.context("--derep-dir needs --amplicon-info")?, reference)?;
+            let p1 = Pass1Ctx { ref_lens: &ref_lens, params };
             let names = samples(derep_dir)?;
             let threads = threads.max(1);
             let results: Vec<Result<Vec<LocusEvidence>>> = {
@@ -645,11 +832,11 @@ fn load_evidence(
                         let handles: Vec<_> = chunks
                             .into_iter()
                             .map(|chunk| {
-                                let (dir, targets, ref_lens) = (derep_dir, &targets, &ref_lens);
+                                let (dir, targets) = (derep_dir, &targets);
                                 scope.spawn(move || {
                                     chunk
                                         .into_iter()
-                                        .map(|(i, s)| (i, sample_evidence(dir, s, targets, ref_lens)))
+                                        .map(|(i, s)| (i, sample_evidence(dir, s, targets, p1)))
                                         .collect::<Vec<_>>()
                                 })
                             })
@@ -663,7 +850,7 @@ fn load_evidence(
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = threads;
-                    names.iter().map(|s| sample_evidence(derep_dir, s, &targets, &ref_lens)).collect()
+                    names.iter().map(|s| sample_evidence(derep_dir, s, &targets, p1)).collect()
                 }
             };
             let run = run_name.map(str::to_string).unwrap_or_else(|| default_run_name(derep_dir));
@@ -679,7 +866,7 @@ fn stream_derep_ordered<F>(
     derep_dir: &Path,
     names: &[String],
     targets: &HashSet<String>,
-    ref_lens: &HashMap<String, usize>,
+    p1: Pass1Ctx<'_>,
     threads: usize,
     mut on_sample: F,
 ) -> Result<()>
@@ -694,7 +881,7 @@ where
         let threads = threads.max(1).min(names.len().max(1));
         if threads == 1 {
             for s in names {
-                let ev = sample_evidence(derep_dir, s, targets, ref_lens)?;
+                let ev = sample_evidence(derep_dir, s, targets, p1)?;
                 on_sample(s, ev)?;
             }
             return Ok(());
@@ -737,7 +924,7 @@ where
                         }
                     }
                     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        sample_evidence(derep_dir, &names[idx], targets, ref_lens)
+                        sample_evidence(derep_dir, &names[idx], targets, p1)
                     })) {
                         Ok(r) => r,
                         Err(payload) => {
@@ -809,7 +996,7 @@ where
     {
         let _ = threads;
         for s in names {
-            let ev = sample_evidence(derep_dir, s, targets, ref_lens)?;
+            let ev = sample_evidence(derep_dir, s, targets, p1)?;
             on_sample(s, ev)?;
         }
         Ok(())
@@ -859,21 +1046,22 @@ pub fn calibrate_run(opts: &CalibrateOptions) -> Result<()> {
             }
         }
         (Some(derep_dir), None) => {
-            let targets: HashSet<String> = target_names(opts.amplicon_info.as_deref().context("--derep-dir needs --amplicon-info")?)?
-                .into_iter()
-                .collect();
-            let ref_lens = load_ref_lens(opts.reference.as_deref())?;
+            let (targets, ref_lens) = panel_targets(
+                opts.amplicon_info.as_deref().context("--derep-dir needs --amplicon-info")?,
+                opts.reference.as_deref(),
+            )?;
+            let p1 = Pass1Ctx { ref_lens: &ref_lens, params: Pass1Params { max_ee: opts.max_ee } };
             let names = samples(derep_dir)?;
             let run = opts.run_name.clone().unwrap_or_else(|| default_run_name(derep_dir));
             let mut cb = crate::pass2::CalibrationBuilder::new(run.clone(), opts.min_parent);
-            stream_derep_ordered(derep_dir, &names, &targets, &ref_lens, opts.threads, |_, ev| {
+            stream_derep_ordered(derep_dir, &names, &targets, p1, opts.threads, |_, ev| {
                 cb.observe_majors(&ev);
                 Ok(())
             })?;
             cb.begin_counts();
             let chunk_size = (opts.threads.max(1) * 2).max(4);
             let mut buf: Vec<Vec<LocusEvidence>> = Vec::with_capacity(chunk_size);
-            stream_derep_ordered(derep_dir, &names, &targets, &ref_lens, opts.threads, |_, ev| {
+            stream_derep_ordered(derep_dir, &names, &targets, p1, opts.threads, |_, ev| {
                 buf.push(ev);
                 if buf.len() >= chunk_size {
                     cb.observe_counts_batch(&buf, opts.threads);
@@ -944,6 +1132,7 @@ fn build_call_level1_provenance(opts: &Options, run: &str) -> Result<Level1Prove
             reference: opts.reference.as_deref().map(FileDigest::from_path).transpose()?,
         },
         params: None,
+        pass1: Some(Pass1ParamsProvenance { max_ee: opts.max_ee }),
     })
 }
 
@@ -990,8 +1179,8 @@ fn write_call_provenance(opts: &Options, run: &str, calibration: Option<Calibrat
 /// streaming Level-1 Parquet and (when `write_placeholder`) `dada2.clusters.txt` in sorted sample
 /// order, dropping each sample's `LocusEvidence` immediately. Returns `(run_name, all_sample_names)`.
 fn run_derep_pass1_streaming(opts: &Options, derep_dir: &Path, write_placeholder: bool) -> Result<(String, Vec<String>)> {
-    let targets: HashSet<String> = target_names(&opts.amplicon_info)?.into_iter().collect();
-    let ref_lens = load_ref_lens(opts.reference.as_deref())?;
+    let (targets, ref_lens) = panel_targets(&opts.amplicon_info, opts.reference.as_deref())?;
+    let p1 = Pass1Ctx { ref_lens: &ref_lens, params: Pass1Params { max_ee: opts.max_ee } };
     let mut names = samples(derep_dir)?;
     let run = opts.run_name.clone().unwrap_or_else(|| default_run_name(derep_dir));
     let wanted: Option<HashSet<String>> = (!opts.samples.is_empty()).then(|| opts.samples.iter().cloned().collect());
@@ -1033,7 +1222,7 @@ fn run_derep_pass1_streaming(opts: &Options, derep_dir: &Path, write_placeholder
     let mut allele_ids: HashMap<(String, Vec<u8>), String> = HashMap::new();
     let mut per_locus: HashMap<String, usize> = HashMap::new();
 
-    let stream_res = stream_derep_ordered(derep_dir, &names, &targets, &ref_lens, opts.threads, |sample, ev| {
+    let stream_res = stream_derep_ordered(derep_dir, &names, &targets, p1, opts.threads, |sample, ev| {
         #[cfg(feature = "native")]
         if let Some(w) = &mut l1_writer {
             w.write_sample(sample, &ev)?;
@@ -1402,6 +1591,7 @@ pub fn run(opts: &Options) -> Result<()> {
         opts.reference.as_deref(),
         opts.run_name.as_deref(),
         opts.threads,
+        Pass1Params { max_ee: opts.max_ee },
     )?;
     #[cfg(feature = "native")]
     if let (Some(dir), None) = (&opts.level1_dir, &opts.from_level1) {
@@ -1664,7 +1854,7 @@ pub const CLUSTERS_HEADER: &str = "sampleID\tlocus\tasv\treads\tallele\tnorm.rea
 pub const CALLS_HEADER: &str = "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\texpected_templates\tchimera_score\tstutter_rate\tdamage_delta\tsingle_read_ratio\tcrosstalk_p\tplate_match_frac\tflags\n";
 pub const SAMPLES_HEADER: &str = "sample\tpairs\tloci_called\tprior_genomes\tgenomes\tdamage\tdetection_share\n";
 
-const EV_MAGIC: &[u8; 4] = b"TPE1";
+const EV_MAGIC: &[u8; 4] = b"TPE2";
 
 /// Compact zlib-compressed binary encoding of one sample's Pass-1 `LocusEvidence` (for OPFS/WASM
 /// scratch storage, ~0.3–0.5 MB per sample).
@@ -1682,9 +1872,17 @@ pub fn encode_evidence(ev: &[LocusEvidence]) -> Result<Vec<u8>> {
         raw.extend_from_slice(lb);
         raw.extend_from_slice(&l.ref_len.map_or(u32::MAX, |x| x as u32).to_le_bytes());
         raw.push(l.overlapping as u8);
-        raw.extend_from_slice(&l.pairs_in.to_le_bytes());
-        raw.extend_from_slice(&l.pairs_dropped.to_le_bytes());
-        raw.extend_from_slice(&l.pairs_joined.to_le_bytes());
+        for n in [
+            l.pairs_in,
+            l.pairs_merged,
+            l.pairs_joined,
+            l.pairs_dropped_short,
+            l.pairs_dropped_overlap,
+            l.pairs_dropped_n,
+            l.pairs_dropped_ee,
+        ] {
+            raw.extend_from_slice(&n.to_le_bytes());
+        }
         raw.extend_from_slice(&(l.haplotypes.len() as u32).to_le_bytes());
         for h in &l.haplotypes {
             raw.extend_from_slice(&(h.seq.len() as u32).to_le_bytes());
@@ -1729,7 +1927,11 @@ pub fn decode_evidence(bytes: &[u8]) -> Result<Vec<LocusEvidence>> {
         *pos += n;
         Ok(s)
     };
-    if take(&mut pos, 4)? != EV_MAGIC {
+    let magic = take(&mut pos, 4)?;
+    if magic == b"TPE1" {
+        bail!("evidence blob is from an older twain (TPE1, pass1 < 5); re-run demux");
+    }
+    if magic != EV_MAGIC {
         bail!("invalid evidence blob magic");
     }
     let u32_le = |pos: &mut usize| -> Result<u32> { Ok(u32::from_le_bytes(take(pos, 4)?.try_into().unwrap())) };
@@ -1742,9 +1944,15 @@ pub fn decode_evidence(bytes: &[u8]) -> Result<Vec<LocusEvidence>> {
         let rl = u32_le(&mut pos)?;
         let ref_len = (rl != u32::MAX).then_some(rl as usize);
         let overlapping = take(&mut pos, 1)?[0] != 0;
-        let pairs_in = u64_le(&mut pos)?;
-        let pairs_dropped = u64_le(&mut pos)?;
-        let pairs_joined = u64_le(&mut pos)?;
+        let mut l = LocusEvidence::new(&locus, ref_len);
+        l.overlapping = overlapping;
+        l.pairs_in = u64_le(&mut pos)?;
+        l.pairs_merged = u64_le(&mut pos)?;
+        l.pairs_joined = u64_le(&mut pos)?;
+        l.pairs_dropped_short = u64_le(&mut pos)?;
+        l.pairs_dropped_overlap = u64_le(&mut pos)?;
+        l.pairs_dropped_n = u64_le(&mut pos)?;
+        l.pairs_dropped_ee = u64_le(&mut pos)?;
         let n_haps = u32_le(&mut pos)? as usize;
         let mut haplotypes = Vec::with_capacity(n_haps);
         for _ in 0..n_haps {
@@ -1770,7 +1978,8 @@ pub fn decode_evidence(bytes: &[u8]) -> Result<Vec<LocusEvidence>> {
             }
             haplotypes.push(Haplotype { seq, reads, pairs_with_disagreement, spans, disagreements });
         }
-        out.push(LocusEvidence { locus, ref_len, overlapping, pairs_in, pairs_dropped, pairs_joined, haplotypes });
+        l.haplotypes = haplotypes;
+        out.push(l);
     }
     Ok(out)
 }
@@ -1900,6 +2109,359 @@ mod tests {
 
     fn q(n: usize) -> Vec<f32> {
         vec![30.0; n]
+    }
+
+    /// Deterministic pseudo-random sequence (no long repeats, so the true shift is unambiguous).
+    fn random_seq(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[(x >> 33) as usize % 4]
+            })
+            .collect()
+    }
+
+    /// One unique read pair: forward read and the reverse read on the forward strand (already
+    /// reverse-complemented), each with per-position qualities, and its read-pair count.
+    struct Pair {
+        f: Vec<u8>,
+        fq: Vec<f32>,
+        r: Vec<u8>,
+        rq: Vec<f32>,
+        c: u32,
+    }
+
+    impl Pair {
+        fn new(f: &[u8], r: &[u8], c: u32) -> Self {
+            Pair { f: f.to_vec(), fq: vec![37.0; f.len()], r: r.to_vec(), rq: vec![37.0; r.len()], c }
+        }
+    }
+
+    /// Stores pairs as demux would: the reverse read as sequenced, its qualities in read order.
+    fn amp(pairs: &[Pair]) -> StoredAmplicon {
+        let mut a = StoredAmplicon {
+            name: "L_s_trimmed".into(),
+            f_seqs: Vec::new(),
+            f_quals: Vec::new(),
+            r_seqs: Vec::new(),
+            r_quals: Vec::new(),
+            pairs: Vec::new(),
+        };
+        for (i, p) in pairs.iter().enumerate() {
+            a.f_seqs.push(p.f.clone());
+            a.f_quals.push(p.fq.clone());
+            a.r_seqs.push(revcomp(&p.r));
+            a.r_quals.push(p.rq.iter().rev().copied().collect());
+            a.pairs.push((i as u32, i as u32, p.c));
+        }
+        a
+    }
+
+    fn pass1(pairs: &[Pair], ref_len: usize, max_ee: f64) -> LocusEvidence {
+        evidence("L", &amp(pairs), Some(ref_len), &Pass1Params { max_ee })
+    }
+
+    fn assert_identity(ev: &LocusEvidence) {
+        assert_eq!(ev.pairs_in, ev.pairs_kept() + ev.pairs_dropped());
+        assert!(Pass1Totals::from_evidence(std::slice::from_ref(ev)).is_consistent());
+    }
+
+    /// 150-base insert read by a 100-base forward and a 100-base reverse read: forward-only
+    /// 0..50, overlap 50..100, reverse-only 100..150.
+    fn overlapping_pair(c: u32) -> (Vec<u8>, Pair) {
+        let ins = random_seq(150, 7);
+        let p = Pair::new(&ins[..100], &ins[50..], c);
+        (ins, p)
+    }
+
+    fn close(a: f64, b: f64, rel: f64) -> bool {
+        (a - b).abs() <= rel * b.abs()
+    }
+
+    #[test]
+    fn error_prob_and_overlap_rules_match_the_spec_table() {
+        assert!(close(error_prob(2.0), 0.630957, 1e-5));
+        assert!(close(error_prob(5.0), 0.316228, 1e-5));
+        assert!(close(error_prob(37.0), 1.99526e-4, 1e-5));
+        assert!(close(error_prob(41.0), 7.94328e-5, 1e-5));
+        assert_eq!(error_prob(44.0), error_prob(41.0)); // NovaSeq X Q44 clamps to 41
+        assert_eq!(error_prob(0.0), error_prob(2.0));
+        let (b, e, n) = overlap_base(b'A', 2.0, b'A', 37.0);
+        assert!((b, n) == (b'A', false) && close(e, 4.1964e-5, 1e-4));
+        assert!(close(overlap_base(b'C', 41.0, b'C', 41.0).1, 2.1032e-9, 1e-4));
+        let (b, e, _) = overlap_base(b'A', 30.0, b'G', 10.0);
+        assert!(b == b'A' && close(e, 0.001, 1e-9));
+        let (b, e, _) = overlap_base(b'A', 10.0, b'G', 30.0);
+        assert!(b == b'G' && close(e, 0.001, 1e-9));
+        assert!(close(overlap_base(b'A', 20.0, b'G', 20.0).1, 0.01, 1e-9));
+        let (b, e, n) = overlap_base(b'N', 2.0, b'A', 30.0);
+        assert!((b, n) == (b'A', false) && close(e, 0.001, 1e-9));
+        assert_eq!(overlap_base(b'N', 30.0, b'N', 30.0), (b'N', 0.0, true));
+    }
+
+    #[test]
+    fn validate_max_ee_rejects_non_positive_and_non_finite() {
+        assert_eq!(validate_max_ee(3.0).unwrap(), 3.0);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let e = validate_max_ee(bad).unwrap_err().to_string();
+            assert_eq!(e, "--max-ee must be a finite number > 0");
+        }
+    }
+
+    #[test]
+    fn ee_agreeing_low_quality_base_in_overlap_survives() {
+        let (ins, mut p) = overlapping_pair(5);
+        p.fq[60] = 2.0; // reverse agrees at Q37
+        let ev = pass1(&[p], 150, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_merged, 5);
+        assert!(ev.overlapping);
+        assert_eq!(ev.haplotypes[0].seq, ins);
+        assert_identity(&ev);
+    }
+
+    #[test]
+    fn ee_bad_forward_overhang_drops() {
+        let (_, mut p) = overlapping_pair(5);
+        p.fq[..10].fill(5.0); // 10 × 0.316 = 3.16 in single coverage
+        let ev = pass1(&[p], 150, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_dropped_ee, 5);
+        assert_eq!(ev.pairs_merged, 0);
+        assert!(!ev.overlapping);
+        assert!(ev.haplotypes.is_empty());
+        assert_identity(&ev);
+    }
+
+    #[test]
+    fn ee_disagreement_contributes_min() {
+        let (ins, p) = overlapping_pair(1);
+        let (fq, mut rq) = (vec![41.0; 100], vec![41.0; 100]);
+        let mut r = p.r.clone();
+        for j in [10, 30] {
+            r[j] = if ins[50 + j] == b'A' { b'C' } else { b'A' };
+            rq[j] = 10.0;
+        }
+        let mut fq30 = fq.clone();
+        fq30[60] = 30.0;
+        fq30[80] = 30.0;
+        let m = merge_pair(&p.f, &fq30, &r, &rq, 50).unwrap();
+        assert_eq!(m.dz.len(), 2);
+        assert_eq!(m.seq, ins); // the Q30 forward base wins both times
+        let p41 = error_prob(41.0);
+        let expected = 100.0 * p41 + 48.0 * p41 * p41 / 3.0 + 2.0 * 0.001;
+        assert!(close(m.ee, expected, 1e-9), "{} vs {expected}", m.ee);
+    }
+
+    #[test]
+    fn n_single_mate_in_overlap_resolves() {
+        let (mut ins, _) = overlapping_pair(1);
+        ins[70] = b'A';
+        let mut p = Pair::new(&ins[..100], &ins[50..], 4);
+        p.f[70] = b'N';
+        p.fq[70] = 2.0;
+        p.rq[20] = 30.0;
+        let m = merge_pair(&p.f, &p.fq, &p.r, &p.rq, 50).unwrap();
+        assert!(m.dz.is_empty() && !m.unresolved_n);
+        let p37 = error_prob(37.0);
+        let expected = 100.0 * p37 + 49.0 * p37 * p37 / 3.0 + error_prob(30.0);
+        assert!(close(m.ee, expected, 1e-9));
+        let ev = pass1(&[p], 150, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_merged, 4);
+        assert_eq!(ev.haplotypes[0].seq, ins);
+        assert_eq!(ev.haplotypes[0].seq[70], b'A');
+        assert_eq!(ev.haplotypes[0].pairs_with_disagreement, 0);
+        assert!(ev.haplotypes[0].disagreements.is_empty());
+    }
+
+    #[test]
+    fn n_both_mates_in_overlap_drops() {
+        let (_, mut p) = overlapping_pair(3);
+        p.f[70] = b'N';
+        p.r[20] = b'N';
+        let ev = pass1(&[p], 150, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_dropped_n, 3);
+        assert!(ev.haplotypes.is_empty());
+        assert_identity(&ev);
+    }
+
+    #[test]
+    fn n_in_single_coverage_drops() {
+        let (_, mut fwd_only) = overlapping_pair(2);
+        fwd_only.f[10] = b'N';
+        let (_, mut rev_only) = overlapping_pair(3);
+        rev_only.r[90] = b'N';
+        let (_, mut both) = overlapping_pair(4);
+        both.f[20] = b'N';
+        both.fq[..10].fill(5.0); // also over max_ee: N is checked first
+        let ev = pass1(&[fwd_only, rev_only, both], 150, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_dropped_n, 9);
+        assert_eq!(ev.pairs_dropped_ee, 0);
+        assert_identity(&ev);
+    }
+
+    #[test]
+    fn n_ignored_in_shift_search() {
+        // A 50-base homopolymer fills the overlap, so shifting the reverse read by +1 matches
+        // too, and that shift leaves out the last overlap base. With an N there counted as a
+        // mismatch, shift +1 (0 mismatches) would beat the true shift 0 (1 mismatch) and merge to
+        // 151 bases.
+        let mut ins = random_seq(150, 11);
+        ins[50..100].fill(b'A');
+        let mut p = Pair::new(&ins[..100], &ins[50..], 6);
+        p.r[49] = b'N';
+        let ev = pass1(&[p], 150, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_merged, 6);
+        assert_eq!(ev.haplotypes.len(), 1);
+        assert_eq!(ev.haplotypes[0].seq, ins);
+        assert_eq!(ev.haplotypes[0].spans.modal(), (50, 100));
+    }
+
+    #[test]
+    fn joined_pair_counts_only_segments() {
+        // 400-base insert, 150-base reads: no overlap, so every pair is joined from 100-base
+        // segments. Q2 and an N beyond the segments would drop the pair if they were counted.
+        let ins = random_seq(400, 13);
+        let mut p = Pair::new(&ins[..150], &ins[250..], 7);
+        p.fq[SEGMENT..].fill(2.0);
+        p.rq[..50].fill(2.0);
+        p.f[120] = b'N';
+        p.r[10] = b'N';
+        let ev = pass1(&[p], 400, DEFAULT_MAX_EE);
+        assert_eq!(ev.pairs_joined, 7);
+        assert_eq!(ev.pairs_merged, 0);
+        assert!(!ev.overlapping);
+        let want: Vec<u8> = [&ins[..100], SPACER, &ins[300..]].concat();
+        assert_eq!(ev.haplotypes[0].seq, want);
+        assert_identity(&ev);
+    }
+
+    #[test]
+    fn max_ee_boundary_is_strict() {
+        let (_, mut p) = overlapping_pair(2);
+        p.fq[..9].fill(5.0);
+        let ee = merge_pair(&p.f, &p.fq, &p.r, &p.rq, 50).unwrap().ee;
+        let a = amp(&[p]);
+        let kept = evidence("L", &a, Some(150), &Pass1Params { max_ee: ee });
+        assert_eq!(kept.pairs_merged, 2);
+        let below = Pass1Params { max_ee: f64::from_bits(ee.to_bits() - 1) };
+        let dropped = evidence("L", &a, Some(150), &below);
+        assert_eq!(dropped.pairs_dropped_ee, 2);
+        assert_eq!(dropped.pairs_merged, 0);
+    }
+
+    #[test]
+    fn too_short_to_overlap_is_dropped_short() {
+        let (ins, good) = overlapping_pair(10);
+        let short = Pair::new(&ins[..40], &ins[50..], 1); // 40 + 100 < 150 + MIN_OVERLAP
+        let ev = pass1(&[good, short], 150, DEFAULT_MAX_EE);
+        assert_eq!((ev.pairs_merged, ev.pairs_dropped_short), (10, 1));
+        assert_identity(&ev);
+    }
+
+    #[test]
+    fn drop_reasons_are_exhaustive() {
+        // Overlapping locus: merged, short, overlap failure, N, EE.
+        let (ins, merged) = overlapping_pair(10);
+        let short = Pair::new(&ins[..40], &ins[50..], 1);
+        let unrelated = Pair::new(&ins[..100], &random_seq(100, 99), 2);
+        let (_, mut with_n) = overlapping_pair(3);
+        with_n.f[5] = b'N';
+        let (_, mut bad_ee) = overlapping_pair(4);
+        bad_ee.fq[..10].fill(5.0);
+        let ov = pass1(&[merged, short, unrelated, with_n, bad_ee], 150, DEFAULT_MAX_EE);
+        assert_eq!(ov.pairs_in, 20);
+        assert_eq!(ov.pairs_merged, 10);
+        assert_eq!(ov.pairs_joined, 0);
+        assert_eq!(ov.pairs_dropped_short, 1);
+        assert_eq!(ov.pairs_dropped_overlap, 2);
+        assert_eq!(ov.pairs_dropped_n, 3);
+        assert_eq!(ov.pairs_dropped_ee, 4);
+        assert_identity(&ov);
+
+        // Joined locus: joined, short (< SEGMENT), N in a segment, EE over the segments.
+        let ins = random_seq(400, 21);
+        let joined = Pair::new(&ins[..150], &ins[250..], 5);
+        let short = Pair::new(&ins[..80], &ins[250..], 1);
+        let mut with_n = Pair::new(&ins[..150], &ins[250..], 2);
+        with_n.f[50] = b'N';
+        let mut bad_ee = Pair::new(&ins[..150], &ins[250..], 3);
+        bad_ee.rq[140..].fill(5.0);
+        let jn = pass1(&[joined, short, with_n, bad_ee], 400, DEFAULT_MAX_EE);
+        assert_eq!(jn.pairs_in, 11);
+        assert_eq!((jn.pairs_joined, jn.pairs_merged), (5, 0));
+        assert_eq!(jn.pairs_dropped_short, 1);
+        assert_eq!(jn.pairs_dropped_overlap, 0);
+        assert_eq!(jn.pairs_dropped_n, 2);
+        assert_eq!(jn.pairs_dropped_ee, 3);
+        assert_identity(&jn);
+
+        let t = Pass1Totals::from_evidence(&[ov, jn]);
+        assert!(t.is_consistent());
+        assert_eq!((t.pairs_in, t.loci_with_reads, t.haplotypes), (31, 2, 2));
+    }
+
+    fn sample_evidence_fixture() -> Vec<LocusEvidence> {
+        let mut dz = Disagreements::default();
+        dz.add((12, b'A', b'G', b'A'), 2);
+        vec![
+            LocusEvidence {
+                overlapping: true,
+                pairs_in: 28,
+                pairs_merged: 20,
+                pairs_dropped_short: 1,
+                pairs_dropped_overlap: 2,
+                pairs_dropped_n: 3,
+                pairs_dropped_ee: 2,
+                haplotypes: vec![Haplotype {
+                    seq: b"ACGTACGT".to_vec(),
+                    reads: 20,
+                    pairs_with_disagreement: 2,
+                    spans: Spans::One((2, 6), 20),
+                    disagreements: dz,
+                }],
+                ..LocusEvidence::new("L1", Some(8))
+            },
+            LocusEvidence { pairs_in: 9, pairs_joined: 4, pairs_dropped_short: 5, ..LocusEvidence::new("L2", None) },
+        ]
+    }
+
+    #[test]
+    fn evidence_blob_roundtrip_tpe2() {
+        let ev = sample_evidence_fixture();
+        let back = decode_evidence(&encode_evidence(&ev).unwrap()).unwrap();
+        assert_eq!(back.len(), 2);
+        for (a, b) in ev.iter().zip(&back) {
+            assert_eq!(
+                (&a.locus, a.ref_len, a.overlapping, a.pairs_in, a.pairs_merged, a.pairs_joined),
+                (&b.locus, b.ref_len, b.overlapping, b.pairs_in, b.pairs_merged, b.pairs_joined)
+            );
+            assert_eq!(
+                (a.pairs_dropped_short, a.pairs_dropped_overlap, a.pairs_dropped_n, a.pairs_dropped_ee),
+                (b.pairs_dropped_short, b.pairs_dropped_overlap, b.pairs_dropped_n, b.pairs_dropped_ee)
+            );
+            assert_eq!(a.haplotypes.len(), b.haplotypes.len());
+            for (x, y) in a.haplotypes.iter().zip(&b.haplotypes) {
+                assert_eq!((&x.seq, x.reads, x.pairs_with_disagreement), (&y.seq, y.reads, y.pairs_with_disagreement));
+                assert_eq!((&x.spans, &x.disagreements), (&y.spans, &y.disagreements));
+            }
+        }
+        assert!(Pass1Totals::from_evidence(&back).is_consistent());
+    }
+
+    #[test]
+    fn tpe1_blob_is_rejected() {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+        let blob = |magic: &[u8]| {
+            let mut e = ZlibEncoder::new(Vec::new(), flate2::Compression::new(1));
+            e.write_all(magic).unwrap();
+            e.write_all(&0u32.to_le_bytes()).unwrap();
+            e.finish().unwrap()
+        };
+        let err = decode_evidence(&blob(b"TPE1")).err().unwrap().to_string();
+        assert_eq!(err, "evidence blob is from an older twain (TPE1, pass1 < 5); re-run demux");
+        let err = decode_evidence(&blob(b"XXXX")).err().unwrap().to_string();
+        assert_eq!(err, "invalid evidence blob magic");
     }
 
     #[test]

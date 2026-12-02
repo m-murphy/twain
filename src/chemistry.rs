@@ -49,6 +49,15 @@ impl ChemistryMode {
             ),
         }
     }
+
+    /// Canonical name, as recorded in provenance: `"auto"`, `"2colour"` or `"4colour"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::TwoColour => "2colour",
+            Self::FourColour => "4colour",
+        }
+    }
 }
 
 /// Detected per-file sequencing metadata and resolved trimming chemistry.
@@ -345,6 +354,15 @@ pub fn probe_fastq_reader(r1: Box<dyn Read>, name: &str, mode: ChemistryMode) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn as_str_roundtrips_through_parse_str() {
+        for m in [ChemistryMode::Auto, ChemistryMode::TwoColour, ChemistryMode::FourColour] {
+            assert_eq!(ChemistryMode::parse_str(m.as_str()).unwrap(), m);
+        }
+        assert_eq!(ChemistryMode::parse_str("nextseq").unwrap().as_str(), "2colour");
+        assert_eq!(ChemistryMode::parse_str("miseq").unwrap().as_str(), "4colour");
+    }
 
     #[test]
     fn parses_novaseq_and_miseq_headers() {

@@ -77,10 +77,12 @@ describe("twain-ts streaming end-to-end", () => {
               path.join(DATA_DIR, `${s}_R2.fastq.gz`),
               "-a",
               ampPath,
-              "--nextseq",
+              "--reference",
+              path.join(REPO, "panel/D1.1/D1.1_reference.fasta"),
+              "--chemistry",
+              "auto",
               "--derep-dir",
               derepDir,
-              "--no-fastq",
             ],
             { cwd: tmp, stdio: "pipe" }
           );
@@ -157,7 +159,7 @@ describe("twain-ts streaming end-to-end", () => {
             r2: openFastqChunkSource(path.join(DATA_DIR, `${sample}_R2.fastq.gz`), streamStats),
           })),
           panel: { ampliconInfoTsv, referenceFasta },
-          demux: { nextseq: true },
+          demux: { chemistry: "auto" },
           contamination: true,
           onProgress: (ev) => progress.push(ev),
         });
@@ -206,7 +208,25 @@ describe("twain-ts streaming end-to-end", () => {
           for (const st of stages) {
             expect(st.inputPairs).toBeGreaterThan(0);
             expect(st.calledPairs).toBeGreaterThan(0);
-            expect(st.calledPairs).toBeLessThanOrEqual(st.mergedPairs);
+            expect(st.keptPairs).toBeGreaterThanOrEqual(st.calledPairs);
+          }
+          for (const d of r.demuxSummaries) {
+            expect(d.inputPairs).toBe(
+              d.droppedNoFwdPrimer +
+                d.droppedNoRevPrimer +
+                d.droppedMismatchedPrimers +
+                d.droppedAmbiguousPrimer +
+                d.demuxedPairs
+            );
+            expect(d.demuxedPairs).toBe(d.droppedShort + d.droppedPhix + d.filteredPairs);
+            expect(d.pairsIn).toBe(
+              d.pairsMerged +
+                d.pairsJoined +
+                d.pairsDroppedShort +
+                d.pairsDroppedOverlap +
+                d.pairsDroppedN +
+                d.pairsDroppedEe
+            );
           }
 
           // Instant recall() from stored Pass-1 scratch blobs (no FASTQ re-streaming)

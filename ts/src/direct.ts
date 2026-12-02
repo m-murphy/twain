@@ -19,7 +19,7 @@ import {
   serializeDemuxOptions,
   throwIfAborted,
 } from "./options.js";
-import { ensurePoolColumn } from "./parsers.js";
+import { ensurePoolColumn, parseDemuxSummary } from "./parsers.js";
 import { MemoryEvidenceStore } from "./storage.js";
 import type {
   AnnotateOptions,
@@ -89,17 +89,6 @@ async function toChunkReader(src: FastqSource): Promise<ChunkReader> {
     return toChunkReader(buf);
   }
   throw new Error("Unsupported FastqSource");
-}
-
-interface RawDemuxSummary {
-  input_pairs: number;
-  no_dimers: number;
-  amplicon_pairs: number;
-  filtered_pairs: number;
-  loci_with_reads: number;
-  merged_pairs: number;
-  dropped_pairs: number;
-  evidence_bytes: number;
 }
 
 interface RawCallSummary {
@@ -364,19 +353,9 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
           );
           try {
             const bytes = out.evidence_bytes;
-            const raw = JSON.parse(out.summary_json) as RawDemuxSummary;
+            const summary = parseDemuxSummary(pair.sample, out.summary_json);
             await store.write(pair.sample, bytes);
-            demuxSummaries.push({
-              sample: pair.sample,
-              inputPairs: raw.input_pairs,
-              noDimers: raw.no_dimers,
-              ampliconPairs: raw.amplicon_pairs,
-              filteredPairs: raw.filtered_pairs,
-              lociWithReads: raw.loci_with_reads,
-              mergedPairs: raw.merged_pairs,
-              droppedPairs: raw.dropped_pairs,
-              evidenceBytes: raw.evidence_bytes,
-            });
+            demuxSummaries.push(summary);
           } finally {
             out.free();
           }

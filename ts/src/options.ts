@@ -5,19 +5,26 @@ import type {
   DemuxOptions,
 } from "./types.js";
 
+/**
+ * Serializes `DemuxOptions` to the WASM snake_case options JSON. Keys are emitted in a fixed order
+ * (`chemistry, primer_errors, quality, min_len, max_ee, keep_phix`) and `undefined` values are
+ * omitted. Returns `undefined` when nothing is set, so the WASM uses its defaults.
+ */
 export function serializeDemuxOptions(opts?: DemuxOptions): string | undefined {
   if (!opts) return undefined;
-  return JSON.stringify({
-    min_len: opts.minLen,
-    quality: opts.quality,
-    nextseq: opts.nextseq,
-    errors: opts.errors,
-    trim_left: opts.trimLeft,
-    trunc_q: opts.truncQ,
-    filter_min_len: opts.filterMinLen,
-    max_ee: opts.maxEe,
-    keep_phix: opts.keepPhix,
-  });
+  const fields: Array<[string, unknown]> = [
+    ["chemistry", opts.chemistry],
+    ["primer_errors", opts.primerErrors],
+    ["quality", opts.quality],
+    ["min_len", opts.minLen],
+    ["max_ee", opts.maxEe],
+    ["keep_phix", opts.keepPhix],
+  ];
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of fields) {
+    if (value !== undefined) out[key] = value;
+  }
+  return Object.keys(out).length === 0 ? undefined : JSON.stringify(out);
 }
 
 export function serializeCallOptions(opts?: CallOptions): string | undefined {

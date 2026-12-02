@@ -34,16 +34,21 @@ export interface PanelFiles {
   trfMaskFasta?: string;
 }
 
+/** Per-file trimming chemistry: auto-detect, 2-colour (NextSeq/NovaSeq poly-G), or 4-colour. */
+export type ChemistryMode = "auto" | "2colour" | "4colour";
+
 export interface DemuxOptions {
-  minLen?: number;
+  /** Per-file trimming chemistry. Default "auto" (detected from FASTQ header, Q-bins, poly-G). */
+  chemistry?: ChemistryMode;
+  /** Primer mismatches per primer: 0 = exact, integer >= 1 = count, 0 < x < 1 = rate. Default 1. */
+  primerErrors?: number;
+  /** Quality cutoff for the single 3' trim. Default 20. */
   quality?: number;
-  /** Two-colour chemistry (NextSeq/NovaSeq) poly-G trimming. Default: false. */
-  nextseq?: boolean;
-  errors?: number;
-  trimLeft?: number;
-  truncQ?: number;
-  filterMinLen?: number;
+  /** Drop pairs where either read is shorter than this after trimming. Default 50. */
+  minLen?: number;
+  /** Pass-1 overlap-aware expected-error cap per merged pair. Default 3. */
   maxEe?: number;
+  /** Keep phiX reads. Default false. */
   keepPhix?: boolean;
 }
 
@@ -130,16 +135,45 @@ export interface RecallOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Per-sample demux + Pass-1 summary: the camelCase mirror of the WASM `summary_json` (see
+ * `parseDemuxSummary`). Demux identities:
+ * `inputPairs = droppedNoFwdPrimer + droppedNoRevPrimer + droppedMismatchedPrimers + droppedAmbiguousPrimer + demuxedPairs`,
+ * `demuxedPairs = droppedShort + droppedPhix + filteredPairs`, and
+ * `pairsIn = pairsMerged + pairsJoined + pairsDroppedShort + pairsDroppedOverlap + pairsDroppedN + pairsDroppedEe`.
+ */
 export interface DemuxSummary {
   sample: string;
   inputPairs: number;
-  noDimers: number;
-  ampliconPairs: number;
+  droppedNoFwdPrimer: number;
+  droppedNoRevPrimer: number;
+  droppedMismatchedPrimers: number;
+  droppedAmbiguousPrimer: number;
+  demuxedPairs: number;
+  /** Pairs whose reads ran through into the opposite primer/adapter and were trimmed (not a drop). */
+  trimmedReadthrough: number;
+  droppedShort: number;
+  droppedPhix: number;
   filteredPairs: number;
   lociWithReads: number;
-  mergedPairs: number;
-  droppedPairs: number;
+  haplotypes: number;
+  pairsIn: number;
+  pairsMerged: number;
+  pairsJoined: number;
+  pairsDroppedShort: number;
+  pairsDroppedOverlap: number;
+  pairsDroppedN: number;
+  pairsDroppedEe: number;
   evidenceBytes: number;
+  /** Resolved chemistry for this file: true when 2-colour poly-G trimming was applied. */
+  nextseqUsed: boolean;
+  /** How the chemistry was resolved: "explicit", "header", "binned_q", "polyg", or "default". */
+  chemistrySource: string;
+  instrumentId: string | null;
+  platform: string | null;
+  flowcellId: string | null;
+  sequencingRun: string | null;
+  multipleRunsInFile: boolean;
 }
 
 export interface CallSummary {
@@ -229,10 +263,10 @@ export interface CollapsedAlleleRow {
 export interface ReadCountByStageRow {
   sample: string;
   inputPairs: number;
-  noDimers: number;
-  ampliconPairs: number;
+  demuxedPairs: number;
   filteredPairs: number;
-  mergedPairs: number;
+  /** `pairsMerged + pairsJoined` (pairs kept by Pass 1). */
+  keptPairs: number;
   calledPairs: number;
 }
 
@@ -251,6 +285,7 @@ export interface FileDigest {
 export interface BuildInfo {
   version: string;
   git_sha: string | null;
+  /** Pass-1 evidence format version ("5" for native demux). */
   pass1_version?: string;
 }
 
@@ -269,6 +304,7 @@ export interface DbRef {
 }
 
 export interface PlateProvenance {
+  /** Provenance schema version (2). */
   schema_version: number;
   twain: BuildInfo;
   run: string;
@@ -281,17 +317,15 @@ export interface PlateProvenance {
     db: DbRef | null;
   };
   demux: {
+    /** Requested chemistry mode (per-sample resolved chemistry is in `DemuxSummary`). */
+    chemistry: ChemistryMode;
+    primer_errors: number;
     min_len: number;
     quality: number;
-    nextseq: boolean;
-    errors: number;
-    filter: {
-      trim_left: number;
-      trunc_q: number;
-      min_len: number;
-      max_ee: number;
-      rm_phix: boolean;
-    };
+    rm_phix: boolean;
+  };
+  pass1: {
+    max_ee: number;
   };
   call: {
     mode: string;

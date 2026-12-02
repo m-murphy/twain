@@ -1515,14 +1515,13 @@ mod tests {
     }
 
     fn mk_loc(locus: &str, haps: Vec<Haplotype>) -> LocusEvidence {
+        let pairs: u64 = haps.iter().map(|h| h.reads).sum();
         LocusEvidence {
-            locus: locus.into(),
-            ref_len: Some(8),
             overlapping: true,
-            pairs_in: haps.iter().map(|h| h.reads).sum(),
-            pairs_dropped: 0,
-            pairs_joined: 0,
+            pairs_in: pairs,
+            pairs_merged: pairs,
             haplotypes: haps,
+            ..LocusEvidence::new(locus, Some(8))
         }
     }
 

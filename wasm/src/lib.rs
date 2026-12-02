@@ -7,7 +7,7 @@ use js_sys::{Function, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use twain::{annotate, call, chemistry, contam, db, demux, filter, pass2, provenance};
+use twain::{annotate, call, chemistry, contam, db, demux, pass2, primers, provenance};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -71,39 +71,42 @@ impl Read for JsChunkReader {
     }
 }
 
+/// `demux_and_merge_stream` / `build_plate_provenance_json` options (§C9). All optional; unknown
+/// keys are rejected so stale callers fail loudly.
 #[derive(Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct DemuxOptsJson {
-    min_len: Option<usize>,
-    quality: Option<i32>,
-    nextseq: Option<bool>,
     chemistry: Option<String>,
-    errors: Option<f64>,
-    trim_left: Option<usize>,
-    trunc_q: Option<u8>,
-    filter_min_len: Option<usize>,
+    primer_errors: Option<f64>,
+    quality: Option<i32>,
+    min_len: Option<usize>,
     max_ee: Option<f64>,
     keep_phix: Option<bool>,
 }
 
+/// `DemuxOutput.summary_json`, in exactly the §C9 key order.
 #[derive(Serialize)]
 struct DemuxSummaryJson {
     input_pairs: u64,
-    no_dimers: u64,
-    amplicon_pairs: u64,
-    filtered_pairs: u64,
-    loci_with_reads: usize,
-    merged_pairs: u64,
-    dropped_pairs: u64,
-    evidence_bytes: usize,
-    dropped_dimer: u64,
     dropped_no_fwd_primer: u64,
     dropped_no_rev_primer: u64,
-    dropped_short_after_trim: u64,
-    filter_dropped_short: u64,
-    filter_dropped_n: u64,
-    filter_dropped_ee: u64,
-    filter_dropped_phix: u64,
+    dropped_mismatched_primers: u64,
+    dropped_ambiguous_primer: u64,
+    demuxed_pairs: u64,
+    trimmed_readthrough: u64,
+    dropped_short: u64,
+    dropped_phix: u64,
+    filtered_pairs: u64,
+    loci_with_reads: u32,
+    haplotypes: u32,
+    pairs_in: u64,
+    pairs_merged: u64,
+    pairs_joined: u64,
+    pairs_dropped_short: u64,
+    pairs_dropped_overlap: u64,
+    pairs_dropped_n: u64,
+    pairs_dropped_ee: u64,
+    evidence_bytes: usize,
     nextseq_used: bool,
     chemistry_source: String,
     instrument_id: Option<String>,
@@ -111,6 +114,41 @@ struct DemuxSummaryJson {
     flowcell_id: Option<String>,
     sequencing_run: Option<String>,
     multiple_runs_in_file: bool,
+}
+
+impl DemuxSummaryJson {
+    fn new(sum: demux::DemuxSummary, evidence_bytes: usize) -> Self {
+        let demux::DemuxSummary { demux: demux::SampleDemux { stats: s, meta }, pass1: p } = sum;
+        Self {
+            input_pairs: s.input_pairs,
+            dropped_no_fwd_primer: s.dropped_no_fwd_primer,
+            dropped_no_rev_primer: s.dropped_no_rev_primer,
+            dropped_mismatched_primers: s.dropped_mismatched_primers,
+            dropped_ambiguous_primer: s.dropped_ambiguous_primer,
+            demuxed_pairs: s.demuxed_pairs,
+            trimmed_readthrough: s.trimmed_readthrough,
+            dropped_short: s.dropped_short,
+            dropped_phix: s.dropped_phix,
+            filtered_pairs: s.filtered_pairs,
+            loci_with_reads: p.loci_with_reads,
+            haplotypes: p.haplotypes,
+            pairs_in: p.pairs_in,
+            pairs_merged: p.pairs_merged,
+            pairs_joined: p.pairs_joined,
+            pairs_dropped_short: p.pairs_dropped_short,
+            pairs_dropped_overlap: p.pairs_dropped_overlap,
+            pairs_dropped_n: p.pairs_dropped_n,
+            pairs_dropped_ee: p.pairs_dropped_ee,
+            evidence_bytes,
+            nextseq_used: meta.nextseq_used,
+            chemistry_source: meta.chemistry_source,
+            instrument_id: meta.instrument_id,
+            platform: meta.platform,
+            flowcell_id: meta.flowcell_id,
+            sequencing_run: meta.sequencing_run,
+            multiple_runs_in_file: meta.multiple_runs_in_file,
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -132,30 +170,29 @@ impl DemuxOutput {
     }
 }
 
-fn resolve_demux_opts(options_json: Option<&str>) -> Result<demux::StreamOptions, JsValue> {
+/// Parses §C9 demux options onto `PreprocessParams::default()`, with the CLI's validation.
+fn resolve_demux_opts(options_json: Option<&str>) -> Result<demux::PreprocessParams, JsValue> {
     let parsed: DemuxOptsJson = match options_json {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
         _ => DemuxOptsJson::default(),
     };
-    let def = demux::StreamOptions::default();
-    let chemistry_mode = match parsed.chemistry.as_deref() {
-        Some(s) if !s.trim().is_empty() => Some(chemistry::ChemistryMode::parse_str(s).map_err(js_err)?),
-        _ => None,
-    };
-    Ok(demux::StreamOptions {
-        min_len: parsed.min_len.unwrap_or(def.min_len),
-        quality: parsed.quality.unwrap_or(def.quality),
-        nextseq: parsed.nextseq.unwrap_or(def.nextseq),
-        chemistry: chemistry_mode,
-        errors: parsed.errors.unwrap_or(def.errors),
-        filter: filter::FilterParams {
-            trim_left: parsed.trim_left.unwrap_or(def.filter.trim_left),
-            trunc_q: parsed.trunc_q.unwrap_or(def.filter.trunc_q),
-            min_len: parsed.filter_min_len.unwrap_or(def.filter.min_len),
-            max_ee: parsed.max_ee.unwrap_or(def.filter.max_ee),
-            rm_phix: !parsed.keep_phix.unwrap_or(false),
+    let def = demux::PreprocessParams::default();
+    let params = demux::PreprocessParams {
+        chemistry: match parsed.chemistry.as_deref() {
+            Some(s) => chemistry::ChemistryMode::parse_str(s).map_err(js_err)?,
+            None => def.chemistry,
         },
-    })
+        primer_errors: match parsed.primer_errors {
+            Some(v) => primers::PrimerErrors::from_f64(v).map_err(js_err)?,
+            None => def.primer_errors,
+        },
+        quality: parsed.quality.unwrap_or(def.quality),
+        min_len: parsed.min_len.unwrap_or(def.min_len),
+        rm_phix: !parsed.keep_phix.unwrap_or(!def.rm_phix),
+        max_ee: parsed.max_ee.unwrap_or(def.max_ee),
+    };
+    params.validate().map_err(js_err)?;
+    Ok(params)
 }
 
 /// Fast pre-flight probe on a single R1 FASTQ (or `.fastq.gz`) stream: inspects read 1's header
@@ -173,8 +210,9 @@ pub fn probe_fastq_meta(read_r1: Function, sample: &str) -> Result<String, JsVal
 }
 
 /// Streams R1 and R2 FASTQ (or `.fastq.gz`) via synchronous JS chunk callbacks through fused
-/// demux + trim + filter + derep + Pass-1 pair merging, returning a compact zlib-compressed
-/// Pass-1 evidence blob ready for OPFS scratch storage.
+/// native preprocessing (joint primer-pair demux, read-through and quality trimming, phiX) +
+/// derep + Pass 1, returning a compact zlib-compressed Pass-1 evidence blob (`TPE2`) ready for
+/// OPFS scratch storage, and the §C9 summary JSON.
 #[wasm_bindgen]
 pub fn demux_and_merge_stream(
     read_r1: Function,
@@ -195,32 +233,7 @@ pub fn demux_and_merge_stream(
     )
     .map_err(js_err)?;
     let bytes = call::encode_evidence(&ev).map_err(js_err)?;
-    let summary = serde_json::to_string(&DemuxSummaryJson {
-        input_pairs: sum.input_pairs,
-        no_dimers: sum.no_dimers,
-        amplicon_pairs: sum.amplicon_pairs,
-        filtered_pairs: sum.filtered_pairs,
-        loci_with_reads: sum.loci_with_reads,
-        merged_pairs: sum.merged_pairs,
-        dropped_pairs: sum.dropped_pairs,
-        evidence_bytes: bytes.len(),
-        dropped_dimer: sum.stats.dropped_dimer,
-        dropped_no_fwd_primer: sum.stats.dropped_no_fwd_primer,
-        dropped_no_rev_primer: sum.stats.dropped_no_rev_primer,
-        dropped_short_after_trim: sum.stats.dropped_short_after_trim,
-        filter_dropped_short: sum.stats.filter_dropped_short,
-        filter_dropped_n: sum.stats.filter_dropped_n,
-        filter_dropped_ee: sum.stats.filter_dropped_ee,
-        filter_dropped_phix: sum.stats.filter_dropped_phix,
-        nextseq_used: sum.meta.nextseq_used,
-        chemistry_source: sum.meta.chemistry_source,
-        instrument_id: sum.meta.instrument_id,
-        platform: sum.meta.platform,
-        flowcell_id: sum.meta.flowcell_id,
-        sequencing_run: sum.meta.sequencing_run,
-        multiple_runs_in_file: sum.meta.multiple_runs_in_file,
-    })
-    .map_err(js_err)?;
+    let summary = serde_json::to_string(&DemuxSummaryJson::new(sum, bytes.len())).map_err(js_err)?;
     Ok(DemuxOutput { evidence: bytes, summary })
 }
 
@@ -706,13 +719,8 @@ pub fn build_plate_provenance_json(
             calibration: provenance::CalibrationRef::from_calibration(&cal, calibration_pinned, leave_one_out),
             db: db_ref,
         },
-        demux: provenance::DemuxParamsProvenance {
-            min_len: demux_opts.min_len,
-            quality: demux_opts.quality,
-            nextseq: demux_opts.nextseq,
-            errors: demux_opts.errors,
-            filter: provenance::FilterProvenance::from(&demux_opts.filter),
-        },
+        demux: provenance::DemuxParamsProvenance::from(&demux_opts),
+        pass1: provenance::Pass1ParamsProvenance { max_ee: demux_opts.max_ee },
         call: provenance::CallParamsProvenance {
             mode: "model".to_string(),
             min_reads: call_params.min_reads,

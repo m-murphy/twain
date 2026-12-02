@@ -1,62 +1,134 @@
-//! `twain demux`: one-pass demultiplexing, trimming, filtering, and (with `--level1-dir`) fused
-//! Pass-1 pair merging straight to Level-1 Parquet (`pass1=4`).
+//! `twain demux`: native paired-read preprocessing, dereplication and (with `--level1-dir`) fused
+//! Pass 1 straight to Level-1 Parquet (`pass1=5`).
 //!
-//! For each read pair it applies, in order, what mad4hatter v1.0's three cutadapt passes do:
-//! 1. adapter-dimer removal (both reads must contain the Illumina adapter to be dropped),
-//! 2. quality trim, forward-primer demultiplexing on R1, N-trim, length filter,
-//! 3. quality trim, reverse-primer match on R2, N-trim, length filter.
+//! Each read pair goes through `preprocess_pair` (§C2), in order:
+//! 1. joint primer-pair match: the forward primer at R1's 5′ end and the reverse primer at R2's
+//!    5′ end, with up to `--primer-errors` mismatches each (`primers::PairMatcher`);
+//! 2. read-through trim: each mate is cut where it runs into the opposite primer's reverse
+//!    complement (`trim::readthrough_cut`), which also collapses primer-dimers;
+//! 3. one 3′ quality trim per mate (2-colour poly-G aware or 4-colour, resolved per file from
+//!    `--chemistry`), then N-end trim;
+//! 4. a per-mate `--min-len` gate, then the phiX screen (unless `--keep-phix`).
 //!
-//! By default in fused (`--level1-dir`) or batch (`--manifest`) mode, DADA2 compatibility outputs
-//! (`--write-fastq` per-amplicon FASTQs and `--derep-dir` `.derep.{bin,tsv}` stores) are opt-in,
-//! skipping intermediate disk I/O and bounding concurrent memory across `-t` worker threads.
+//! Survivors are dereplicated per target. Internal `N`s are kept: Pass 1 resolves them from the
+//! other mate or drops the pair, and filters by overlap-aware expected errors (`--max-ee`).
+//!
+//! One read loop (`demux_pairs`) serves the file path (`process_sample`) and the WASM stream path
+//! (`demux_to_evidence`), so CLI and browser runs give byte-identical evidence.
 
-use crate::align::{error_rate, BackAligner, PrefixComparer, PrimerMatcher};
-use crate::call::LocusEvidence;
+use crate::call::{self, LocusEvidence, Pass1Params, Pass1Totals};
 use crate::chemistry::{self, ChemistryMode, FastqMetadata};
 use crate::derep::{Derep, PairTable};
-use crate::fastq::{mate_id, GzSink, Reader, Record};
-use crate::filter::{filter_pair_detailed, FilterParams, FilterReject, PhixIndex};
+use crate::fastq::{mate_id, Reader, Record};
+use crate::filter::PhixIndex;
+use crate::iupac;
+use crate::panel::Panel;
+use crate::primers::{MatchScratch, PairMatch, PairMatcher, PrimerErrors};
 use crate::provenance::{
-    self, BuildInfo, DemuxParamsProvenance, FileDigest, FilterProvenance, Level1InputsProvenance,
-    Level1Provenance, PROVENANCE_SCHEMA_VERSION,
+    self, BuildInfo, DemuxParamsProvenance, FileDigest, Level1InputsProvenance, Level1Provenance,
+    Pass1ParamsProvenance, PROVENANCE_SCHEMA_VERSION,
 };
 use crate::store;
-use crate::trim::{nextseq_trim, quality_trim, trim_n};
+use crate::trim::{nextseq_trim, quality_trim, readthrough_cut, trim_n};
 use anyhow::{bail, Context, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ADAPTER_R1: &[u8] = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
-const ADAPTER_R2: &[u8] = b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT";
+/// Default per-mate length gate after trimming (`--min-len`).
+pub const DEFAULT_MIN_LEN: usize = 50;
+/// Default 3′ quality-trim cutoff (`--quality`).
+pub const DEFAULT_QUALITY: i32 = 20;
+/// Highest Phred score representable in Phred+33 FASTQ (`'~'`).
+const MAX_PHRED: i32 = 93;
 
 /// Default cap (MiB) on concurrent compressed R1+R2 bytes in flight across `--manifest` workers.
 /// Bounds peak `Derep` RSS even if many deep NovaSeq libraries sit adjacent in a manifest, while
 /// keeping all threads saturated on normal libraries.
 pub const DEFAULT_MAX_INFLIGHT_MB: u64 = 4096;
 
-/// Exact per-sample read-pair loss funnel through demux, trimming, and `filterAndTrim`.
-///
-/// Accounting identities (when `filterAndTrim` ran):
-/// - `input_pairs == dropped_dimer + no_dimers`
-/// - `no_dimers == dropped_no_fwd_primer + dropped_no_rev_primer + dropped_short_after_trim + demuxed_pairs`
-/// - `demuxed_pairs == filter_dropped_short + filter_dropped_n + filter_dropped_ee + filter_dropped_phix + filtered_pairs`
+/// Resolved preprocessing parameters, shared by the CLI and WASM.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreprocessParams {
+    pub chemistry: ChemistryMode,
+    pub primer_errors: PrimerErrors,
+    /// 3′ quality-trim cutoff.
+    pub quality: i32,
+    /// Per-mate length gate after trimming.
+    pub min_len: usize,
+    /// Drop pairs where either mate matches the phiX genome.
+    pub rm_phix: bool,
+    /// Pass-1 cap; applied when demux runs Pass 1 fused (`--level1-dir`, WASM).
+    pub max_ee: f64,
+}
+
+impl Default for PreprocessParams {
+    fn default() -> Self {
+        Self {
+            chemistry: ChemistryMode::Auto,
+            primer_errors: PrimerErrors::default(),
+            quality: DEFAULT_QUALITY,
+            min_len: DEFAULT_MIN_LEN,
+            rm_phix: true,
+            max_ee: call::DEFAULT_MAX_EE,
+        }
+    }
+}
+
+impl PreprocessParams {
+    /// The checks the CLI applies to `--quality`, `--min-len` and `--max-ee`.
+    pub fn validate(&self) -> Result<()> {
+        if !(0..=MAX_PHRED).contains(&self.quality) {
+            bail!("--quality must be between 0 and {MAX_PHRED}");
+        }
+        if self.min_len == 0 {
+            bail!("--min-len must be at least 1");
+        }
+        call::validate_max_ee(self.max_ee)?;
+        Ok(())
+    }
+}
+
+/// Exact per-sample read-pair loss funnel through demux (§C2). Identities:
+/// - `input_pairs == dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers
+///   + dropped_ambiguous_primer + demuxed_pairs`
+/// - `demuxed_pairs == dropped_short + dropped_phix + filtered_pairs`
+/// - `trimmed_readthrough <= demuxed_pairs` (not exclusive with the drops)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DemuxStats {
     pub input_pairs: u64,
-    pub dropped_dimer: u64,
-    pub no_dimers: u64,
     pub dropped_no_fwd_primer: u64,
     pub dropped_no_rev_primer: u64,
-    pub dropped_short_after_trim: u64,
+    pub dropped_mismatched_primers: u64,
+    pub dropped_ambiguous_primer: u64,
     pub demuxed_pairs: u64,
-    pub filter_dropped_short: u64,
-    pub filter_dropped_n: u64,
-    pub filter_dropped_ee: u64,
-    pub filter_dropped_phix: u64,
+    pub trimmed_readthrough: u64,
+    pub dropped_short: u64,
+    pub dropped_phix: u64,
     pub filtered_pairs: u64,
+}
+
+impl DemuxStats {
+    /// Both §C2 identities and `trimmed_readthrough <= demuxed_pairs`.
+    pub fn is_consistent(&self) -> bool {
+        self.input_pairs
+            == self.dropped_no_fwd_primer
+                + self.dropped_no_rev_primer
+                + self.dropped_mismatched_primers
+                + self.dropped_ambiguous_primer
+                + self.demuxed_pairs
+            && self.demuxed_pairs == self.dropped_short + self.dropped_phix + self.filtered_pairs
+            && self.trimmed_readthrough <= self.demuxed_pairs
+    }
+}
+
+/// Everything demux knows about one sample's FASTQs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleDemux {
+    pub stats: DemuxStats,
+    pub meta: FastqMetadata,
 }
 
 pub struct Options {
@@ -64,49 +136,32 @@ pub struct Options {
     pub r2: PathBuf,
     pub amplicon_info: PathBuf,
     pub reference: Option<PathBuf>,
-    pub out_dir: PathBuf,
-    pub summary_dir: Option<PathBuf>,
-    pub min_len: usize,
-    pub quality: i32,
-    pub nextseq: bool,
-    /// Optional chemistry policy (`Auto`, `TwoColour`, `FourColour`). When `None`, falls back to `nextseq`.
-    pub chemistry: Option<ChemistryMode>,
-    /// cutadapt's `-e`: an error rate below 1, a number of errors from 1 up. Applies to the
-    /// dimer adapters and both primers (mismatches only; indels are never allowed).
-    pub errors: f64,
-    /// Opt-in DADA2 compatibility: write `<sample>.derep.{bin,tsv}` stores here.
+    /// Write `<sample>.derep.{bin,tsv}` stores here (for `twain call --derep-dir` or DADA2).
     pub derep_dir: Option<PathBuf>,
-    /// Fused Pass 1: write `pass1=4` Level-1 Parquet directly here (no `.derep.{bin,tsv}` needed).
+    /// Fused Pass 1: write `pass1=5` Level-1 Parquet here.
     pub level1_dir: Option<PathBuf>,
     pub run_name: Option<String>,
-    /// Opt-in cutadapt/DADA2 compatibility: write per-amplicon `.fastq.gz` files to `out_dir`.
-    pub write_fastq: bool,
-    pub filter: FilterParams,
+    pub params: PreprocessParams,
 }
 
 pub struct BatchOptions {
     pub manifest: PathBuf,
     pub amplicon_info: PathBuf,
     pub reference: Option<PathBuf>,
-    pub out_dir: PathBuf,
-    pub summary_dir: Option<PathBuf>,
-    pub min_len: usize,
-    pub quality: i32,
-    pub nextseq: bool,
-    /// Optional chemistry policy (`Auto`, `TwoColour`, `FourColour`). When `None`, falls back to `nextseq`.
-    pub chemistry: Option<ChemistryMode>,
-    pub errors: f64,
-    /// Opt-in DADA2 compatibility: write `<sample>.derep.{bin,tsv}` stores here.
     pub derep_dir: Option<PathBuf>,
-    /// Fused Pass 1: write `pass1=4` Level-1 Parquet directly here.
     pub level1_dir: Option<PathBuf>,
     pub run_name: Option<String>,
-    /// Opt-in cutadapt/DADA2 compatibility: write per-amplicon `.fastq.gz` files to `out_dir`.
-    pub write_fastq: bool,
-    pub filter: FilterParams,
+    pub params: PreprocessParams,
     pub threads: usize,
     /// Cap on concurrent compressed R1+R2 bytes in flight across worker threads (0 = unlimited).
     pub max_inflight_bytes: u64,
+}
+
+/// WASM/stream result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DemuxSummary {
+    pub demux: SampleDemux,
+    pub pass1: Pass1Totals,
 }
 
 /// One sample entry parsed from a `--manifest` TSV (`r1\tr2[\tsample_id]`).
@@ -118,90 +173,55 @@ struct SampleJob {
     fastq_bytes: u64,
 }
 
-/// Per-amplicon state for the filter + dereplication output.
+/// Per-target dereplication state.
 #[derive(Default)]
 struct AmpliconDerep {
     fwd: Derep,
     rev: Derep,
     pairs: PairTable,
+    /// Pairs assigned to the target by the primer match.
     reads_in: u64,
+    /// Of those, pairs that passed the length gate and phiX screen.
     reads_out: u64,
 }
 
-struct Amplicon {
-    name: String,
-    fwd: Vec<u8>,
-    rev: Vec<u8>,
-}
-
-/// Immutable per-panel matchers & reference lengths shared across all worker threads.
+/// Immutable per-panel state shared across all worker threads.
 struct DemuxContext {
-    amplicons: Vec<Amplicon>,
-    fwd: PrimerMatcher,
-    dimer1: BackAligner,
-    dimer2: BackAligner,
-    sink_of: Vec<usize>,
-    sink_names: Vec<String>,
-    rev_of: Vec<PrefixComparer>,
+    panel: Panel,
+    matcher: PairMatcher,
+    /// `iupac::revcomp(rev_primers[i])`: searched for in R1.
+    rev_probe: Vec<Vec<u8>>,
+    /// `iupac::revcomp(fwd_primers[i])`: searched for in R2.
+    fwd_probe: Vec<Vec<u8>>,
+    /// `Some` iff `rm_phix`.
     phix: Option<PhixIndex>,
-    ref_lens: HashMap<String, usize>,
+    /// Per target: `panel.expected_insert_len(t)` (§C5).
+    ref_lens: Vec<Option<usize>>,
 }
 
 impl DemuxContext {
-    fn from_parts(
-        amplicons: Vec<Amplicon>,
-        ref_lens: HashMap<String, usize>,
-        errors: f64,
-        need_derep: bool,
-    ) -> Self {
-        let fwd_primers: Vec<Vec<u8>> = amplicons.iter().map(|a| a.fwd.clone()).collect();
-        let fwd = PrimerMatcher::new(&fwd_primers, errors);
-        let dimer = |adapter: &[u8]| BackAligner::new(adapter, error_rate(errors, adapter), 3);
-        let (dimer1, dimer2) = (dimer(ADAPTER_R1), dimer(ADAPTER_R2));
-
-        // One output slot per distinct amplicon name; with duplicate names the first table entry's
-        // file and reverse primer are what v1.0's loop would find.
-        let mut sink_of: Vec<usize> = Vec::with_capacity(amplicons.len());
-        let mut first_of_name: HashMap<&str, usize> = HashMap::new();
-        let mut sink_names: Vec<String> = Vec::new();
-        for a in &amplicons {
-            let k = *first_of_name.entry(a.name.as_str()).or_insert_with(|| {
-                sink_names.push(a.name.clone());
-                sink_names.len() - 1
-            });
-            sink_of.push(k);
-        }
-        let rev_of: Vec<PrefixComparer> = amplicons
-            .iter()
-            .map(|a| {
-                let rev = &amplicons[first_of_name[a.name.as_str()]].rev;
-                PrefixComparer::new(rev, error_rate(errors, rev))
-            })
-            .collect();
-        let phix = need_derep.then(PhixIndex::new);
-        Self { amplicons, fwd, dimer1, dimer2, sink_of, sink_names, rev_of, phix, ref_lens }
+    fn new(panel: Panel, params: &PreprocessParams) -> Result<Self> {
+        let matcher = PairMatcher::new(&panel, params.primer_errors)?;
+        let rev_probe = panel.rev_primers.iter().map(|p| iupac::revcomp(p)).collect();
+        let fwd_probe = panel.fwd_primers.iter().map(|p| iupac::revcomp(p)).collect();
+        let ref_lens = (0..panel.targets.len()).map(|t| panel.expected_insert_len(t)).collect();
+        let phix = params.rm_phix.then(PhixIndex::new);
+        Ok(Self { panel, matcher, rev_probe, fwd_probe, phix, ref_lens })
     }
 
-    fn build(
-        amplicon_info: &Path,
-        reference: Option<&Path>,
-        errors: f64,
-        need_derep: bool,
-    ) -> Result<Self> {
-        let amplicons = load_amplicons(amplicon_info)?;
-        let ref_lens: HashMap<String, usize> = match reference {
-            Some(p) => crate::annotate::read_fasta(p)?
-                .into_iter()
-                .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
-                .collect(),
-            None => HashMap::new(),
-        };
-        Ok(Self::from_parts(amplicons, ref_lens, errors, need_derep))
+    fn new_dereps(&self) -> Vec<AmpliconDerep> {
+        let mut d = Vec::new();
+        d.resize_with(self.panel.targets.len(), Default::default);
+        d
     }
 
-    fn build_evidence(&self, sample: &str, name: &str, d: &AmpliconDerep) -> LocusEvidence {
+    fn store_name(&self, t: usize, sample: &str) -> String {
+        format!("{}_{sample}_trimmed", self.panel.targets[t].name)
+    }
+
+    fn build_evidence(&self, sample: &str, t: usize, d: &AmpliconDerep, params: &PreprocessParams) -> LocusEvidence {
         let ar = store::AmpliconReads {
-            sample_name: format!("{name}_{sample}_trimmed"),
+            sample_name: self.store_name(t, sample),
             reads_in: d.reads_in,
             reads_out: d.reads_out,
             fwd: &d.fwd,
@@ -209,28 +229,20 @@ impl DemuxContext {
             pairs: &d.pairs,
         };
         let stored = store::to_stored(&ar);
-        crate::call::evidence(name, &stored, self.ref_lens.get(name).copied())
+        call::evidence(&self.panel.targets[t].name, &stored, self.ref_lens[t], &Pass1Params { max_ee: params.max_ee })
     }
-}
 
-struct SampleConfig<'a> {
-    out_dir: &'a Path,
-    summary_dir: Option<&'a Path>,
-    derep_dir: Option<&'a Path>,
-    emit_evidence: bool,
-    write_fastq: bool,
-    min_len: usize,
-    quality: i32,
-    chemistry: ChemistryMode,
-    filter: &'a FilterParams,
-}
-
-fn effective_chemistry(chemistry: Option<ChemistryMode>, nextseq: bool) -> ChemistryMode {
-    chemistry.unwrap_or(if nextseq {
-        ChemistryMode::TwoColour
-    } else {
-        ChemistryMode::FourColour
-    })
+    /// Pass 1 on every target with reads, sorted by locus.
+    fn evidence(&self, sample: &str, dereps: Vec<AmpliconDerep>, params: &PreprocessParams) -> Vec<LocusEvidence> {
+        let mut ev = Vec::new();
+        for (t, d) in dereps.into_iter().enumerate() {
+            if d.reads_out > 0 {
+                ev.push(self.build_evidence(sample, t, &d, params));
+            }
+        }
+        ev.sort_by(|x, y| x.locus.cmp(&y.locus));
+        ev
+    }
 }
 
 /// Peeks read 1 (or up to `PROBE_READS` when `mode == Auto` and the FASTQ header lacks a known
@@ -281,61 +293,6 @@ fn resolve_pair_stream_chemistry(
         .collect();
     let meta = chemistry::resolve_metadata(mode, header.as_ref(), &slices);
     Ok((meta, buffered, first_run_prefix))
-}
-
-/// Primers as v1.0's `create_primer_files.sh` wrote them, in amplicon-table order.
-fn load_amplicons(path: &Path) -> Result<Vec<Amplicon>> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    load_amplicons_str(&text, &path.display().to_string())
-}
-
-fn load_amplicons_str(text: &str, label: &str) -> Result<Vec<Amplicon>> {
-    let mut lines = text.lines();
-    // The script splits on whitespace (awk default FS), not just tabs.
-    let header: Vec<&str> = lines.next().unwrap_or_default().split_whitespace().collect();
-    let col = |name: &str| {
-        header
-            .iter()
-            .position(|h| *h == name)
-            .with_context(|| format!("{label} has no '{name}' column"))
-    };
-    let (name_i, fwd_i, rev_i) = (col("target_name")?, col("fwd_primer")?, col("rev_primer")?);
-    let norm = |s: &str| -> Vec<u8> {
-        // cutadapt uppercases adapters and maps U->T, I->N.
-        s.bytes()
-            .map(|b| match b.to_ascii_uppercase() {
-                b'U' => b'T',
-                b'I' => b'N',
-                c => c,
-            })
-            .collect()
-    };
-    let mut out = Vec::new();
-    for line in lines.filter(|l| !l.trim().is_empty()) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        let get = |i: usize| f.get(i).copied().unwrap_or_default();
-        out.push(Amplicon { name: get(name_i).to_string(), fwd: norm(get(fwd_i)), rev: norm(get(rev_i)) });
-    }
-    // cutadapt accepts IUPAC codes in adapters and rejects anything else.
-    for a in &out {
-        for primer in [&a.fwd, &a.rev] {
-            if primer.is_empty() {
-                bail!("empty primer for {}", a.name);
-            }
-            if let Some(c) = primer.iter().find(|b| !b"ABCDGHKMNRSTUVWXY".contains(b)) {
-                bail!(
-                    "primer {} for {} has '{}', which is not a valid IUPAC code (use ABCDGHIKMNRSTUVWXY)",
-                    String::from_utf8_lossy(primer),
-                    a.name,
-                    *c as char
-                );
-            }
-            if primer.iter().all(|&b| b == b'N') {
-                bail!("primer for {} is all N", a.name);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn validate_sample_id(sample: &str, origin: &str) -> Result<()> {
@@ -410,7 +367,7 @@ fn load_manifest(path: &Path) -> Result<Vec<SampleJob>> {
 }
 
 /// A read as a window into its record, so trimming never copies.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct View {
     start: usize,
     stop: usize,
@@ -434,8 +391,8 @@ impl View {
     }
 }
 
-fn quality_trimmed(v: View, r: &Record, quality: i32, nextseq: bool) -> View {
-    if nextseq {
+fn quality_trimmed(v: View, r: &Record, quality: i32, two_colour: bool) -> View {
+    if two_colour {
         v.sub((0, nextseq_trim(v.seq(r), v.qual(r), quality)))
     } else {
         v.sub(quality_trim(v.qual(r), quality))
@@ -446,12 +403,66 @@ fn n_trimmed(v: View, r: &Record) -> View {
     v.sub(trim_n(v.seq(r)))
 }
 
+/// Where one read pair ends up (§C2).
+#[derive(Debug)]
+enum PairFate {
+    NoFwd,
+    NoRev,
+    Mismatched,
+    Ambiguous,
+    Short { target: usize },
+    Phix { target: usize },
+    Kept { target: usize, v1: View, v2: View },
+}
+
+/// §C2 steps 2–7 for one pair. Returns the fate and whether read-through trimming fired.
+fn preprocess_pair(
+    ctx: &DemuxContext,
+    p: &PreprocessParams,
+    two_colour: bool,
+    a: &Record,
+    b: &Record,
+    scratch: &mut MatchScratch,
+) -> (PairFate, bool) {
+    let (target, fwd, rev) = match ctx.matcher.match_pair(&a.seq, &b.seq, scratch) {
+        PairMatch::NoFwd => return (PairFate::NoFwd, false),
+        PairMatch::NoRev => return (PairFate::NoRev, false),
+        PairMatch::Mismatched => return (PairFate::Mismatched, false),
+        PairMatch::Ambiguous => return (PairFate::Ambiguous, false),
+        PairMatch::Matched { target, fwd, rev, .. } => (target as usize, fwd, rev),
+    };
+    // The matcher only reports primers no longer than the read.
+    let mut v1 = View::whole(a).sub((fwd.len as usize, a.seq.len()));
+    let mut v2 = View::whole(b).sub((rev.len as usize, b.seq.len()));
+
+    let c1 = readthrough_cut(v1.seq(a), &ctx.rev_probe[rev.primer as usize], ctx.matcher.rev_budget(rev.primer));
+    let c2 = readthrough_cut(v2.seq(b), &ctx.fwd_probe[fwd.primer as usize], ctx.matcher.fwd_budget(fwd.primer));
+    if let Some(c) = c1 {
+        v1 = v1.sub((0, c));
+    }
+    if let Some(c) = c2 {
+        v2 = v2.sub((0, c));
+    }
+    let readthrough = c1.is_some() || c2.is_some();
+
+    v1 = n_trimmed(quality_trimmed(v1, a, p.quality, two_colour), a);
+    v2 = n_trimmed(quality_trimmed(v2, b, p.quality, two_colour), b);
+    if v1.len() < p.min_len || v2.len() < p.min_len {
+        return (PairFate::Short { target }, readthrough);
+    }
+    if let Some(phix) = &ctx.phix {
+        if phix.is_phix(v1.seq(a)) || phix.is_phix(v2.seq(b)) {
+            return (PairFate::Phix { target }, readthrough);
+        }
+    }
+    (PairFate::Kept { target, v1, v2 }, readthrough)
+}
+
 /// Reads examined for the quality-encoding check, as in ShortRead's auto-detection.
 const QUAL_CHECK_READS: u64 = 10_000;
 
-/// Everything here assumes Phred+33, as cutadapt's `-q` does. DADA2's filterAndTrim would
-/// instead auto-detect Phred+64 (min quality character above ':' and max above 'J', ShortRead's
-/// rule), so refuse such data rather than filter it differently.
+/// Everything here assumes Phred+33. Refuse data that looks like Phred+64 (min quality character
+/// above ':' and max above 'J', ShortRead's rule) rather than trim it wrongly.
 fn check_phred33(min: u8, max: u8) -> Result<()> {
     if min > b':' && max > b'J' {
         bail!(
@@ -463,70 +474,25 @@ fn check_phred33(min: u8, max: u8) -> Result<()> {
     Ok(())
 }
 
-/// `basename R1 | sed 's/_R[12].*//'`
-pub fn sample_id(r1: &Path) -> String {
-    let base = r1.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let b = base.as_bytes();
-    let cut = (0..b.len().saturating_sub(2))
-        .find(|&i| b[i] == b'_' && b[i + 1] == b'R' && matches!(b[i + 2], b'1' | b'2'));
-    match cut {
-        Some(i) => base[..i].to_string(),
-        None => base,
-    }
-}
-
-#[derive(Default)]
-struct Counts {
-    stats: DemuxStats,
-    /// Records per amplicon, and records whose quality line starts with '@'.
-    amplicon_records: Vec<u64>,
-    amplicon_at_quals: Vec<u64>,
-}
-
-fn process_sample(
+/// The one read loop: chemistry resolution, mate-ID and Phred+33 checks, multiple-run detection,
+/// `preprocess_pair`, tallying, and pushes into per-target `Derep`/`PairTable`. Used by both
+/// `process_sample` (files) and `demux_to_evidence` (streams).
+fn demux_pairs(
     ctx: &DemuxContext,
-    job: &SampleJob,
-    cfg: &SampleConfig<'_>,
-) -> Result<Option<(Vec<LocusEvidence>, DemuxStats)>> {
-    let sample = job.sample.as_str();
-    let n_sinks = ctx.sink_names.len();
-    let mut sinks: Vec<Option<(GzSink, GzSink)>> = Vec::with_capacity(n_sinks);
-    for name in &ctx.sink_names {
-        if cfg.write_fastq {
-            let stem = cfg.out_dir.join(format!("{name}_{sample}_trimmed"));
-            let p1 = PathBuf::from(format!("{}_R1.fastq.gz", stem.display()));
-            let p2 = PathBuf::from(format!("{}_R2.fastq.gz", stem.display()));
-            let s1 = GzSink::create(p1.clone()).with_context(|| format!("creating {}", p1.display()))?;
-            let s2 = GzSink::create(p2.clone()).with_context(|| format!("creating {}", p2.display()))?;
-            sinks.push(Some((s1, s2)));
-        } else {
-            sinks.push(None);
-        }
-    }
-
-    let mut counts = Counts {
-        amplicon_records: vec![0; n_sinks],
-        amplicon_at_quals: vec![0; n_sinks],
-        ..Default::default()
-    };
-    let mut dereps: Vec<AmpliconDerep> = Vec::new();
-    if ctx.phix.is_some() {
-        dereps.resize_with(n_sinks, Default::default);
-    }
-
-    let (mut rd1, mut rd2) = (Reader::open(&job.r1)?, Reader::open(&job.r2)?);
-    let (mut meta, buffered, first_run_prefix) = resolve_pair_stream_chemistry(
-        cfg.chemistry,
-        &mut rd1,
-        &mut rd2,
-        &job.r1.display().to_string(),
-        &job.r2.display().to_string(),
-    )?;
-    let use_nextseq = meta.nextseq_used;
+    p: &PreprocessParams,
+    rd1: &mut Reader,
+    rd2: &mut Reader,
+    label1: &str,
+    label2: &str,
+    dereps: &mut [AmpliconDerep],
+) -> Result<SampleDemux> {
+    let (mut meta, buffered, first_run_prefix) = resolve_pair_stream_chemistry(p.chemistry, rd1, rd2, label1, label2)?;
+    let two_colour = meta.nextseq_used;
     let mut buffered_iter = buffered.into_iter();
     let (mut a, mut b) = (Record::default(), Record::default());
-    let min = cfg.min_len;
     let (mut qual_min, mut qual_max) = (u8::MAX, 0u8);
+    let mut stats = DemuxStats::default();
+    let mut scratch = MatchScratch::default();
 
     loop {
         if let Some((ba, bb)) = buffered_iter.next() {
@@ -537,7 +503,7 @@ fn process_sample(
             match (more1, more2) {
                 (false, false) => break,
                 (true, true) => {}
-                _ => bail!("{} and {} have different numbers of reads", job.r1.display(), job.r2.display()),
+                _ => bail!("{label1} and {label2} have different numbers of reads"),
             }
         }
         if !meta.multiple_runs_in_file {
@@ -554,144 +520,109 @@ fn process_sample(
                 String::from_utf8_lossy(&b.head)
             );
         }
-        counts.stats.input_pairs += 1;
-        if counts.stats.input_pairs <= QUAL_CHECK_READS {
+        stats.input_pairs += 1;
+        if stats.input_pairs <= QUAL_CHECK_READS {
             for &q in a.qual.iter().chain(&b.qual) {
                 qual_min = qual_min.min(q);
                 qual_max = qual_max.max(q);
             }
-            if counts.stats.input_pairs == QUAL_CHECK_READS {
+            if stats.input_pairs == QUAL_CHECK_READS {
                 check_phred33(qual_min, qual_max)?;
             }
         }
 
-        // Pass 1: dimers. Adapter trimming applies even when the pair is kept.
-        let (mut v1, mut v2) = (View::whole(&a), View::whole(&b));
-        let c1 = ctx.dimer1.cut(v1.seq(&a));
-        let c2 = ctx.dimer2.cut(v2.seq(&b));
-        if let Some(c) = c1 {
-            v1 = v1.sub((0, c));
-        }
-        if let Some(c) = c2 {
-            v2 = v2.sub((0, c));
-        }
-        if v1.len() < min || v2.len() < min || (c1.is_some() && c2.is_some()) {
-            counts.stats.dropped_dimer += 1;
-            continue;
-        }
-        counts.stats.no_dimers += 1;
-
-        // Pass 2: forward primer on R1.
-        v1 = quality_trimmed(v1, &a, cfg.quality, use_nextseq);
-        v2 = quality_trimmed(v2, &b, cfg.quality, use_nextseq);
-        let hit = ctx.fwd.find(v1.seq(&a));
-        if let Some((_, removed)) = hit {
-            v1 = v1.sub((removed.min(v1.len()), v1.len()));
-        }
-        v1 = n_trimmed(v1, &a);
-        v2 = n_trimmed(v2, &b);
-        if v1.len() < min || v2.len() < min {
-            counts.stats.dropped_short_after_trim += 1;
-            continue;
-        }
-        let Some((i, _)) = hit else {
-            counts.stats.dropped_no_fwd_primer += 1;
-            continue;
-        };
-
-        // Pass 3: reverse primer on R2 (cutadapt's input1), R1 rides along as the mate.
-        v2 = quality_trimmed(v2, &b, cfg.quality, use_nextseq);
-        v1 = quality_trimmed(v1, &a, cfg.quality, use_nextseq);
-        let rev = &ctx.rev_of[i];
-        let matched = rev.locate(v2.seq(&b)).is_some();
-        if matched {
-            v2 = v2.sub((rev.len(), v2.len()));
-        }
-        v2 = n_trimmed(v2, &b);
-        v1 = n_trimmed(v1, &a);
-        if !matched {
-            counts.stats.dropped_no_rev_primer += 1;
-            continue;
-        }
-        if v1.len() < min || v2.len() < min {
-            counts.stats.dropped_short_after_trim += 1;
-            continue;
-        }
-
-        let k = ctx.sink_of[i];
-        if let Some((s1, s2)) = &mut sinks[k] {
-            s1.write_record(&a.head, v1.seq(&a), v1.qual(&a))?;
-            s2.write_record(&b.head, v2.seq(&b), v2.qual(&b))?;
-        }
-        counts.stats.demuxed_pairs += 1;
-        counts.amplicon_records[k] += 1;
-        if v1.qual(&a).first() == Some(&b'@') {
-            counts.amplicon_at_quals[k] += 1;
-        }
-
-        if let Some(phix) = &ctx.phix {
-            let d = &mut dereps[k];
-            d.reads_in += 1;
-            let (s1, q1, s2, q2) = (v1.seq(&a), v1.qual(&a), v2.seq(&b), v2.qual(&b));
-            match filter_pair_detailed(s1, q1, s2, q2, cfg.filter, phix) {
-                Ok((w1, w2)) => {
-                    d.reads_out += 1;
-                    counts.stats.filtered_pairs += 1;
-                    let f = d.fwd.push(&s1[w1.0..w1.1], &q1[w1.0..w1.1]);
-                    let r = d.rev.push(&s2[w2.0..w2.1], &q2[w2.0..w2.1]);
-                    d.pairs.push(f, r);
-                }
-                Err(FilterReject::Short) => counts.stats.filter_dropped_short += 1,
-                Err(FilterReject::AmbiguousBase) => counts.stats.filter_dropped_n += 1,
-                Err(FilterReject::MaxEe) => counts.stats.filter_dropped_ee += 1,
-                Err(FilterReject::Phix) => counts.stats.filter_dropped_phix += 1,
+        let (fate, readthrough) = preprocess_pair(ctx, p, two_colour, &a, &b, &mut scratch);
+        let target = match fate {
+            PairFate::NoFwd => {
+                stats.dropped_no_fwd_primer += 1;
+                continue;
             }
+            PairFate::NoRev => {
+                stats.dropped_no_rev_primer += 1;
+                continue;
+            }
+            PairFate::Mismatched => {
+                stats.dropped_mismatched_primers += 1;
+                continue;
+            }
+            PairFate::Ambiguous => {
+                stats.dropped_ambiguous_primer += 1;
+                continue;
+            }
+            PairFate::Short { target } | PairFate::Phix { target } | PairFate::Kept { target, .. } => target,
+        };
+        stats.demuxed_pairs += 1;
+        stats.trimmed_readthrough += readthrough as u64;
+        let d = &mut dereps[target];
+        d.reads_in += 1;
+        match fate {
+            PairFate::Short { .. } => stats.dropped_short += 1,
+            PairFate::Phix { .. } => stats.dropped_phix += 1,
+            PairFate::Kept { v1, v2, .. } => {
+                stats.filtered_pairs += 1;
+                d.reads_out += 1;
+                let f = d.fwd.push(v1.seq(&a), v1.qual(&a));
+                let r = d.rev.push(v2.seq(&b), v2.qual(&b));
+                d.pairs.push(f, r);
+            }
+            _ => unreachable!("primer-match drops continue above"),
         }
     }
-
-    if counts.stats.input_pairs < QUAL_CHECK_READS && counts.stats.input_pairs > 0 {
+    if stats.input_pairs < QUAL_CHECK_READS && stats.input_pairs > 0 {
         check_phred33(qual_min, qual_max)?;
     }
-    for (s1, s2) in sinks.into_iter().flatten() {
-        s1.finish()?;
-        s2.finish()?;
-    }
+    debug_assert!(stats.is_consistent());
+    Ok(SampleDemux { stats, meta })
+}
 
-    let evidence = match (cfg.derep_dir, cfg.emit_evidence) {
-        (Some(dir), false) => {
-            let iter = ctx.sink_names.iter().zip(dereps).map(|(name, d)| store::OwnedAmpliconReads {
-                sample_name: format!("{name}_{sample}_trimmed"),
-                reads_in: d.reads_in,
-                reads_out: d.reads_out,
-                fwd: d.fwd,
-                rev: d.rev,
-                pairs: d.pairs,
-            });
-            store::write_iter(dir, sample, iter)?;
-            None
-        }
-        (None, true) => {
+/// `basename R1 | sed 's/_R[12].*//'`
+pub fn sample_id(r1: &Path) -> String {
+    let base = r1.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let b = base.as_bytes();
+    let cut = (0..b.len().saturating_sub(2))
+        .find(|&i| b[i] == b'_' && b[i + 1] == b'R' && matches!(b[i + 2], b'1' | b'2'));
+    match cut {
+        Some(i) => base[..i].to_string(),
+        None => base,
+    }
+}
+
+struct SampleConfig<'a> {
+    derep_dir: Option<&'a Path>,
+    emit_evidence: bool,
+    params: &'a PreprocessParams,
+}
+
+/// Demuxes one sample's files, writes its derep store when `derep_dir` is set, and runs Pass 1
+/// when `emit_evidence` is set.
+fn process_sample(
+    ctx: &DemuxContext,
+    job: &SampleJob,
+    cfg: &SampleConfig<'_>,
+) -> Result<(Option<Vec<LocusEvidence>>, SampleDemux)> {
+    let sample = job.sample.as_str();
+    let mut dereps = ctx.new_dereps();
+    let (mut rd1, mut rd2) = (Reader::open(&job.r1)?, Reader::open(&job.r2)?);
+    let demux = demux_pairs(
+        ctx,
+        cfg.params,
+        &mut rd1,
+        &mut rd2,
+        &job.r1.display().to_string(),
+        &job.r2.display().to_string(),
+        &mut dereps,
+    )?;
+
+    let evidence = match cfg.derep_dir {
+        None => cfg.emit_evidence.then(|| ctx.evidence(sample, dereps, cfg.params)),
+        Some(dir) => {
             let mut ev = Vec::new();
-            for (name, d) in ctx.sink_names.iter().zip(dereps) {
-                if d.reads_out == 0 {
-                    continue;
-                }
-                let le = ctx.build_evidence(sample, name, &d);
-                drop(d);
-                ev.push(le);
-            }
-            ev.sort_by(|x, y| x.locus.cmp(&y.locus));
-            Some((ev, counts.stats))
-        }
-        (Some(dir), true) => {
-            let mut ev = Vec::new();
-            let ev_ref = &mut ev;
-            let iter = ctx.sink_names.iter().zip(dereps).map(|(name, d)| {
-                if d.reads_out > 0 {
-                    ev_ref.push(ctx.build_evidence(sample, name, &d));
+            let iter = dereps.into_iter().enumerate().map(|(t, d)| {
+                if cfg.emit_evidence && d.reads_out > 0 {
+                    ev.push(ctx.build_evidence(sample, t, &d, cfg.params));
                 }
                 store::OwnedAmpliconReads {
-                    sample_name: format!("{name}_{sample}_trimmed"),
+                    sample_name: ctx.store_name(t, sample),
                     reads_in: d.reads_in,
                     reads_out: d.reads_out,
                     fwd: d.fwd,
@@ -701,15 +632,10 @@ fn process_sample(
             });
             store::write_iter(dir, sample, iter)?;
             ev.sort_by(|x, y| x.locus.cmp(&y.locus));
-            Some((ev, counts.stats))
+            cfg.emit_evidence.then_some(ev)
         }
-        (None, false) => None,
     };
-
-    if let Some(dir) = cfg.summary_dir {
-        write_summaries(dir, sample, &ctx.amplicons, &ctx.sink_of, &counts)?;
-    }
-    Ok(evidence)
+    Ok((evidence, demux))
 }
 
 fn default_run_name_for_manifest(manifest: &Path) -> String {
@@ -721,13 +647,15 @@ fn default_run_name_for_manifest(manifest: &Path) -> String {
         .unwrap_or_else(|| "run".into())
 }
 
+/// Source `"fastq_fused"` (Pass 1 ran: `pass1` recorded) or `"fastq_derep"` (no Pass 1).
 fn build_demux_provenance(
     run: &str,
     source: &str,
     amplicon_info: &Path,
     reference: Option<&Path>,
-    params: DemuxParamsProvenance,
+    params: &PreprocessParams,
 ) -> Result<Level1Provenance> {
+    let pass1 = (source == "fastq_fused").then_some(Pass1ParamsProvenance { max_ee: params.max_ee });
     Ok(Level1Provenance {
         schema_version: PROVENANCE_SCHEMA_VERSION,
         command: "demux".to_string(),
@@ -738,29 +666,40 @@ fn build_demux_provenance(
             amplicon_info: FileDigest::from_path(amplicon_info)?,
             reference: reference.map(FileDigest::from_path).transpose()?,
         },
-        params: Some(params),
+        params: Some(DemuxParamsProvenance::from(params)),
+        pass1,
     })
 }
 
-fn demux_params(min_len: usize, quality: i32, nextseq: bool, errors: f64, filter: &FilterParams) -> DemuxParamsProvenance {
-    DemuxParamsProvenance { min_len, quality, nextseq, errors, filter: FilterProvenance::from(filter) }
+/// Checks shared by `run` and `run_batch` before any work.
+fn check_outputs(level1_dir: Option<&Path>, derep_dir: Option<&Path>, params: &PreprocessParams) -> Result<()> {
+    if level1_dir.is_none() && derep_dir.is_none() {
+        bail!("twain demux needs an output: --level1-dir and/or --derep-dir");
+    }
+    #[cfg(not(feature = "native"))]
+    if level1_dir.is_some() {
+        bail!("--level1-dir requires the `native` feature (Parquet support)");
+    }
+    params.validate()
+}
+
+fn load_context(amplicon_info: &Path, reference: Option<&Path>, params: &PreprocessParams) -> Result<DemuxContext> {
+    DemuxContext::new(call::load_panel(amplicon_info, reference)?, params)
 }
 
 pub fn run(opts: &Options) -> Result<()> {
-    let need_derep = opts.derep_dir.is_some() || opts.level1_dir.is_some();
-    let ctx = DemuxContext::build(&opts.amplicon_info, opts.reference.as_deref(), opts.errors, need_derep)?;
-    if opts.write_fastq {
-        fs::create_dir_all(&opts.out_dir)?;
-    }
+    check_outputs(opts.level1_dir.as_deref(), opts.derep_dir.as_deref(), &opts.params)?;
+    let sample = sample_id(&opts.r1);
+    validate_sample_id(&sample, &opts.r1.display().to_string())?;
+    #[cfg(feature = "native")]
+    let run_name = match &opts.level1_dir {
+        Some(_) => Some(opts.run_name.as_deref().context("--level1-dir with -1/-2 requires --run-name")?),
+        None => None,
+    };
+    let ctx = load_context(&opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
     if let Some(dir) = &opts.derep_dir {
         fs::create_dir_all(dir)?;
     }
-    let cwd = std::env::current_dir()?;
-    let summary_dir = opts.summary_dir.as_deref().unwrap_or(cwd.as_path());
-    fs::create_dir_all(summary_dir)?;
-
-    let sample = sample_id(&opts.r1);
-    validate_sample_id(&sample, &opts.r1.display().to_string())?;
     let job = SampleJob {
         sample: sample.clone(),
         r1: opts.r1.clone(),
@@ -770,88 +709,49 @@ pub fn run(opts: &Options) -> Result<()> {
     };
 
     #[cfg(feature = "native")]
-    let mut l1_writer = match &opts.level1_dir {
-        Some(dir) => {
-            let run = opts
-                .run_name
-                .as_deref()
-                .context("--level1-dir with -1/-2 requires --run-name")?;
-            let prov = build_demux_provenance(
-                run,
-                "fastq_fused",
-                &opts.amplicon_info,
-                opts.reference.as_deref(),
-                demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
-            )?;
+    let l1_writer = match (&opts.level1_dir, run_name) {
+        (Some(dir), Some(run)) => {
+            let prov =
+                build_demux_provenance(run, "fastq_fused", &opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
             Some(crate::level1::Level1Writer::create(dir, run)?.with_provenance(prov))
         }
-        None => None,
+        _ => None,
     };
-    #[cfg(not(feature = "native"))]
-    if opts.level1_dir.is_some() {
-        bail!("--level1-dir requires the `native` feature (Parquet support)");
-    }
 
     let cfg = SampleConfig {
-        out_dir: &opts.out_dir,
-        summary_dir: Some(summary_dir),
         derep_dir: opts.derep_dir.as_deref(),
         emit_evidence: opts.level1_dir.is_some(),
-        write_fastq: opts.write_fastq,
-        min_len: opts.min_len,
-        quality: opts.quality,
-        chemistry: effective_chemistry(opts.chemistry, opts.nextseq),
-        filter: &opts.filter,
+        params: &opts.params,
     };
-    let out = process_sample(&ctx, &job, &cfg).with_context(|| format!("sample {sample}"))?;
+    let (ev, demux) = process_sample(&ctx, &job, &cfg).with_context(|| format!("sample {sample}"))?;
 
     #[cfg(feature = "native")]
-    if let (Some(mut w), Some((ev, stats))) = (l1_writer.take(), out) {
-        w.write_sample_with_stats(&sample, &ev, Some(stats))?;
+    if let (Some(mut w), Some(ev)) = (l1_writer, ev) {
+        w.write_sample_with_demux(&sample, &ev, Some(&demux))?;
         w.finish()?;
     }
     #[cfg(not(feature = "native"))]
-    let _ = out;
+    let _ = (ev, demux);
     if let Some(dir) = &opts.derep_dir {
         let run_label = opts.run_name.as_deref().unwrap_or(&sample);
-        let prov = build_demux_provenance(
-            run_label,
-            "fastq_derep",
-            &opts.amplicon_info,
-            opts.reference.as_deref(),
-            demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
-        )?;
+        let prov =
+            build_demux_provenance(run_label, "fastq_derep", &opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
         provenance::write_json(&dir.join(format!("{sample}.provenance.json")), &prov)?;
     }
     Ok(())
 }
 
-/// Multi-sample parallel demux and fused Pass-1 (`FASTQ -> pass1=4 Level-1 Parquet`).
+/// Multi-sample parallel demux and fused Pass 1 (`FASTQ -> pass1=5 Level-1 Parquet`).
 ///
-/// Shares read-only primer matchers, phiX index, and reference lengths across `-t` worker threads,
-/// bounds concurrent compressed FASTQ bytes in flight (`max_inflight_bytes`) to avoid RAM spikes
-/// when many deep libraries sit adjacent, and streams completed samples in sorted order straight
-/// into `Level1Writer` without writing intermediate FASTQs or `.derep.{bin,tsv}` stores unless
-/// opted in.
+/// Shares the read-only panel, primer matcher, phiX index and insert lengths across `-t` worker
+/// threads, bounds concurrent compressed FASTQ bytes in flight (`max_inflight_bytes`) to avoid RAM
+/// spikes when many deep libraries sit adjacent, and streams completed samples in sorted order
+/// straight into `Level1Writer` (and/or `.derep.{bin,tsv}` stores with `--derep-dir`).
 pub fn run_batch(opts: &BatchOptions) -> Result<()> {
-    if opts.level1_dir.is_none() && opts.derep_dir.is_none() && !opts.write_fastq && opts.summary_dir.is_none() {
-        bail!("--manifest requires at least one output (--level1-dir, --derep-dir, --write-fastq, or --summary-dir)");
-    }
-    #[cfg(not(feature = "native"))]
-    if opts.level1_dir.is_some() {
-        bail!("--level1-dir requires the `native` feature (Parquet support)");
-    }
-
+    check_outputs(opts.level1_dir.as_deref(), opts.derep_dir.as_deref(), &opts.params)?;
     let jobs = load_manifest(&opts.manifest)?;
-    let need_derep = opts.derep_dir.is_some() || opts.level1_dir.is_some();
-    let ctx = DemuxContext::build(&opts.amplicon_info, opts.reference.as_deref(), opts.errors, need_derep)?;
-    if opts.write_fastq {
-        fs::create_dir_all(&opts.out_dir)?;
-    }
+    let ctx = load_context(&opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
     if let Some(dir) = &opts.derep_dir {
-        fs::create_dir_all(dir)?;
-    }
-    if let Some(dir) = &opts.summary_dir {
         fs::create_dir_all(dir)?;
     }
 
@@ -868,7 +768,7 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
                 "fastq_fused",
                 &opts.amplicon_info,
                 opts.reference.as_deref(),
-                demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
+                &opts.params,
             )?;
             Some(crate::level1::Level1Writer::create(dir, &batch_run)?.with_provenance(prov))
         }
@@ -876,15 +776,9 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
     };
 
     let cfg = SampleConfig {
-        out_dir: &opts.out_dir,
-        summary_dir: opts.summary_dir.as_deref(),
         derep_dir: opts.derep_dir.as_deref(),
         emit_evidence: opts.level1_dir.is_some(),
-        write_fastq: opts.write_fastq,
-        min_len: opts.min_len,
-        quality: opts.quality,
-        chemistry: effective_chemistry(opts.chemistry, opts.nextseq),
-        filter: &opts.filter,
+        params: &opts.params,
     };
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -898,14 +792,14 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
                 let out = process_sample(&ctx, job, &cfg)
                     .with_context(|| format!("sample {}", job.sample))?;
                 #[cfg(feature = "native")]
-                if let (Some(w), Some((ev, stats))) = (&mut l1_writer, out) {
-                    w.write_sample_with_stats(&job.sample, &ev, Some(stats))?;
+                if let (Some(w), (Some(ev), demux)) = (&mut l1_writer, out) {
+                    w.write_sample_with_demux(&job.sample, &ev, Some(&demux))?;
                 }
                 #[cfg(not(feature = "native"))]
                 let _ = out;
             }
         } else {
-            type SampleOut = Option<(Vec<LocusEvidence>, DemuxStats)>;
+            type SampleOut = (Option<Vec<LocusEvidence>>, SampleDemux);
             let max_in_flight = (threads * 2).max(4);
             let max_bytes = opts.max_inflight_bytes;
             let next_idx = AtomicUsize::new(0);
@@ -1058,8 +952,8 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
                     };
                     let step = res.and_then(|out| {
                         #[cfg(feature = "native")]
-                        if let (Some(w), Some((ev, stats))) = (&mut l1_writer, out) {
-                            w.write_sample_with_stats(&jobs[expected].sample, &ev, Some(stats))?;
+                        if let (Some(w), (Some(ev), demux)) = (&mut l1_writer, out) {
+                            w.write_sample_with_demux(&jobs[expected].sample, &ev, Some(&demux))?;
                         }
                         #[cfg(not(feature = "native"))]
                         let _ = out;
@@ -1098,260 +992,38 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
             "fastq_derep",
             &opts.amplicon_info,
             opts.reference.as_deref(),
-            demux_params(opts.min_len, opts.quality, opts.nextseq, opts.errors, &opts.filter),
+            &opts.params,
         )?;
         provenance::write_json(&dir.join("demux.provenance.json"), &prov)?;
     }
     Ok(())
 }
 
-/// Same lines, order and formatting as v1.0's `cutadapt_process.sh`.
-fn write_summaries(
-    dir: &Path,
-    sample: &str,
-    amplicons: &[Amplicon],
-    sink_of: &[usize],
-    counts: &Counts,
-) -> Result<()> {
-    // The script counts amplicon reads with `zgrep -c ^@` on the R1 file, which also counts
-    // quality lines starting with '@'. Reproduce that number, not the record count.
-    let mut amplicon_lines = String::new();
-    let mut total = 0u64;
-    for (a, &k) in amplicons.iter().zip(sink_of) {
-        let n = counts.amplicon_records[k] + counts.amplicon_at_quals[k];
-        total += n;
-        amplicon_lines.push_str(&format!("{}\t{}\n", a.name, n));
-    }
-    let amp_path = dir.join(format!("{sample}.AMPLICONsummary.txt"));
-    fs::write(&amp_path, amplicon_lines).with_context(|| format!("writing {}", amp_path.display()))?;
-    let sample_path = dir.join(format!("{sample}.SAMPLEsummary.txt"));
-    fs::write(
-        &sample_path,
-        format!("Input\t{}\nNo Dimers\t{}\nAmplicons\t{}\n", counts.stats.input_pairs, counts.stats.no_dimers, total),
-    )
-    .with_context(|| format!("writing {}", sample_path.display()))?;
-    Ok(())
-}
-
-/// Options for streaming `demux_to_evidence` (no filesystem I/O).
-pub struct StreamOptions {
-    pub min_len: usize,
-    pub quality: i32,
-    pub nextseq: bool,
-    /// Optional chemistry policy (`Auto`, `TwoColour`, `FourColour`). When `None`, falls back to `nextseq`.
-    pub chemistry: Option<ChemistryMode>,
-    pub errors: f64,
-    pub filter: FilterParams,
-}
-
-impl Default for StreamOptions {
-    fn default() -> Self {
-        Self {
-            min_len: 100,
-            quality: 20,
-            nextseq: false,
-            chemistry: None,
-            errors: 0.0,
-            filter: FilterParams {
-                trim_left: 1,
-                trunc_q: 5,
-                min_len: 75,
-                max_ee: 3.0,
-                rm_phix: true,
-            },
-        }
-    }
-}
-
-/// Summary statistics produced by `demux_to_evidence`.
-pub struct DemuxSummary {
-    pub input_pairs: u64,
-    pub no_dimers: u64,
-    pub amplicon_pairs: u64,
-    pub filtered_pairs: u64,
-    pub loci_with_reads: usize,
-    pub merged_pairs: u64,
-    pub dropped_pairs: u64,
-    pub stats: DemuxStats,
-    pub meta: FastqMetadata,
-}
-
-/// Fused streaming demux + trim + DADA2 filter + derep + Pass-1 pair merging from arbitrary `Read`
-/// streams (auto-detecting gzip). Produces the exact same `Vec<LocusEvidence>` as running
-/// `twain demux --derep-dir` followed by `twain call` Pass 1, with zero disk I/O.
+/// Fused streaming demux + preprocessing + derep + Pass 1 from arbitrary `Read` streams
+/// (auto-detecting gzip), with no filesystem I/O. Produces the same `Vec<LocusEvidence>` as
+/// `twain demux --level1-dir` for the same sample, panel and parameters.
 pub fn demux_to_evidence(
     r1: Box<dyn std::io::Read>,
     r2: Box<dyn std::io::Read>,
     sample: &str,
     amplicon_info_tsv: &str,
     reference_fasta: Option<&str>,
-    opts: &StreamOptions,
+    params: &PreprocessParams,
 ) -> Result<(Vec<LocusEvidence>, DemuxSummary)> {
-    let amplicons = load_amplicons_str(amplicon_info_tsv, "amplicon_info")?;
-    let ref_lens: HashMap<String, usize> = match reference_fasta {
-        Some(text) => crate::annotate::read_fasta_str(text)
-            .into_iter()
-            .map(|(name, seq)| (name.split_whitespace().next().unwrap_or("").to_string(), seq.len()))
-            .collect(),
-        None => HashMap::new(),
-    };
-    let ctx = DemuxContext::from_parts(amplicons, ref_lens, opts.errors, true);
-    let phix = ctx.phix.as_ref().expect("phix built when need_derep = true");
-    let mut dereps: Vec<AmpliconDerep> = Vec::new();
-    dereps.resize_with(ctx.sink_names.len(), Default::default);
-
-    let mut rd1 = Reader::from_reader(r1, &format!("{sample}_R1"))?;
-    let mut rd2 = Reader::from_reader(r2, &format!("{sample}_R2"))?;
-    let mode = effective_chemistry(opts.chemistry, opts.nextseq);
-    let (mut meta, buffered, first_run_prefix) = resolve_pair_stream_chemistry(
-        mode,
-        &mut rd1,
-        &mut rd2,
-        &format!("{sample}_R1"),
-        &format!("{sample}_R2"),
-    )?;
-    let use_nextseq = meta.nextseq_used;
-    let mut buffered_iter = buffered.into_iter();
-    let (mut a, mut b) = (Record::default(), Record::default());
-    let min = opts.min_len;
-    let (mut qual_min, mut qual_max) = (u8::MAX, 0u8);
-    let mut stats = DemuxStats::default();
-
-    loop {
-        if let Some((ba, bb)) = buffered_iter.next() {
-            a = ba;
-            b = bb;
-        } else {
-            let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
-            match (more1, more2) {
-                (false, false) => break,
-                (true, true) => {}
-                _ => bail!("{sample}: R1 and R2 have different numbers of reads"),
-            }
-        }
-        if !meta.multiple_runs_in_file {
-            if let (Some(ref exp), Some(cur)) = (&first_run_prefix, chemistry::run_prefix_bytes(&a.head)) {
-                if cur != exp.as_slice() {
-                    meta.multiple_runs_in_file = true;
-                }
-            }
-        }
-        if mate_id(&a.head) != mate_id(&b.head) {
-            bail!(
-                "read names differ between mates: {} vs {}",
-                String::from_utf8_lossy(&a.head),
-                String::from_utf8_lossy(&b.head)
-            );
-        }
-        stats.input_pairs += 1;
-        if stats.input_pairs <= QUAL_CHECK_READS {
-            for &q in a.qual.iter().chain(&b.qual) {
-                qual_min = qual_min.min(q);
-                qual_max = qual_max.max(q);
-            }
-            if stats.input_pairs == QUAL_CHECK_READS {
-                check_phred33(qual_min, qual_max)?;
-            }
-        }
-
-        let (mut v1, mut v2) = (View::whole(&a), View::whole(&b));
-        let c1 = ctx.dimer1.cut(v1.seq(&a));
-        let c2 = ctx.dimer2.cut(v2.seq(&b));
-        if let Some(c) = c1 {
-            v1 = v1.sub((0, c));
-        }
-        if let Some(c) = c2 {
-            v2 = v2.sub((0, c));
-        }
-        if v1.len() < min || v2.len() < min || (c1.is_some() && c2.is_some()) {
-            stats.dropped_dimer += 1;
-            continue;
-        }
-        stats.no_dimers += 1;
-
-        v1 = quality_trimmed(v1, &a, opts.quality, use_nextseq);
-        v2 = quality_trimmed(v2, &b, opts.quality, use_nextseq);
-        let hit = ctx.fwd.find(v1.seq(&a));
-        if let Some((_, removed)) = hit {
-            v1 = v1.sub((removed.min(v1.len()), v1.len()));
-        }
-        v1 = n_trimmed(v1, &a);
-        v2 = n_trimmed(v2, &b);
-        if v1.len() < min || v2.len() < min {
-            stats.dropped_short_after_trim += 1;
-            continue;
-        }
-        let Some((i, _)) = hit else {
-            stats.dropped_no_fwd_primer += 1;
-            continue;
-        };
-
-        v2 = quality_trimmed(v2, &b, opts.quality, use_nextseq);
-        v1 = quality_trimmed(v1, &a, opts.quality, use_nextseq);
-        let rev = &ctx.rev_of[i];
-        let matched = rev.locate(v2.seq(&b)).is_some();
-        if matched {
-            v2 = v2.sub((rev.len(), v2.len()));
-        }
-        v2 = n_trimmed(v2, &b);
-        v1 = n_trimmed(v1, &a);
-        if !matched {
-            stats.dropped_no_rev_primer += 1;
-            continue;
-        }
-        if v1.len() < min || v2.len() < min {
-            stats.dropped_short_after_trim += 1;
-            continue;
-        }
-
-        let k = ctx.sink_of[i];
-        stats.demuxed_pairs += 1;
-        let d = &mut dereps[k];
-        d.reads_in += 1;
-        let (s1, q1, s2, q2) = (v1.seq(&a), v1.qual(&a), v2.seq(&b), v2.qual(&b));
-        match filter_pair_detailed(s1, q1, s2, q2, &opts.filter, phix) {
-            Ok((w1, w2)) => {
-                d.reads_out += 1;
-                stats.filtered_pairs += 1;
-                let f = d.fwd.push(&s1[w1.0..w1.1], &q1[w1.0..w1.1]);
-                let r = d.rev.push(&s2[w2.0..w2.1], &q2[w2.0..w2.1]);
-                d.pairs.push(f, r);
-            }
-            Err(FilterReject::Short) => stats.filter_dropped_short += 1,
-            Err(FilterReject::AmbiguousBase) => stats.filter_dropped_n += 1,
-            Err(FilterReject::MaxEe) => stats.filter_dropped_ee += 1,
-            Err(FilterReject::Phix) => stats.filter_dropped_phix += 1,
-        }
+    params.validate()?;
+    let mut panel = Panel::from_tsv_str(amplicon_info_tsv, "amplicon_info")?;
+    if let Some(fasta) = reference_fasta {
+        panel = panel.with_reference_str(fasta)?;
     }
-    if stats.input_pairs < QUAL_CHECK_READS && stats.input_pairs > 0 {
-        check_phred33(qual_min, qual_max)?;
-    }
-
-    let mut ev = Vec::new();
-    let (mut merged_pairs, mut dropped_pairs) = (0u64, 0u64);
-    for (name, d) in ctx.sink_names.iter().zip(dereps) {
-        if d.reads_out == 0 {
-            continue;
-        }
-        let le = ctx.build_evidence(sample, name, &d);
-        drop(d);
-        merged_pairs += le.pairs_in - le.pairs_dropped;
-        dropped_pairs += le.pairs_dropped;
-        ev.push(le);
-    }
-    ev.sort_by(|x, y| x.locus.cmp(&y.locus));
-    let summary = DemuxSummary {
-        input_pairs: stats.input_pairs,
-        no_dimers: stats.no_dimers,
-        amplicon_pairs: stats.demuxed_pairs,
-        filtered_pairs: stats.filtered_pairs,
-        loci_with_reads: ev.len(),
-        merged_pairs,
-        dropped_pairs,
-        stats,
-        meta,
-    };
-    Ok((ev, summary))
+    let ctx = DemuxContext::new(panel, params)?;
+    let (label1, label2) = (format!("{sample}_R1"), format!("{sample}_R2"));
+    let mut rd1 = Reader::from_reader(r1, &label1)?;
+    let mut rd2 = Reader::from_reader(r2, &label2)?;
+    let mut dereps = ctx.new_dereps();
+    let demux = demux_pairs(&ctx, params, &mut rd1, &mut rd2, &label1, &label2, &mut dereps)?;
+    let ev = ctx.evidence(sample, dereps, params);
+    let pass1 = Pass1Totals::from_evidence(&ev);
+    Ok((ev, DemuxSummary { demux, pass1 }))
 }
 
 #[cfg(test)]
@@ -1415,6 +1087,152 @@ mod tests {
         fs::write(&bad_id, format!("{}\t{}\tsub/dir\n", s1_r1.display(), s1_r2.display())).unwrap();
         assert!(load_manifest(&bad_id).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_identities() {
+        let mut s = DemuxStats {
+            input_pairs: 10,
+            dropped_no_fwd_primer: 1,
+            dropped_no_rev_primer: 1,
+            dropped_mismatched_primers: 1,
+            dropped_ambiguous_primer: 1,
+            demuxed_pairs: 6,
+            trimmed_readthrough: 2,
+            dropped_short: 1,
+            dropped_phix: 1,
+            filtered_pairs: 4,
+        };
+        assert!(s.is_consistent());
+        s.trimmed_readthrough = 7;
+        assert!(!s.is_consistent());
+        s.trimmed_readthrough = 0;
+        s.filtered_pairs = 3;
+        assert!(!s.is_consistent());
+    }
+
+    #[test]
+    fn params_validation() {
+        assert!(PreprocessParams::default().validate().is_ok());
+        let bad = |f: fn(&mut PreprocessParams)| {
+            let mut p = PreprocessParams::default();
+            f(&mut p);
+            p.validate().unwrap_err().to_string()
+        };
+        assert!(bad(|p| p.quality = -1).contains("--quality"));
+        assert!(bad(|p| p.quality = 94).contains("--quality"));
+        assert!(bad(|p| p.min_len = 0).contains("--min-len"));
+        assert!(bad(|p| p.max_ee = 0.0).contains("--max-ee"));
+    }
+
+    fn rc(s: &[u8]) -> Vec<u8> {
+        iupac::revcomp(s)
+    }
+
+    /// Deterministic ACGT sequence.
+    fn random_seq(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x >> 33) as usize % 4]
+            })
+            .collect()
+    }
+
+    fn gz(text: &str) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+        let mut e = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(text.as_bytes()).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn file_and_stream_paths_agree() {
+        let f1 = random_seq(20, 1);
+        let r1p = random_seq(20, 2);
+        let f2 = random_seq(20, 3);
+        let r2p = random_seq(20, 4);
+        let ins1 = random_seq(180, 5);
+        let ins2 = random_seq(60, 6); // short amplicon: read-through on both mates
+        let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
+        let tsv = format!(
+            "target_name\tfwd_primer\trev_primer\tchrom\tinsert_start\tinsert_end\n\
+             A\t{}\t{}\tc\t100\t280\nB\t{}\t{}\tc\t500\t560\n",
+            String::from_utf8_lossy(&f1),
+            String::from_utf8_lossy(&r1p),
+            String::from_utf8_lossy(&f2),
+            String::from_utf8_lossy(&r2p),
+        );
+        let mut fq1 = String::new();
+        let mut fq2 = String::new();
+        let mut n = 0;
+        let mut push = |m1: Vec<u8>, m2: Vec<u8>, q: u8| {
+            let (m1, m2) = (&m1[..m1.len().min(150)], &m2[..m2.len().min(150)]);
+            let q1: String = (0..m1.len()).map(|i| if i % 37 == 5 { q as char } else { 'I' }).collect();
+            let q2: String = (0..m2.len()).map(|i| if i % 41 == 7 { q as char } else { 'F' }).collect();
+            fq1.push_str(&format!("@r{n} 1:N:0:A\n{}\n+\n{q1}\n", String::from_utf8_lossy(m1)));
+            fq2.push_str(&format!("@r{n} 2:N:0:A\n{}\n+\n{q2}\n", String::from_utf8_lossy(m2)));
+            n += 1;
+        };
+        let pair = |f: &[u8], ins: &[u8], r: &[u8]| {
+            let m1 = [f, ins, &rc(r), adapter].concat();
+            let m2 = [r, &rc(ins), &rc(f), adapter].concat();
+            (m1, m2)
+        };
+        for k in 0..30u8 {
+            let (a1, a2) = pair(&f1, &ins1, &r1p);
+            push(a1, a2, b'#' + k % 20);
+            let (b1, b2) = pair(&f2, &ins2, &r2p);
+            push(b1, b2, b'+');
+            push(random_seq(150, 100 + k as u64), random_seq(150, 200 + k as u64), b'I');
+            let (c1, _) = pair(&f1, &ins1, &r1p);
+            let (_, c2) = pair(&f2, &ins2, &r2p);
+            push(c1, c2, b'I'); // chimera
+        }
+
+        let dir = std::env::temp_dir().join(format!("twain_demux_parity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (p1, p2, pa) = (dir.join("S_R1.fastq.gz"), dir.join("S_R2.fastq.gz"), dir.join("amp.tsv"));
+        let (g1, g2) = (gz(&fq1), gz(&fq2));
+        fs::write(&p1, &g1).unwrap();
+        fs::write(&p2, &g2).unwrap();
+        fs::write(&pa, &tsv).unwrap();
+
+        let params = PreprocessParams::default();
+        let ctx = load_context(&pa, None, &params).unwrap();
+        let job = SampleJob { sample: "S".into(), r1: p1, r2: p2, fastq_bytes: 0 };
+        let cfg = SampleConfig { derep_dir: None, emit_evidence: true, params: &params };
+        let (file_ev, file_demux) = process_sample(&ctx, &job, &cfg).unwrap();
+        let file_ev = file_ev.unwrap();
+
+        let (stream_ev, summary) = demux_to_evidence(
+            Box::new(std::io::Cursor::new(g1)),
+            Box::new(std::io::Cursor::new(g2)),
+            "S",
+            &tsv,
+            None,
+            &params,
+        )
+        .unwrap();
+
+        assert_eq!(file_demux, summary.demux);
+        let s = summary.demux.stats;
+        assert!(s.is_consistent());
+        assert_eq!(s.input_pairs, 120);
+        assert_eq!(s.dropped_mismatched_primers, 30);
+        assert_eq!(s.dropped_no_fwd_primer, 30);
+        assert_eq!(s.demuxed_pairs, 60);
+        assert!(s.trimmed_readthrough >= 30);
+        assert_eq!(s.filtered_pairs, summary.pass1.pairs_in);
+        assert_eq!(file_ev.len(), 2);
+        assert_eq!(call::encode_evidence(&file_ev).unwrap(), call::encode_evidence(&stream_ev).unwrap());
+        assert_eq!(summary.pass1, Pass1Totals::from_evidence(&file_ev));
         let _ = fs::remove_dir_all(&dir);
     }
 }

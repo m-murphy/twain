@@ -29,10 +29,11 @@ export function FunnelCard({
   const [showWorst, setShowWorst] = useState(false);
   const total = Math.max(1, funnel.input);
   const segments = [
-    { label: "Merged", count: funnel.merged, color: "var(--brand)" },
-    { label: "Dimers", count: funnel.dimers, color: "var(--warn)" },
-    { label: "No primer / short", count: funnel.primerOrTrim, color: "#8b5cf6" },
-    { label: "Filter (EE / N / PhiX)", count: funnel.filterDrops, color: "var(--err)" },
+    { label: "Kept (merged / joined)", count: funnel.kept, color: "var(--brand)" },
+    { label: "No primer", count: funnel.noPrimer, color: "#8b5cf6" },
+    { label: "Primer mismatch / ambiguous", count: funnel.primerMismatch, color: "var(--warn)" },
+    { label: "Short / PhiX", count: funnel.shortOrPhix, color: "var(--fg-3)" },
+    { label: "Low quality (EE / N)", count: funnel.lowQuality, color: "var(--err)" },
     { label: "Unmerged", count: funnel.unmerged, color: "var(--bd-strong)" },
   ];
 
@@ -55,8 +56,8 @@ export function FunnelCard({
       <div className="card-head" style={{ marginBottom: 10 }}>
         <div className="card-title">Read-Loss Funnel</div>
         <span style={{ fontSize: 12, color: "var(--fg-2)", fontFamily: "var(--f-mono)" }}>
-          {funnel.input.toLocaleString()} input → {funnel.merged.toLocaleString()} merged (
-          {fmtPct(pct(funnel.merged, total))})
+          {funnel.input.toLocaleString()} input → {funnel.kept.toLocaleString()} kept (
+          {fmtPct(pct(funnel.kept, total))})
         </span>
       </div>
 

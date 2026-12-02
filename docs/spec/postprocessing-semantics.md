@@ -327,6 +327,16 @@ Notes:
   strings. **[emp]**
 - `score` is written as described in 2.1.
 
+**twain ≥ `pass1=5` (not part of v1.0):** ASVs are full primer-to-primer inserts, because twain no
+longer applies `trimLeft = 1`. The bundled MAD4HatTeR reference records are pre-trimmed by 1 bp at
+each end, so for each locus annotate computes the overhang `d = insert_len − fasta_len` from
+`amplicon_info`'s `insert_start`/`insert_end` (`insert_len = insert_end − insert_start`). When
+`1 ≤ d ≤ 4`, it clips `d` bases from the N-stripped ASV before the global alignment, trying every
+split between the two ends and keeping the best score (ties: most even split, then fewest bases
+clipped on the left). The aligner itself is unchanged. Coordinates in `refseq`, the masks and the
+pseudo-CIGARs therefore stay 1-based in the pre-trimmed reference record, and a reference-identical
+ASV gets the pseudo-CIGAR `.`. With `d = 0` or no insert columns, alignment is exactly as above.
+
 ### 3.3 FILTER_ASVS (`bin/filter_asv_process.sh`)
 
 ```

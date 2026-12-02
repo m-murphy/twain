@@ -77,6 +77,40 @@ function assertEqualText(label, expected, actual) {
   }
 }
 
+// §C9 summary keys, in order.
+const SUMMARY_KEYS = [
+  'input_pairs', 'dropped_no_fwd_primer', 'dropped_no_rev_primer', 'dropped_mismatched_primers',
+  'dropped_ambiguous_primer', 'demuxed_pairs', 'trimmed_readthrough', 'dropped_short', 'dropped_phix',
+  'filtered_pairs', 'loci_with_reads', 'haplotypes', 'pairs_in', 'pairs_merged', 'pairs_joined',
+  'pairs_dropped_short', 'pairs_dropped_overlap', 'pairs_dropped_n', 'pairs_dropped_ee', 'evidence_bytes',
+  'nextseq_used', 'chemistry_source', 'instrument_id', 'platform', 'flowcell_id', 'sequencing_run',
+  'multiple_runs_in_file',
+];
+
+function assertSummary(sample, sum) {
+  const keys = Object.keys(sum);
+  if (JSON.stringify(keys) !== JSON.stringify(SUMMARY_KEYS)) {
+    console.error(`FAIL ${sample}: summary keys ${JSON.stringify(keys)}`);
+    process.exit(1);
+  }
+  const demuxIn =
+    sum.dropped_no_fwd_primer + sum.dropped_no_rev_primer + sum.dropped_mismatched_primers +
+    sum.dropped_ambiguous_primer + sum.demuxed_pairs;
+  const pass1In =
+    sum.pairs_merged + sum.pairs_joined + sum.pairs_dropped_short + sum.pairs_dropped_overlap +
+    sum.pairs_dropped_n + sum.pairs_dropped_ee;
+  const ok =
+    sum.input_pairs === demuxIn &&
+    sum.demuxed_pairs === sum.dropped_short + sum.dropped_phix + sum.filtered_pairs &&
+    sum.trimmed_readthrough <= sum.demuxed_pairs &&
+    sum.filtered_pairs === sum.pairs_in &&
+    sum.pairs_in === pass1In;
+  if (!ok) {
+    console.error(`FAIL ${sample}: read-loss identities do not hold: ${JSON.stringify(sum)}`);
+    process.exit(1);
+  }
+}
+
 const dataDir = process.argv[2] || DEFAULT_DATA_DIR;
 const samples = DEFAULT_SAMPLES.filter((s) =>
   fs.existsSync(path.join(dataDir, `${s}_R1.fastq.gz`)) &&
@@ -126,9 +160,8 @@ for (const s of samples) {
       '-1', path.join(dataDir, `${s}_R1.fastq.gz`),
       '-2', path.join(dataDir, `${s}_R2.fastq.gz`),
       '-a', AMPLICON_INFO,
-      '--nextseq',
+      '--chemistry', 'auto',
       '--derep-dir', nativeDerep,
-      '--no-fastq',
     ],
     { cwd: tmp, stdio: 'pipe' }
   );
@@ -193,6 +226,22 @@ fs.mkdirSync(opfsDir, { recursive: true });
 const streamStats = { chunks: 0, bytes: 0 };
 let totalEvidenceBytes = 0;
 
+// Unknown demux option keys are rejected (stale callers fail loudly).
+for (const stale of [{ nextseq: true }, { errors: 1 }, { trim_left: 1 }]) {
+  let threw = false;
+  try {
+    wasm.demux_and_merge_stream(() => new Uint8Array(0), () => new Uint8Array(0), 'x', ampliconInfoText, null,
+      JSON.stringify(stale));
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    console.error(`FAIL demux options ${JSON.stringify(stale)} were accepted`);
+    process.exit(1);
+  }
+}
+console.log('  PASS stale demux option keys rejected');
+
 const tWasmDemux0 = performance.now();
 for (const s of samples) {
   const r1 = makeFileChunkReader(path.join(dataDir, `${s}_R1.fastq.gz`), streamStats);
@@ -204,12 +253,13 @@ for (const s of samples) {
       s,
       ampliconInfoText,
       referenceFastaText,
-      JSON.stringify({ nextseq: true })
+      JSON.stringify({ chemistry: 'auto' })
     );
     const bytes = out.evidence_bytes;
     const sum = JSON.parse(out.summary_json);
+    assertSummary(s, sum);
     totalEvidenceBytes += bytes.length;
-    fs.writeFileSync(path.join(opfsDir, `${s}.tpe1`), bytes);
+    fs.writeFileSync(path.join(opfsDir, `${s}.tpe2`), bytes);
     out.free();
     console.log(
       `  [WASM demux+P1] ${s}: ${sum.input_pairs.toLocaleString()} pairs -> ` +
@@ -226,11 +276,11 @@ const tWasmDemux = performance.now() - tWasmDemux0;
 const tWasmCal0 = performance.now();
 const calBuilder = new wasm.WasmCalibrationBuilder('POC_RUN', 50);
 for (const s of samples) {
-  calBuilder.observe_majors(fs.readFileSync(path.join(opfsDir, `${s}.tpe1`)));
+  calBuilder.observe_majors(fs.readFileSync(path.join(opfsDir, `${s}.tpe2`)));
 }
 calBuilder.begin_counts();
 for (const s of samples) {
-  calBuilder.observe_counts(fs.readFileSync(path.join(opfsDir, `${s}.tpe1`)));
+  calBuilder.observe_counts(fs.readFileSync(path.join(opfsDir, `${s}.tpe2`)));
 }
 const wasmCalTsv = calBuilder.finish();
 const tWasmCal = performance.now() - tWasmCal0;
@@ -242,7 +292,7 @@ let wasmClusters = wasm.clusters_header();
 let wasmCalls = wasm.calls_header();
 let wasmSamples = wasm.samples_header();
 for (const s of samples) {
-  const evBytes = fs.readFileSync(path.join(opfsDir, `${s}.tpe1`));
+  const evBytes = fs.readFileSync(path.join(opfsDir, `${s}.tpe2`));
   const res = caller.call_sample(s, evBytes, undefined);
   wasmClusters += res.clusters_rows;
   wasmCalls += res.calls_rows;

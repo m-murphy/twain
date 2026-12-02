@@ -12,31 +12,42 @@ export interface FastqMeta {
   multiple_runs_in_file: boolean;
 }
 
+/**
+ * Per-sample demux + Pass-1 summary from the WASM (§C9), plus the sample name. Identities:
+ * `input_pairs = dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers +
+ * dropped_ambiguous_primer + demuxed_pairs`, `demuxed_pairs = dropped_short + dropped_phix +
+ * filtered_pairs`, and `pairs_in = pairs_merged + pairs_joined + pairs_dropped_short +
+ * pairs_dropped_overlap + pairs_dropped_n + pairs_dropped_ee`.
+ */
 export interface DemuxSummary {
   sample: string;
   input_pairs: number;
-  no_dimers: number;
-  amplicon_pairs: number;
-  filtered_pairs: number;
-  loci_with_reads: number;
-  merged_pairs: number;
-  dropped_pairs: number;
-  evidence_bytes: number;
-  dropped_dimer: number;
   dropped_no_fwd_primer: number;
   dropped_no_rev_primer: number;
-  dropped_short_after_trim: number;
-  filter_dropped_short: number;
-  filter_dropped_n: number;
-  filter_dropped_ee: number;
-  filter_dropped_phix: number;
-  nextseq_used?: boolean;
-  chemistry_source?: string;
-  instrument_id?: string | null;
-  platform?: string | null;
-  flowcell_id?: string | null;
-  sequencing_run?: string | null;
-  multiple_runs_in_file?: boolean;
+  dropped_mismatched_primers: number;
+  dropped_ambiguous_primer: number;
+  demuxed_pairs: number;
+  trimmed_readthrough: number;
+  dropped_short: number;
+  dropped_phix: number;
+  filtered_pairs: number;
+  loci_with_reads: number;
+  haplotypes: number;
+  pairs_in: number;
+  pairs_merged: number;
+  pairs_joined: number;
+  pairs_dropped_short: number;
+  pairs_dropped_overlap: number;
+  pairs_dropped_n: number;
+  pairs_dropped_ee: number;
+  evidence_bytes: number;
+  nextseq_used: boolean;
+  chemistry_source: string;
+  instrument_id: string | null;
+  platform: string | null;
+  flowcell_id: string | null;
+  sequencing_run: string | null;
+  multiple_runs_in_file: boolean;
 }
 
 export interface CallSummary {
@@ -70,7 +81,6 @@ export interface SampleMeta {
 
 export interface RunOptions {
   chemistry: ChemistryMode;
-  nextseq: boolean;
   log10p: number;
   dbWeight: number;
   kappa: number;
@@ -87,7 +97,6 @@ export interface RunOptions {
 
 export const DEFAULT_RUN_OPTIONS: RunOptions = {
   chemistry: "auto",
-  nextseq: true,
   log10p: 5.0,
   dbWeight: 1.0,
   kappa: 0.03,
@@ -209,13 +218,15 @@ export interface QcVerdictReason {
     | { tab: "loci"; pool?: string; status?: "all" | "warn" | "low" };
 }
 
+/** Read-loss funnel (§C10). The six stages after `input` sum to `input` exactly. */
 export interface FunnelTotals {
   input: number;
-  merged: number;
-  dimers: number;
-  primerOrTrim: number;
-  filterDrops: number;
-  unmerged: number;
+  kept: number; // pairs_merged + pairs_joined
+  noPrimer: number; // dropped_no_fwd_primer + dropped_no_rev_primer
+  primerMismatch: number; // dropped_mismatched_primers + dropped_ambiguous_primer
+  shortOrPhix: number; // dropped_short + dropped_phix
+  lowQuality: number; // pairs_dropped_ee + pairs_dropped_n
+  unmerged: number; // pairs_dropped_short + pairs_dropped_overlap
 }
 
 export interface RunQcSummary {

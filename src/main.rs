@@ -1,4 +1,6 @@
-use twain::{annotate, call, contam, db, demux, filter, pass2, provenance};
+use twain::chemistry::ChemistryMode;
+use twain::primers::PrimerErrors;
+use twain::{annotate, call, contam, db, demux, pass2, provenance};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -11,6 +13,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once per process; boxing the large `Call` variant would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Build an allele-database snapshot (prior odds per haplotype) from level-1 evidence.
@@ -163,90 +167,57 @@ enum Command {
         #[arg(long, default_value_t = 2.0)]
         max_neg_log10: f64,
     },
-    /// Demultiplex, trim, filter, and (with `--level1-dir`) fuse Pass 1 straight to Level-1 Parquet.
-    ///
-    /// Accepts either a single pair (`-1`/`-2`) or a multi-sample TSV manifest (`--manifest`,
-    /// `r1\tr2[\tsample_id]`) processed in parallel across `-t` threads with bounded memory.
-    /// DADA2/cutadapt compatibility outputs (`--write-fastq` and `--derep-dir`) are opt-in when
-    /// running fused `--level1-dir` or `--manifest` mode.
+    /// Demultiplex paired FASTQs by joint primer-pair matching, trim read-through and low-quality
+    /// 3' ends, screen phiX, dereplicate, and (with --level1-dir) run Pass 1 straight to Level-1
+    /// Parquet. Accepts one pair (-1/-2) or a TSV manifest (r1, r2[, sample]) processed in parallel.
     Demux {
         #[arg(short = '1', long, required_unless_present = "manifest", requires = "r2", conflicts_with = "manifest")]
         r1: Option<PathBuf>,
         #[arg(short = '2', long, requires = "r1", conflicts_with = "manifest")]
         r2: Option<PathBuf>,
         /// Tab-separated manifest (`r1_path\tr2_path[\tsample_id]`) for multi-sample parallel
-        /// execution with shared primer matchers and bounded memory.
+        /// execution with a shared panel and bounded memory.
         #[arg(long, conflicts_with_all = ["r1", "r2"])]
         manifest: Option<PathBuf>,
-        /// Amplicon table with target_name, fwd_primer and rev_primer columns.
+        /// Amplicon table: target_name, fwd_primer, rev_primer (+ optional chrom, insert_start,
+        /// insert_end, 0-based half-open primer-exclusive insert coordinates).
         #[arg(short = 'a', long)]
         amplicon_info: PathBuf,
-        /// Panel reference FASTA (insert sequences per target, used by fused `--level1-dir`).
+        /// Panel reference FASTA; sets the expected insert length when amplicon_info lacks insert_*.
         #[arg(long)]
         reference: Option<PathBuf>,
-        /// Fused Pass 1: write `pass1=4` Level-1 Parquet directly from FASTQs without writing
-        /// intermediate `.derep.{bin,tsv}` stores or per-amplicon FASTQs.
+        /// Write Level-1 Parquet (fused Pass 1) under this directory.
         #[arg(long)]
         level1_dir: Option<PathBuf>,
-        /// Run name for `--level1-dir` partition (required with `-1/-2`; defaults to manifest
-        /// parent directory name in `--manifest` mode).
+        /// Run name for --level1-dir (required with -1/-2; default: the manifest's parent directory).
         #[arg(long)]
         run_name: Option<String>,
-        /// Directory for `<sample>.SAMPLEsummary.txt` and `<sample>.AMPLICONsummary.txt`
-        /// (defaults to current directory in `-1/-2` mode; optional in `--manifest` mode).
-        #[arg(long)]
-        summary_dir: Option<PathBuf>,
-        /// Output directory for per-amplicon FASTQs when `--write-fastq` is enabled.
-        #[arg(short = 'o', long, default_value = "demultiplexed_fastqs")]
-        out_dir: PathBuf,
-        /// Discard pairs where either read is shorter than this after trimming.
-        #[arg(short = 'm', long, default_value_t = 100)]
-        min_len: usize,
-        /// Quality cutoff for 3' trimming.
-        #[arg(short = 'q', long, default_value_t = 20)]
-        quality: i32,
-        /// Use two-colour (NextSeq/NovaSeq) quality trimming, which also trims poly-G tails.
-        #[arg(short = 'g', long)]
-        nextseq: bool,
-        /// Per-file chemistry mode: `auto` (detect from FASTQ header / Q-bins / poly-G),
-        /// `2colour` (poly-G trim), or `4colour` (standard trim). Overrides `--nextseq` when set.
-        #[arg(long, value_name = "MODE")]
-        chemistry: Option<String>,
-        /// Maximum primer/adapter errors (cutadapt -e): a rate below 1, a count from 1 up.
-        /// Mismatches only.
-        #[arg(short = 'e', long, default_value_t = 0.0)]
-        errors: f64,
-        /// Opt-in DADA2 compatibility: also write `<sample>.derep.{bin,tsv}` stores here
-        /// (for `R/dada_overlaps.R` or `twain call --derep-dir`).
+        /// Also write <sample>.derep.{bin,tsv} stores here (for `twain call --derep-dir` or DADA2).
         #[arg(long)]
         derep_dir: Option<PathBuf>,
-        /// Opt-in cutadapt/DADA2 compatibility: write per-amplicon `.fastq.gz` files to `-o`.
-        #[arg(long, conflicts_with = "no_fastq")]
-        write_fastq: bool,
-        /// Don't write per-amplicon FASTQs (default whenever `--level1-dir`, `--derep-dir`, or
-        /// `--manifest` is set; kept for script compatibility).
-        #[arg(long, conflicts_with = "write_fastq")]
-        no_fastq: bool,
-        /// filterAndTrim trimLeft: bases removed from the start of each read.
-        #[arg(long, default_value_t = 1)]
-        trim_left: usize,
-        /// filterAndTrim truncQ: truncate each read at its first base with quality <= this.
-        #[arg(long, default_value_t = 5)]
-        trunc_q: u8,
-        /// filterAndTrim minLen: discard pairs with a read shorter than this after trimming.
-        #[arg(long, default_value_t = 75)]
-        filter_min_len: usize,
-        /// filterAndTrim maxEE: discard pairs with a read above this many expected errors.
-        #[arg(long, default_value_t = 3.0)]
+        /// Per-file chemistry: auto (detect from header / Q-bins / poly-G), 2colour, or 4colour.
+        #[arg(long, default_value = "auto", value_name = "MODE")]
+        chemistry: String,
+        /// Primer mismatches allowed per primer: 0 = exact, an integer ≥ 1 = count, 0 < x < 1 = rate.
+        #[arg(short = 'e', long, default_value_t = 1.0)]
+        primer_errors: f64,
+        /// Quality cutoff for the single 3' trim.
+        #[arg(short = 'q', long, default_value_t = demux::DEFAULT_QUALITY)]
+        quality: i32,
+        /// Drop pairs where either read is shorter than this after trimming.
+        #[arg(short = 'm', long, default_value_t = demux::DEFAULT_MIN_LEN)]
+        min_len: usize,
+        /// Pass-1 expected-error cap per merged pair (overlap-aware). Used with --level1-dir.
+        #[arg(long, default_value_t = call::DEFAULT_MAX_EE)]
         max_ee: f64,
-        /// Keep reads that match the phiX genome (filterAndTrim rm.phix = FALSE).
+        /// Keep reads that match the phiX genome.
         #[arg(long)]
         keep_phix: bool,
         /// Worker threads for `--manifest` mode.
         #[arg(short = 't', long, default_value_t = 1)]
         threads: usize,
         /// Soft cap (MiB) on concurrent compressed R1+R2 FASTQ bytes in flight across `--manifest`
-        /// workers (0 = unlimited; default 4096 MiB).
+        /// workers (0 = unlimited).
         #[arg(long, default_value_t = demux::DEFAULT_MAX_INFLIGHT_MB)]
         max_inflight_mb: u64,
     },
@@ -305,12 +276,13 @@ enum Command {
         /// Skip pass 1: read this level-1 directory (the run named by --run-name) instead.
         #[arg(long, conflicts_with = "derep_dir")]
         from_level1: Option<PathBuf>,
-        /// Amplicon table with a target_name column.
+        /// Amplicon table: target_name, fwd_primer, rev_primer (+ optional insert_start, insert_end,
+        /// which set each locus's expected merged length).
         #[arg(long)]
         amplicon_info: PathBuf,
-        /// Insert sequences per target (annotate's reference.fasta). Sets each locus's merged
-        /// length, so the read overlap comes from the panel; without it, from the sample's
-        /// most common read pair.
+        /// Panel reference FASTA (annotate's reference.fasta). Sets a locus's expected merged
+        /// length when amplicon_info has no insert_* columns; without either, the read overlap
+        /// comes from the sample's most common read pair.
         #[arg(long)]
         reference: Option<PathBuf>,
         #[arg(short = 'o', long, default_value = "dada2.clusters.txt")]
@@ -325,6 +297,10 @@ enum Command {
         /// Run name for the level-1 partition (default: the parent of --derep-dir).
         #[arg(long)]
         run_name: Option<String>,
+        /// Pass-1 expected-error cap per merged read pair (overlap-aware). Default 3.0.
+        /// Only meaningful with --derep-dir; an error with --from-level1.
+        #[arg(long)]
+        max_ee: Option<f64>,
         /// Pass 2 with the error model (docs/design/caller.md) instead of the placeholder read and
         /// share thresholds. Defaults are the settings chosen on the training runs and checked on
         /// the NICD and AAD1017ZANZ hold-outs (RESEARCH.md §7): PCR jackpots and two-error
@@ -447,12 +423,16 @@ enum Command {
         /// Amplicon table with a target_name column (needed with --derep-dir).
         #[arg(long)]
         amplicon_info: Option<PathBuf>,
-        /// Insert sequences per target (needed with --derep-dir for panel overlaps).
+        /// Panel reference FASTA; sets the expected insert length when amplicon_info lacks insert_*.
         #[arg(long)]
         reference: Option<PathBuf>,
         /// Run name (required with --from-level1; defaults to parent of --derep-dir).
         #[arg(long)]
         run_name: Option<String>,
+        /// Pass-1 expected-error cap per merged read pair (overlap-aware). Default 3.0.
+        /// Only meaningful with --derep-dir; an error with --from-level1.
+        #[arg(long)]
+        max_ee: Option<f64>,
         /// Output calibration TSV file.
         #[arg(short = 'o', long, default_value = "calibration.tsv")]
         out: PathBuf,
@@ -462,6 +442,14 @@ enum Command {
         #[arg(short = 't', long, default_value_t = 1)]
         threads: usize,
     },
+}
+
+/// `--max-ee` on `call`/`calibrate-run`: Pass-1 only, so an error with `--from-level1`.
+fn resolve_max_ee(from_level1: bool, max_ee: Option<f64>) -> Result<f64> {
+    if from_level1 && max_ee.is_some() {
+        anyhow::bail!("--max-ee applies to Pass 1; --from-level1 reuses stored Pass-1 evidence");
+    }
+    call::validate_max_ee(max_ee.unwrap_or(call::DEFAULT_MAX_EE))
 }
 
 fn main() -> Result<()> {
@@ -582,6 +570,7 @@ fn main() -> Result<()> {
             evidence_dir,
             level1_dir,
             run_name,
+            max_ee,
             model,
             log10p,
             min_parent,
@@ -614,6 +603,7 @@ fn main() -> Result<()> {
             sample,
             threads,
         } => {
+            let max_ee = resolve_max_ee(from_level1.is_some(), max_ee)?;
             let min_reads = min_reads.unwrap_or(if model { 3 } else { 10 });
             let jackpot = if !no_jackpot {
                 let mut dens = std::collections::HashMap::new();
@@ -686,6 +676,7 @@ fn main() -> Result<()> {
                 }),
                 densities_path: if model && !no_jackpot { densities } else { None },
                 db_ref,
+                max_ee,
                 model: model.then_some(pass2::Params {
                     log10p,
                     min_share,
@@ -706,19 +697,24 @@ fn main() -> Result<()> {
             amplicon_info,
             reference,
             run_name,
+            max_ee,
             out,
             min_parent,
             threads,
-        } => call::calibrate_run(&call::CalibrateOptions {
-            derep_dir,
-            from_level1,
-            amplicon_info,
-            reference,
-            run_name,
-            out,
-            min_parent,
-            threads,
-        }),
+        } => {
+            let max_ee = resolve_max_ee(from_level1.is_some(), max_ee)?;
+            call::calibrate_run(&call::CalibrateOptions {
+                derep_dir,
+                from_level1,
+                amplicon_info,
+                reference,
+                run_name,
+                out,
+                min_parent,
+                threads,
+                max_ee,
+            })
+        }
         Command::Demux {
             r1,
             r2,
@@ -727,77 +723,47 @@ fn main() -> Result<()> {
             reference,
             level1_dir,
             run_name,
-            summary_dir,
-            out_dir,
-            min_len,
-            quality,
-            nextseq,
-            chemistry,
-            errors,
             derep_dir,
-            write_fastq,
-            no_fastq,
-            trim_left,
-            trunc_q,
-            filter_min_len,
+            chemistry,
+            primer_errors,
+            quality,
+            min_len,
             max_ee,
             keep_phix,
             threads,
             max_inflight_mb,
         } => {
-            let chemistry_mode = match chemistry.as_deref() {
-                Some(s) => Some(twain::chemistry::ChemistryMode::parse_str(s)?),
-                None => None,
-            };
-            let filter = filter::FilterParams {
-                trim_left,
-                trunc_q,
-                min_len: filter_min_len,
-                max_ee,
+            let params = demux::PreprocessParams {
+                chemistry: ChemistryMode::parse_str(&chemistry)?,
+                primer_errors: PrimerErrors::from_f64(primer_errors)?,
+                quality,
+                min_len,
                 rm_phix: !keep_phix,
+                max_ee: call::validate_max_ee(max_ee)?,
             };
+            params.validate()?;
             if let Some(manifest) = manifest {
-                // In batch/manifest mode, DADA2 FASTQ output is strictly opt-in via `--write-fastq`.
                 demux::run_batch(&demux::BatchOptions {
                     manifest,
                     amplicon_info,
                     reference,
-                    out_dir,
-                    summary_dir,
-                    min_len,
-                    quality,
-                    nextseq,
-                    chemistry: chemistry_mode,
-                    errors,
                     derep_dir,
                     level1_dir,
                     run_name,
-                    write_fastq,
-                    filter,
+                    params,
                     threads,
                     max_inflight_bytes: max_inflight_mb.saturating_mul(1024 * 1024),
                 })
             } else {
-                // Single-sample `-1/-2`: DADA2 FASTQs are opt-in whenever `--level1-dir` or
-                // `--derep-dir` is given; kept on by default only for standalone cutadapt replacement.
-                let emit_fastq = write_fastq || (!no_fastq && level1_dir.is_none() && derep_dir.is_none());
                 demux::run(&demux::Options {
                     r1: r1.expect("clap requires -1 unless --manifest is set"),
                     r2: r2.expect("clap requires -2 with -1"),
                     amplicon_info,
                     reference,
-                    out_dir,
-                    summary_dir,
-                    min_len,
-                    quality,
-                    nextseq,
-                    chemistry: chemistry_mode,
-                    errors,
                     derep_dir,
                     level1_dir,
                     run_name,
-                    write_fastq: emit_fastq,
-                    filter,
+                    params,
                 })
             }
         }
@@ -827,6 +793,75 @@ fn main() -> Result<()> {
                 out_dir,
                 intermediates,
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_ee_resolution() {
+        assert_eq!(resolve_max_ee(false, None).unwrap(), call::DEFAULT_MAX_EE);
+        assert_eq!(resolve_max_ee(false, Some(2.5)).unwrap(), 2.5);
+        assert_eq!(resolve_max_ee(true, None).unwrap(), call::DEFAULT_MAX_EE);
+        let e = resolve_max_ee(true, Some(3.0)).unwrap_err().to_string();
+        assert_eq!(e, "--max-ee applies to Pass 1; --from-level1 reuses stored Pass-1 evidence");
+        let e = resolve_max_ee(false, Some(0.0)).unwrap_err().to_string();
+        assert_eq!(e, "--max-ee must be a finite number > 0");
+    }
+
+    #[test]
+    fn max_ee_flag_parses_on_call_and_calibrate_run() {
+        let cli = Cli::try_parse_from(["twain", "call", "--derep-dir", "d", "--amplicon-info", "a", "--max-ee", "1.5"]).unwrap();
+        assert!(matches!(cli.command, Command::Call { max_ee: Some(x), .. } if x == 1.5));
+        let cli = Cli::try_parse_from(["twain", "calibrate-run", "--derep-dir", "d", "--max-ee", "2"]).unwrap();
+        assert!(matches!(cli.command, Command::CalibrateRun { max_ee: Some(x), .. } if x == 2.0));
+    }
+
+    fn demux_args(extra: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = ["twain", "demux", "-1", "a_R1.fq", "-2", "a_R2.fq", "-a", "amp.tsv", "--derep-dir", "d"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    }
+
+    #[test]
+    fn demux_flags_and_defaults() {
+        let cli = Cli::try_parse_from(demux_args(&[])).unwrap();
+        let Command::Demux { chemistry, primer_errors, quality, min_len, max_ee, keep_phix, threads, .. } = cli.command
+        else {
+            panic!("not demux")
+        };
+        assert_eq!(chemistry, "auto");
+        assert_eq!(primer_errors, 1.0);
+        assert_eq!((quality, min_len, threads), (20, 50, 1));
+        assert_eq!(max_ee, 3.0);
+        assert!(!keep_phix);
+        let cli = Cli::try_parse_from(demux_args(&["-e", "0", "--chemistry", "2colour", "-q", "15", "-m", "30", "--keep-phix"]))
+            .unwrap();
+        assert!(matches!(cli.command, Command::Demux { primer_errors, keep_phix: true, .. } if primer_errors == 0.0));
+    }
+
+    #[test]
+    fn removed_demux_flags_are_rejected() {
+        for flag in [
+            &["--nextseq"][..],
+            &["-g"],
+            &["--write-fastq"],
+            &["--no-fastq"],
+            &["-o", "x"],
+            &["--out-dir", "x"],
+            &["--summary-dir", "x"],
+            &["--trim-left", "1"],
+            &["--trunc-q", "5"],
+            &["--filter-min-len", "75"],
+            &["--errors", "1"],
+        ] {
+            assert!(Cli::try_parse_from(demux_args(flag)).is_err(), "{flag:?} should be rejected");
         }
     }
 }

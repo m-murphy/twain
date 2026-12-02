@@ -44,8 +44,8 @@ if has demux; then
   mkdir -p derep summaries
   ls "$FASTQ_DIR"/$GLOB | grep -v /Undetermined | while read -r r1; do echo "$r1"; done |
     xargs -P "$CPUS" -I{} bash -c 'r1="$1"; r2="${r1/_R1_001/_R2_001}"; cd summaries &&
-      "$2" demux -1 "$r1" -2 "$r2" -a "$3/amplicon_info.tsv" -m 100 -q 20 -e 0 --nextseq \
-        --max-ee 3 --no-fastq --derep-dir ../derep > /dev/null 2>> ../demux.err' _ {} "$TP" "$IN"
+      "$2" demux -1 "$r1" -2 "$r2" -a "$3/amplicon_info.tsv" -m 100 -q 20 --chemistry auto \
+        --derep-dir ../derep > /dev/null 2>> ../demux.err' _ {} "$TP" "$IN"
   stamp "demux done: $(ls derep/*.derep.tsv | wc -l) stores"
 fi
 
@@ -65,7 +65,7 @@ if has call; then
   mkdir -p "$CALL_LABEL/results"
   (cd "$CALL_LABEL/results" && "$TP" call --derep-dir "$OUT/derep" --amplicon-info "$IN/amplicon_info.tsv" \
     --reference "$IN/reference.fasta" --evidence-dir evidence --level1-dir "$OUT/level1" --run-name "$NAME" \
-    --threads "$CPUS" ${CALL_OPTS:-} > call.log 2>&1)
+    --max-ee 3 --threads "$CPUS" ${CALL_OPTS:-} > call.log 2>&1)
   annotate "$CALL_LABEL/results" "--no-collapse"
   stamp "call done"
 fi

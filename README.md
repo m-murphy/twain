@@ -3,7 +3,8 @@
 **Two-read Amplicon Inference** — paired-end amplicon haplotype calling with a physical error model, as a single Rust binary.
 
 `twain` started as a byte-for-byte rewrite of [mad4hatter](https://github.com/EPPIcenter/mad4hatter)
-v1.0's preprocessing and postprocessing (17× faster on the test set) and replaces DADA2 1.28 with a
+v1.0's preprocessing and postprocessing (17× faster on the test set). It now preprocesses paired
+reads natively instead of emulating cutadapt and `filterAndTrim`, and replaces DADA2 1.28 with a
 physical error model designed for low-input multiplexed panels and general paired-end amplicon
 sequencing: paired-read overlap resolution before calling, early-cycle PCR template jackpots,
 pre-PCR DNA damage, cross-run population priors, pinned batch-invariant run calibration (R7), and
@@ -13,7 +14,7 @@ per-call artifact flags and numeric scores.
 
 | Step | mad4hatter v1.0 | twain |
 |---|---|---|
-| Primer demultiplexing, trimming, filtering, dereplication | cutadapt + DADA2 `filterAndTrim`/`derepFastq` | `twain demux` |
+| Primer demultiplexing, read-through and quality trimming, phiX, dereplication | cutadapt + DADA2 `filterAndTrim`/`derepFastq` | native (`twain demux`) |
 | Pass 1 pair merging & write-once Level-1 Parquet store | — | `twain call --level1-dir` |
 | Cross-run field allele database (replaces pseudo-pooling) | DADA2 `pool = pseudo` | `twain db-build` |
 | Pinned run-level error calibration (batch-invariant R7) | — | `twain calibrate-run` |
@@ -34,11 +35,13 @@ round-trip batch invariance.
 ## Quickstart workflow
 
 ```sh
-# 1. Demultiplex, filter & dereplicate each sample's FASTQs (add --nextseq for NextSeq/NovaSeq)
+# 1. Demultiplex, trim & dereplicate each sample's FASTQs. Chemistry (2-colour NextSeq/NovaSeq
+#    or 4-colour MiSeq) is detected per file; --chemistry auto is the default.
 twain demux -1 SAMPLE_R1.fastq.gz -2 SAMPLE_R2.fastq.gz \
-  -a panel/v2/v2_amplicon_info.tsv --derep-dir derep/ --no-fastq
+  -a panel/v2/v2_amplicon_info.tsv --reference panel/v2/v2_reference.fasta --derep-dir derep/
 
-# 2. Pass 1 (write-once Level-1 Parquet) + pinned run calibration
+# 2. Pass 1 (pair merging, expected-error and N filtering, write-once Level-1 Parquet)
+#    + pinned run calibration. Giving demux --level1-dir instead runs Pass 1 fused.
 twain call --derep-dir derep/ --amplicon-info panel/v2/v2_amplicon_info.tsv \
   --reference panel/v2/v2_reference.fasta --level1-dir level1/ --run-name MY_RUN -t 8
 twain calibrate-run --from-level1 level1/ --run-name MY_RUN -t 8 -o out/calibration.tsv
@@ -61,6 +64,32 @@ twain annotate --clusters out/dada2.clusters.txt \
   -o out/annotated/
 ```
 
+`twain demux` options: `--chemistry auto|2colour|4colour`, `-e/--primer-errors` (default 1
+mismatch per primer, IUPAC aware), `-q/--quality` (3′ quality-trim cutoff, default 20),
+`-m/--min-len` (per-mate length after trimming, default 50), `--max-ee` (Pass-1 expected-error
+cap, default 3.0) and `--keep-phix`. At least one of `--level1-dir` and `--derep-dir` is required.
+
+### Read accounting
+
+Every read pair is counted at exactly one drop point. `sample.parquet` and the demux summaries
+satisfy these identities per sample:
+
+```text
+input_pairs   == dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers
+               + dropped_ambiguous_primer + demuxed_pairs
+demuxed_pairs == dropped_short + dropped_phix + filtered_pairs
+trimmed_readthrough <= demuxed_pairs
+```
+
+Pass 1 (`locus.parquet` per locus, `sample.parquet` per sample):
+
+```text
+pairs_in == pairs_merged + pairs_joined + pairs_dropped_short + pairs_dropped_overlap
+          + pairs_dropped_n + pairs_dropped_ee
+```
+
+When demux and Pass 1 run fused, `filtered_pairs == pairs_in` for each sample.
+
 ## Outputs (`call --model`)
 
 - `dada2.clusters.txt` — v1.0-compatible cluster table for `twain annotate`
@@ -77,8 +106,8 @@ twain annotate --clusters out/dada2.clusters.txt \
 - `src/`: the `twain` binary (`demux`, `call`, `calibrate-run`, `db-build`, `annotate`)
 - `R/dada_overlaps.R`: DADA2 1.28 reference runner retained for benchmarking
 - `panel/`: panel amplicon info, references, and resistance-marker tables (from mad4hatter v1.0)
-- `docs/spec/`: specifications for reproducing cutadapt 4.4, DADA2 1.28, Biostrings, and v1.0 postprocessing
-- `docs/design/`: caller design ([caller.md](docs/design/caller.md)) and evaluation protocol ([evaluation.md](docs/design/evaluation.md))
+- `docs/spec/`: specifications for Biostrings, DADA2 1.28 and v1.0 postprocessing, plus the historical cutadapt 4.4 and `filterAndTrim` semantics twain used to emulate
+- `docs/design/`: caller design ([caller.md](docs/design/caller.md)), native preprocessing ([native-demux-pass1v5.md](docs/design/native-demux-pass1v5.md)) and evaluation protocol ([evaluation.md](docs/design/evaluation.md))
 - `docs/RESEARCH.md`: full benchmark results and ablations
 - `docs/twain-reveal.html`, `docs/presentation.html`: interactive web & Reveal.js method decks
 - `bench/`: benchmark harness and scorers (`envmix/`, `isglobal/`, `nicd/`, `aad/`, `check_batch_invariance.sh`)

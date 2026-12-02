@@ -203,8 +203,80 @@ export function parseCollapsedAlleleDataTsv(tsv: string): CollapsedAlleleRow[] {
   return out;
 }
 
+const DEMUX_COUNTERS = [
+  ["input_pairs", "inputPairs"],
+  ["dropped_no_fwd_primer", "droppedNoFwdPrimer"],
+  ["dropped_no_rev_primer", "droppedNoRevPrimer"],
+  ["dropped_mismatched_primers", "droppedMismatchedPrimers"],
+  ["dropped_ambiguous_primer", "droppedAmbiguousPrimer"],
+  ["demuxed_pairs", "demuxedPairs"],
+  ["trimmed_readthrough", "trimmedReadthrough"],
+  ["dropped_short", "droppedShort"],
+  ["dropped_phix", "droppedPhix"],
+  ["filtered_pairs", "filteredPairs"],
+  ["loci_with_reads", "lociWithReads"],
+  ["haplotypes", "haplotypes"],
+  ["pairs_in", "pairsIn"],
+  ["pairs_merged", "pairsMerged"],
+  ["pairs_joined", "pairsJoined"],
+  ["pairs_dropped_short", "pairsDroppedShort"],
+  ["pairs_dropped_overlap", "pairsDroppedOverlap"],
+  ["pairs_dropped_n", "pairsDroppedN"],
+  ["pairs_dropped_ee", "pairsDroppedEe"],
+  ["evidence_bytes", "evidenceBytes"],
+] as const satisfies ReadonlyArray<readonly [string, keyof DemuxSummary]>;
+
+type DemuxCounterKey = (typeof DEMUX_COUNTERS)[number][1];
+
+function optionalString(raw: Record<string, unknown>, key: string): string | null {
+  const v = raw[key];
+  if (v === null || v === undefined) return null;
+  if (typeof v !== "string") throw new Error(`demux summary ${key} is not a string`);
+  return v;
+}
+
+function requiredBoolean(raw: Record<string, unknown>, key: string): boolean {
+  const v = raw[key];
+  if (typeof v !== "boolean") throw new Error(`demux summary missing ${key}`);
+  return v;
+}
+
 /**
- * Builds per-sample read counts across stages (demux → filter → merge → called) from a plate run's
+ * Parses the WASM demux `summary_json` into a typed `DemuxSummary`. Every numeric counter is
+ * required; a missing or non-finite counter throws `Error("demux summary missing <key>")`.
+ * This is the only demux-summary parser; the direct and browser runners both use it.
+ */
+export function parseDemuxSummary(sample: string, json: string): DemuxSummary {
+  const parsed: unknown = JSON.parse(json);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("demux summary is not a JSON object");
+  }
+  const raw = parsed as Record<string, unknown>;
+  const counters = {} as Record<DemuxCounterKey, number>;
+  for (const [key, field] of DEMUX_COUNTERS) {
+    const v = raw[key];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(`demux summary missing ${key}`);
+    }
+    counters[field] = v;
+  }
+  const chemistrySource = raw["chemistry_source"];
+  if (typeof chemistrySource !== "string") throw new Error("demux summary missing chemistry_source");
+  return {
+    sample,
+    ...counters,
+    nextseqUsed: requiredBoolean(raw, "nextseq_used"),
+    chemistrySource,
+    instrumentId: optionalString(raw, "instrument_id"),
+    platform: optionalString(raw, "platform"),
+    flowcellId: optionalString(raw, "flowcell_id"),
+    sequencingRun: optionalString(raw, "sequencing_run"),
+    multipleRunsInFile: requiredBoolean(raw, "multiple_runs_in_file"),
+  };
+}
+
+/**
+ * Builds per-sample read counts across stages (input → demuxed → filtered → kept → called) from a plate run's
  * demux summaries and `calls.tsv`, ready to map into PMO `read_counts_by_stage`.
  */
 export function buildReadCountsByStage(
@@ -218,10 +290,9 @@ export function buildReadCountsByStage(
   return demuxSummaries.map((d) => ({
     sample: d.sample,
     inputPairs: d.inputPairs,
-    noDimers: d.noDimers,
-    ampliconPairs: d.ampliconPairs,
+    demuxedPairs: d.demuxedPairs,
     filteredPairs: d.filteredPairs,
-    mergedPairs: d.mergedPairs,
+    keptPairs: d.pairsMerged + d.pairsJoined,
     calledPairs: calledBySample.get(d.sample) ?? 0,
   }));
 }

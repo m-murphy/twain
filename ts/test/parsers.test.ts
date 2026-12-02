@@ -5,10 +5,54 @@ import {
   MemoryEvidenceStore,
   parseCallsTsv,
   parseContaminationTsv,
+  parseDemuxSummary,
   parseDensities,
   parseSamplesTsv,
+  type DemuxSummary,
   sampleIdFromFilename,
 } from "../src/index.js";
+import { serializeDemuxOptions } from "../src/options.js";
+
+const FULL_SUMMARY_JSON =
+  '{"input_pairs":1200,"dropped_no_fwd_primer":40,"dropped_no_rev_primer":30,' +
+  '"dropped_mismatched_primers":20,"dropped_ambiguous_primer":10,"demuxed_pairs":1100,' +
+  '"trimmed_readthrough":75,"dropped_short":25,"dropped_phix":15,"filtered_pairs":1060,' +
+  '"loci_with_reads":3,"haplotypes":9,"pairs_in":1060,"pairs_merged":900,"pairs_joined":60,' +
+  '"pairs_dropped_short":35,"pairs_dropped_overlap":25,"pairs_dropped_n":15,"pairs_dropped_ee":25,' +
+  '"evidence_bytes":512,"nextseq_used":true,"chemistry_source":"header","instrument_id":"VH00123",' +
+  '"platform":"NextSeq 2000","flowcell_id":"AAAH3FWM5","sequencing_run":"VH00123_42_AAAH3FWM5",' +
+  '"multiple_runs_in_file":false}';
+
+const FULL_SUMMARY: DemuxSummary = {
+  sample: "S1",
+  inputPairs: 1200,
+  droppedNoFwdPrimer: 40,
+  droppedNoRevPrimer: 30,
+  droppedMismatchedPrimers: 20,
+  droppedAmbiguousPrimer: 10,
+  demuxedPairs: 1100,
+  trimmedReadthrough: 75,
+  droppedShort: 25,
+  droppedPhix: 15,
+  filteredPairs: 1060,
+  lociWithReads: 3,
+  haplotypes: 9,
+  pairsIn: 1060,
+  pairsMerged: 900,
+  pairsJoined: 60,
+  pairsDroppedShort: 35,
+  pairsDroppedOverlap: 25,
+  pairsDroppedN: 15,
+  pairsDroppedEe: 25,
+  evidenceBytes: 512,
+  nextseqUsed: true,
+  chemistrySource: "header",
+  instrumentId: "VH00123",
+  platform: "NextSeq 2000",
+  flowcellId: "AAAH3FWM5",
+  sequencingRun: "VH00123_42_AAAH3FWM5",
+  multipleRunsInFile: false,
+};
 
 describe("parsers and helpers", () => {
   it("extracts sample IDs like cutadapt_process.sh", () => {
@@ -73,24 +117,43 @@ describe("parsers and helpers", () => {
     ]);
 
     const stages = buildReadCountsByStage(
-      [
-        {
-          sample: "S1",
-          inputPairs: 1200,
-          noDimers: 1150,
-          ampliconPairs: 1100,
-          filteredPairs: 1050,
-          lociWithReads: 1,
-          mergedPairs: 1000,
-          droppedPairs: 50,
-          evidenceBytes: 512,
-        },
-      ],
+      [FULL_SUMMARY],
       "sample\tlocus\tasv\treads\tshare\tlog10_tail\tlog10_odds\tneeds_prior\texpected_templates\tchimera_score\tstutter_rate\tdamage_delta\tsingle_read_ratio\tcrosstalk_p\tplate_match_frac\tflags\n" +
         "S1\tL1\tACGT\t500\t0.9500\tmajor\t0.000\tfalse\t95.00\t0.00\t0.00e0\t0.000\t0.00\tNA\tNA\t\n" +
         "S1\tL1\tACGA\t25\t0.0500\t-6.250\t0.000\tfalse\t5.00\t0.00\t0.00e0\t0.000\t0.00\tNA\tNA\t\n"
     );
-    expect(stages[0]!.calledPairs).toBe(525);
+    expect(stages).toEqual([
+      { sample: "S1", inputPairs: 1200, demuxedPairs: 1100, filteredPairs: 1060, keptPairs: 960, calledPairs: 525 },
+    ]);
+  });
+
+  it("parses every demux summary key and rejects a missing counter", () => {
+    expect(parseDemuxSummary("S1", FULL_SUMMARY_JSON)).toEqual(FULL_SUMMARY);
+
+    const nullMeta = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
+    for (const k of ["instrument_id", "platform", "flowcell_id", "sequencing_run"]) nullMeta[k] = null;
+    const parsed = parseDemuxSummary("S1", JSON.stringify(nullMeta));
+    expect([parsed.instrumentId, parsed.platform, parsed.flowcellId, parsed.sequencingRun]).toEqual([
+      null,
+      null,
+      null,
+      null,
+    ]);
+
+    const missing = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
+    delete missing["pairs_dropped_ee"];
+    expect(() => parseDemuxSummary("S1", JSON.stringify(missing))).toThrow("demux summary missing pairs_dropped_ee");
+  });
+
+  it("serializes demux options to fixed-order snake_case keys, omitting undefined", () => {
+    expect(serializeDemuxOptions()).toBeUndefined();
+    expect(serializeDemuxOptions({})).toBeUndefined();
+    expect(serializeDemuxOptions({ chemistry: "2colour", primerErrors: 0.1, maxEe: 4 })).toBe(
+      '{"chemistry":"2colour","primer_errors":0.1,"max_ee":4}'
+    );
+    expect(
+      serializeDemuxOptions({ keepPhix: true, maxEe: 3, minLen: 40, quality: 15, primerErrors: 0, chemistry: "auto" })
+    ).toBe('{"chemistry":"auto","primer_errors":0,"quality":15,"min_len":40,"max_ee":3,"keep_phix":true}');
   });
 
   it("round-trips bytes through MemoryEvidenceStore", async () => {

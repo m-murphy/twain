@@ -1,6 +1,7 @@
 # Panel Information
 
 ## Contents 
+- [Amplicon info and reference files](#amplicon-info-and-reference-files)
 - [Pool Information](#pool-information)
     - [MADHatTeR Pools](#madhatter-pools)
         - [Diversity pools](#diversity-pools)
@@ -20,6 +21,36 @@
         - [v1](#v1)
         - [v2](#v2)
 - [Adding new pools](#adding-new-pools)
+
+## Amplicon info and reference files
+
+Each pool directory holds `<pool>_amplicon_info.tsv` and `<pool>_reference.fasta`.
+
+`<pool>_amplicon_info.tsv` is tab-separated with the columns
+`chrom insert_start insert_end target_name fwd_primer rev_primer`:
+
+- `insert_start` and `insert_end` are 0-based, half-open coordinates on `chrom` and exclude both
+  primers: the insert is `chrom[insert_start, insert_end)`, from the base after the forward
+  primer's 3′ end to the base before the reverse primer's 3′ end (on the forward strand).
+- `fwd_primer` is 5′→3′ on the forward strand; `rev_primer` is 5′→3′ on the reverse strand.
+  IUPAC codes are allowed.
+- Several targets may share a forward primer, or a reverse primer, but each `(fwd_primer,
+  rev_primer)` pair must map to one `target_name` only. `twain` rejects a panel where two
+  targets have the same primer pair, because their reads could not be told apart. A target may
+  have several rows (primer variants); their reads pool into the one target.
+
+The bundled `<pool>_reference.fasta` records are **pre-trimmed** by 1 bp at each end: each
+record is `insert[1 .. len-1]`, so `insert_end − insert_start − record_length == 2`. This
+matched mad4hatter v1.0's `trimLeft = 1`. `twain` keeps the full insert, takes the expected
+insert length from `insert_end − insert_start`, and clips the 2 overhang bases when `twain
+annotate` aligns an ASV, so pseudo-CIGAR positions stay 1-based in these reference records. No
+action is needed. A custom panel without the `insert_*` columns falls back to the reference
+record length, and a full-insert reference works too.
+
+**4cast caveat:** the 4cast reference FASTA headers use `insert_start − 1` (for example
+`Pf3D7_02_v3-0320761-0321021` for target `Pf3D7_02_v3-0320762-0321021`), so they do not match
+`target_name`. Pass 1 still gets its insert length from `amplicon_info`, but `twain annotate`
+cannot find 4cast references by name.
 
 ## Pool Information
 

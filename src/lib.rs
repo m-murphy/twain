@@ -1,4 +1,3 @@
-pub mod align;
 pub mod annotate;
 pub mod call;
 pub mod chemistry;
@@ -8,9 +7,12 @@ pub mod demux;
 pub mod derep;
 pub mod fastq;
 pub mod filter;
+pub mod iupac;
 #[cfg(feature = "native")]
 pub mod level1;
+pub mod panel;
 pub mod pass2;
+pub mod primers;
 pub mod provenance;
 pub mod pwalign;
 pub mod store;

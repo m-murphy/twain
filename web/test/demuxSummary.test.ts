@@ -1,0 +1,59 @@
+import { describe, expect, it } from "vitest";
+import { parseDemuxSummary } from "../src/lib/demuxSummary";
+
+// Exactly the §C9 key order emitted by the WASM.
+const WASM_JSON = `{"input_pairs":100,"dropped_no_fwd_primer":3,"dropped_no_rev_primer":2,
+"dropped_mismatched_primers":1,"dropped_ambiguous_primer":1,"demuxed_pairs":93,
+"trimmed_readthrough":7,"dropped_short":2,"dropped_phix":1,"filtered_pairs":90,
+"loci_with_reads":12,"haplotypes":30,"pairs_in":90,"pairs_merged":80,"pairs_joined":4,
+"pairs_dropped_short":1,"pairs_dropped_overlap":2,"pairs_dropped_n":1,"pairs_dropped_ee":2,
+"evidence_bytes":4096,"nextseq_used":true,"chemistry_source":"header","instrument_id":"VH00123",
+"platform":"NextSeq 2000","flowcell_id":null,"sequencing_run":null,"multiple_runs_in_file":false}`;
+
+describe("parseDemuxSummary", () => {
+  it("parses the WASM §C9 summary and attaches the sample name", () => {
+    const s = parseDemuxSummary("S1", WASM_JSON);
+    expect(s).toEqual({
+      sample: "S1",
+      input_pairs: 100,
+      dropped_no_fwd_primer: 3,
+      dropped_no_rev_primer: 2,
+      dropped_mismatched_primers: 1,
+      dropped_ambiguous_primer: 1,
+      demuxed_pairs: 93,
+      trimmed_readthrough: 7,
+      dropped_short: 2,
+      dropped_phix: 1,
+      filtered_pairs: 90,
+      loci_with_reads: 12,
+      haplotypes: 30,
+      pairs_in: 90,
+      pairs_merged: 80,
+      pairs_joined: 4,
+      pairs_dropped_short: 1,
+      pairs_dropped_overlap: 2,
+      pairs_dropped_n: 1,
+      pairs_dropped_ee: 2,
+      evidence_bytes: 4096,
+      nextseq_used: true,
+      chemistry_source: "header",
+      instrument_id: "VH00123",
+      platform: "NextSeq 2000",
+      flowcell_id: null,
+      sequencing_run: null,
+      multiple_runs_in_file: false,
+    });
+  });
+
+  it("throws naming the sample and key when a counter is missing", () => {
+    const obj = JSON.parse(WASM_JSON);
+    delete obj.pairs_joined;
+    expect(() => parseDemuxSummary("S1", JSON.stringify(obj))).toThrow(/S1.*pairs_joined/);
+  });
+
+  it("throws when a counter is not a non-negative integer", () => {
+    const obj = JSON.parse(WASM_JSON);
+    obj.dropped_phix = "1";
+    expect(() => parseDemuxSummary("S1", JSON.stringify(obj))).toThrow(/dropped_phix/);
+  });
+});

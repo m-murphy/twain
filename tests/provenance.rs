@@ -59,15 +59,18 @@ fn end_to_end_provenance_is_complete_and_deterministic() {
 
     let fwd_primer = "ACGTACGTACGT";
     let rev_primer = "TGCATGCATGCA";
-    // 70bp insert -> F takes [0..50], R(rc) takes [20..70] -> 30bp exact overlap;
-    // after default trim_left=1, insert is 68bp.
+    // 70bp insert -> F takes [0..50], R(rc) takes [20..70] -> 30bp exact overlap. The ASV is the
+    // full insert; the reference is pre-trimmed by 1 bp at each end (MAD4HatTeR geometry).
     let insert_full = "GCTGACTGACTGACGTACGTTTAGCCATGACGTTAGCAGTCCATGGATCAAGTCCATGCGATCGATCGAT";
     let insert_trimmed = &insert_full[1..insert_full.len() - 1];
 
     let amp_info = work.join("amplicon_info.tsv");
     fs::write(
         &amp_info,
-        format!("target_name\tfwd_primer\trev_primer\tpool\nLOC1\t{fwd_primer}\t{rev_primer}\t1A\n"),
+        format!(
+            "chrom\tinsert_start\tinsert_end\ttarget_name\tfwd_primer\trev_primer\tpool\n\
+             chr1\t1000\t1070\tLOC1\t{fwd_primer}\t{rev_primer}\t1A\n"
+        ),
     )
     .unwrap();
     let ref_fa = work.join("reference.fasta");
@@ -107,11 +110,10 @@ fn end_to_end_provenance_is_complete_and_deterministic() {
             "20",
             "-q",
             "15",
-            "--nextseq",
-            "--filter-min-len",
-            "20",
+            "--chemistry",
+            "2colour",
             "--max-ee",
-            "4.0",
+            "4",
             "--level1-dir",
         ])
         .arg(&l1_dir)
@@ -121,7 +123,7 @@ fn end_to_end_provenance_is_complete_and_deterministic() {
     assert!(st.success());
 
     let l1_prov: Level1Provenance = twain::level1::read_provenance(&l1_dir, "R_PROV").unwrap().unwrap();
-    assert_eq!(l1_prov.schema_version, 1);
+    assert_eq!(l1_prov.schema_version, 2);
     assert_eq!(l1_prov.command, "demux");
     assert_eq!(l1_prov.source, "fastq_fused");
     assert_eq!(l1_prov.run, "R_PROV");
@@ -129,12 +131,14 @@ fn end_to_end_provenance_is_complete_and_deterministic() {
     assert_eq!(l1_prov.twain.pass1_version.as_deref(), Some(twain::call::PASS1_VERSION));
     assert_eq!(l1_prov.inputs.amplicon_info, FileDigest::from_path(&amp_info).unwrap());
     assert_eq!(l1_prov.inputs.reference, Some(FileDigest::from_path(&ref_fa).unwrap()));
+    assert_eq!(l1_prov.twain.pass1_version.as_deref(), Some("5"));
     let dp = l1_prov.params.as_ref().unwrap();
+    assert_eq!(dp.chemistry, "2colour");
+    assert_eq!(dp.primer_errors, 1.0);
     assert_eq!(dp.min_len, 20);
     assert_eq!(dp.quality, 15);
-    assert!(dp.nextseq);
-    assert_eq!(dp.filter.min_len, 20);
-    assert_eq!(dp.filter.max_ee, 4.0);
+    assert!(dp.rm_phix);
+    assert_eq!(l1_prov.pass1.as_ref().unwrap().max_ee, 4.0);
 
     // 2. db-bundle + db-merge + db-build headers include min_locus_pairs and bundle_hashes
     let bundle_path = work.join("r_prov.bundle.tsv");
@@ -246,7 +250,7 @@ fn end_to_end_provenance_is_complete_and_deterministic() {
     assert!(!prov1_text.contains(&work.display().to_string()));
 
     let call_prov: CallProvenance = serde_json::from_str(&prov1_text).unwrap();
-    assert_eq!(call_prov.schema_version, 1);
+    assert_eq!(call_prov.schema_version, 2);
     assert_eq!(call_prov.command, "call");
     assert_eq!(call_prov.run, "R_PROV");
     assert_eq!(call_prov.inputs.source, "level1");
@@ -326,6 +330,17 @@ fn end_to_end_provenance_is_complete_and_deterministic() {
     assert!(!ann_unmasked_prov.params.collapse);
     assert_eq!(ann_unmasked_prov.params.homopolymer_threshold, None);
     assert_eq!(ann_unmasked_prov.inputs.trf_mask, None);
+
+    // The dominant ASV is the full 70 bp insert; aligned to the pre-trimmed reference it is
+    // reference-identical, so its pseudo-CIGAR is `.` (no spurious terminal indels).
+    // allele_data: sample_name target_name asv pseudocigar_unmasked ...
+    let allele_data = fs::read_to_string(ann_unmasked.join("allele_data.txt")).unwrap();
+    let rows: Vec<Vec<&str>> = allele_data.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    assert!(!rows.is_empty());
+    for s in ["sample1", "sample2"] {
+        let row = rows.iter().find(|f| f[0] == s && f[2] == insert_full).unwrap_or_else(|| panic!("{s}: no full-insert ASV"));
+        assert_eq!(row[3], ".", "{s}: pseudo-CIGAR of the full-insert ASV");
+    }
 
     fs::remove_dir_all(&work).unwrap();
 }

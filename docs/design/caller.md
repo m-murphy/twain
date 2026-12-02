@@ -157,11 +157,14 @@ input changes.
 ### Pass 1: haplotypes from read pairs
 
 Built in `src/call.rs`. Per amplicon, the demux store holds a table of (forward unique,
-reverse unique, count) and mean qualities per position for each unique.
+reverse unique, count) and mean qualities per position for each unique. `twain demux` has
+already stripped primers, trimmed read-through and 3′ quality, and dropped short and phiX pairs;
+it keeps internal `N`s and applies no expected-error filter, so Pass 1 does both.
 
-- **Overlap.** With `--reference`, each pair's reverse read is placed where it would end in
-  an insert of the panel's length, so the overlap is decided per pair. Pairs too short to
-  overlap there are joined. (Without `--reference`, the sample's most common read pair sets
+- **Overlap.** Each pair's reverse read is placed where it would end in an insert of the
+  panel's length, so the overlap is decided per pair. That length is `insert_end − insert_start`
+  from `amplicon_info` when the columns exist, otherwise the `--reference` record length. Pairs too short to
+  overlap there are joined. (Without either, the sample's most common read pair sets
   the overlap for the whole locus, which misclassified low-depth loci and, at the AT-rich
   pfcrt-region loci, joined good pairs with garbage reverse reads into junk haplotypes.)
 - **Merging.** Each read pair is placed at the reference overlap, shifted by up to ±40 bases
@@ -175,6 +178,12 @@ reverse unique, count) and mean qualities per position for each unique.
   the wrong base about 40% of the time.
 - **Non-overlapping amplicons.** The haplotype is the forward read's first 100 bases, ten Ns
   and the reverse read's last 100 bases (R5); pairs with a shorter read are dropped.
+- **Expected errors and `N`s.** After merging or joining, Pass 1 sums overlap-aware expected
+  errors (`p₁·p₂/3` where the reads agree, `min(p₁, p₂)` where they disagree, single-read
+  `p` elsewhere) and drops pairs above `--max-ee` (default 3.0). An `N` on one read inside the
+  overlap is resolved from the other read; any other `N` drops the pair. Each drop has its own
+  counter: `pairs_in = pairs_merged + pairs_joined + pairs_dropped_short +
+  pairs_dropped_overlap + pairs_dropped_n + pairs_dropped_ee`.
 
 ### What level 1 holds
 
@@ -184,12 +193,12 @@ safe on the lab share.
 | Table | One row per | Columns |
 |---|---|---|
 | `run` | run | run, pass-1 version, twain version, samples (platform, lab and date to come from a run sheet) |
-| `locus` | sample × locus | reference length, pairs in, pairs dropped, pairs joined, haplotypes |
+| `locus` | sample × locus | expected insert length (`ref_len`), pairs in, merged, joined, dropped short, dropped for overlap disagreement, dropped for `N`, dropped for expected errors, haplotypes |
 | `haplotype` | sample × locus × haplotype | rank, sequence, read pairs, pairs that needed disagreement resolution |
 | `span` | haplotype × overlap interval | read pairs whose two reads both covered [ov_start, ov_end) of the haplotype; an empty interval is a joined pair |
 | `disagreement` | haplotype × position × (forward base, reverse base, chosen base) | read pairs whose reads disagreed there, and which base pass 1 chose |
 
-Implemented in `src/level1.rs` (pass-1 version 1). `span` is what separates molecule errors
+Implemented in `src/level1.rs` (partition `pass1=5`). `span` is what separates molecule errors
 (a change inside the overlap was seen by both reads) from read errors (outside it, one read),
 and what lets the run calibration find recurring single-read errors. `disagreement` gives the
 read-error rate inside the overlap directly. Every haplotype is kept, singletons included;
@@ -496,11 +505,13 @@ compatibility. The two segments are written to a separate column.
 `twain call --model` implements most of the design; where it differs, the measurements
 below decided it (details and every number in RESEARCH.md §7).
 
-**Pass 1 / level 1** (`src/call.rs`, `src/level1.rs`, level-1 version 3). Overlap is decided
+**Pass 1 / level 1** (`src/call.rs`, `src/level1.rs`, `pass1=5`). Overlap is decided
 per locus by the majority of pairs; short pairs at an overlapping locus are dropped (joining
 them made spacer haplotypes at ~1% on NextSeq 2000). Non-overlapping loci take fixed 100-base
 primer-end segments joined by 10 Ns (R5). Each haplotype records its overlap spans and resolved
-read disagreements. `call --from-level1` runs pass 2 on stored level 1.
+read disagreements. Pairs over `--max-ee` overlap-aware expected errors or with an unresolved
+`N` are dropped in Pass 1, which replaced DADA2 `filterAndTrim`'s per-mate filter in `pass1=5`.
+`call --from-level1` runs pass 2 on stored level 1.
 
 **Run calibration** (`twain calibrate-run`, `call --calibration`, `src/pass2.rs`). Fits the
 run-level class rates, run alleles, per-edit error pairs and sample recurrence counts into a

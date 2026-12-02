@@ -6,8 +6,8 @@
 //! | file | one row per | columns |
 //! |---|---|---|
 //! | `run.parquet` | run | run, pass1_version, twain_version, samples |
-//! | `sample.parquet` | sample | sample, input_pairs, dropped_dimer, no_dimers, dropped_no_fwd_primer, dropped_no_rev_primer, dropped_short_after_trim, demuxed_pairs, filter_dropped_short, filter_dropped_n, filter_dropped_ee, filter_dropped_phix, pairs_in, pairs_merged, pairs_dropped, pairs_joined, loci_with_reads, haplotypes |
-//! | `locus.parquet` | sample × locus | sample, locus, ref_len, pairs_in, pairs_dropped, pairs_joined, haplotypes |
+//! | `sample.parquet` | sample | sample, input_pairs, dropped_no_fwd_primer, dropped_no_rev_primer, dropped_mismatched_primers, dropped_ambiguous_primer, demuxed_pairs, trimmed_readthrough, dropped_short, dropped_phix, filtered_pairs, nextseq_used, chemistry_source, platform, instrument_id, flowcell_id, sequencing_run, multiple_runs_in_file, pairs_in, pairs_merged, pairs_joined, pairs_dropped_short, pairs_dropped_overlap, pairs_dropped_n, pairs_dropped_ee, loci_with_reads, haplotypes |
+//! | `locus.parquet` | sample × locus | sample, locus, ref_len, pairs_in, pairs_merged, pairs_joined, pairs_dropped_short, pairs_dropped_overlap, pairs_dropped_n, pairs_dropped_ee, haplotypes |
 //! | `haplotype.parquet` | sample × locus × haplotype | sample, locus, hap, seq, pairs, pairs_resolved, ov_start, ov_end |
 //! | `span.parquet` | haplotype × overlap interval | sample, locus, hap, ov_start, ov_end, pairs |
 //! | `disagreement.parquet` | haplotype × resolved disagreement | sample, locus, hap, pos, f_base, r_base, chosen, pairs |
@@ -17,15 +17,23 @@
 //! both reads covered; an empty span (ov_start = ov_end) is a joined pair, whose forward segment
 //! ends at ov_start. Bases outside every span of a haplotype were read once.
 //!
+//! The demux block (`input_pairs` … `filtered_pairs`, `demux::DemuxStats`) and the chemistry
+//! block (`nextseq_used` … `multiple_runs_in_file`, `chemistry::FastqMetadata`) are null when
+//! level 1 was written by `call --derep-dir`, which has no FASTQ statistics.
+//!
+//! Pass-1 counters account for every read pair: `pairs_in = pairs_merged + pairs_joined +
+//! pairs_dropped_short + pairs_dropped_overlap + pairs_dropped_n + pairs_dropped_ee`, per locus
+//! and per sample (`call::Pass1Totals`).
+//!
 //! Rows are sorted, so the same input always gives byte-identical files. Read with DuckDB, e.g.
 //! `SELECT * FROM 'level1/pass1=*/run=*/haplotype.parquet'` (hive partitioning).
 
-use crate::call::{Disagreements, Haplotype, LocusEvidence, Spans};
-use crate::demux::DemuxStats;
+use crate::call::{Disagreements, Haplotype, LocusEvidence, Pass1Totals, Spans};
+use crate::demux::SampleDemux;
 use crate::provenance::{self, Level1Provenance, PARQUET_PROVENANCE_KEY};
 use anyhow::{bail, Context, Result};
 use arrow_array::builder::StringBuilder;
-use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, UInt32Array, UInt64Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
@@ -45,19 +53,28 @@ pub use crate::call::PASS1_VERSION;
 /// Smaller batches bound transient Arrow `StringArray` decode buffers (~8x lower than 65,536).
 pub(crate) const READ_BATCH_SIZE: usize = 8_192;
 
-/// Rows per Parquet row group when writing `pass1=4` tables (8x finer sample min/max pruning
+/// Rows per Parquet row group when writing Level-1 tables (8x finer sample min/max pruning
 /// than the 1M default, with negligible compression overhead).
 const WRITE_ROW_GROUP_SIZE: usize = 128 * 1024;
 
 pub(crate) fn partition_dir(dir: &Path, run: &str) -> Result<PathBuf> {
     let cur = dir.join(format!("pass1={PASS1_VERSION}")).join(format!("run={run}"));
     if !cur.exists() {
-        let old = dir.join("pass1=3").join(format!("run={run}"));
-        if old.exists() {
+        let run_dir = format!("run={run}");
+        let mut older: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("pass1=")))
+            .map(|e| e.path().join(&run_dir))
+            .filter(|p| p.exists())
+            .collect();
+        older.sort();
+        if let Some(found) = older.first() {
             bail!(
-                "{} not found (found older pass1=3 partition at {}; regenerate level-1 for pass1={PASS1_VERSION})",
+                "{} not found (found older {}; regenerate level-1 for pass1={PASS1_VERSION})",
                 cur.display(),
-                old.display()
+                found.display()
             );
         }
     }
@@ -119,20 +136,15 @@ struct StreamTables {
 
 struct SampleRow {
     sample: String,
-    demux: Option<DemuxStats>,
-    pairs_in: u64,
-    pairs_merged: u64,
-    pairs_dropped: u64,
-    pairs_joined: u64,
-    loci_with_reads: u32,
-    haplotypes: u32,
+    demux: Option<SampleDemux>,
+    pass1: Pass1Totals,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Streaming writer for one run's level-1 Parquet partition.
 ///
-/// Call `write_sample` (or `write_sample_with_stats`) in sorted sample-name order, then `finish`
+/// Call `write_sample` (or `write_sample_with_demux`) in sorted sample-name order, then `finish`
 /// to flush and atomically rename the temporary directory into place. If dropped before `finish`
 /// succeeds, the temporary directory is cleaned up automatically.
 pub struct Level1Writer {
@@ -177,8 +189,12 @@ impl Level1Writer {
                 ("locus", Str, false),
                 ("ref_len", U32, true),
                 ("pairs_in", U64, false),
-                ("pairs_dropped", U64, false),
+                ("pairs_merged", U64, false),
                 ("pairs_joined", U64, false),
+                ("pairs_dropped_short", U64, false),
+                ("pairs_dropped_overlap", U64, false),
+                ("pairs_dropped_n", U64, false),
+                ("pairs_dropped_ee", U64, false),
                 ("haplotypes", U32, false),
             ],
         )?;
@@ -247,16 +263,16 @@ impl Level1Writer {
     /// Writes one sample's `LocusEvidence` as a single RecordBatch per table (without demux stats).
     /// Callers must pass samples in strictly ascending sample-name order.
     pub fn write_sample(&mut self, sample: &str, evidence: &[LocusEvidence]) -> Result<()> {
-        self.write_sample_with_stats(sample, evidence, None)
+        self.write_sample_with_demux(sample, evidence, None)
     }
 
-    /// Writes one sample's `LocusEvidence` and optional `DemuxStats` read-loss funnel.
-    /// Callers must pass samples in strictly ascending sample-name order.
-    pub fn write_sample_with_stats(
+    /// Writes one sample's `LocusEvidence` and, when it came from FASTQs, its demux read-loss
+    /// funnel and chemistry. Callers must pass samples in strictly ascending sample-name order.
+    pub fn write_sample_with_demux(
         &mut self,
         sample: &str,
         evidence: &[LocusEvidence],
-        demux: Option<DemuxStats>,
+        demux: Option<&SampleDemux>,
     ) -> Result<()> {
         if let Some(prev) = &self.last_sample {
             if sample <= prev.as_str() {
@@ -269,31 +285,17 @@ impl Level1Writer {
         let n_loci = evidence.len();
         let n_haps: usize = evidence.iter().map(|l| l.haplotypes.len()).sum();
 
-        let (mut pairs_in_sum, mut pairs_merged_sum, mut pairs_dropped_sum, mut pairs_joined_sum) =
-            (0u64, 0u64, 0u64, 0u64);
-        for l in evidence {
-            pairs_in_sum += l.pairs_in;
-            pairs_dropped_sum += l.pairs_dropped;
-            pairs_joined_sum += l.pairs_joined;
-            pairs_merged_sum += l.pairs_in.saturating_sub(l.pairs_dropped);
-        }
         self.sample_rows.push(SampleRow {
             sample: sample.to_string(),
-            demux,
-            pairs_in: pairs_in_sum,
-            pairs_merged: pairs_merged_sum,
-            pairs_dropped: pairs_dropped_sum,
-            pairs_joined: pairs_joined_sum,
-            loci_with_reads: n_loci as u32,
-            haplotypes: n_haps as u32,
+            demux: demux.cloned(),
+            pass1: Pass1Totals::from_evidence(evidence),
         });
 
         let mut ls = StringBuilder::with_capacity(n_loci, n_loci * sample.len());
         let mut ll = StringBuilder::with_capacity(n_loci, n_loci * 24);
         let mut lref: Vec<Option<u32>> = Vec::with_capacity(n_loci);
-        let mut lin: Vec<u64> = Vec::with_capacity(n_loci);
-        let mut ldrop: Vec<u64> = Vec::with_capacity(n_loci);
-        let mut ljoin: Vec<u64> = Vec::with_capacity(n_loci);
+        // pairs_in, merged, joined, dropped_short, dropped_overlap, dropped_n, dropped_ee
+        let mut lcounts: [Vec<u64>; 7] = std::array::from_fn(|_| Vec::with_capacity(n_loci));
         let mut lhap: Vec<u32> = Vec::with_capacity(n_loci);
 
         let mut hs = StringBuilder::with_capacity(n_haps, n_haps * sample.len());
@@ -330,9 +332,17 @@ impl Level1Writer {
             ls.append_value(sample);
             ll.append_value(loc);
             lref.push(l.ref_len.map(|x| x as u32));
-            lin.push(l.pairs_in);
-            ldrop.push(l.pairs_dropped);
-            ljoin.push(l.pairs_joined);
+            for (v, n) in lcounts.iter_mut().zip([
+                l.pairs_in,
+                l.pairs_merged,
+                l.pairs_joined,
+                l.pairs_dropped_short,
+                l.pairs_dropped_overlap,
+                l.pairs_dropped_n,
+                l.pairs_dropped_ee,
+            ]) {
+                v.push(n);
+            }
             lhap.push(l.haplotypes.len() as u32);
             // haplotypes are already sorted by (pairs desc, seq)
             for (k, h) in l.haplotypes.iter().enumerate() {
@@ -371,15 +381,11 @@ impl Level1Writer {
         }
 
         let tables = self.tables.as_mut().expect("Level1Writer tables open");
-        tables.locus_t.write_arrays(vec![
-            Arc::new(ls.finish()),
-            Arc::new(ll.finish()),
-            Arc::new(UInt32Array::from(lref)),
-            Arc::new(UInt64Array::from(lin)),
-            Arc::new(UInt64Array::from(ldrop)),
-            Arc::new(UInt64Array::from(ljoin)),
-            Arc::new(UInt32Array::from(lhap)),
-        ])?;
+        let mut locus_cols: Vec<ArrayRef> =
+            vec![Arc::new(ls.finish()), Arc::new(ll.finish()), Arc::new(UInt32Array::from(lref))];
+        locus_cols.extend(lcounts.into_iter().map(|v| Arc::new(UInt64Array::from(v)) as ArrayRef));
+        locus_cols.push(Arc::new(UInt32Array::from(lhap)));
+        tables.locus_t.write_arrays(locus_cols)?;
         tables.hap_t.write_arrays(vec![
             Arc::new(hs.finish()),
             Arc::new(hl.finish()),
@@ -412,7 +418,7 @@ impl Level1Writer {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        use DataType::{UInt32 as U32, UInt64 as U64, Utf8 as Str};
+        use DataType::{Boolean as Bool, UInt32 as U32, UInt64 as U64, Utf8 as Str};
         let prov_json = match &self.provenance {
             Some(p) => Some(provenance::to_pretty_json(p)?),
             None => None,
@@ -443,20 +449,29 @@ impl Level1Writer {
             &[
                 ("sample", Str, false),
                 ("input_pairs", U64, true),
-                ("dropped_dimer", U64, true),
-                ("no_dimers", U64, true),
                 ("dropped_no_fwd_primer", U64, true),
                 ("dropped_no_rev_primer", U64, true),
-                ("dropped_short_after_trim", U64, true),
+                ("dropped_mismatched_primers", U64, true),
+                ("dropped_ambiguous_primer", U64, true),
                 ("demuxed_pairs", U64, true),
-                ("filter_dropped_short", U64, true),
-                ("filter_dropped_n", U64, true),
-                ("filter_dropped_ee", U64, true),
-                ("filter_dropped_phix", U64, true),
+                ("trimmed_readthrough", U64, true),
+                ("dropped_short", U64, true),
+                ("dropped_phix", U64, true),
+                ("filtered_pairs", U64, true),
+                ("nextseq_used", Bool, true),
+                ("chemistry_source", Str, true),
+                ("platform", Str, true),
+                ("instrument_id", Str, true),
+                ("flowcell_id", Str, true),
+                ("sequencing_run", Str, true),
+                ("multiple_runs_in_file", Bool, true),
                 ("pairs_in", U64, false),
                 ("pairs_merged", U64, false),
-                ("pairs_dropped", U64, false),
                 ("pairs_joined", U64, false),
+                ("pairs_dropped_short", U64, false),
+                ("pairs_dropped_overlap", U64, false),
+                ("pairs_dropped_n", U64, false),
+                ("pairs_dropped_ee", U64, false),
                 ("loci_with_reads", U32, false),
                 ("haplotypes", U32, false),
             ],
@@ -466,25 +481,44 @@ impl Level1Writer {
             for r in &self.sample_rows {
                 s_name.append_value(&r.sample);
             }
+            let rows = &self.sample_rows;
+            let demux_u64 = |f: fn(&crate::demux::DemuxStats) -> u64| -> ArrayRef {
+                Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.demux.as_ref().map(|d| f(&d.stats)))))
+            };
+            let meta_bool = |f: fn(&crate::chemistry::FastqMetadata) -> bool| -> ArrayRef {
+                Arc::new(BooleanArray::from_iter(rows.iter().map(|r| r.demux.as_ref().map(|d| f(&d.meta)))))
+            };
+            let meta_str = |f: fn(&crate::chemistry::FastqMetadata) -> Option<&str>| -> ArrayRef {
+                Arc::new(StringArray::from_iter(rows.iter().map(|r| r.demux.as_ref().and_then(|d| f(&d.meta)))))
+            };
             sample_t.write_arrays(vec![
                 Arc::new(s_name.finish()),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.input_pairs)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_dimer)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.no_dimers)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_no_fwd_primer)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_no_rev_primer)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.dropped_short_after_trim)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.demuxed_pairs)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_short)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_n)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_ee)))),
-                Arc::new(UInt64Array::from_iter(self.sample_rows.iter().map(|r| r.demux.map(|d| d.filter_dropped_phix)))),
-                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_in))),
-                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_merged))),
-                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_dropped))),
-                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pairs_joined))),
-                Arc::new(UInt32Array::from_iter_values(self.sample_rows.iter().map(|r| r.loci_with_reads))),
-                Arc::new(UInt32Array::from_iter_values(self.sample_rows.iter().map(|r| r.haplotypes))),
+                demux_u64(|d| d.input_pairs),
+                demux_u64(|d| d.dropped_no_fwd_primer),
+                demux_u64(|d| d.dropped_no_rev_primer),
+                demux_u64(|d| d.dropped_mismatched_primers),
+                demux_u64(|d| d.dropped_ambiguous_primer),
+                demux_u64(|d| d.demuxed_pairs),
+                demux_u64(|d| d.trimmed_readthrough),
+                demux_u64(|d| d.dropped_short),
+                demux_u64(|d| d.dropped_phix),
+                demux_u64(|d| d.filtered_pairs),
+                meta_bool(|m| m.nextseq_used),
+                meta_str(|m| Some(m.chemistry_source.as_str())),
+                meta_str(|m| m.platform.as_deref()),
+                meta_str(|m| m.instrument_id.as_deref()),
+                meta_str(|m| m.flowcell_id.as_deref()),
+                meta_str(|m| m.sequencing_run.as_deref()),
+                meta_bool(|m| m.multiple_runs_in_file),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_in))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_merged))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_joined))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_dropped_short))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_dropped_overlap))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_dropped_n))),
+                Arc::new(UInt64Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.pairs_dropped_ee))),
+                Arc::new(UInt32Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.loci_with_reads))),
+                Arc::new(UInt32Array::from_iter_values(self.sample_rows.iter().map(|r| r.pass1.haplotypes))),
             ])?;
         }
         sample_t.close()?;
@@ -676,7 +710,19 @@ impl SampleReader {
         let w = wanted.as_ref();
         let locus = BatchCursor::open(
             &part.join("locus.parquet"),
-            &["sample", "locus", "ref_len", "pairs_in", "pairs_dropped", "pairs_joined", "haplotypes"],
+            &[
+                "sample",
+                "locus",
+                "ref_len",
+                "pairs_in",
+                "pairs_merged",
+                "pairs_joined",
+                "pairs_dropped_short",
+                "pairs_dropped_overlap",
+                "pairs_dropped_n",
+                "pairs_dropped_ee",
+                "haplotypes",
+            ],
             w,
         )?;
         let hap = BatchCursor::open(
@@ -731,9 +777,16 @@ impl SampleReader {
                 let loc = col::<StringArray>(lb, "locus")?.value(lrow).to_string();
                 let rl = col::<UInt32Array>(lb, "ref_len")?;
                 let ref_len = (!rl.is_null(lrow)).then(|| rl.value(lrow) as usize);
-                let pairs_in = col::<UInt64Array>(lb, "pairs_in")?.value(lrow);
-                let pairs_dropped = col::<UInt64Array>(lb, "pairs_dropped")?.value(lrow);
-                let pairs_joined = col::<UInt64Array>(lb, "pairs_joined")?.value(lrow);
+                let mut le = LocusEvidence::new(&loc, ref_len);
+                let u64_at = |name: &str| -> Result<u64> { Ok(col::<UInt64Array>(lb, name)?.value(lrow)) };
+                le.pairs_in = u64_at("pairs_in")?;
+                le.pairs_merged = u64_at("pairs_merged")?;
+                le.pairs_joined = u64_at("pairs_joined")?;
+                le.pairs_dropped_short = u64_at("pairs_dropped_short")?;
+                le.pairs_dropped_overlap = u64_at("pairs_dropped_overlap")?;
+                le.pairs_dropped_n = u64_at("pairs_dropped_n")?;
+                le.pairs_dropped_ee = u64_at("pairs_dropped_ee")?;
+                le.overlapping = le.pairs_merged > 0;
                 let n_haps = col::<UInt32Array>(lb, "haplotypes")?.value(lrow) as usize;
                 self.locus.advance()?;
 
@@ -780,15 +833,8 @@ impl SampleReader {
                     );
                 }
 
-                loci.push(LocusEvidence {
-                    locus: loc,
-                    ref_len,
-                    overlapping: pairs_joined < pairs_in - pairs_dropped,
-                    pairs_in,
-                    pairs_dropped,
-                    pairs_joined,
-                    haplotypes,
-                });
+                le.haplotypes = haplotypes;
+                loci.push(le);
             }
             return Ok(Some((sample, loci)));
         }
@@ -929,12 +975,9 @@ mod tests {
         let samples = vec!["sB".to_string(), "sA".to_string()];
         let ev = vec![
             vec![LocusEvidence {
-                locus: "loc2".into(),
-                ref_len: Some(60),
                 overlapping: true,
                 pairs_in: 10,
-                pairs_dropped: 0,
-                pairs_joined: 0,
+                pairs_merged: 10,
                 haplotypes: vec![Haplotype {
                     seq: b"ACGTACGT".to_vec(),
                     reads: 10,
@@ -942,15 +985,17 @@ mod tests {
                     spans: sp2,
                     disagreements: Disagreements::default(),
                 }],
+                ..LocusEvidence::new("loc2", Some(60))
             }],
             vec![
                 LocusEvidence {
-                    locus: "loc1".into(),
-                    ref_len: Some(60),
                     overlapping: true,
                     pairs_in: 50,
-                    pairs_dropped: 5,
-                    pairs_joined: 0,
+                    pairs_merged: 45,
+                    pairs_dropped_short: 1,
+                    pairs_dropped_overlap: 2,
+                    pairs_dropped_n: 1,
+                    pairs_dropped_ee: 1,
                     haplotypes: vec![Haplotype {
                         seq: b"TTTTAAAA".to_vec(),
                         reads: 45,
@@ -958,21 +1003,18 @@ mod tests {
                         spans: sp1,
                         disagreements: dz1,
                     }],
+                    ..LocusEvidence::new("loc1", Some(60))
                 },
                 LocusEvidence {
-                    locus: "loc_empty".into(),
-                    ref_len: Some(60),
-                    overlapping: false,
                     pairs_in: 5,
-                    pairs_dropped: 5,
-                    pairs_joined: 0,
-                    haplotypes: Vec::new(),
+                    pairs_dropped_ee: 5,
+                    ..LocusEvidence::new("loc_empty", Some(60))
                 },
             ],
         ];
 
         write(&dir, "R1", &samples, &ev).unwrap();
-        // pass1=4 stores modal (ov_start, ov_end) inline on haplotype.parquet, so SampleReader
+        // Level 1 stores modal (ov_start, ov_end) inline on haplotype.parquet, so SampleReader
         // must succeed without even opening span.parquet!
         fs::remove_file(dir.join(format!("pass1={PASS1_VERSION}")).join("run=R1").join("span.parquet")).unwrap();
         let (names, loaded) = read(&dir, "R1").unwrap();
@@ -984,6 +1026,42 @@ mod tests {
         assert!(loaded[0][1].haplotypes.is_empty());
         assert_eq!(loaded[1][0].locus, "loc2");
         assert_eq!(loaded[1][0].haplotypes[0].spans.modal(), (8, 40));
+
+        // Every Pass-1 counter survives the roundtrip, and the identity holds per locus and sample.
+        let l1 = &loaded[0][0];
+        assert_eq!(
+            (l1.pairs_in, l1.pairs_merged, l1.pairs_joined, l1.pairs_dropped_short),
+            (50, 45, 0, 1)
+        );
+        assert_eq!((l1.pairs_dropped_overlap, l1.pairs_dropped_n, l1.pairs_dropped_ee), (2, 1, 1));
+        assert!(l1.overlapping);
+        assert_eq!((loaded[0][1].pairs_dropped_ee, loaded[0][1].overlapping), (5, false));
+        for (orig, back) in [(&ev[1], &loaded[0]), (&ev[0], &loaded[1])] {
+            let t = Pass1Totals::from_evidence(back);
+            assert_eq!(t, Pass1Totals::from_evidence(orig));
+            assert!(t.is_consistent());
+            for l in back.iter() {
+                assert_eq!(l.pairs_in, l.pairs_kept() + l.pairs_dropped());
+            }
+        }
+        let sample_file = File::open(dir.join(format!("pass1={PASS1_VERSION}")).join("run=R1").join("sample.parquet")).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(sample_file).unwrap().build().unwrap().next().unwrap().unwrap();
+        let u = |name: &str, row: usize| col::<UInt64Array>(&batch, name).unwrap().value(row);
+        for row in 0..batch.num_rows() {
+            let t = Pass1Totals {
+                pairs_in: u("pairs_in", row),
+                pairs_merged: u("pairs_merged", row),
+                pairs_joined: u("pairs_joined", row),
+                pairs_dropped_short: u("pairs_dropped_short", row),
+                pairs_dropped_overlap: u("pairs_dropped_overlap", row),
+                pairs_dropped_n: u("pairs_dropped_n", row),
+                pairs_dropped_ee: u("pairs_dropped_ee", row),
+                loci_with_reads: col::<UInt32Array>(&batch, "loci_with_reads").unwrap().value(row),
+                haplotypes: col::<UInt32Array>(&batch, "haplotypes").unwrap().value(row),
+            };
+            assert!(t.is_consistent());
+            assert_eq!(t, Pass1Totals::from_evidence(&loaded[row]));
+        }
 
         // Filtered read for only sB
         let wanted = HashSet::from(["sB".to_string()]);
@@ -1001,6 +1079,97 @@ mod tests {
         .unwrap();
         assert_eq!(majors, vec![("sA".to_string(), "loc1".to_string(), b"TTTTAAAA".to_vec(), 45)]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_parquet_matches_c6_with_and_without_demux() {
+        use arrow_array::BooleanArray;
+        let dir = std::env::temp_dir().join(format!("twain_l1_sample_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let demux = SampleDemux {
+            stats: crate::demux::DemuxStats {
+                input_pairs: 20,
+                dropped_no_fwd_primer: 1,
+                dropped_no_rev_primer: 2,
+                dropped_mismatched_primers: 3,
+                dropped_ambiguous_primer: 4,
+                demuxed_pairs: 10,
+                trimmed_readthrough: 5,
+                dropped_short: 6,
+                dropped_phix: 1,
+                filtered_pairs: 3,
+            },
+            meta: crate::chemistry::FastqMetadata {
+                instrument_id: Some("VH001".into()),
+                platform: Some("NextSeq 1000/2000".into()),
+                flowcell_id: None,
+                sequencing_run: Some("VH001:1:FC".into()),
+                nextseq_used: true,
+                chemistry_source: "header".into(),
+                multiple_runs_in_file: false,
+            },
+        };
+        let ev = |n: u64| vec![LocusEvidence { pairs_in: n, pairs_dropped_ee: n, ..LocusEvidence::new("L", None) }];
+        let mut w = Level1Writer::create(&dir, "R").unwrap();
+        w.write_sample_with_demux("a", &ev(3), Some(&demux)).unwrap();
+        w.write_sample("b", &ev(4)).unwrap();
+        w.finish().unwrap();
+
+        let f = File::open(dir.join(format!("pass1={PASS1_VERSION}")).join("run=R").join("sample.parquet")).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(f).unwrap().build().unwrap().next().unwrap().unwrap();
+        use DataType::{Boolean as B, UInt32 as U32, UInt64 as U64, Utf8 as S};
+        let expected: &[(&str, DataType, bool)] = &[
+            ("sample", S, false),
+            ("input_pairs", U64, true),
+            ("dropped_no_fwd_primer", U64, true),
+            ("dropped_no_rev_primer", U64, true),
+            ("dropped_mismatched_primers", U64, true),
+            ("dropped_ambiguous_primer", U64, true),
+            ("demuxed_pairs", U64, true),
+            ("trimmed_readthrough", U64, true),
+            ("dropped_short", U64, true),
+            ("dropped_phix", U64, true),
+            ("filtered_pairs", U64, true),
+            ("nextseq_used", B, true),
+            ("chemistry_source", S, true),
+            ("platform", S, true),
+            ("instrument_id", S, true),
+            ("flowcell_id", S, true),
+            ("sequencing_run", S, true),
+            ("multiple_runs_in_file", B, true),
+            ("pairs_in", U64, false),
+            ("pairs_merged", U64, false),
+            ("pairs_joined", U64, false),
+            ("pairs_dropped_short", U64, false),
+            ("pairs_dropped_overlap", U64, false),
+            ("pairs_dropped_n", U64, false),
+            ("pairs_dropped_ee", U64, false),
+            ("loci_with_reads", U32, false),
+            ("haplotypes", U32, false),
+        ];
+        let schema = batch.schema();
+        let got: Vec<(&str, DataType, bool)> =
+            schema.fields().iter().map(|f| (f.name().as_str(), f.data_type().clone(), f.is_nullable())).collect();
+        assert_eq!(got, expected.to_vec());
+
+        let u = |name: &str| col::<UInt64Array>(&batch, name).unwrap().clone();
+        let s = |name: &str| col::<StringArray>(&batch, name).unwrap().clone();
+        let b = |name: &str| col::<BooleanArray>(&batch, name).unwrap().clone();
+        assert_eq!(u("dropped_mismatched_primers").value(0), 3);
+        assert_eq!(u("trimmed_readthrough").value(0), 5);
+        assert_eq!(u("filtered_pairs").value(0), 3);
+        assert!(b("nextseq_used").value(0));
+        assert!(!b("multiple_runs_in_file").value(0));
+        assert_eq!(s("chemistry_source").value(0), "header");
+        assert_eq!(s("platform").value(0), "NextSeq 1000/2000");
+        assert!(s("flowcell_id").is_null(0));
+        assert_eq!(u("pairs_dropped_ee").value(0), 3);
+        // `call --derep-dir` rows: every demux and chemistry column null, Pass-1 block filled.
+        for (i, (name, _, nullable)) in expected.iter().enumerate().skip(1) {
+            assert_eq!(batch.column(i).is_null(1), *nullable, "{name}");
+        }
+        assert_eq!(u("pairs_in").value(1), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1036,6 +1205,10 @@ mod tests {
                     Arc::new(StringArray::from(vec!["L1"])),
                     Arc::new(UInt32Array::from(vec![Some(8u32)])),
                     Arc::new(UInt64Array::from(vec![100u64])),
+                    Arc::new(UInt64Array::from(vec![100u64])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
                     Arc::new(UInt64Array::from(vec![0u64])),
                     Arc::new(UInt64Array::from(vec![0u64])),
                     Arc::new(UInt32Array::from(vec![1u32])),
@@ -1049,8 +1222,12 @@ mod tests {
                 ("locus", Str, false),
                 ("ref_len", U32, true),
                 ("pairs_in", U64, false),
-                ("pairs_dropped", U64, false),
+                ("pairs_merged", U64, false),
                 ("pairs_joined", U64, false),
+                ("pairs_dropped_short", U64, false),
+                ("pairs_dropped_overlap", U64, false),
+                ("pairs_dropped_n", U64, false),
+                ("pairs_dropped_ee", U64, false),
                 ("haplotypes", U32, false),
             ],
             100,
@@ -1109,6 +1286,20 @@ mod tests {
         let mut sr_empty = SampleReader::open_filtered(&dir, "RG", Some(missing)).unwrap();
         assert!(sr_empty.next_sample().unwrap().is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_partition_is_named_in_the_error() {
+        let dir = std::env::temp_dir().join(format!("twain_l1_old_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("pass1=4").join("run=R")).unwrap();
+        let err = partition_dir(&dir, "R").unwrap_err().to_string();
+        assert!(err.contains("found older"), "{err}");
+        assert!(err.contains("pass1=4"), "{err}");
+        assert!(err.contains(&format!("regenerate level-1 for pass1={PASS1_VERSION}")), "{err}");
+        // No partition at all: the caller reports the missing path.
+        assert!(partition_dir(&dir, "other").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

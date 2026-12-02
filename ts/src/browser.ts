@@ -7,7 +7,7 @@ import {
   serializeDemuxOptions,
   throwIfAborted,
 } from "./options.js";
-import { ensurePoolColumn } from "./parsers.js";
+import { ensurePoolColumn, parseDemuxSummary } from "./parsers.js";
 import type {
   AnnotateOptions,
   AnnotateResult,
@@ -350,16 +350,7 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
           referenceFasta,
           optionsJson: demuxOptionsJson,
         } as Omit<WorkerRequest, "id">);
-        const raw = JSON.parse(String(res["summaryJson"])) as {
-          input_pairs: number;
-          no_dimers: number;
-          amplicon_pairs: number;
-          filtered_pairs: number;
-          loci_with_reads: number;
-          merged_pairs: number;
-          dropped_pairs: number;
-          evidence_bytes: number;
-        };
+        const summary = parseDemuxSummary(pair.sample, String(res["summaryJson"]));
         demuxCompleted += 1;
         options.onProgress?.({
           stage: "demux",
@@ -368,17 +359,7 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
           sample: pair.sample,
           elapsedMs: performance.now() - tDemux0,
         });
-        return {
-          sample: pair.sample,
-          inputPairs: raw.input_pairs,
-          noDimers: raw.no_dimers,
-          ampliconPairs: raw.amplicon_pairs,
-          filteredPairs: raw.filtered_pairs,
-          lociWithReads: raw.loci_with_reads,
-          mergedPairs: raw.merged_pairs,
-          droppedPairs: raw.dropped_pairs,
-          evidenceBytes: raw.evidence_bytes,
-        };
+        return summary;
       });
       const demuxMs = performance.now() - tDemux0;
 

@@ -11,12 +11,14 @@ use crate::provenance::{
     self, AnnotateInputsProvenance, AnnotateParamsProvenance, AnnotateProvenance, BuildInfo,
     FileDigest, PROVENANCE_SCHEMA_VERSION,
 };
+use crate::panel;
 use crate::pwalign;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 pub struct Options {
     pub clusters: PathBuf,
@@ -467,35 +469,109 @@ fn write_rows(path: &Path, header: &str, rows: impl Iterator<Item = String>) -> 
     fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
 
-pub fn run(opts: &Options) -> Result<()> {
-    let reference = read_fasta(&opts.reference)?;
-    let ref_seq: HashMap<&str, &str> = reference.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+// ---------------------------------------------------------------------------------------------
+// §3.2 ALIGN_TO_REFERENCE, with end clipping for pre-trimmed references
 
-    // 1. collapse
-    let mut clusters = read_clusters(&opts.clusters)?;
-    if opts.collapse {
-        clusters = collapse(clusters)?;
+/// Largest reference overhang (`insert_len - fasta_len`) that annotate clips. Larger differences
+/// mean the panel and reference disagree, and the ASV is aligned unclipped.
+const MAX_OVERHANG: usize = 4;
+
+/// Result of aligning one ASV to its reference, after optional end clipping.
+#[derive(Debug, Clone, PartialEq)]
+struct AsvAlignment {
+    aligned_ref: String,
+    aligned_hap: String,
+    score: f64,
+    /// Bases removed from the N-stripped ASV before alignment (left, right). (0, 0) when d = 0.
+    clip: (usize, usize),
+}
+
+impl AsvAlignment {
+    fn indels(&self) -> usize {
+        self.aligned_ref.matches('-').count() + self.aligned_hap.matches('-').count()
     }
+}
 
-    // 2-3. align each distinct (locus, asv), then keep score > threshold (FILTER_ASVS, Q6)
-    let mut alignment_cache: HashMap<(&str, &str), (String, String, f64)> = HashMap::new();
-    for c in &clusters {
+/// Aligns `hap` (the N-stripped ASV) to `refseq`. `d` is the locus's expected overhang: with
+/// `d > 0`, every split of `d` bases between the ASV's two ends is clipped off, each clipped ASV
+/// is globally aligned with the unchanged Biostrings-exact aligner, and the best is kept (ties:
+/// smallest `|l - r|`, then smallest `l`). Pre-trimmed references then score full-insert ASVs
+/// without end gaps, and positions stay relative to the reference record.
+fn align_asv(refseq: &[u8], hap: &[u8], d: usize) -> Result<AsvAlignment> {
+    if d == 0 || hap.len() <= d {
+        let (aligned_ref, aligned_hap, score) = pwalign::align(refseq, hap)?;
+        return Ok(AsvAlignment { aligned_ref, aligned_hap, score, clip: (0, 0) });
+    }
+    let mut best: Option<AsvAlignment> = None;
+    // Increasing `l`, replacing only on a strict improvement: equal keys keep the smaller `l`.
+    for l in 0..=d {
+        let r = d - l;
+        let (aligned_ref, aligned_hap, score) = pwalign::align(refseq, &hap[l..hap.len() - r])?;
+        let better = match &best {
+            None => true,
+            Some(b) => score > b.score || (score == b.score && l.abs_diff(r) < b.clip.0.abs_diff(b.clip.1)),
+        };
+        if better {
+            best = Some(AsvAlignment { aligned_ref, aligned_hap, score, clip: (l, r) });
+        }
+    }
+    Ok(best.expect("d >= 1 gives at least one candidate"))
+}
+
+/// locus -> expected overhang `d`, from `amplicon_info` insert coordinates and the reference
+/// records. `d = insert_len - fasta_len` when that is in `1..=MAX_OVERHANG`, else 0 (no
+/// coordinates, a full-insert reference, or an inconsistent panel). Loci without a reference
+/// record are absent; callers treat absent as 0.
+fn overhangs(amplicon_info_text: &str, label: &str, refs: &HashMap<&str, &str>) -> Result<HashMap<String, usize>> {
+    let coords = panel::read_insert_coords(amplicon_info_text, label)?;
+    Ok(coords
+        .into_iter()
+        .filter_map(|(target, (start, end))| {
+            let fasta_len = refs.get(target.as_str())?.len();
+            let d = usize::try_from(end - start).ok()?.saturating_sub(fasta_len);
+            Some((target, if (1..=MAX_OVERHANG).contains(&d) { d } else { 0 }))
+        })
+        .collect())
+}
+
+/// Steps 2-3, shared by `run` and `annotate_in_memory`: one alignment per cluster row, computed
+/// once per distinct (locus, asv). `d` is per locus, so the cache key stays (locus, asv).
+fn align_clusters(
+    clusters: &[Cluster],
+    ref_seq: &HashMap<&str, &str>,
+    overhang: &HashMap<String, usize>,
+) -> Result<Vec<Rc<AsvAlignment>>> {
+    let mut cache: HashMap<(&str, &str), Rc<AsvAlignment>> = HashMap::new();
+    let mut out = Vec::with_capacity(clusters.len());
+    for c in clusters {
         let key = (c.locus.as_str(), c.asv.as_str());
-        if alignment_cache.contains_key(&key) {
+        if let Some(a) = cache.get(&key) {
+            out.push(Rc::clone(a));
             continue;
         }
         let refseq = ref_seq
             .get(c.locus.as_str())
             .with_context(|| format!("no reference sequence named {}", c.locus))?;
         let hap: String = c.asv.chars().filter(|&ch| ch != 'N').collect();
-        let aln = pwalign::align(refseq.as_bytes(), hap.as_bytes())
-            .with_context(|| format!("aligning {} {} to its reference", c.locus, c.asv))?;
-        alignment_cache.insert(key, aln);
+        let d = overhang.get(c.locus.as_str()).copied().unwrap_or(0);
+        let aln = Rc::new(
+            align_asv(refseq.as_bytes(), hap.as_bytes(), d)
+                .with_context(|| format!("aligning {} {} to its reference", c.locus, c.asv))?,
+        );
+        cache.insert(key, Rc::clone(&aln));
+        out.push(aln);
     }
-    let all_aligned: Vec<(&Cluster, &(String, String, f64))> =
-        clusters.iter().map(|c| (c, &alignment_cache[&(c.locus.as_str(), c.asv.as_str())])).collect();
+    Ok(out)
+}
 
-    let masks = if opts.masking { Some(mask_positions(opts, &reference)?) } else { None };
+/// FILTER_ASVS (score > threshold, Q6), masking and pseudo-CIGARs, shared by `run` and
+/// `annotate_in_memory`. `alignments[i]` belongs to `clusters[i]`.
+fn filter_aligned(
+    clusters: &[Cluster],
+    alignments: &[Rc<AsvAlignment>],
+    masks: Option<&HashMap<String, HashSet<usize>>>,
+    threshold: f64,
+) -> Result<Vec<Aligned>> {
     let empty = HashSet::new();
     let mut pc_cache: HashMap<(String, String), String> = HashMap::new();
     let mut pc = |r: &str, q: &str| -> Result<String> {
@@ -508,11 +584,12 @@ pub fn run(opts: &Options) -> Result<()> {
     };
 
     let mut filtered: Vec<Aligned> = Vec::new();
-    for (c, (refseq, hapseq, score)) in &all_aligned {
-        if *score <= opts.alignment_threshold {
+    for (c, aln) in clusters.iter().zip(alignments) {
+        if aln.score <= threshold {
             continue;
         }
-        let (masked_refseq, masked_hapseq) = match &masks {
+        let (refseq, hapseq) = (&aln.aligned_ref, &aln.aligned_hap);
+        let (masked_refseq, masked_hapseq) = match masks {
             Some(m) => {
                 let p = m.get(c.locus.as_str()).unwrap_or(&empty);
                 (mask_refseq(refseq, p), mask_hapseq(refseq, hapseq, p))
@@ -527,8 +604,8 @@ pub fn run(opts: &Options) -> Result<()> {
             hapseq: hapseq.clone(),
             refseq: refseq.clone(),
             refid: c.locus.clone(),
-            score: *score,
-            indels: refseq.matches('-').count() + hapseq.matches('-').count(),
+            score: aln.score,
+            indels: aln.indels(),
             masked_refseq,
             masked_hapseq,
             pc_unmasked,
@@ -537,10 +614,30 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     if filtered.is_empty() {
         bail!(
-            "no ASV aligned with a score above {}; v1.0's BUILD_PSEUDOCIGAR fails on an empty table (Q16)",
-            opts.alignment_threshold
+            "no ASV aligned with a score above {threshold}; v1.0's BUILD_PSEUDOCIGAR fails on an empty table (Q16)"
         );
     }
+    Ok(filtered)
+}
+
+pub fn run(opts: &Options) -> Result<()> {
+    let reference = read_fasta(&opts.reference)?;
+    let ref_seq: HashMap<&str, &str> = reference.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+
+    // 1. collapse
+    let mut clusters = read_clusters(&opts.clusters)?;
+    if opts.collapse {
+        clusters = collapse(clusters)?;
+    }
+
+    // 2-3. align each distinct (locus, asv), then keep score > threshold (FILTER_ASVS, Q6)
+    let amplicon_info = fs::read_to_string(&opts.amplicon_info)
+        .with_context(|| format!("reading {}", opts.amplicon_info.display()))?;
+    let overhang = overhangs(&amplicon_info, &opts.amplicon_info.display().to_string(), &ref_seq)?;
+    let alignments = align_clusters(&clusters, &ref_seq, &overhang)?;
+
+    let masks = if opts.masking { Some(mask_positions(opts, &reference)?) } else { None };
+    let filtered = filter_aligned(&clusters, &alignments, masks.as_ref(), opts.alignment_threshold)?;
 
     fs::create_dir_all(&opts.out_dir)?;
     let filtered_header = "sampleID\tasv\thapseq\trefseq\trefid\tscore\tindels";
@@ -565,16 +662,16 @@ pub fn run(opts: &Options) -> Result<()> {
         write_rows(
             &dir.join("alignments.txt"),
             filtered_header,
-            all_aligned.iter().map(|(c, (r, h, s))| {
+            clusters.iter().zip(&alignments).map(|(c, a)| {
                 format!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     c.sample,
                     c.asv,
-                    h,
-                    r,
+                    a.aligned_hap,
+                    a.aligned_ref,
                     c.locus,
-                    r_number(*s),
-                    r.matches('-').count() + h.matches('-').count()
+                    r_number(a.score),
+                    a.indels()
                 )
             }),
         )?;
@@ -734,22 +831,8 @@ pub fn annotate_in_memory(
         clusters = collapse(clusters)?;
     }
 
-    let mut alignment_cache: HashMap<(&str, &str), (String, String, f64)> = HashMap::new();
-    for c in &clusters {
-        let key = (c.locus.as_str(), c.asv.as_str());
-        if alignment_cache.contains_key(&key) {
-            continue;
-        }
-        let refseq = ref_seq
-            .get(c.locus.as_str())
-            .with_context(|| format!("no reference sequence named {}", c.locus))?;
-        let hap: String = c.asv.chars().filter(|&ch| ch != 'N').collect();
-        let aln = pwalign::align(refseq.as_bytes(), hap.as_bytes())
-            .with_context(|| format!("aligning {} {} to its reference", c.locus, c.asv))?;
-        alignment_cache.insert(key, aln);
-    }
-    let all_aligned: Vec<(&Cluster, &(String, String, f64))> =
-        clusters.iter().map(|c| (c, &alignment_cache[&(c.locus.as_str(), c.asv.as_str())])).collect();
+    let overhang = overhangs(amplicon_info_tsv, "amplicon_info", &ref_seq)?;
+    let alignments = align_clusters(&clusters, &ref_seq, &overhang)?;
 
     let masks = if opts.masking {
         let trf = trf_mask_fasta.map(read_fasta_str);
@@ -757,51 +840,7 @@ pub fn annotate_in_memory(
     } else {
         None
     };
-    let empty = HashSet::new();
-    let mut pc_cache: HashMap<(String, String), String> = HashMap::new();
-    let mut pc = |r: &str, q: &str| -> Result<String> {
-        if let Some(v) = pc_cache.get(&(r.to_string(), q.to_string())) {
-            return Ok(v.clone());
-        }
-        let v = pseudocigar(r, q)?;
-        pc_cache.insert((r.to_string(), q.to_string()), v.clone());
-        Ok(v)
-    };
-
-    let mut filtered: Vec<Aligned> = Vec::new();
-    for (c, (refseq, hapseq, score)) in &all_aligned {
-        if *score <= opts.alignment_threshold {
-            continue;
-        }
-        let (masked_refseq, masked_hapseq) = match &masks {
-            Some(m) => {
-                let p = m.get(c.locus.as_str()).unwrap_or(&empty);
-                (mask_refseq(refseq, p), mask_hapseq(refseq, hapseq, p))
-            }
-            None => (refseq.clone(), hapseq.clone()),
-        };
-        let pc_unmasked = pc(refseq, hapseq)?;
-        let pc_masked = if masks.is_some() { pc(&masked_refseq, hapseq)? } else { pc_unmasked.clone() };
-        filtered.push(Aligned {
-            sample: c.sample.clone(),
-            asv: c.asv.clone(),
-            hapseq: hapseq.clone(),
-            refseq: refseq.clone(),
-            refid: c.locus.clone(),
-            score: *score,
-            indels: refseq.matches('-').count() + hapseq.matches('-').count(),
-            masked_refseq,
-            masked_hapseq,
-            pc_unmasked,
-            pc_masked,
-        });
-    }
-    if filtered.is_empty() {
-        bail!(
-            "no ASV aligned with a score above {}; v1.0's BUILD_PSEUDOCIGAR fails on an empty table (Q16)",
-            opts.alignment_threshold
-        );
-    }
+    let filtered = filter_aligned(&clusters, &alignments, masks.as_ref(), opts.alignment_threshold)?;
 
     let (alignments_filename, alignments) = if masks.is_some() {
         let mut s = String::from("sampleID\tasv\trefid\thapseq\trefseq\tmasked_hapseq\tscore\tindels\n");
@@ -978,6 +1017,144 @@ mod tests {
         let got: Vec<(String, String, String, i64, String)> =
             got.into_iter().map(|c| (c.sample, c.locus, c.asv, c.reads, c.allele)).collect();
         assert_eq!(got, expected);
+    }
+
+    /// Deterministic pseudo-random ACGT sequence (64-bit LCG).
+    fn random_seq(len: usize, seed: &mut u64) -> String {
+        (0..len)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[(*seed >> 62) as usize] as char
+            })
+            .collect()
+    }
+
+    /// The spec's worked-example setup: a 98-base pre-trimmed reference R and insert G + R + C.
+    fn trimmed_ref() -> (String, String) {
+        let r = random_seq(98, &mut 7);
+        let insert = format!("G{r}C");
+        (r, insert)
+    }
+
+    fn align2(r: &str, hap: &str) -> AsvAlignment {
+        align_asv(r.as_bytes(), hap.as_bytes(), 2).unwrap()
+    }
+
+    #[test]
+    fn overhang_clip_gives_dot_for_full_insert() {
+        let (r, insert) = trimmed_ref();
+        let a = align2(&r, &insert);
+        assert_eq!(a.clip, (1, 1));
+        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
+        assert_eq!(a.indels(), 0);
+        assert_eq!(a.score, 196.0);
+        // Without clipping this is the old behaviour: two end insertions.
+        let plain = align_asv(r.as_bytes(), insert.as_bytes(), 0).unwrap();
+        assert_eq!((plain.indels(), plain.score), (2, 196.0 - 26.0));
+    }
+
+    #[test]
+    fn snp_position_is_reference_relative() {
+        let (r, insert) = trimmed_ref();
+        let mut asv = insert.into_bytes();
+        let x = if asv[50] == b'A' { b'C' } else { b'A' };
+        asv[50] = x;
+        let a = align2(&r, std::str::from_utf8(&asv).unwrap());
+        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), format!("50{}", x as char));
+        assert_eq!((a.indels(), a.score), (0, 193.0));
+    }
+
+    #[test]
+    fn mid_insertion_only_event() {
+        let (r, insert) = trimmed_ref();
+        let asv = format!("{}AAA{}", &insert[..61], &insert[61..]);
+        let a = align2(&r, &asv);
+        let pc = pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap();
+        let (pos, bases) = pc.split_once("I=").unwrap_or_else(|| panic!("not an insertion: {pc}"));
+        assert!(pos.parse::<usize>().is_ok() && bases == "AAA", "insertion is not the only event: {pc}");
+        assert_eq!((a.indels(), a.score), (3, 196.0 - 23.0));
+    }
+
+    #[test]
+    fn homopolymer_edge_still_dot() {
+        let (r, _) = trimmed_ref();
+        // Leading base equals the reference's first base: (1, 1) beats a shifted insertion.
+        let asv = format!("{}{r}C", &r[..1]);
+        let a = align2(&r, &asv);
+        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
+        assert_eq!((a.clip, a.score), ((1, 1), 196.0));
+        // Same at the trailing end.
+        let asv = format!("G{r}{}", &r[r.len() - 1..]);
+        let a = align2(&r, &asv);
+        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
+    }
+
+    #[test]
+    fn asv_equal_to_trimmed_reference_clips_one_end() {
+        // Spec table, last row: one 2-base end deletion beats two 1-base ones; tie → smaller l.
+        let (r, _) = trimmed_ref();
+        let a = align2(&r, &r);
+        assert_eq!((a.clip, a.score, a.indels()), ((0, 2), 174.0, 2));
+    }
+
+    #[test]
+    fn d_zero_matches_plain_global() {
+        let mut seed = 42;
+        for i in 0..200 {
+            let r = random_seq(20 + i % 60, &mut seed);
+            let h = random_seq(15 + (i * 7) % 70, &mut seed);
+            let a = align_asv(r.as_bytes(), h.as_bytes(), 0).unwrap();
+            let (ar, ah, s) = pwalign::align(r.as_bytes(), h.as_bytes()).unwrap();
+            assert_eq!(a, AsvAlignment { aligned_ref: ar, aligned_hap: ah, score: s, clip: (0, 0) });
+        }
+        // hap no longer than d: plain global alignment too.
+        assert_eq!(align_asv(b"ACGT", b"AC", 2).unwrap().clip, (0, 0));
+    }
+
+    #[test]
+    fn tie_break_prefers_balanced_clip() {
+        // Homopolymer: every split leaves the same sequence, so all three candidates tie.
+        let r = "A".repeat(40);
+        let a = align2(&r, &"A".repeat(42));
+        assert_eq!((a.clip, a.score), ((1, 1), 80.0));
+        // Period-2 repeat: (0, 2) and (2, 0) both give R exactly, (1, 1) does not → smaller l.
+        let r = "AC".repeat(30);
+        let a = align2(&r, &format!("AC{r}"));
+        assert_eq!((a.clip, a.score), ((0, 2), 120.0));
+    }
+
+    #[test]
+    fn overhangs_map() {
+        let full = "ACGTACGTAC"; // 10 bases
+        let refs: HashMap<&str, &str> =
+            [("full", full), ("trim2", &full[1..9]), ("trim5", &full[..5]), ("long", "ACGTACGTACGTAC")]
+                .into_iter()
+                .collect();
+        let with_coords = "target_name\tinsert_start\tinsert_end\tpool\n\
+                           full\t100\t110\t1A\ntrim2\t200\t210\t1A\ntrim5\t300\t310\t1A\n\
+                           long\t400\t410\t1A\nnoref\t500\t510\t1A\n";
+        let d = overhangs(with_coords, "amp.tsv", &refs).unwrap();
+        let expected: HashMap<String, usize> =
+            [("full", 0), ("trim2", 2), ("trim5", 0), ("long", 0)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(d, expected);
+        let without = "target_name\tpool\nfull\t1A\ntrim2\t1A\n";
+        assert!(overhangs(without, "amp.tsv", &refs).unwrap().is_empty());
+    }
+
+    /// Smoke test on a real bundled record: `panel/v1` references are insert[1 .. len-1].
+    #[test]
+    fn real_v1_record_full_insert_gives_dot() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("panel/v1");
+        let fasta = fs::read_to_string(root.join("v1_reference.fasta")).unwrap();
+        let info = fs::read_to_string(root.join("v1_amplicon_info.tsv")).unwrap();
+        let reference = read_fasta_str(&fasta);
+        let refs: HashMap<&str, &str> = reference.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+        let d = overhangs(&info, "v1_amplicon_info.tsv", &refs).unwrap();
+        let (name, seq) = &reference[0];
+        assert_eq!(d[name.as_str()], 2);
+        let a = align_asv(seq.as_bytes(), format!("T{seq}G").as_bytes(), 2).unwrap();
+        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
+        assert_eq!(a.score, 2.0 * seq.len() as f64);
     }
 
     #[test]

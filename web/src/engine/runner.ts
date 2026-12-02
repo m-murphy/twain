@@ -1,5 +1,6 @@
 import { BatchEtaTracker } from "../lib/eta";
 import { detectRoleFromName } from "../lib/fastqMatch";
+import { parseDemuxSummary } from "../lib/demuxSummary";
 import { computeRunQc } from "../lib/qc";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { saveRun } from "../storage/db";
@@ -216,11 +217,9 @@ export async function compilePriorFromRuns(runs: RunRecord[]): Promise<string> {
   }
 }
 
-function buildDemuxOptionsJson(opts: RunOptions): string {
-  return JSON.stringify({
-    chemistry: opts.chemistry ?? (opts.nextseq ? "2colour" : "4colour"),
-    nextseq: opts.chemistry ? opts.chemistry === "2colour" : opts.nextseq,
-  });
+/** Demux options for the WASM (§C9). The WASM rejects unknown keys, so send only `chemistry`. */
+export function buildDemuxOptionsJson(opts: RunOptions): string {
+  return JSON.stringify({ chemistry: opts.chemistry ?? "auto" });
 }
 
 /**
@@ -393,7 +392,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
           );
         }
       );
-      const parsed = JSON.parse(String(reply.summaryJson)) as Omit<DemuxSummary, "sample">;
+      const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
       inFlightBytes[wi] = 0;
       completedBytes += pair.totalBytes;
       evidenceBytesSoFar += parsed.evidence_bytes;
@@ -412,7 +411,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
         snap.etaSeconds,
         snap.demuxRateMBps
       );
-      demuxByOrigIdx[origIdx] = { sample: pair.sample, ...parsed };
+      demuxByOrigIdx[origIdx] = parsed;
     });
     const demuxSummaries = demuxByOrigIdx;
     const tDemux = performance.now() - tDemux0;

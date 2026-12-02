@@ -668,22 +668,22 @@ export function computeRunQc(args: {
   // Funnel totals
   const funnel: FunnelTotals = {
     input: 0,
-    merged: 0,
-    dimers: 0,
-    primerOrTrim: 0,
-    filterDrops: 0,
+    kept: 0,
+    noPrimer: 0,
+    primerMismatch: 0,
+    shortOrPhix: 0,
+    lowQuality: 0,
     unmerged: 0,
   };
 
   for (const d of demuxSummaries) {
     funnel.input += d.input_pairs;
-    funnel.merged += d.merged_pairs;
-    funnel.dimers += d.dropped_dimer;
-    funnel.primerOrTrim +=
-      d.dropped_no_fwd_primer + d.dropped_no_rev_primer + d.dropped_short_after_trim;
-    funnel.filterDrops +=
-      d.filter_dropped_short + d.filter_dropped_n + d.filter_dropped_ee + d.filter_dropped_phix;
-    funnel.unmerged += d.dropped_pairs;
+    funnel.kept += d.pairs_merged + d.pairs_joined;
+    funnel.noPrimer += d.dropped_no_fwd_primer + d.dropped_no_rev_primer;
+    funnel.primerMismatch += d.dropped_mismatched_primers + d.dropped_ambiguous_primer;
+    funnel.shortOrPhix += d.dropped_short + d.dropped_phix;
+    funnel.lowQuality += d.pairs_dropped_ee + d.pairs_dropped_n;
+    funnel.unmerged += d.pairs_dropped_short + d.pairs_dropped_overlap;
   }
 
   const samples: SampleQcRow[] = [];
@@ -731,7 +731,7 @@ export function computeRunQc(args: {
     const severeFlagCount = sf?.severeCount ?? 0;
     const flagTypes = sf ? [...sf.types].sort() : [];
     const inputPairs = d?.input_pairs ?? 0;
-    const mergedPairs = d?.merged_pairs ?? c?.pairs ?? 0;
+    const mergedPairs = d ? d.pairs_merged + d.pairs_joined : (c?.pairs ?? 0);
     const mergeRate = inputPairs > 0 ? mergedPairs / inputPairs : 0;
 
     if (role !== "neg") {

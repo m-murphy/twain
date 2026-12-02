@@ -12,25 +12,86 @@ import {
 } from "../src/lib/qcThresholds";
 import type { CallSummary, DemuxSummary } from "../src/types";
 
-function makeDemux(sample: string, inputPairs: number, mergedPairs: number): DemuxSummary {
+/**
+ * Full §C9 summary that conserves pairs. `kept` pairs merge; the remainder is split between
+ * a no-forward-primer drop (half) and an overlap failure in Pass 1 (the rest).
+ */
+function makeDemux(sample: string, input: number, kept: number): DemuxSummary {
+  const lost = input - kept;
+  const noFwd = Math.floor(lost / 2);
+  const overlap = lost - noFwd;
+  const demuxed = input - noFwd;
   return {
     sample,
-    input_pairs: inputPairs,
-    no_dimers: inputPairs,
-    amplicon_pairs: mergedPairs,
-    filtered_pairs: mergedPairs,
-    loci_with_reads: 10,
-    merged_pairs: mergedPairs,
-    dropped_pairs: inputPairs - mergedPairs,
-    evidence_bytes: 1024,
-    dropped_dimer: 0,
-    dropped_no_fwd_primer: 0,
+    input_pairs: input,
+    dropped_no_fwd_primer: noFwd,
     dropped_no_rev_primer: 0,
-    dropped_short_after_trim: 0,
-    filter_dropped_short: 0,
-    filter_dropped_n: 0,
-    filter_dropped_ee: 0,
-    filter_dropped_phix: 0,
+    dropped_mismatched_primers: 0,
+    dropped_ambiguous_primer: 0,
+    demuxed_pairs: demuxed,
+    trimmed_readthrough: 0,
+    dropped_short: 0,
+    dropped_phix: 0,
+    filtered_pairs: demuxed,
+    loci_with_reads: 10,
+    haplotypes: 20,
+    pairs_in: demuxed,
+    pairs_merged: kept,
+    pairs_joined: 0,
+    pairs_dropped_short: 0,
+    pairs_dropped_overlap: overlap,
+    pairs_dropped_n: 0,
+    pairs_dropped_ee: 0,
+    evidence_bytes: 1024,
+    nextseq_used: false,
+    chemistry_source: "header",
+    instrument_id: null,
+    platform: null,
+    flowcell_id: null,
+    sequencing_run: null,
+    multiple_runs_in_file: false,
+  };
+}
+
+/** A §C9 summary with every counter non-zero and distinct; conserves pairs by construction. */
+function makeFullDemux(
+  sample: string,
+  c: {
+    noFwd: number;
+    noRev: number;
+    mismatched: number;
+    ambiguous: number;
+    short: number;
+    phix: number;
+    merged: number;
+    joined: number;
+    pShort: number;
+    overlap: number;
+    n: number;
+    ee: number;
+  }
+): DemuxSummary {
+  const pairsIn = c.merged + c.joined + c.pShort + c.overlap + c.n + c.ee;
+  const demuxed = c.short + c.phix + pairsIn;
+  const input = c.noFwd + c.noRev + c.mismatched + c.ambiguous + demuxed;
+  return {
+    ...makeDemux(sample, input, c.merged),
+    dropped_no_fwd_primer: c.noFwd,
+    dropped_no_rev_primer: c.noRev,
+    dropped_mismatched_primers: c.mismatched,
+    dropped_ambiguous_primer: c.ambiguous,
+    demuxed_pairs: demuxed,
+    trimmed_readthrough: 9,
+    dropped_short: c.short,
+    dropped_phix: c.phix,
+    filtered_pairs: pairsIn,
+    pairs_in: pairsIn,
+    pairs_merged: c.merged,
+    pairs_joined: c.joined,
+    pairs_dropped_short: c.pShort,
+    pairs_dropped_overlap: c.overlap,
+    pairs_dropped_n: c.n,
+    pairs_dropped_ee: c.ee,
   };
 }
 
@@ -241,5 +302,53 @@ describe("QC metrics, verdicts, pool dropouts, and flag normalization", () => {
     expect(norm.sampleFailLociPct).toBe(60);
     expect(norm.locusLowDropoutPct).toBe(50);
     expect(norm.runPassRateFailPct).toBe(80);
+  });
+  it("funnel_stages_sum_to_input: builds the six §C10 stages from every demux and Pass-1 counter", () => {
+    const qc = computeRunQc({
+      demuxSummaries: [
+        makeFullDemux("S1", { noFwd: 11, noRev: 7, mismatched: 3, ambiguous: 2, short: 5, phix: 4, merged: 800, joined: 30, pShort: 6, overlap: 9, n: 1, ee: 13 }),
+        makeFullDemux("S2", { noFwd: 21, noRev: 17, mismatched: 13, ambiguous: 12, short: 15, phix: 14, merged: 600, joined: 40, pShort: 16, overlap: 19, n: 11, ee: 23 }),
+        makeFullDemux("S3", { noFwd: 1, noRev: 2, mismatched: 3, ambiguous: 4, short: 5, phix: 6, merged: 70, joined: 8, pShort: 9, overlap: 10, n: 11, ee: 12 }),
+      ],
+      callSummaries: [makeCall("S1", 830, 10), makeCall("S2", 640, 10), makeCall("S3", 78, 10)],
+      contamSummary: null,
+      contamEnabled: false,
+      callsTsv: "sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags\n",
+      locusToPool: { L1: "D1.1" },
+      sampleMeta: {},
+      negativePatterns: ["ntc", "neg"],
+    });
+    const f = qc.funnel;
+    expect(f).toEqual({
+      input: 1833,
+      kept: 1548,
+      noPrimer: 59,
+      primerMismatch: 37,
+      shortOrPhix: 49,
+      lowQuality: 71,
+      unmerged: 69,
+    });
+    expect(f.kept + f.noPrimer + f.primerMismatch + f.shortOrPhix + f.lowQuality + f.unmerged).toBe(
+      f.input
+    );
+  });
+
+  it("computes the merge rate from merged plus joined pairs", () => {
+    const qc = computeRunQc({
+      demuxSummaries: [
+        makeFullDemux("S1", { noFwd: 10, noRev: 10, mismatched: 10, ambiguous: 10, short: 10, phix: 10, merged: 600, joined: 200, pShort: 40, overlap: 40, n: 30, ee: 30 }),
+      ],
+      callSummaries: [makeCall("S1", 777, 10)],
+      contamSummary: null,
+      contamEnabled: false,
+      callsTsv: "sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags\n",
+      locusToPool: { L1: "D1.1" },
+      sampleMeta: {},
+      negativePatterns: ["ntc", "neg"],
+    });
+    const row = qc.samples.find((r) => r.sample === "S1")!;
+    expect(row.inputPairs).toBe(1000);
+    expect(row.mergedPairs).toBe(800);
+    expect(row.mergeRate).toBeCloseTo(0.8, 10);
   });
 });

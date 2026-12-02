@@ -1,24 +1,7 @@
-//! Read-pair filtering, reproducing dada2 1.28 `filterAndTrim` as the pipeline calls it:
-//! `trimLeft = 1, truncQ = 5, minLen = 75, maxN = 0, maxEE = 3, rm.phix = TRUE`.
+//! PhiX screen, reproducing dada2 1.28's `isPhiX` (`rm.phix = TRUE` in `filterAndTrim`).
 //!
 //! Section references (§) point to `spec/dada2-1.28-semantics.md` in the benchmark harness.
 
-pub struct FilterParams {
-    pub trim_left: usize,
-    /// Truncate at the first base with quality <= this.
-    pub trunc_q: u8,
-    pub min_len: usize,
-    pub max_ee: f64,
-    pub rm_phix: bool,
-}
-
-impl Default for FilterParams {
-    fn default() -> Self {
-        Self { trim_left: 1, trunc_q: 5, min_len: 75, max_ee: 3.0, rm_phix: true }
-    }
-}
-
-const QUAL_BASE: u8 = 33;
 const PHIX_FASTA: &str = include_str!("../data/phix_genome.fa");
 const PHIX_WORD: usize = 16;
 
@@ -28,26 +11,40 @@ pub struct PhixIndex {
     rc: KmerSet,
 }
 
-/// A 16-mer packs into 32 bits. The set is a sorted, deduplicated vector: about 5,400 entries per
-/// strand, small enough that binary search beats hashing.
-struct KmerSet(Vec<u32>);
+/// Bits of a packed 16-mer (its first 10 bases) that index the prefilter bitmap.
+const PREFILTER_BITS: u32 = 20;
+
+/// A 16-mer packs into 32 bits. The set is a sorted, deduplicated vector (about 5,400 entries per
+/// strand) behind a 2^20-bit bitmap of the k-mers' top 20 bits. Almost every read k-mer is
+/// rejected by one bit test (about 0.5% of bits are set); the rest are confirmed by binary search.
+struct KmerSet {
+    sorted: Vec<u32>,
+    prefilter: Vec<u64>,
+}
 
 impl KmerSet {
+    #[inline]
     fn contains(&self, k: u32) -> bool {
-        self.0.binary_search(&k).is_ok()
+        let h = (k >> (32 - PREFILTER_BITS)) as usize;
+        self.prefilter[h >> 6] & (1u64 << (h & 63)) != 0 && self.sorted.binary_search(&k).is_ok()
     }
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.len()
+        self.sorted.len()
     }
 }
 
 impl FromIterator<u32> for KmerSet {
     fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
-        let mut v: Vec<u32> = iter.into_iter().collect();
-        v.sort_unstable();
-        v.dedup();
-        Self(v)
+        let mut sorted: Vec<u32> = iter.into_iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut prefilter = vec![0u64; 1 << (PREFILTER_BITS - 6)];
+        for &k in &sorted {
+            let h = (k >> (32 - PREFILTER_BITS)) as usize;
+            prefilter[h >> 6] |= 1u64 << (h & 63);
+        }
+        Self { sorted, prefilter }
     }
 }
 
@@ -82,6 +79,12 @@ fn revcomp(seq: &[u8]) -> Vec<u8> {
             x => *x,
         })
         .collect()
+}
+
+impl Default for PhixIndex {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PhixIndex {
@@ -136,118 +139,9 @@ impl PhixIndex {
     }
 }
 
-/// Trims one read (trimLeft, then truncQ) and returns the kept `(start, stop)` window, or `None`
-/// if the read is too short for trimLeft.
-fn trim_read(qual: &[u8], p: &FilterParams) -> Option<(usize, usize)> {
-    let start = p.trim_left;
-    if qual.len() < start + 1 {
-        // filter.R:1015 keeps width >= trimLeft + 1
-        return None;
-    }
-    let cutoff = QUAL_BASE + p.trunc_q;
-    let stop = qual[start..].iter().position(|&q| q <= cutoff).map_or(qual.len(), |j| start + j);
-    Some((start, stop))
-}
-
-/// `10^(-Q/10)` for every Phred+33 byte, computed with the same `pow` call dada2's C_matrixEE
-/// makes per base, so the per-read sums are bit-identical.
-fn error_probabilities() -> &'static [f64; 256] {
-    static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut t = [f64::NAN; 256];
-        for b in QUAL_BASE..=126 {
-            t[b as usize] = 10f64.powf(-((b - QUAL_BASE) as f64) / 10.0);
-        }
-        t
-    })
-}
-
-/// Summed left to right (5' to 3'), as C_matrixEE does.
-fn expected_errors(qual: &[u8]) -> f64 {
-    let p = error_probabilities();
-    qual.iter().fold(0.0f64, |ee, &q| ee + p[q as usize])
-}
-
-/// Reason a pair was rejected by `filter_pair_detailed` (checked in deterministic priority order:
-/// `Short` -> `AmbiguousBase` -> `MaxEe` -> `Phix`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilterReject {
-    /// Too short after `trimLeft` / `truncQ` truncation (`< min_len`).
-    Short,
-    /// Contains a non-ACGT (e.g. `N`) base after trimming.
-    AmbiguousBase,
-    /// Expected errors exceeded `max_ee`.
-    MaxEe,
-    /// Matched the phiX174 control genome.
-    Phix,
-}
-
-/// Filters one pair and returns either the kept `(start, stop)` windows for both reads or the
-/// reason the pair was rejected. Every test is a pair AND, so the kept set is independent of
-/// test order and bit-identical to `dada2::filterAndTrim`.
-pub fn filter_pair_detailed(
-    seq1: &[u8],
-    qual1: &[u8],
-    seq2: &[u8],
-    qual2: &[u8],
-    p: &FilterParams,
-    phix: &PhixIndex,
-) -> Result<((usize, usize), (usize, usize)), FilterReject> {
-    let w1 = trim_read(qual1, p).ok_or(FilterReject::Short)?;
-    let w2 = trim_read(qual2, p).ok_or(FilterReject::Short)?;
-    let (s1, q1) = (&seq1[w1.0..w1.1], &qual1[w1.0..w1.1]);
-    let (s2, q2) = (&seq2[w2.0..w2.1], &qual2[w2.0..w2.1]);
-    if s1.len() < p.min_len || s2.len() < p.min_len {
-        return Err(FilterReject::Short);
-    }
-    let acgt = |s: &[u8]| s.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'));
-    if !acgt(s1) || !acgt(s2) {
-        return Err(FilterReject::AmbiguousBase);
-    }
-    if expected_errors(q1) > p.max_ee || expected_errors(q2) > p.max_ee {
-        return Err(FilterReject::MaxEe);
-    }
-    if p.rm_phix && (phix.is_phix(s1) || phix.is_phix(s2)) {
-        return Err(FilterReject::Phix);
-    }
-    Ok((w1, w2))
-}
-
-/// Filters one pair. Returns the kept windows for both reads, or `None` if the pair is dropped.
-/// Every test is a pair AND, so the order of tests doesn't change which pairs survive.
-pub fn filter_pair(
-    seq1: &[u8],
-    qual1: &[u8],
-    seq2: &[u8],
-    qual2: &[u8],
-    p: &FilterParams,
-    phix: &PhixIndex,
-) -> Option<((usize, usize), (usize, usize))> {
-    filter_pair_detailed(seq1, qual1, seq2, qual2, p, phix).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn q(scores: &[u8]) -> Vec<u8> {
-        scores.iter().map(|s| s + QUAL_BASE).collect()
-    }
-
-    #[test]
-    fn trunc_q_removes_first_low_base_and_rest() {
-        let p = FilterParams::default();
-        // trimLeft drops base 0; base 3 has Q5 so bases 3.. are removed.
-        assert_eq!(trim_read(&q(&[2, 30, 30, 5, 30]), &p), Some((1, 3)));
-        assert_eq!(trim_read(&q(&[30, 30, 30]), &p), Some((1, 3)));
-        assert_eq!(trim_read(&q(&[30]), &p), None);
-    }
-
-    #[test]
-    fn expected_errors_sums_from_5_prime() {
-        let e = expected_errors(&q(&[10, 20, 30]));
-        assert!((e - (0.1 + 0.01 + 0.001)).abs() < 1e-15);
-    }
 
     #[test]
     fn phix_genome_loads_and_matches_itself() {
@@ -314,45 +208,5 @@ mod tests {
         let idx = PhixIndex::new();
         let read = &genome[1000..1032];
         assert_eq!(PhixIndex::hits(&idx.fwd, read, u32::MAX), 1);
-    }
-
-    #[test]
-    fn filter_pair_detailed_classifies_rejections() {
-        let idx = PhixIndex::new();
-        let p = FilterParams { trim_left: 1, trunc_q: 5, min_len: 40, max_ee: 2.0, rm_phix: true };
-        let good_seq = vec![b'A'; 60];
-        let good_q = q(&[30; 60]);
-        assert!(filter_pair_detailed(&good_seq, &good_q, &good_seq, &good_q, &p, &idx).is_ok());
-
-        // Too short after trimLeft
-        let short_seq = vec![b'A'; 30];
-        let short_q = q(&[30; 30]);
-        assert_eq!(
-            filter_pair_detailed(&good_seq, &good_q, &short_seq, &short_q, &p, &idx),
-            Err(FilterReject::Short)
-        );
-
-        // Ambiguous N base
-        let mut n_seq = good_seq.clone();
-        n_seq[10] = b'N';
-        assert_eq!(
-            filter_pair_detailed(&n_seq, &good_q, &good_seq, &good_q, &p, &idx),
-            Err(FilterReject::AmbiguousBase)
-        );
-
-        // High expected errors (Q=6 -> 0.251 per base; 59 bases -> ~14.8 EE > 2.0)
-        let bad_q = q(&[6; 60]);
-        assert_eq!(
-            filter_pair_detailed(&good_seq, &bad_q, &good_seq, &good_q, &p, &idx),
-            Err(FilterReject::MaxEe)
-        );
-
-        // PhiX sequence
-        let genome: Vec<u8> = PHIX_FASTA.lines().skip(1).flat_map(|l| l.trim().bytes()).collect();
-        let phix_seq = &genome[100..160];
-        assert_eq!(
-            filter_pair_detailed(phix_seq, &good_q, &good_seq, &good_q, &p, &idx),
-            Err(FilterReject::Phix)
-        );
     }
 }

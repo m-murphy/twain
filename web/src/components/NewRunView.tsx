@@ -299,7 +299,6 @@ export function NewRunView({
     const resolvedOpts: RunOptions = {
       ...options,
       workers: effectiveWorkers,
-      nextseq: options.chemistry === "2colour",
     };
     const allMeta = sheet?.metaBySample ?? {};
 
@@ -791,10 +790,7 @@ export function NewRunView({
               </label>
               <select
                 value={options.chemistry}
-                onChange={(e) => {
-                  const chem = e.target.value as ChemistryMode;
-                  setOptions({ ...options, chemistry: chem, nextseq: chem === "2colour" });
-                }}
+                onChange={(e) => setOptions({ ...options, chemistry: e.target.value as ChemistryMode })}
               >
                 <option value="auto">Auto-detect per file (recommended)</option>
                 <option value="2colour">Force 2-colour (NextSeq / NovaSeq poly-G trim)</option>

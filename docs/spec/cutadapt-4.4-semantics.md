@@ -1,5 +1,9 @@
 # cutadapt 4.4 semantics for mad4hatter `cutadapt_process.sh`
 
+> **Historical.** twain ≥ `pass1=5` no longer emulates cutadapt or `filterAndTrim`; kept for
+> reference and the mad4hatter v1.0 comparison. Current preprocessing is described in
+> [`docs/design/native-demux-pass1v5.md`](../design/native-demux-pass1v5.md).
+
 Behavioral spec for a read-for-read, base-for-base reimplementation of the three cutadapt
 invocations in `/Users/mmurphy/Workspace/mad4hatter/bin/cutadapt_process.sh`.
 

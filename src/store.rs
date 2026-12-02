@@ -5,7 +5,7 @@
 //! - `<sample>.derep.tsv`: an index with one row per amplicon (DADA2 "sample" name
 //!   `<amplicon>_<sample>_trimmed`) and columns `sample_name, reads_in, reads_out, offset, size,
 //!   n_f, n_r, n_pairs, len_f, len_r, bases_f, bases_r`. `reads_in`/`reads_out` are
-//!   filterAndTrim's counts. `offset`/`size` locate the amplicon's block in the `.bin` file
+//!   primer-assigned and length+phiX-passing pairs. `offset`/`size` locate the amplicon's block
 //!   (0/0 when no reads passed the filter). `len_*` are the summed lengths of the unique
 //!   sequences; `bases_*` are learnErrors' base counts (sum of count x length).
 //! - `<sample>.derep.bin`: the blocks, each one zlib stream so a reader can load any amplicon

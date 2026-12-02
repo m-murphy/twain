@@ -6,7 +6,6 @@
 //! runs always produce byte-identical provenance records.
 
 use crate::contam;
-use crate::filter::FilterParams;
 use crate::pass2;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,7 +13,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-pub const PROVENANCE_SCHEMA_VERSION: u32 = 1;
+/// 2: native preprocessing (`pass1=5`): demux params lose the cutadapt/filterAndTrim fields and
+/// gain `chemistry`, `primer_errors`, `rm_phix`; Pass-1 `max_ee` moves to its own `pass1` block.
+pub const PROVENANCE_SCHEMA_VERSION: u32 = 2;
 pub const PARQUET_PROVENANCE_KEY: &str = "twain.provenance";
 
 const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -124,34 +125,35 @@ impl BuildInfo {
     }
 }
 
+/// Resolved `twain demux` preprocessing parameters (§C8).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct FilterProvenance {
-    pub trim_left: usize,
-    pub trunc_q: u8,
+pub struct DemuxParamsProvenance {
+    /// Requested chemistry mode: `"auto"`, `"2colour"` or `"4colour"`. The per-file resolution
+    /// lives in `sample.parquet` (`nextseq_used`, `chemistry_source`).
+    pub chemistry: String,
+    /// `--primer-errors` (`PrimerErrors::as_f64`): 0 = exact, ≥ 1 = count, 0 < x < 1 = rate.
+    pub primer_errors: f64,
     pub min_len: usize,
-    pub max_ee: f64,
+    pub quality: i32,
     pub rm_phix: bool,
 }
 
-impl From<&FilterParams> for FilterProvenance {
-    fn from(f: &FilterParams) -> Self {
+impl From<&crate::demux::PreprocessParams> for DemuxParamsProvenance {
+    fn from(p: &crate::demux::PreprocessParams) -> Self {
         Self {
-            trim_left: f.trim_left,
-            trunc_q: f.trunc_q,
-            min_len: f.min_len,
-            max_ee: f.max_ee,
-            rm_phix: f.rm_phix,
+            chemistry: p.chemistry.as_str().to_string(),
+            primer_errors: p.primer_errors.as_f64(),
+            min_len: p.min_len,
+            quality: p.quality,
+            rm_phix: p.rm_phix,
         }
     }
 }
 
+/// Pass-1 filter parameters, recorded wherever Pass 1 ran.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DemuxParamsProvenance {
-    pub min_len: usize,
-    pub quality: i32,
-    pub nextseq: bool,
-    pub errors: f64,
-    pub filter: FilterProvenance,
+pub struct Pass1ParamsProvenance {
+    pub max_ee: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,7 +172,10 @@ pub struct Level1Provenance {
     pub run: String,
     pub source: String,
     pub inputs: Level1InputsProvenance,
+    /// Demux preprocessing; `None` when Level 1 was written by `call --derep-dir`.
     pub params: Option<DemuxParamsProvenance>,
+    /// Pass-1 filters; `None` for source `"fastq_derep"` (demux without Pass 1).
+    pub pass1: Option<Pass1ParamsProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -344,6 +349,7 @@ pub struct PlateProvenance {
     pub run: String,
     pub inputs: PlateInputsProvenance,
     pub demux: DemuxParamsProvenance,
+    pub pass1: Pass1ParamsProvenance,
     pub call: CallParamsProvenance,
     pub annotate: Option<AnnotateParamsProvenance>,
 }

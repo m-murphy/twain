@@ -1,45 +1,44 @@
-//! Read trimming and adapter/primer matching, reproducing cutadapt 4.4 for the options the
-//! pipeline uses: `-e 0 --no-indels`, default `-O 3`, `-q`/`--nextseq-trim`, `--trim-n`.
+//! Read trimming: opposite-primer read-through, and cutadapt 4.4's `-q`/`--nextseq-trim` 3′
+//! quality trims and `--trim-n`.
 //!
 //! Section references (§) point to the cutadapt behavioural spec kept alongside the benchmark
 //! harness (`spec/cutadapt-4.4-semantics.md`).
 
+use crate::iupac;
+
 /// Phred offset used by cutadapt's default `--quality-base`.
 const QUAL_BASE: i32 = 33;
 
-/// Position at which to cut a read for a 3' adapter (§2.2), or `None` if it does not match.
-/// The exact (`-e 0`) case of the 3' adapter search: the error-tolerant aligner gives the same
-/// result (tested), and this is much faster.
+/// Partial (3′) probe matches shorter than this never trim.
+pub const MIN_READTHROUGH_EXACT: usize = 6;
+/// Partial probe matches at least this long may contain mismatches (budget scaled by length).
+pub const MIN_READTHROUGH_OVERLAP: usize = 8;
+
+/// Where `read` (already stripped of its own 5′ primer) runs into `probe`, the IUPAC reverse
+/// complement of the opposite primer. `budget` is that primer's mismatch budget
+/// (`PrimerErrors::budget`). Returns the cut position: keep `read[..cut]`.
 ///
-/// A full exact occurrence anywhere wins, leftmost first. Otherwise the longest adapter prefix
-/// of at least 3 bases that equals the read's suffix wins. Comparison uppercases the read; any
-/// non-ACGT read base (e.g. `N`) is a mismatch.
-pub fn back_adapter_cut(seq: &[u8], adapter: &[u8]) -> Option<usize> {
-    const MIN_OVERLAP: usize = 3;
-    let n = seq.len();
-    let m = adapter.len();
-    let eq = |s: &[u8], a: &[u8]| s.iter().zip(a).all(|(r, x)| r.to_ascii_uppercase() == *x);
+/// A full probe occurrence within `budget` mismatches wins, leftmost first. Otherwise the
+/// longest probe prefix of at least `MIN_READTHROUGH_EXACT` bases that matches the read's
+/// suffix wins: exactly below `MIN_READTHROUGH_OVERLAP` bases, else with at most
+/// `floor(budget × overlap / probe_len)` mismatches. Comparison follows `iupac::matches`.
+pub fn readthrough_cut(read: &[u8], probe: &[u8], budget: u32) -> Option<usize> {
+    let n = read.len();
+    let m = probe.len();
 
     if n >= m {
-        for start in 0..=n - m {
-            if eq(&seq[start..start + m], adapter) {
-                return Some(start);
-            }
+        if let Some(p) =
+            (0..=n - m).find(|&p| iupac::mismatches_within(probe, &read[p..], budget).is_some())
+        {
+            return Some(p);
         }
     }
-    let longest = (m - 1).min(n);
-    (MIN_OVERLAP..=longest)
-        .rev()
-        .find(|&len| eq(&seq[n - len..], &adapter[..len]))
-        .map(|len| n - len)
-}
 
-/// Whether `primer` matches exactly at the start of `seq` (anchored 5', §3.2). A read shorter
-/// than the primer never matches. Test reference for the error-tolerant matcher.
-#[cfg(test)]
-pub fn prefix_matches(seq: &[u8], primer: &[u8]) -> bool {
-    seq.len() >= primer.len()
-        && seq.iter().zip(primer).all(|(r, p)| r.to_ascii_uppercase() == *p)
+    let longest = m.saturating_sub(1).min(n);
+    (MIN_READTHROUGH_EXACT..=longest).rev().find_map(|o| {
+        let allowed = if o < MIN_READTHROUGH_OVERLAP { 0 } else { (budget as usize * o) / m };
+        iupac::mismatches_within(&probe[..o], &read[n - o..], allowed as u32).map(|_| n - o)
+    })
 }
 
 /// `-q CUTOFF` (3' only, BWA algorithm, §5.1): returns the `(start, stop)` slice to keep.
@@ -102,44 +101,6 @@ pub fn trim_n(seq: &[u8]) -> (usize, usize) {
 mod tests {
     use super::*;
 
-    const AD: &[u8] = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
-
-    #[test]
-    fn back_adapter_full_match_leftmost_wins() {
-        let mut read = b"ACGTACGT".to_vec();
-        read.extend_from_slice(AD);
-        read.extend_from_slice(b"TTT");
-        read.extend_from_slice(AD);
-        assert_eq!(back_adapter_cut(&read, AD), Some(8));
-    }
-
-    #[test]
-    fn back_adapter_partial_suffix_needs_three_bases() {
-        assert_eq!(back_adapter_cut(b"CCCCCCAGA", AD), Some(6));
-        assert_eq!(back_adapter_cut(b"CCCCCCCAG", AD), None);
-        assert_eq!(back_adapter_cut(b"CCCCCAGAT", AD), Some(5));
-    }
-
-    #[test]
-    fn back_adapter_longest_partial_wins() {
-        // Suffix "AGATCGGA" is an 8-base prefix of the adapter; "AGA" alone would also match.
-        assert_eq!(back_adapter_cut(b"TTTTAGATCGGA", AD), Some(4));
-    }
-
-    #[test]
-    fn back_adapter_n_is_mismatch_and_case_insensitive() {
-        assert_eq!(back_adapter_cut(b"CCCCCCAGN", AD), None);
-        assert_eq!(back_adapter_cut(b"ccccccaga", AD), Some(6));
-    }
-
-    #[test]
-    fn prefix_requires_full_primer() {
-        assert!(prefix_matches(b"ACGTTT", b"ACG"));
-        assert!(prefix_matches(b"acgttt", b"ACG"));
-        assert!(!prefix_matches(b"AC", b"ACG"));
-        assert!(!prefix_matches(b"ANGTTT", b"ACG"));
-    }
-
     fn q(scores: &[i32]) -> Vec<u8> {
         scores.iter().map(|&s| (s + QUAL_BASE) as u8).collect()
     }
@@ -164,5 +125,199 @@ mod tests {
         assert_eq!(trim_n(b"NNACGTNN"), (2, 6));
         assert_eq!(trim_n(b"nACGTn"), (0, 6));
         assert_eq!(trim_n(b"NNNN"), (0, 0));
+    }
+
+    // --- opposite-primer read-through (`readthrough_cut`) ---
+
+    use crate::iupac::revcomp;
+
+    /// Reverse primer whose probe (`revcomp`) has no proper suffix of ≥ 6 bases equal to a prefix.
+    const REV: &[u8] = b"GTTCAGCATGCAATGGACTCCTAT";
+    const INSERT: &[u8] = b"TTCGGACAAGCTGTAGCCTTAGGCATCAGTCACGTTGACA";
+    const ADAPTER: &[u8] = b"AGATCGGAAGAGC";
+
+    fn probe() -> Vec<u8> {
+        revcomp(REV)
+    }
+
+    fn cat(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    /// Substitutes `probe[i]` with a different base.
+    fn substitute(seq: &[u8], i: usize) -> Vec<u8> {
+        let mut out = seq.to_vec();
+        out[i] = if out[i] == b'A' { b'C' } else { b'A' };
+        out
+    }
+
+    #[test]
+    fn short_amplicon_readthrough() {
+        let probe = probe();
+        assert_eq!(probe.len(), 24);
+        assert_eq!(INSERT.len(), 40);
+        // No self-overlap: the expectations below must not depend on a lucky partial match.
+        for o in MIN_READTHROUGH_EXACT..probe.len() {
+            assert_ne!(probe[probe.len() - o..], probe[..o], "probe self-overlaps at {o}");
+        }
+
+        let read = cat(&[INSERT, &probe, ADAPTER]);
+        assert_eq!(readthrough_cut(&read, &probe, 1), Some(40));
+        assert_eq!(readthrough_cut(&read, &probe, 0), Some(40));
+
+        let mutated = substitute(&probe, 3);
+        let read = cat(&[INSERT, &mutated, ADAPTER]);
+        assert_eq!(readthrough_cut(&read, &probe, 1), Some(40));
+
+        let read = cat(&[INSERT, &mutated]);
+        let n = read.len();
+        for o in MIN_READTHROUGH_EXACT..probe.len() {
+            assert_ne!(read[n - o..], probe[..o], "read suffix equals probe prefix at {o}");
+        }
+        assert_eq!(readthrough_cut(&read, &probe, 0), None);
+    }
+
+    #[test]
+    fn dimer_cuts_at_zero() {
+        let probe = probe();
+        let read = cat(&[&probe, ADAPTER]);
+        assert_eq!(readthrough_cut(&read, &probe, 1), Some(0));
+        assert_eq!(readthrough_cut(&read, &probe, 0), Some(0));
+    }
+
+    #[test]
+    fn partial_suffix_lengths() {
+        let probe = probe();
+        let m = probe.len();
+        let with_partial = |part: &[u8]| cat(&[INSERT, part]);
+
+        // Below MIN_READTHROUGH_EXACT: never cut.
+        assert_eq!(readthrough_cut(&with_partial(&probe[..5]), &probe, 1), None);
+        // 6 and 7 bases: exact matches cut.
+        for o in [6, 7] {
+            assert_eq!(readthrough_cut(&with_partial(&probe[..o]), &probe, 1), Some(40), "o={o}");
+        }
+        // 6 bases with one mismatch: exact required, so no cut even with budget 1.
+        let six = substitute(&probe[..6], 2);
+        assert_eq!(readthrough_cut(&with_partial(&six), &probe, 1), None);
+        // 7 bases with one mismatch: still exact-only.
+        let seven = substitute(&probe[..7], 2);
+        assert_eq!(readthrough_cut(&with_partial(&seven), &probe, 3), None);
+        // 8, 12 and m-1 exact cut.
+        for o in [8, 12, m - 1] {
+            assert_eq!(readthrough_cut(&with_partial(&probe[..o]), &probe, 1), Some(40), "o={o}");
+        }
+        // 12 bases with one mismatch, m = 24: budget 1 allows floor(12/24) = 0, budget 2 allows 1.
+        let twelve = substitute(&probe[..12], 5);
+        assert_eq!(readthrough_cut(&with_partial(&twelve), &probe, 1), None);
+        assert_eq!(readthrough_cut(&with_partial(&twelve), &probe, 2), Some(40));
+        // m-1 bases with one mismatch, budget 1: floor(23/24) = 0, so no cut.
+        let long = substitute(&probe[..m - 1], 10);
+        assert_eq!(readthrough_cut(&with_partial(&long), &probe, 1), None);
+    }
+
+    #[test]
+    fn longest_partial_wins() {
+        // probe[4..10] == probe[..6], so the read's last 6 bases also equal a probe prefix.
+        let probe = b"ACGTACGTACTTGCAGGATCCA";
+        assert_eq!(probe[4..10], probe[..6]);
+        let read = cat(&[INSERT, &probe[..10]]);
+        let n = read.len();
+        assert_eq!(read[n - 6..], probe[..6]);
+        assert_eq!(readthrough_cut(&read, probe, 1), Some(n - 10));
+    }
+
+    #[test]
+    fn full_beats_partial() {
+        // Full match with `budget` mismatches, followed by a longer exact partial at the end.
+        let probe = probe();
+        let m = probe.len();
+        let full = cat(&[&substitute(&probe, 7), b"CCCCCCCCCC"]);
+        let read = cat(&[INSERT, &full, &probe[..m - 1]]);
+        assert_eq!(readthrough_cut(&read, &probe, 1), Some(40));
+        // With budget 0 the inexact full match is skipped and the exact partial wins.
+        assert_eq!(readthrough_cut(&read, &probe, 0), Some(read.len() - (m - 1)));
+    }
+
+    #[test]
+    fn leftmost_full_match() {
+        let probe = probe();
+        let read = cat(&[INSERT, &probe, b"GGGGG", &probe, ADAPTER]);
+        assert_eq!(readthrough_cut(&read, &probe, 1), Some(40));
+        // A mismatched first copy loses to an exact second copy when the budget is 0.
+        let read = cat(&[INSERT, &substitute(&probe, 0), b"GGGGG", &probe]);
+        assert_eq!(readthrough_cut(&read, &probe, 0), Some(40 + probe.len() + 5));
+    }
+
+    #[test]
+    fn iupac_probe_and_read_n() {
+        // Degenerate reverse primer: probe carries Y (C|T) and N.
+        let rev = b"GTTCAGCATNCAATGGACTCRTAT";
+        let probe = revcomp(rev);
+        assert!(probe.contains(&b'Y') && probe.contains(&b'N'));
+        let y = probe.iter().position(|&c| c == b'Y').unwrap();
+        let nn = probe.iter().position(|&c| c == b'N').unwrap();
+
+        // Concrete read bases accepted by the degenerate codes.
+        for (yb, nb) in [(b'C', b'A'), (b'T', b'G'), (b't', b'n')] {
+            let mut concrete = probe.clone();
+            concrete[y] = yb;
+            concrete[nn] = nb;
+            let read = cat(&[INSERT, &concrete, ADAPTER]);
+            assert_eq!(readthrough_cut(&read, &probe, 0), Some(40), "Y={} N={}", yb, nb);
+        }
+
+        // A read N against a specific probe base is a mismatch.
+        let a = probe.iter().position(|&c| c == b'A').unwrap();
+        let mut with_n = probe.clone();
+        with_n[y] = b'C';
+        with_n[nn] = b'C';
+        with_n[a] = b'N';
+        let read = cat(&[INSERT, &with_n]);
+        assert_eq!(readthrough_cut(&read, &probe, 0), None);
+        assert_eq!(readthrough_cut(&read, &probe, 1), Some(40));
+
+        // Lowercase reads match case-insensitively.
+        let lower: Vec<u8> = cat(&[INSERT, &revcomp(REV), ADAPTER]).to_ascii_lowercase();
+        assert_eq!(readthrough_cut(&lower, &self::probe(), 0), Some(40));
+    }
+
+    #[test]
+    fn readthrough_edge_cases() {
+        let probe = probe();
+        assert_eq!(readthrough_cut(b"", &probe, 1), None);
+        // Whole read is a probe prefix of at least 6 bases.
+        assert_eq!(readthrough_cut(&probe[..6], &probe, 1), Some(0));
+        assert_eq!(readthrough_cut(&probe[..15], &probe, 1), Some(0));
+        assert_eq!(readthrough_cut(&probe[..5], &probe, 1), None);
+        // A probe shorter than 6 bases only ever matches in full.
+        let short = b"ACGTA";
+        assert_eq!(readthrough_cut(b"TTTTTACGTATTT", short, 0), Some(5));
+        assert_eq!(readthrough_cut(b"TTTTTTTTACGT", short, 0), None);
+    }
+
+    #[test]
+    fn no_false_positive_on_random_reads() {
+        // xorshift64*: deterministic, no dependency.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut base = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            b"ACGT"[(state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 62) as usize]
+        };
+        let probe: Vec<u8> = (0..22).map(|_| base()).collect();
+        let reads = 10_000;
+        let (mut full, mut partial) = (0usize, 0usize);
+        for _ in 0..reads {
+            let read: Vec<u8> = (0..150).map(|_| base()).collect();
+            match readthrough_cut(&read, &probe, 1) {
+                Some(cut) if cut + probe.len() <= read.len() => full += 1,
+                Some(_) => partial += 1,
+                None => {}
+            }
+        }
+        assert!((full as f64) / (reads as f64) < 0.001, "full-match cuts: {full}");
+        assert!((partial as f64) / (reads as f64) < 0.005, "partial cuts: {partial}");
     }
 }

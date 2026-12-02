@@ -2293,14 +2293,15 @@ mod tests {
         let err1 = b"ACGTACGTACGAACGTACGTACGTACGT"; // T>A in overlap
         let err2 = b"ACGTACGTACGTACGTATGTACGTACGT"; // C>T in overlap
         let minor = b"TCGTACGTACGTACGTACGTACGTTCGT"; // 2 edits
-        let mk_locus = |haps: Vec<Haplotype>| LocusEvidence {
-            locus: "loc1".into(),
-            ref_len: Some(parent.len()),
-            overlapping: true,
-            pairs_in: haps.iter().map(|h| h.reads).sum(),
-            pairs_dropped: 0,
-            pairs_joined: 0,
-            haplotypes: haps,
+        let mk_locus = |haps: Vec<Haplotype>| {
+            let pairs: u64 = haps.iter().map(|h| h.reads).sum();
+            LocusEvidence {
+                overlapping: true,
+                pairs_in: pairs,
+                pairs_merged: pairs,
+                haplotypes: haps,
+                ..LocusEvidence::new("loc1", Some(parent.len()))
+            }
         };
         let ev = vec![
             vec![mk_locus(vec![

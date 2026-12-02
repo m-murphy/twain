@@ -1,14 +1,11 @@
-//! Minimal FASTQ reading and gzip writing.
+//! Minimal FASTQ reading (plain or gzip, including concatenated gzip members).
 //!
-//! Records are kept as raw bytes: the header line is written back unchanged (cutadapt never
-//! renames reads in this pipeline), and the separator line is written as a bare `+`.
+//! Records are kept as raw bytes.
 
 use anyhow::{bail, Context, Result};
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub struct Record {
@@ -124,62 +121,6 @@ pub fn mate_id(head: &[u8]) -> &[u8] {
     match id.last() {
         Some(b'1' | b'2') => &id[..id.len() - 1],
         _ => id,
-    }
-}
-
-/// Buffered gzip output that never keeps a compressor open between flushes.
-///
-/// Each flush appends one gzip member, which concatenated-member readers (zlib's gzread,
-/// `zcat`, R's `gzfile`, ShortRead) treat as a single stream. This keeps memory flat when a
-/// sample fans out to hundreds of amplicon files.
-pub struct GzSink {
-    path: PathBuf,
-    buf: Vec<u8>,
-    wrote_member: bool,
-}
-
-const FLUSH_BYTES: usize = 1 << 20;
-
-impl GzSink {
-    pub fn create(path: PathBuf) -> Result<Self> {
-        File::create(&path).with_context(|| format!("creating {}", path.display()))?;
-        Ok(Self { path, buf: Vec::new(), wrote_member: false })
-    }
-
-    pub fn write_record(&mut self, head: &[u8], seq: &[u8], qual: &[u8]) -> Result<()> {
-        self.buf.push(b'@');
-        self.buf.extend_from_slice(head);
-        self.buf.push(b'\n');
-        self.buf.extend_from_slice(seq);
-        self.buf.extend_from_slice(b"\n+\n");
-        self.buf.extend_from_slice(qual);
-        self.buf.push(b'\n');
-        if self.buf.len() >= FLUSH_BYTES {
-            self.flush_member()?;
-        }
-        Ok(())
-    }
-
-    fn flush_member(&mut self) -> Result<()> {
-        let file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("appending to {}", self.path.display()))?;
-        let mut enc = GzEncoder::new(file, Compression::new(1));
-        enc.write_all(&self.buf)?;
-        enc.finish()?;
-        self.buf.clear();
-        self.wrote_member = true;
-        Ok(())
-    }
-
-    /// Writes any buffered records. A file that received no records still gets one empty gzip
-    /// member, so it is a valid (empty) `.fastq.gz` like cutadapt's.
-    pub fn finish(mut self) -> Result<()> {
-        if !self.buf.is_empty() || !self.wrote_member {
-            self.flush_member()?;
-        }
-        Ok(())
     }
 }
 

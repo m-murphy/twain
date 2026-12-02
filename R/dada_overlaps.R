@@ -5,11 +5,11 @@ library(argparse)
 parser <- ArgumentParser(prog = "DADA2 Workflow", description = "DADA2 workflow script")
 parser$add_argument("--trimmed-path",
   type = "character",
-  help = "Directories of per-amplicon trimmed FASTQs (filtered here with filterAndTrim)", nargs = "+"
+  help = "Directories of per-amplicon primer-trimmed FASTQs (filtered here with filterAndTrim). twain no longer writes these; use --derep-dir", nargs = "+"
 )
 parser$add_argument("--derep-dir",
   type = "character",
-  help = "Directory of m4h demux --derep-dir output (reads already filtered and dereplicated); replaces --trimmed-path"
+  help = "Directory of twain demux --derep-dir output (reads already filtered and dereplicated); replaces --trimmed-path"
 )
 parser$add_argument("--sample-order",
   type = "character",
@@ -46,8 +46,8 @@ args <- parser$parse_args()
 print(args)
 
 # --- m4h derep store (--derep-dir) -------------------------------------------------------
-# m4h demux writes, per sample, <sample>.derep.tsv (an index with one row per amplicon) and
-# <sample>.derep.bin (one zlib block per amplicon; layout in tools/m4h/src/store.rs). Inputs are
+# twain demux writes, per sample, <sample>.derep.tsv (an index with one row per amplicon) and
+# <sample>.derep.bin (one zlib block per amplicon; layout in src/store.rs). Inputs are
 # kept as lightweight references and each block is loaded only by the worker that needs it, so
 # memory stays bounded by the chunk being processed rather than the whole run.
 read_store_index <- function(dir) {
@@ -69,9 +69,51 @@ store_refs <- function(names, direction) {
 }
 `[.store_refs` <- function(x, i) store_refs(names(unclass(x))[i], attr(x, "direction"))
 
+# twain >= pass1=5 keeps uniques with internal N (or other non-ACGT) bases in the store, because
+# its own Pass 1 resolves them from the other mate. dada() rejects such sequences, so they are
+# dropped here, as filterAndTrim(maxN = 0) would: every read pair with a non-ACGT base in either
+# mate is removed, its count is subtracted from both mates' uniques, uniques left with no reads
+# are removed, and pair indices are remapped. Surviving uniques keep their stored mean qualities
+# (the store holds no per-read qualities to recompute them). The index's len_*/bases_* columns,
+# used only to size chunks and pick learnErrors inputs, still count the dropped reads.
+n_reported <- new.env()
+drop_non_acgt <- function(name, counts_f, seqs_f, sums_f, lens_f, counts_r, seqs_r, sums_r, lens_r, pairs) {
+  bad_pair <- grepl("[^ACGT]", seqs_f)[pairs$f] | grepl("[^ACGT]", seqs_r)[pairs$r]
+  if (!any(bad_pair)) return(NULL)
+  dropped <- pairs[bad_pair, ]
+  pairs <- pairs[!bad_pair, ]
+  # One mate's uniques after removing the dropped pairs' reads: drop emptied uniques, keep the
+  # mean quality of the rest, restore derepFastq's decreasing-abundance order (stable), and
+  # return the old-to-new index map (0 for a dropped unique).
+  shrink <- function(counts, seqs, sums, lens, idx) {
+    new <- counts - tabulate(rep.int(idx, dropped$count), length(counts))
+    qs <- split(sums, rep.int(seq_along(lens), lens))
+    qs <- Map(function(q, o, n) q / o * n, qs, counts, new)
+    kept <- which(new > 0)
+    kept <- kept[order(-new[kept])]
+    map <- integer(length(counts))
+    map[kept] <- seq_along(kept)
+    list(counts = new[kept], seqs = seqs[kept], lens = lens[kept],
+         sums = unlist(qs[kept], use.names = FALSE), map = map, removed = length(counts) - length(kept))
+  }
+  f <- shrink(counts_f, seqs_f, sums_f, lens_f, dropped$f)
+  r <- shrink(counts_r, seqs_r, sums_r, lens_r, dropped$r)
+  pairs$f <- f$map[pairs$f]
+  pairs$r <- r$map[pairs$r]
+  rownames(pairs) <- NULL
+  if (is.null(n_reported[[name]])) {
+    assign(name, TRUE, envir = n_reported)
+    message(name, ": dropped ", f$removed, " F and ", r$removed, " R uniques and ",
+            sum(dropped$count), " read pairs with non-ACGT bases")
+    if (nrow(pairs) == 0) warning(name, ": no read pairs left after dropping non-ACGT uniques")
+  }
+  list(f = f, r = r, pairs = pairs)
+}
+
 # Decodes one amplicon's block: derep objects for both directions and the read-pair table.
-# The uniques, their order and the mean quality matrix are identical to filterAndTrim +
-# derepFastq on the same reads (quality sums are integer, divided once by the count).
+# For a block with no non-ACGT bases, the uniques, their order and the mean quality matrix are
+# identical to filterAndTrim + derepFastq on the same reads (quality sums are integer, divided
+# once by the count).
 load_block <- function(name) {
   row <- store_index[name, ]
   con <- file(row$bin, "rb")
@@ -92,6 +134,12 @@ load_block <- function(name) {
   }
   seqs_f <- seqs(h[4], lens_f)
   seqs_r <- seqs(h[5], lens_r)
+  clean <- drop_non_acgt(name, counts_f, seqs_f, sums_f, lens_f, counts_r, seqs_r, sums_r, lens_r, pairs)
+  if (!is.null(clean)) {
+    counts_f <- clean$f$counts; seqs_f <- clean$f$seqs; lens_f <- clean$f$lens; sums_f <- clean$f$sums
+    counts_r <- clean$r$counts; seqs_r <- clean$r$seqs; lens_r <- clean$r$lens; sums_r <- clean$r$sums
+    pairs <- clean$pairs
+  }
   make_derep <- function(counts, lens, sums, seqs) {
     quals <- matrix(NA_integer_, nrow = length(counts), ncol = max(lens), dimnames = list(seqs, NULL))
     quals[cbind(rep.int(seq_along(counts), lens), sequence(lens))] <- sums
@@ -129,11 +177,14 @@ if (!is.null(args$derep_dir)) {
   names(filtFs) <- sample.names
   names(filtRs) <- sample.names
 
+  # This branch expects FASTQs that are already primer-trimmed (as cutadapt-based pipelines
+  # wrote them); twain no longer writes per-amplicon FASTQs. trimLeft = 0 because twain ASVs are
+  # full primer-to-primer inserts.
   out <- filterAndTrim(
     fnFs, filtFs, fnRs, filtRs,
     maxN = 0, maxEE = c(args$maxEE, args$maxEE), truncQ = c(5, 5), rm.phix = TRUE,
     compress = TRUE, multithread = args$cores,
-    trimRight = c(0, 0), trimLeft = 1, minLen = 75, matchIDs = TRUE
+    trimRight = c(0, 0), trimLeft = 0, minLen = 75, matchIDs = TRUE
   )
 
   filtered_Fs <- filtFs[out[, 2] > 0]
