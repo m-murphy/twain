@@ -3,7 +3,6 @@ pub mod annotate;
 pub mod call;
 pub mod chemistry;
 pub mod contam;
-#[cfg(feature = "native")]
 pub mod db;
 pub mod demux;
 pub mod derep;

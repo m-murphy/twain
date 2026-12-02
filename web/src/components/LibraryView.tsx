@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
-import { HardDrive, ShieldCheck, Trash2, Upload } from "lucide-react";
-import { formatBytes, formatRelativeTime } from "../lib/format";
+import { useMemo, useRef, useState } from "react";
+import { Download, HardDrive, Layers, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { canRunBeUsedAsPrior } from "../engine/runner";
+import { formatBytes, formatRelativeTime, triggerDownload } from "../lib/format";
 import { PANEL_PRESETS } from "../panels/catalog";
-import type { TwainStorageBreakdown } from "../storage/opfs";
+import { readPriorSnapshotText, type TwainStorageBreakdown } from "../storage/opfs";
 import type { CustomPanelRecord, PriorDbRecord, RunRecord } from "../types";
 
 interface LibraryViewProps {
@@ -12,6 +13,7 @@ interface LibraryViewProps {
   storage: TwainStorageBreakdown;
   busy: boolean;
   onUploadPrior: (file: File) => Promise<PriorDbRecord>;
+  onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onDeletePrior: (prior: PriorDbRecord) => Promise<void>;
   onSaveCustomPanel: (name: string, ampliconInfo: string, referenceFasta: string) => Promise<CustomPanelRecord>;
   onDeleteCustomPanel: (id: string) => Promise<void>;
@@ -30,6 +32,7 @@ export function LibraryView({
   storage,
   busy,
   onUploadPrior,
+  onBuildPriorFromRuns,
   onDeletePrior,
   onSaveCustomPanel,
   onDeleteCustomPanel,
@@ -48,6 +51,42 @@ export function LibraryView({
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [showBuildPrior, setShowBuildPrior] = useState(false);
+  const [buildRunIds, setBuildRunIds] = useState<string[]>([]);
+  const [buildPriorName, setBuildPriorName] = useState("");
+
+  const eligibleRuns = useMemo(() => runs.filter(canRunBeUsedAsPrior), [runs]);
+
+  const handleBuildPrior = async () => {
+    if (buildRunIds.length === 0) {
+      setError("Select at least one run to build a prior snapshot.");
+      return;
+    }
+    setError(null);
+    setWorking(true);
+    try {
+      await onBuildPriorFromRuns(buildRunIds, buildPriorName.trim() || undefined);
+      setShowBuildPrior(false);
+      setBuildRunIds([]);
+      setBuildPriorName("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to build prior from runs");
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handleDownloadPrior = async (p: PriorDbRecord) => {
+    try {
+      const text = await readPriorSnapshotText(p.contentHash);
+      triggerDownload(
+        new Blob([text], { type: "text/tab-separated-values" }),
+        p.fileName || `${p.name}.db.tsv`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to export prior snapshot");
+    }
+  };
 
   const otherOriginBytes = Math.max(0, storage.originUsageBytes - storage.twainTotalBytes);
   const barTotal = Math.max(1, storage.twainTotalBytes);
@@ -302,9 +341,26 @@ export function LibraryView({
       <div className="card">
         <div className="card-head">
           <div className="card-title">Saved Allele Prior DBs (<code>db.tsv</code>)</div>
-          <button type="button" className="btn sm" disabled={working} onClick={() => priorRef.current?.click()}>
-            <Upload size={13} /> Upload db.tsv
-          </button>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {eligibleRuns.length > 0 && (
+              <button
+                type="button"
+                className={`btn sm ${showBuildPrior ? "primary" : ""}`}
+                disabled={working}
+                onClick={() => {
+                  setShowBuildPrior((v) => !v);
+                  if (!showBuildPrior && buildRunIds.length === 0) {
+                    setBuildRunIds(eligibleRuns.map((r) => r.id));
+                  }
+                }}
+              >
+                <Layers size={13} /> Build from Runs
+              </button>
+            )}
+            <button type="button" className="btn sm" disabled={working} onClick={() => priorRef.current?.click()}>
+              <Upload size={13} /> Upload db.tsv
+            </button>
+          </div>
           <input
             ref={priorRef}
             type="file"
@@ -318,10 +374,69 @@ export function LibraryView({
           />
         </div>
 
+        {showBuildPrior && eligibleRuns.length > 0 && (
+          <div className="adv-panel" style={{ marginTop: 0, marginBottom: 14, gap: 10 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+              Build reusable allele prior snapshot from completed runs
+            </div>
+            <div className="prior-run-picker">
+              {eligibleRuns.map((r) => {
+                const checked = buildRunIds.includes(r.id);
+                return (
+                  <label key={r.id} className={`prior-run-row ${checked ? "checked" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setBuildRunIds((prev) =>
+                          prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]
+                        )
+                      }
+                    />
+                    <span style={{ fontWeight: 500, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {r.name}
+                    </span>
+                    <span className="pill" style={{ fontSize: 10.5, padding: "1px 6px" }}>
+                      {r.sampleNames.length} samples
+                    </span>
+                    <span className="pill" style={{ fontSize: 10.5, padding: "1px 6px" }}>
+                      {r.panel.label}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <input
+                type="text"
+                placeholder="Optional snapshot name (auto-named if blank)…"
+                value={buildPriorName}
+                onChange={(e) => setBuildPriorName(e.target.value)}
+                style={{ flex: "1 1 220px", padding: "6px 9px", fontSize: 12.5 }}
+              />
+              <button
+                type="button"
+                className="btn primary sm"
+                disabled={working || buildRunIds.length === 0}
+                onClick={() => void handleBuildPrior()}
+              >
+                {working ? "Compiling…" : `Compile Prior (${buildRunIds.length})`}
+              </button>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => setShowBuildPrior(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {priors.length === 0 ? (
           <div style={{ fontSize: 12.5, color: "var(--fg-2)" }}>
-            No allele prior snapshots imported yet. Upload any compiled <code>twain db-build</code> /{" "}
-            <code>db-merge</code> <code>db.tsv</code> file to use it as a prior across runs and instant re-calls.
+            No allele prior snapshots saved yet. Build one from your completed runs above or upload any{" "}
+            <code>twain db-build</code> / <code>db-merge</code> <code>db.tsv</code> file.
           </div>
         ) : (
           priors.map((p) => (
@@ -330,19 +445,29 @@ export function LibraryView({
                 <div style={{ fontWeight: 550 }}>{p.name}</div>
                 <div style={{ fontSize: 12, color: "var(--fg-2)" }}>
                   {p.rowCount.toLocaleString()} alleles · {formatBytes(p.byteSize)} ({formatBytes(p.compressedBytes)} stored)
-                  {p.runs.length > 0 ? ` · ${p.runs.length} runs` : ""} · sha256:{p.contentHash.slice(0, 8)} ·{" "}
+                  {p.runs.length > 0 ? ` · ${p.runs.length} run${p.runs.length === 1 ? "" : "s"}` : ""} · sha256:{p.contentHash.slice(0, 8)} ·{" "}
                   {formatRelativeTime(p.createdAt)}
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn danger sm"
-                disabled={busy}
-                onClick={() => void onDeletePrior(p)}
-                title="Remove prior snapshot"
-              >
-                <Trash2 size={14} />
-              </button>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => void handleDownloadPrior(p)}
+                  title="Download compiled db.tsv snapshot"
+                >
+                  <Download size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn danger sm"
+                  disabled={busy}
+                  onClick={() => void onDeletePrior(p)}
+                  title="Remove prior snapshot"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
             </div>
           ))
         )}

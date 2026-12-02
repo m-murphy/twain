@@ -1300,6 +1300,51 @@ tbody tr.row-open {
 .page-title.compact-title {
   font-size: 17px;
 }
+.run-title-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s, border-color 0.1s;
+}
+.run-title-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--bd);
+}
+.run-title-pencil {
+  color: var(--fg-3);
+  opacity: 0.45;
+  flex-shrink: 0;
+  transition: opacity 0.1s, color 0.1s;
+}
+.run-title-btn:hover .run-title-pencil,
+.run-title-btn:focus-visible .run-title-pencil {
+  opacity: 1;
+  color: var(--fg-2);
+}
+.run-title-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.run-title-input {
+  width: clamp(180px, 28vw, 340px) !important;
+  padding: 3px 8px !important;
+  font-size: 18px !important;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  border-color: var(--brand) !important;
+}
+.run-title-input.compact-title {
+  font-size: 15.5px !important;
+  padding: 2px 7px !important;
+}
 .compact-meta {
   font-size: 12px;
   color: var(--fg-3);
@@ -1768,4 +1813,33 @@ tr:focus-within .row-copy-btn,
   background: var(--bg-hover);
   border-color: var(--brand);
   color: var(--brand);
+}
+
+/* Multi-run prior selector checklist */
+.prior-run-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.prior-run-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--bd);
+  background: var(--bg-card);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s;
+}
+.prior-run-row:hover {
+  background: var(--bg-hover);
+}
+.prior-run-row.checked {
+  border-color: var(--brand);
+  background: var(--brand-soft);
 }

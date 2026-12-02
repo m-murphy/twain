@@ -7,7 +7,7 @@ use js_sys::{Function, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use twain::{annotate, call, chemistry, contam, demux, filter, pass2, provenance};
+use twain::{annotate, call, chemistry, contam, db, demux, filter, pass2, provenance};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -728,4 +728,47 @@ pub fn build_plate_provenance_json(
         }),
     };
     provenance::to_pretty_json(&prov).map_err(js_err)
+}
+
+/// Streaming single-run allele evidence bundle builder directly from Pass-1 `.tpe1` blobs.
+/// Produces a canonical, sample-ID-free `db_bundle.tsv` identical to native `twain db-bundle`.
+#[wasm_bindgen]
+pub struct WasmBundleBuilder {
+    inner: db::EvidenceBundleBuilder,
+}
+
+#[wasm_bindgen]
+impl WasmBundleBuilder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(run_name: &str, panel: Option<String>) -> Self {
+        Self {
+            inner: db::EvidenceBundleBuilder::new(
+                run_name.to_string(),
+                db::BundleThresholds::default(),
+                db::BundleMetadata { panel, ..Default::default() },
+            ),
+        }
+    }
+
+    pub fn observe_sample(&mut self, evidence_bytes: &[u8]) -> Result<(), JsValue> {
+        let ev = call::decode_evidence(evidence_bytes).map_err(js_err)?;
+        self.inner.observe_sample(&ev);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<String, JsValue> {
+        self.inner.finish().to_tsv().map_err(js_err)
+    }
+}
+
+/// Compiles one or more per-run `db_bundle.tsv` strings (passed as a JSON array of strings)
+/// into a canonical `db.tsv` allele prior snapshot ready for `WasmCaller`.
+#[wasm_bindgen]
+pub fn compile_prior_from_bundles(bundle_tsvs_json: &str) -> Result<String, JsValue> {
+    let tsvs: Vec<String> = serde_json::from_str(bundle_tsvs_json).map_err(js_err)?;
+    let mut bundles = Vec::with_capacity(tsvs.len());
+    for text in &tsvs {
+        bundles.push(db::Bundle::parse(text).map_err(js_err)?);
+    }
+    db::compile_snapshot_from_bundles(&bundles, &db::CompileOptions::default()).map_err(js_err)
 }

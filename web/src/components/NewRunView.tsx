@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Download, FolderOpen, Layers, Upload } from "lucide-react";
-import { probeFastqPairs } from "../engine/runner";
+import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
 import { matchFastqFiles, type FastqMatchResult } from "../lib/fastqMatch";
 import { formatBytes, triggerDownload } from "../lib/format";
 import { buildSampleSheetTemplate, parseSampleSheet, type ParsedSampleSheet } from "../lib/sampleSheet";
@@ -20,6 +20,7 @@ import {
   type MatchedFastqPair,
   type PriorDbRecord,
   type RunOptions,
+  type RunRecord,
   type SampleMeta,
 } from "../types";
 
@@ -33,11 +34,13 @@ export interface RunSubmission {
 }
 
 interface NewRunViewProps {
+  runs: RunRecord[];
   priors: PriorDbRecord[];
   customPanels: CustomPanelRecord[];
   activeRunName: string | null;
   queuedCount: number;
   onUploadPrior: (file: File) => Promise<PriorDbRecord>;
+  onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onSaveCustomPanel: (name: string, ampliconInfo: string, referenceFasta: string) => Promise<CustomPanelRecord>;
   onStartRuns: (submissions: RunSubmission[]) => void;
 }
@@ -76,11 +79,13 @@ async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
 }
 
 export function NewRunView({
+  runs,
   priors,
   customPanels,
   activeRunName,
   queuedCount,
   onUploadPrior,
+  onBuildPriorFromRuns,
   onSaveCustomPanel,
   onStartRuns,
 }: NewRunViewProps) {
@@ -108,9 +113,19 @@ export function NewRunView({
   const [customPanelName, setCustomPanelName] = useState("Custom Panel");
   const [error, setError] = useState<string | null>(null);
   const [uploadingPrior, setUploadingPrior] = useState(false);
+  const [selectedPriorRunIds, setSelectedPriorRunIds] = useState<string[]>([]);
+  const [buildingPrior, setBuildingPrior] = useState(false);
 
-  const selectedPrior = priors.find((p) => p.id === priorId) ?? null;
+  const eligiblePriorRuns = useMemo(() => runs.filter(canRunBeUsedAsPrior), [runs]);
+  const usingPreviousRuns = priorId === "__from_runs__";
+  const selectedPrior = usingPreviousRuns ? null : priors.find((p) => p.id === priorId) ?? null;
   const hasLargePrior = Boolean(selectedPrior && selectedPrior.byteSize >= 15 * 1024 * 1024);
+
+  const togglePriorRun = (id: string) => {
+    setSelectedPriorRunIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
   const hwInfo = useMemo(() => detectWorkerHardware({ hasLargePrior }), [hasLargePrior]);
   const effectiveWorkers = workersManual ? options.workers : hwInfo.recommended;
 
@@ -264,6 +279,23 @@ export function NewRunView({
       return;
     }
 
+    let resolvedPrior: PriorDbRecord | null = selectedPrior;
+    if (usingPreviousRuns) {
+      if (selectedPriorRunIds.length === 0) {
+        setError("Select at least one previous run to use as an allele prior.");
+        return;
+      }
+      setBuildingPrior(true);
+      try {
+        resolvedPrior = await onBuildPriorFromRuns(selectedPriorRunIds);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to build prior from selected runs.");
+        return;
+      } finally {
+        setBuildingPrior(false);
+      }
+    }
+
     const resolvedOpts: RunOptions = {
       ...options,
       workers: effectiveWorkers,
@@ -286,7 +318,7 @@ export function NewRunView({
             runName: suggestedName,
             pairs: g.pairs,
             panel: panelPayload,
-            prior: selectedPrior,
+            prior: resolvedPrior,
             sampleMeta: subMeta,
             options: resolvedOpts,
           };
@@ -296,7 +328,7 @@ export function NewRunView({
             runName: runName.trim() || "RUN",
             pairs: match.pairs,
             panel: panelPayload,
-            prior: selectedPrior,
+            prior: resolvedPrior,
             sampleMeta: allMeta,
             options: resolvedOpts,
           },
@@ -483,25 +515,42 @@ export function NewRunView({
 
         <div className="field">
           <label>
-            Allele Prior <span className="hint">Optional db.tsv</span>
+            Allele Prior <span className="hint">Optional db.tsv or runs</span>
           </label>
           <select
             value={priorId}
-            disabled={uploadingPrior}
+            disabled={uploadingPrior || buildingPrior}
             onChange={(e) => {
-              if (e.target.value === "__upload__") {
+              const val = e.target.value;
+              if (val === "__upload__") {
                 priorInputRef.current?.click();
               } else {
-                setPriorId(e.target.value);
+                setPriorId(val);
+                if (val === "__from_runs__" && selectedPriorRunIds.length === 0 && eligiblePriorRuns.length > 0) {
+                  // Pre-select runs matching the currently chosen panel (or the most recent run)
+                  const matching = eligiblePriorRuns.filter((r) => r.panel.id === panelChoice);
+                  setSelectedPriorRunIds(
+                    (matching.length > 0 ? matching : [eligiblePriorRuns[0]!]).map((r) => r.id)
+                  );
+                }
               }
             }}
           >
             <option value="none">None (neutral prior)</option>
-            {priors.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({p.rowCount.toLocaleString()} alleles)
+            {eligiblePriorRuns.length > 0 && (
+              <option value="__from_runs__">
+                Use previous runs as prior ({eligiblePriorRuns.length} available)…
               </option>
-            ))}
+            )}
+            {priors.length > 0 && (
+              <optgroup label="Saved Prior Snapshots">
+                {priors.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.rowCount.toLocaleString()} alleles)
+                  </option>
+                ))}
+              </optgroup>
+            )}
             <option value="__upload__">+ Upload db.tsv snapshot…</option>
           </select>
           <input
@@ -517,6 +566,63 @@ export function NewRunView({
           />
         </div>
       </div>
+
+      {usingPreviousRuns && eligiblePriorRuns.length > 0 && (
+        <div className="adv-panel" style={{ marginTop: 0, gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>
+              Select runs to compile into an allele prior ({selectedPriorRunIds.length} selected)
+            </span>
+            <div style={{ display: "flex", gap: 8, fontSize: 11.5 }}>
+              <button
+                type="button"
+                className="inline-link"
+                onClick={() => setSelectedPriorRunIds(eligiblePriorRuns.map((r) => r.id))}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                className="inline-link"
+                onClick={() => setSelectedPriorRunIds([])}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+          <div className="prior-run-picker">
+            {eligiblePriorRuns.map((r) => {
+              const checked = selectedPriorRunIds.includes(r.id);
+              const differentPanel = panelChoice !== "custom-upload" && r.panel.id !== panelChoice;
+              return (
+                <label key={r.id} className={`prior-run-row ${checked ? "checked" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => togglePriorRun(r.id)}
+                  />
+                  <span style={{ fontWeight: 500, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {r.name}
+                  </span>
+                  <span className="pill" style={{ fontSize: 10.5, padding: "1px 6px" }}>
+                    {r.sampleNames.length} samples
+                  </span>
+                  <span
+                    className={`pill ${differentPanel ? "warn" : ""}`}
+                    style={{ fontSize: 10.5, padding: "1px 6px" }}
+                    title={differentPanel ? "Different panel from the one currently selected" : r.panel.label}
+                  >
+                    {r.panel.label}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
+            Compiled from Level-1 haplotype evidence (controls automatically excluded) using <code>twain</code>&apos;s exact prior-odds model.
+          </div>
+        </div>
+      )}
 
       {panelChoice === "custom-upload" && (
         <div className="adv-panel" style={{ marginTop: 0 }}>
@@ -744,16 +850,18 @@ export function NewRunView({
         <button
           type="button"
           className="btn primary"
-          disabled={!match || uploadingPrior || probing}
+          disabled={!match || uploadingPrior || buildingPrior || probing}
           onClick={() => void handleSubmit()}
         >
-          {willSplit
-            ? activeRunName
-              ? `Add ${runGroups.length} Runs to Queue →`
-              : `Queue ${runGroups.length} Runs →`
-            : activeRunName
-              ? "Add to Queue →"
-              : "Run Analysis →"}
+          {buildingPrior
+            ? "Building Prior…"
+            : willSplit
+              ? activeRunName
+                ? `Add ${runGroups.length} Runs to Queue →`
+                : `Queue ${runGroups.length} Runs →`
+              : activeRunName
+                ? "Add to Queue →"
+                : "Run Analysis →"}
         </button>
       </div>
     </div>

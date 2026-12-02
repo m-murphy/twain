@@ -15,9 +15,11 @@ import init, {
   build_plate_provenance_json,
   calls_header,
   clusters_header,
+  compile_prior_from_bundles,
   demux_and_merge_stream,
   probe_fastq_meta,
   samples_header,
+  WasmBundleBuilder,
   WasmCalibrationBuilder,
   WasmCaller,
   WasmContamBuilder,
@@ -112,6 +114,17 @@ export type PwaWorkerPayload =
       runId: string;
       fileName: string;
       text: string;
+    }
+  | {
+      type: "build_bundle";
+      runId: string;
+      runName: string;
+      panelLabel: string;
+      samples: string[];
+    }
+  | {
+      type: "compile_prior";
+      bundleTsvs: string[];
     }
   | {
       type: "provenance";
@@ -323,6 +336,39 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
         id,
         ok: true,
         ...saved,
+        wasmMemoryBytes: wasmBytes(),
+        ms: performance.now() - t0,
+      });
+      return;
+    }
+
+    if (msg.type === "build_bundle") {
+      const builder = new WasmBundleBuilder(msg.runName, msg.panelLabel || undefined);
+      try {
+        for (const s of msg.samples) {
+          builder.observe_sample(await readEvidenceBlob(msg.runId, s));
+        }
+        const bundleTsv = builder.finish();
+        self.postMessage({
+          id,
+          ok: true,
+          bundleTsv,
+          wasmMemoryBytes: wasmBytes(),
+          ms: performance.now() - t0,
+        });
+      } catch (err) {
+        builder.free();
+        throw err;
+      }
+      return;
+    }
+
+    if (msg.type === "compile_prior") {
+      const dbTsv = compile_prior_from_bundles(JSON.stringify(msg.bundleTsvs));
+      self.postMessage({
+        id,
+        ok: true,
+        dbTsv,
         wasmMemoryBytes: wasmBytes(),
         ms: performance.now() - t0,
       });

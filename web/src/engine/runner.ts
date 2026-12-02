@@ -1,4 +1,5 @@
 import { BatchEtaTracker } from "../lib/eta";
+import { detectRoleFromName } from "../lib/fastqMatch";
 import { computeRunQc } from "../lib/qc";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { saveRun } from "../storage/db";
@@ -140,6 +141,78 @@ class Pool {
 
   terminate(): void {
     for (const w of this.workers) w.terminate();
+  }
+}
+
+/** Returns true when a completed run has either a saved `db_bundle.tsv` or cached Pass-1 evidence. */
+export function canRunBeUsedAsPrior(run: RunRecord): boolean {
+  if (run.status !== "completed" || run.sampleNames.length === 0) return false;
+  return (
+    run.outputs.some((o) => o.fileName === "db_bundle.tsv") ||
+    run.hasEvidenceCache
+  );
+}
+
+/** Excludes negative & positive controls when building an allele prior bundle from a run. */
+function clinicalSamplesForBundle(
+  sampleNames: string[],
+  sampleMeta: Record<string, SampleMeta>,
+  negativePatterns: string[]
+): string[] {
+  const nonControls = sampleNames.filter((s) => {
+    const role = sampleMeta[s]?.role ?? detectRoleFromName(s, negativePatterns).role;
+    return role === "sample";
+  });
+  return nonControls.length > 0 ? nonControls : sampleNames;
+}
+
+/**
+ * Compiles one or more completed local runs into a canonical `db.tsv` allele prior snapshot
+ * using `twain`'s exact Level-1 `EvidenceBundleBuilder` + `compile_snapshot_from_bundles` in WASM.
+ *
+ * Uses each run's saved `db_bundle.tsv` when present (instant), or builds it on-the-fly from
+ * cached OPFS Pass-1 `.tpe1` blobs for older runs created before bundle persistence was added.
+ */
+export async function compilePriorFromRuns(runs: RunRecord[]): Promise<string> {
+  if (runs.length === 0) {
+    throw new Error("Select at least one completed run to build a prior.");
+  }
+  const pool = new Pool(1);
+  try {
+    const bundleTsvs: string[] = [];
+    for (const run of runs) {
+      const existingBundle = run.outputs.find((o) => o.fileName === "db_bundle.tsv");
+      if (existingBundle) {
+        bundleTsvs.push(await readRunOutputText(run.id, existingBundle.opfsKey));
+        continue;
+      }
+      if (!run.hasEvidenceCache) {
+        throw new Error(
+          `Run '${run.name}' has no saved evidence bundle and its Pass-1 cache was pruned.`
+        );
+      }
+      const samples = clinicalSamplesForBundle(
+        run.sampleNames,
+        run.sampleMeta,
+        run.options.negativePatterns
+      );
+      const reply = await pool.runOn(0, {
+        type: "build_bundle",
+        runId: run.id,
+        runName: run.name,
+        panelLabel: run.panel.label,
+        samples,
+      });
+      bundleTsvs.push(String(reply.bundleTsv));
+    }
+
+    const compiled = await pool.runOn(0, {
+      type: "compile_prior",
+      bundleTsvs,
+    });
+    return String(compiled.dbTsv);
+  } finally {
+    pool.terminate();
   }
 }
 
@@ -371,6 +444,22 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     const calibrationTsv = String(calReply.calibrationTsv);
     const tCal = performance.now() - tCal0;
 
+    // 2b. Build compact, sample-ID-free Level-1 evidence bundle (`db_bundle.tsv`) so this run
+    // can be used as an allele prior for future runs even if Pass-1 `.tpe1` cache is later pruned.
+    const clinicalSamples = clinicalSamplesForBundle(
+      sampleNames,
+      sampleMeta,
+      options.negativePatterns
+    );
+    const bundleReply = await pool.runOn(0, {
+      type: "build_bundle",
+      runId,
+      runName,
+      panelLabel: panel.selection.label,
+      samples: clinicalSamples,
+    });
+    const dbBundleTsv = String(bundleReply.bundleTsv);
+
     // 3..6 shared Pass-2 + Contam + Annotate + Persist
     const pass2 = await runPass2Stages({
       pool,
@@ -390,6 +479,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       signal,
       emit,
     });
+
+    pass2.outputFiles.push({ fileName: "db_bundle.tsv", text: dbBundleTsv });
 
     const outputs = await persistRunOutputs(pool, runId, pass2.outputFiles, signal, (done, total, remS) => {
       const pct = Math.min(99, 95 + Math.round((done / Math.max(1, total)) * 4));
@@ -543,6 +634,26 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       signal,
       emit,
     });
+
+    const existingBundleEntry = run.outputs.find((o) => o.fileName === "db_bundle.tsv");
+    if (existingBundleEntry) {
+      const existingBundleText = await readRunOutputText(run.id, existingBundleEntry.opfsKey);
+      pass2.outputFiles.push({ fileName: "db_bundle.tsv", text: existingBundleText });
+    } else if (run.hasEvidenceCache) {
+      const clinicalSamples = clinicalSamplesForBundle(
+        run.sampleNames,
+        sampleMeta,
+        options.negativePatterns
+      );
+      const bundleReply = await pool.runOn(0, {
+        type: "build_bundle",
+        runId: run.id,
+        runName: run.name,
+        panelLabel: panel.selection.label,
+        samples: clinicalSamples,
+      });
+      pass2.outputFiles.push({ fileName: "db_bundle.tsv", text: String(bundleReply.bundleTsv) });
+    }
 
     const outputs = await persistRunOutputs(pool, run.id, pass2.outputFiles, signal, (done, total, remS) => {
       const pct = Math.min(99, 95 + Math.round((done / Math.max(1, total)) * 4));

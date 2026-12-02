@@ -6,7 +6,7 @@ import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
-import { executeNewRun, executeRecallRun } from "./engine/runner";
+import { compilePriorFromRuns, executeNewRun, executeRecallRun } from "./engine/runner";
 import { inspectPriorDb } from "./lib/priorDb";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
@@ -348,7 +348,7 @@ export function App() {
             return;
           }
           const panel = resolvePanelForRun(targetRun);
-          const prior = job.priorId ? priors.find((p) => p.id === job.priorId) ?? null : null;
+          const prior = job.priorId ? priorsRef.current.find((p) => p.id === job.priorId) ?? null : null;
           const updated = await executeRecallRun({
             run: targetRun,
             panel,
@@ -437,12 +437,65 @@ export function App() {
       };
       await savePriorRecord(record);
       const nextPriors = [record, ...priorsRef.current];
+      priorsRef.current = nextPriors;
       setPriors(nextPriors);
       await refreshStorage(undefined, nextPriors);
       notify(`Imported ${record.name} (${record.rowCount.toLocaleString()} alleles)`);
       return record;
     },
     [priors, notify, refreshStorage]
+  );
+
+  const handleBuildPriorFromRuns = useCallback(
+    async (runIds: string[], customName?: string): Promise<PriorDbRecord> => {
+      const selected = runIds
+        .map((id) => runsRef.current.find((r) => r.id === id))
+        .filter((r): r is RunRecord => Boolean(r));
+      if (selected.length === 0) {
+        throw new Error("Select at least one completed run to build a prior.");
+      }
+      const dbTsv = await compilePriorFromRuns(selected);
+      const parsed = await inspectPriorDb(dbTsv);
+      if (parsed.rowCount === 0) {
+        throw new Error(
+          "Selected run(s) had no qualifying loci/alleles (requires ≥100 pairs per locus)."
+        );
+      }
+      const existing = priorsRef.current.find((p) => p.contentHash === parsed.contentHash);
+      if (existing) {
+        notify(`Using existing prior '${existing.name}' (${existing.rowCount.toLocaleString()} alleles)`);
+        return existing;
+      }
+      const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, dbTsv);
+      const defaultName =
+        selected.length === 1
+          ? `Prior: ${selected[0]!.name}`
+          : selected.length === 2
+            ? `Prior: ${selected[0]!.name} + ${selected[1]!.name}`
+            : `Prior: ${selected[0]!.name} + ${selected.length - 1} runs`;
+      const name = customName?.trim() || defaultName;
+      const byteSize = new TextEncoder().encode(dbTsv).byteLength;
+      const record: PriorDbRecord = {
+        id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        fileName: `${name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.db.tsv`,
+        contentHash: parsed.contentHash,
+        rowCount: parsed.rowCount,
+        byteSize,
+        compressedBytes,
+        runs: parsed.runs.length > 0 ? parsed.runs : selected.map((r) => r.name),
+        headerLines: parsed.headerLines,
+        createdAt: Date.now(),
+      };
+      await savePriorRecord(record);
+      const nextPriors = [record, ...priorsRef.current];
+      priorsRef.current = nextPriors;
+      setPriors(nextPriors);
+      await refreshStorage(undefined, nextPriors);
+      notify(`Built '${record.name}' (${record.rowCount.toLocaleString()} alleles from ${selected.length} run${selected.length === 1 ? "" : "s"})`);
+      return record;
+    },
+    [notify, refreshStorage]
   );
 
   const handleDeletePrior = useCallback(
@@ -519,7 +572,7 @@ export function App() {
   const handleEnqueueRecall = useCallback(
     (run: RunRecord, priorId: string | null, options: RunOptions) => {
       const willQueue = Boolean(activeRun || runningRef.current);
-      const priorName = priorId ? priors.find((p) => p.id === priorId)?.name ?? "Prior" : "No prior";
+      const priorName = priorId ? priorsRef.current.find((p) => p.id === priorId)?.name ?? "Prior" : "No prior";
       const job: QueuedJob = {
         queueId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         kind: "recall",
@@ -600,6 +653,23 @@ export function App() {
       }
     },
     [resolvePanelForRun, notify]
+  );
+
+  const handleRenameRun = useCallback(
+    async (runId: string, rawName: string) => {
+      const name = rawName.trim();
+      if (!name) return;
+      const target = runsRef.current.find((r) => r.id === runId);
+      if (!target || target.name === name) return;
+      const updated: RunRecord = { ...target, name };
+      await saveRun(updated);
+      setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
+      setQueue((prev) =>
+        prev.map((j) => (j.kind === "recall" && j.runId === runId ? { ...j, runName: name } : j))
+      );
+      notify(`Renamed run to ${name}`);
+    },
+    [notify]
   );
 
   const handleDeleteRun = useCallback(
@@ -821,11 +891,13 @@ export function App() {
 
           {route.kind === "new-run" && (
             <NewRunView
+              runs={runs}
               priors={priors}
               customPanels={customPanels}
               activeRunName={activeRun?.runName ?? null}
               queuedCount={queue.length}
               onUploadPrior={handleUploadPrior}
+              onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onSaveCustomPanel={handleSaveCustomPanel}
               onStartRuns={handleEnqueueRuns}
             />
@@ -845,6 +917,7 @@ export function App() {
             <RunDetailView
               key={selectedRun.id}
               run={selectedRun}
+              allRuns={runs}
               priors={priors}
               busy={Boolean(activeRun)}
               viewState={runView}
@@ -859,7 +932,9 @@ export function App() {
               onSaveNewQcProfile={handleSaveNewQcProfile}
               onDeleteQcProfile={handleDeleteQcProfile}
               onResetQcProfile={handleResetQcProfile}
+              onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onRecall={(priorId, opts) => handleEnqueueRecall(selectedRun, priorId, opts)}
+              onRenameRun={(id, name) => void handleRenameRun(id, name)}
               onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}
               onDeleteRun={(id) => void handleDeleteRun(id)}
               onNotify={notify}
@@ -874,6 +949,7 @@ export function App() {
               storage={storageInfo}
               busy={Boolean(activeRun)}
               onUploadPrior={handleUploadPrior}
+              onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onDeletePrior={handleDeletePrior}
               onSaveCustomPanel={handleSaveCustomPanel}
               onDeleteCustomPanel={handleDeleteCustomPanel}

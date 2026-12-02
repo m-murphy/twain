@@ -3,12 +3,16 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Check,
   ChevronDown,
   Download,
+  Pencil,
   RefreshCw,
   SlidersHorizontal,
   Trash2,
+  X,
 } from "lucide-react";
+import { canRunBeUsedAsPrior } from "../engine/runner";
 import { formatBytes, formatDuration, formatRelativeTime, triggerDownload } from "../lib/format";
 import { normalizeFlagName, reapplyQcThresholds } from "../lib/qc";
 import {
@@ -36,6 +40,7 @@ import { SamplesTable } from "./SamplesTable";
 
 interface RunDetailViewProps {
   run: RunRecord;
+  allRuns: RunRecord[];
   priors: PriorDbRecord[];
   busy: boolean;
   viewState: RunViewState;
@@ -50,7 +55,9 @@ interface RunDetailViewProps {
   onSaveNewQcProfile: (name: string) => void;
   onDeleteQcProfile: (profileId: string) => void;
   onResetQcProfile: () => void;
+  onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onRecall: (priorId: string | null, opts: RunOptions) => void;
+  onRenameRun: (runId: string, name: string) => void;
   onAttachPlateMap: (file: File) => void;
   onDeleteRun: (runId: string) => void;
   onNotify: (msg: string) => void;
@@ -86,6 +93,8 @@ function describeOutputFile(fileName: string): string {
       return "Run-level contamination summary: estimated cross-talk rate, negative controls used, and total flags.";
     case "provenance.json":
       return "Deterministic manifest recording twain version, panel & prior hashes, calibration state, and calling parameters.";
+    case "db_bundle.tsv":
+      return "Sample-ID-free Level-1 haplotype evidence bundle used to compile allele priors for other runs (compatible with twain db-merge).";
     default:
       if (fileName.includes("alignments")) {
         return "Pairwise alignments of every called haplotype sequence against its panel reference amplicon.";
@@ -96,6 +105,7 @@ function describeOutputFile(fileName: string): string {
 
 export function RunDetailView({
   run,
+  allRuns,
   priors,
   busy,
   viewState,
@@ -110,17 +120,29 @@ export function RunDetailView({
   onSaveNewQcProfile,
   onDeleteQcProfile,
   onResetQcProfile,
+  onBuildPriorFromRuns,
   onRecall,
+  onRenameRun,
   onAttachPlateMap,
   onDeleteRun,
   onNotify,
 }: RunDetailViewProps) {
   const [openPop, setOpenPop] = useState<"recall" | "export" | "rules" | "issues" | null>(null);
   const [hoveredExport, setHoveredExport] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(run.name);
+  const nameInputRef = useRef<HTMLInputElement>(null);
   const [recallPriorId, setRecallPriorId] = useState<string>(run.prior?.id ?? "none");
+  const [recallPriorRunIds, setRecallPriorRunIds] = useState<string[]>([]);
+  const [buildingRecallPrior, setBuildingRecallPrior] = useState(false);
   const [recallLog10p, setRecallLog10p] = useState<number>(run.options.log10p);
   const [recallDbWeight, setRecallDbWeight] = useState<number>(run.options.dbWeight);
   const [exporting, setExporting] = useState(false);
+
+  const otherEligibleRuns = useMemo(
+    () => allRuns.filter((r) => r.id !== run.id && canRunBeUsedAsPrior(r)),
+    [allRuns, run.id]
+  );
 
   // Instant (<1ms) client-side evaluation against active global QC threshold profile
   const qc = useMemo(
@@ -142,6 +164,38 @@ export function RunDetailView({
   );
 
   const actionsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setDraftName(run.name);
+    setEditingName(false);
+  }, [run.id, run.name]);
+
+  useEffect(() => {
+    if (editingName) {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    }
+  }, [editingName]);
+
+  const startRename = () => {
+    setDraftName(run.name);
+    setEditingName(true);
+  };
+
+  const commitRename = () => {
+    const trimmed = draftName.trim();
+    setEditingName(false);
+    if (trimmed && trimmed !== run.name) {
+      onRenameRun(run.id, trimmed);
+    } else {
+      setDraftName(run.name);
+    }
+  };
+
+  const cancelRename = () => {
+    setDraftName(run.name);
+    setEditingName(false);
+  };
 
   useEffect(() => {
     setRecallPriorId(run.prior?.id ?? "none");
@@ -373,9 +427,26 @@ export function RunDetailView({
     }
   };
 
-  const handleApplyRecall = () => {
+  const handleApplyRecall = async () => {
+    let targetPriorId: string | null = recallPriorId === "none" ? null : recallPriorId;
+    if (recallPriorId === "__from_runs__") {
+      if (recallPriorRunIds.length === 0) {
+        onNotify("Select at least one other run to build a prior.");
+        return;
+      }
+      setBuildingRecallPrior(true);
+      try {
+        const built = await onBuildPriorFromRuns(recallPriorRunIds);
+        targetPriorId = built.id;
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Failed to build prior from runs");
+        return;
+      } finally {
+        setBuildingRecallPrior(false);
+      }
+    }
     setOpenPop(null);
-    onRecall(recallPriorId === "none" ? null : recallPriorId, {
+    onRecall(targetPriorId, {
       ...run.options,
       log10p: recallLog10p,
       dbWeight: recallDbWeight,
@@ -465,7 +536,61 @@ export function RunDetailView({
                 <ArrowLeft size={14} /> Back
               </button>
             )}
-            <span className={`page-title ${isTableTab ? "compact-title" : ""}`}>{run.name}</span>
+            {editingName ? (
+              <span className="run-title-edit">
+                <input
+                  ref={nameInputRef}
+                  type="text"
+                  className={`run-title-input ${isTableTab ? "compact-title" : ""}`}
+                  aria-label="Run name"
+                  value={draftName}
+                  maxLength={120}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onBlur={commitRename}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitRename();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelRename();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  style={{ padding: 4 }}
+                  title="Save name (Enter)"
+                  aria-label="Save run name"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={commitRename}
+                >
+                  <Check size={13} style={{ color: "var(--ok)" }} />
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  style={{ padding: 4 }}
+                  title="Cancel (Esc)"
+                  aria-label="Cancel rename"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={cancelRename}
+                >
+                  <X size={13} />
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="run-title-btn"
+                title="Click to rename run"
+                onClick={startRename}
+              >
+                <span className={`page-title ${isTableTab ? "compact-title" : ""}`}>{run.name}</span>
+                <Pencil size={12} className="run-title-pencil" aria-hidden="true" />
+              </button>
+            )}
             <span className={`pill ${verdictLabel.cls}`}>{verdictLabel.text}</span>
             {isTableTab && issueReasons.length > 0 && (
               <div style={{ position: "relative" }}>
@@ -581,22 +706,70 @@ export function RunDetailView({
             )}
 
             {openPop === "recall" && (
-              <div className="popover">
+              <div className="popover" style={{ width: 320 }}>
                 <div style={{ fontWeight: 600, fontSize: 13 }}>Instant Re-call from Cache</div>
                 <div style={{ fontSize: 11.5, color: "var(--fg-2)", marginTop: -6 }}>
                   Re-runs Pass 2 using cached Pass-1 evidence ({formatBytes(run.evidenceBytes)}) without re-demuxing.
                 </div>
                 <div className="field">
                   <label>Allele Prior</label>
-                  <select value={recallPriorId} onChange={(e) => setRecallPriorId(e.target.value)}>
+                  <select
+                    value={recallPriorId}
+                    disabled={buildingRecallPrior}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setRecallPriorId(v);
+                      if (v === "__from_runs__" && recallPriorRunIds.length === 0 && otherEligibleRuns.length > 0) {
+                        const samePanel = otherEligibleRuns.filter((r) => r.panel.id === run.panel.id);
+                        setRecallPriorRunIds(
+                          (samePanel.length > 0 ? samePanel : [otherEligibleRuns[0]!]).map((r) => r.id)
+                        );
+                      }
+                    }}
+                  >
                     <option value="none">None (neutral prior)</option>
-                    {priors.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.rowCount.toLocaleString()})
+                    {otherEligibleRuns.length > 0 && (
+                      <option value="__from_runs__">
+                        Use other runs as prior ({otherEligibleRuns.length} available)…
                       </option>
-                    ))}
+                    )}
+                    {priors.length > 0 && (
+                      <optgroup label="Saved Prior Snapshots">
+                        {priors.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({p.rowCount.toLocaleString()})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
+                {recallPriorId === "__from_runs__" && otherEligibleRuns.length > 0 && (
+                  <div className="prior-run-picker" style={{ maxHeight: 136 }}>
+                    {otherEligibleRuns.map((r) => {
+                      const checked = recallPriorRunIds.includes(r.id);
+                      return (
+                        <label key={r.id} className={`prior-run-row ${checked ? "checked" : ""}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setRecallPriorRunIds((prev) =>
+                                prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]
+                              )
+                            }
+                          />
+                          <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {r.name}
+                          </span>
+                          <span style={{ fontSize: 10.5, color: "var(--fg-3)", fontFamily: "var(--f-mono)" }}>
+                            {r.sampleNames.length}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
                 <div className="field">
                   <label>
                     log10p threshold <span className="hint">{recallLog10p.toFixed(1)}</span>
@@ -625,8 +798,14 @@ export function RunDetailView({
                     />
                   </div>
                 )}
-                <button type="button" className="btn primary" style={{ justifyContent: "center" }} onClick={handleApplyRecall}>
-                  {busy ? "Queue Re-call" : "Apply & Re-call"}
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ justifyContent: "center" }}
+                  disabled={buildingRecallPrior || (recallPriorId === "__from_runs__" && recallPriorRunIds.length === 0)}
+                  onClick={() => void handleApplyRecall()}
+                >
+                  {buildingRecallPrior ? "Building Prior…" : busy ? "Queue Re-call" : "Apply & Re-call"}
                 </button>
               </div>
             )}

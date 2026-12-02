@@ -19,12 +19,18 @@
 
 use crate::provenance::fnv1a64;
 use anyhow::{bail, Context, Result};
+#[cfg(feature = "native")]
 use arrow_array::{StringArray, UInt64Array};
+#[cfg(feature = "native")]
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+#[cfg(feature = "native")]
 use parquet::arrow::ProjectionMask;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+#[cfg(feature = "native")]
 use std::fs::{self, File};
+#[cfg(not(feature = "native"))]
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Level-1 counting thresholds baked into an evidence bundle.
@@ -277,6 +283,7 @@ pub struct MergeOptions {
 }
 
 /// Exact sample-exclusion rules loaded from one or more manifest files.
+#[cfg(feature = "native")]
 #[derive(Default, Debug)]
 struct SampleExclusions {
     /// Sample names excluded from every run.
@@ -285,6 +292,7 @@ struct SampleExclusions {
     by_run: HashMap<String, HashSet<String>>,
 }
 
+#[cfg(feature = "native")]
 impl SampleExclusions {
     fn is_excluded(&self, run: &str, sample: &str) -> bool {
         self.any_run.contains(sample)
@@ -305,6 +313,7 @@ impl SampleExclusions {
 ///
 /// Blank lines, `#` comments, and an optional header row (`sample`/`sample_id`/`sample_name`, or
 /// `run`/`run_id`/`run_name` + `sample`/`sample_id`/`sample_name`) are skipped.
+#[cfg(feature = "native")]
 fn load_exclude_samples(paths: &[PathBuf]) -> Result<SampleExclusions> {
     let mut out = SampleExclusions::default();
     for path in paths {
@@ -515,7 +524,7 @@ impl Bundle {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut saw_magic = false;
-        let mut pass1_version = crate::level1::PASS1_VERSION.to_string();
+        let mut pass1_version = crate::call::PASS1_VERSION.to_string();
         let mut runs: Vec<String> = Vec::new();
         let mut n_samples = 0u64;
         let mut thresholds: Option<BundleThresholds> = None;
@@ -668,16 +677,185 @@ impl Bundle {
     }
 }
 
+#[cfg(feature = "native")]
 fn string_col<'a>(b: &'a arrow_array::RecordBatch, name: &str) -> Result<&'a StringArray> {
     b.column_by_name(name)
         .and_then(|c| c.as_any().downcast_ref::<StringArray>())
         .with_context(|| format!("no string column {name}"))
 }
 
+#[cfg(feature = "native")]
 fn u64_col<'a>(b: &'a arrow_array::RecordBatch, name: &str) -> Result<&'a UInt64Array> {
     b.column_by_name(name)
         .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
         .with_context(|| format!("no u64 column {name}"))
+}
+
+/// Streaming builder for a single-run evidence bundle directly from decoded Pass-1 `LocusEvidence`
+/// (used by WebAssembly / browser runs where Level-1 lives in OPFS `.tpe1` blobs instead of Parquet).
+pub struct EvidenceBundleBuilder {
+    run_name: String,
+    thresholds: BundleThresholds,
+    metadata: BundleMetadata,
+    n_samples: u64,
+    locus_samples: HashMap<String, u64>,
+    entries: HashMap<String, HashMap<String, StreamEntry>>,
+}
+
+impl EvidenceBundleBuilder {
+    pub fn new(run_name: String, thresholds: BundleThresholds, metadata: BundleMetadata) -> Self {
+        Self {
+            run_name,
+            thresholds,
+            metadata,
+            n_samples: 0,
+            locus_samples: HashMap::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Observe one non-control sample's Pass-1 `LocusEvidence` records.
+    pub fn observe_sample(&mut self, ev: &[crate::call::LocusEvidence]) {
+        self.n_samples += 1;
+        for loc in ev {
+            if loc.haplotypes.is_empty() {
+                continue;
+            }
+            let haps: Vec<(String, u64)> = loc
+                .haplotypes
+                .iter()
+                .map(|h| (String::from_utf8_lossy(&h.seq).into_owned(), h.reads))
+                .collect();
+            flush_locus_group(
+                &loc.locus,
+                &haps,
+                0,
+                &self.thresholds,
+                &mut self.locus_samples,
+                &mut self.entries,
+            );
+        }
+    }
+
+    pub fn finish(self) -> Bundle {
+        let entries: HashMap<String, HashMap<String, BundleEntry>> = self
+            .entries
+            .into_iter()
+            .map(|(locus, by_seq)| {
+                let converted = by_seq
+                    .into_iter()
+                    .map(|(seq, e)| {
+                        (
+                            seq,
+                            BundleEntry {
+                                major_samples: e.major_samples,
+                                major_runs: e.major_runs.len(),
+                                low_samples: e.low_samples,
+                                low_runs: e.low_runs.len(),
+                                max_share: e.max_share,
+                                total_pairs: e.total_pairs,
+                            },
+                        )
+                    })
+                    .collect();
+                (locus, converted)
+            })
+            .collect();
+        let mut bundle = Bundle {
+            pass1_version: crate::call::PASS1_VERSION.to_string(),
+            runs: vec![self.run_name],
+            n_samples: self.n_samples,
+            thresholds: self.thresholds,
+            metadata: self.metadata,
+            locus_samples: self.locus_samples,
+            entries,
+            content_hash: String::new(),
+        };
+        bundle.content_hash = format!("{:016x}", fnv1a64(bundle.format_body().as_bytes()));
+        bundle
+    }
+}
+
+/// Compiles one or more per-run evidence bundles into a canonical `db.tsv` allele prior snapshot
+/// (bit-for-bit identical format & math to `twain db-merge`, usable in both native and WASM builds).
+pub fn compile_snapshot_from_bundles(bundles: &[Bundle], compile: &CompileOptions) -> Result<String> {
+    if bundles.is_empty() {
+        bail!("at least one evidence bundle is required to compile a prior snapshot");
+    }
+    // Disambiguate colliding local run labels so two distinct runs with the same display name can be combined.
+    let mut used_runs: HashSet<String> = HashSet::new();
+    let mut normalized: Vec<Bundle> = Vec::with_capacity(bundles.len());
+    for b in bundles {
+        let mut clone = b.clone();
+        clone.runs = b
+            .runs
+            .iter()
+            .map(|r| {
+                if used_runs.insert(r.clone()) {
+                    r.clone()
+                } else {
+                    let mut suffix = 2usize;
+                    loop {
+                        let cand = format!("{r}_{suffix}");
+                        if used_runs.insert(cand.clone()) {
+                            break cand;
+                        }
+                        suffix += 1;
+                    }
+                }
+            })
+            .collect();
+        normalized.push(clone);
+    }
+
+    let merged = Bundle::merge_disjoint(&normalized, BundleMetadata::default())?;
+    let rows = compile_groups(
+        &[CompiledGroup { name: "runs", bundle: &merged, weight: 1.0, cap: None }],
+        compile,
+    );
+    let body = format_snapshot_body(&rows);
+    let hash = format!("{:016x}", fnv1a64(body.as_bytes()));
+
+    let mut bundle_hashes: BTreeSet<String> = BTreeSet::new();
+    for b in bundles {
+        if !b.content_hash.is_empty() {
+            bundle_hashes.insert(b.content_hash.clone());
+        }
+    }
+
+    let t = merged.thresholds;
+    let mut s = String::new();
+    writeln!(s, "# twain allele database snapshot (twain {})", env!("CARGO_PKG_VERSION"))?;
+    writeln!(s, "# runs: {}", merged.runs.join(","))?;
+    writeln!(
+        s,
+        "# groups: runs(runs={},samples={},w=1,cap=global)",
+        merged.runs.len(),
+        merged.n_samples
+    )?;
+    if !bundle_hashes.is_empty() {
+        writeln!(s, "# bundle_hashes: {}", bundle_hashes.into_iter().collect::<Vec<_>>().join(","))?;
+    }
+    writeln!(s, "# samples kept: {}", merged.n_samples)?;
+    writeln!(
+        s,
+        "# major: share >= {} and pairs >= {} (min_samples={}, min_runs={}); artifact: below major, share >= {} and pairs >= {} in >= {} samples, >= {} runs and >= {} of covering samples; min_locus_pairs={}; log10 odds in [-{}, {}]",
+        t.major_share,
+        t.major_pairs,
+        compile.min_major_samples,
+        compile.min_major_runs,
+        t.low_share,
+        t.low_min_pairs,
+        compile.min_artifact_samples,
+        compile.min_artifact_runs,
+        compile.min_artifact_fraction,
+        t.min_locus_pairs,
+        compile.max_neg_log10,
+        compile.max_log10
+    )?;
+    writeln!(s, "# content_hash: {hash}")?;
+    s.push_str(&body);
+    Ok(s)
 }
 
 fn flush_locus_group(
@@ -741,6 +919,7 @@ fn flush_locus_group(
 /// Streams one run's `haplotype.parquet` per contiguous `(sample, locus)` group (rows are written
 /// sorted by `(sample, locus, hap)` by `level1::write`), holding only one locus's haplotypes in
 /// memory at a time and returning the number of kept samples seen in the run.
+#[cfg(feature = "native")]
 fn stream_run(
     path: &Path,
     run_idx: u32,
@@ -825,6 +1004,7 @@ fn stream_run(
     Ok(n_samples)
 }
 
+#[cfg(feature = "native")]
 fn collect_bundle_from_level1(
     level1_dir: &Path,
     runs: &[String],
@@ -989,6 +1169,7 @@ fn format_snapshot_body(rows: &[SnapshotRow]) -> String {
 }
 
 /// Write a sample-ID-free evidence bundle from one or more Level-1 runs (`twain db-bundle`).
+#[cfg(feature = "native")]
 pub fn bundle(o: &BundleOptions) -> Result<()> {
     let exclusions = load_exclude_samples(&o.exclude_samples)?;
     let b = collect_bundle_from_level1(
@@ -1215,6 +1396,7 @@ pub fn merge(o: &MergeOptions) -> Result<()> {
 }
 
 /// One-step shortcut: stream Level-1 runs directly into a compiled prior snapshot (`twain db-build`).
+#[cfg(feature = "native")]
 pub fn build(o: &BuildOptions) -> Result<()> {
     let exclusions = load_exclude_samples(&o.exclude_samples)?;
     let thresholds = BundleThresholds {
@@ -1317,7 +1499,7 @@ pub fn load(path: &Path) -> Result<HashMap<(String, Vec<u8>), f64>> {
     Ok(load_with_meta(path)?.odds)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use crate::call::{Disagreements, Haplotype, LocusEvidence, Spans};
@@ -1781,5 +1963,36 @@ mod tests {
         assert!(GroupSpec::parse("a.tsv:weight=-1").is_err());
         assert!(GroupSpec::parse("a.tsv:cap=-0.5").is_err());
         assert!(GroupSpec::parse("a.tsv:bogus=1").is_err());
+    }
+
+    #[test]
+    fn evidence_bundle_builder_and_compile_snapshot_roundtrip() {
+        let mut b1 = EvidenceBundleBuilder::new(
+            "RUN_A".into(),
+            BundleThresholds::default(),
+            BundleMetadata { panel: Some("MADHatTeR".into()), ..Default::default() },
+        );
+        b1.observe_sample(&[mk_loc("loc1", vec![mk_hap(b"AAAAAAAA", 900), mk_hap(b"AAAAAAAT", 10)])]);
+        b1.observe_sample(&[mk_loc("loc1", vec![mk_hap(b"AAAAAAAA", 800), mk_hap(b"AAAAAAAT", 8)])]);
+        let tsv1 = b1.finish().to_tsv().unwrap();
+
+        let mut b2 = EvidenceBundleBuilder::new(
+            "RUN_B".into(),
+            BundleThresholds::default(),
+            BundleMetadata { panel: Some("MADHatTeR".into()), ..Default::default() },
+        );
+        b2.observe_sample(&[mk_loc("loc1", vec![mk_hap(b"AAAAAAAA", 700), mk_hap(b"AAAAAAAT", 5)])]);
+        let tsv2 = b2.finish().to_tsv().unwrap();
+
+        let parsed1 = Bundle::parse(&tsv1).unwrap();
+        let parsed2 = Bundle::parse(&tsv2).unwrap();
+        let snap = compile_snapshot_from_bundles(&[parsed1, parsed2], &CompileOptions::default()).unwrap();
+        assert!(snap.contains("# runs: RUN_A,RUN_B"));
+        assert!(snap.contains("# samples kept: 3"));
+        let (odds, _hash) = crate::pass2::parse_db_str_with_hash(&snap).unwrap();
+        // AAAAAAAA seen as major in 3 samples -> log10(4) = 0.602
+        assert!((odds[&("loc1".into(), b"AAAAAAAA".to_vec())] - 4.0f64.log10()).abs() < 1e-3);
+        // AAAAAAAT seen as low-share artifact in 3 samples -> -1.000
+        assert!((odds[&("loc1".into(), b"AAAAAAAT".to_vec())] - (-1.0)).abs() < 1e-3);
     }
 }
