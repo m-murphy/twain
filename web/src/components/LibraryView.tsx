@@ -1,7 +1,16 @@
 import { useMemo, useRef, useState } from "react";
-import { Download, HardDrive, Layers, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { Download, HardDrive, Info, Layers, RefreshCw, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior } from "../engine/runner";
 import { formatBytes, formatRelativeTime, triggerDownload } from "../lib/format";
+import {
+  BUILD_INFO,
+  commitUrl,
+  compareUrl,
+  formatBuildTag,
+  formatBuildTimestamp,
+  isRemoteBuildNewer,
+  type AppUpdateState,
+} from "../lib/version";
 import { PANEL_PRESETS } from "../panels/catalog";
 import { readPriorSnapshotText, type TwainStorageBreakdown } from "../storage/opfs";
 import type { CustomPanelRecord, PriorDbRecord, RunRecord } from "../types";
@@ -11,7 +20,10 @@ interface LibraryViewProps {
   customPanels: CustomPanelRecord[];
   runs: RunRecord[];
   storage: TwainStorageBreakdown;
+  updateState: AppUpdateState;
   busy: boolean;
+  onCheckForUpdates: () => void;
+  onApplyUpdate: () => void;
   onUploadPrior: (file: File) => Promise<PriorDbRecord>;
   onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onDeletePrior: (prior: PriorDbRecord) => Promise<void>;
@@ -30,7 +42,10 @@ export function LibraryView({
   customPanels,
   runs,
   storage,
+  updateState,
   busy,
+  onCheckForUpdates,
+  onApplyUpdate,
   onUploadPrior,
   onBuildPriorFromRuns,
   onDeletePrior,
@@ -134,6 +149,125 @@ export function LibraryView({
       </div>
 
       {error && <div className="alert-banner err">{error}</div>}
+
+      {/* App Version & Offline PWA */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="card-head" style={{ marginBottom: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Info size={15} style={{ color: "var(--fg-2)" }} />
+            <div className="card-title">App Version &amp; Offline PWA</div>
+            {updateState.updateAvailable ? (
+              <span className="pill brand">Update available</span>
+            ) : updateState.lastCheckedAt && !updateState.checkError ? (
+              <span className="pill ok">Up to date</span>
+            ) : null}
+            <span className={`pill ${updateState.swActive || updateState.offlineReady ? "ok" : ""}`}>
+              {updateState.swWaiting
+                ? "Update cached"
+                : updateState.swActive || updateState.offlineReady
+                  ? "Offline ready"
+                  : "No service worker"}
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {updateState.updateAvailable && (
+              <button
+                type="button"
+                className="btn primary sm"
+                disabled={busy}
+                onClick={onApplyUpdate}
+                title={busy ? "Wait for the active run to finish before reloading" : "Activate the newer build and reload"}
+              >
+                Update &amp; Reload
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={updateState.checking || !updateState.online}
+              onClick={onCheckForUpdates}
+            >
+              <RefreshCw size={13} className={updateState.checking ? "spin" : undefined} />
+              {updateState.checking ? "Checking…" : "Check for updates"}
+            </button>
+          </div>
+        </div>
+
+        <div className="version-grid">
+          <div className="version-item">
+            <div className="version-label">Webapp</div>
+            <div className="version-val">
+              <code>v{BUILD_INFO.appVersion}</code>
+              {" · "}
+              {commitUrl(BUILD_INFO) ? (
+                <a
+                  href={commitUrl(BUILD_INFO)!}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: "var(--brand)", textDecoration: "none", fontFamily: "var(--f-mono)" }}
+                >
+                  {BUILD_INFO.shortCommit}
+                  {BUILD_INFO.dirty ? "*" : ""}
+                </a>
+              ) : (
+                <code>{BUILD_INFO.shortCommit}</code>
+              )}
+            </div>
+          </div>
+
+          <div className="version-item">
+            <div className="version-label">WASM Engine</div>
+            <div className="version-val">
+              <code>twain v{BUILD_INFO.engineVersion}</code>
+            </div>
+          </div>
+
+          <div className="version-item">
+            <div className="version-label">Built</div>
+            <div className="version-val">{formatBuildTimestamp(BUILD_INFO.buildTime)}</div>
+          </div>
+
+          <div className="version-item">
+            <div className="version-label">Runtime</div>
+            <div className="version-val">
+              {updateState.standalone ? "Installed PWA" : "Browser tab"} ·{" "}
+              {updateState.online ? "Online" : "Offline"}
+            </div>
+          </div>
+        </div>
+
+        {updateState.updateAvailable && updateState.remoteBuild && isRemoteBuildNewer(BUILD_INFO, updateState.remoteBuild) && (
+          <div style={{ fontSize: 12, color: "var(--brand)" }}>
+            Latest deployed build: <strong>{formatBuildTag(updateState.remoteBuild)}</strong> (built{" "}
+            {formatBuildTimestamp(updateState.remoteBuild.buildTime)})
+            {compareUrl(BUILD_INFO, updateState.remoteBuild) && (
+              <>
+                {" · "}
+                <a
+                  href={compareUrl(BUILD_INFO, updateState.remoteBuild)!}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: "inherit", textDecoration: "underline" }}
+                >
+                  View commits on GitHub
+                </a>
+              </>
+            )}
+          </div>
+        )}
+
+        <div style={{ fontSize: 12, color: "var(--fg-2)" }}>
+          Checks automatically on startup, when returning to this window, and every 15 minutes while online. Updates
+          stage in the background and never interrupt an active run.
+          {updateState.lastCheckedAt && (
+            <span style={{ color: "var(--fg-3)" }}>
+              {" "}
+              · Last checked {formatRelativeTime(updateState.lastCheckedAt)}
+              {updateState.checkError ? ` (${updateState.checkError})` : ""}
+            </span>
+          )}
+        </div>
+      </div>
 
       {/* Storage Manager */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>

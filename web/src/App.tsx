@@ -31,6 +31,15 @@ import {
   type RunViewState,
 } from "./lib/urlState";
 import {
+  BUILD_INFO,
+  compareUrl,
+  fetchRemoteBuildInfo,
+  formatBuildTag,
+  isRemoteBuildNewer,
+  isStandalonePwa,
+  type AppUpdateState,
+} from "./lib/version";
+import {
   buildCustomPanelPayload,
   normalizeCustomAmpliconInfo,
   resolvePresetPanel,
@@ -151,7 +160,18 @@ export function App() {
     persisted: false,
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [updateAvailable, setUpdateAvailable] = useState<(() => void) | null>(null);
+  const [updateState, setUpdateState] = useState<AppUpdateState>(() => ({
+    offlineReady: false,
+    swActive: typeof navigator !== "undefined" && Boolean(navigator.serviceWorker?.controller),
+    swWaiting: false,
+    remoteBuild: null,
+    updateAvailable: false,
+    checking: false,
+    lastCheckedAt: null,
+    checkError: null,
+    online: typeof navigator !== "undefined" ? navigator.onLine : true,
+    standalone: isStandalonePwa(),
+  }));
 
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
@@ -162,6 +182,10 @@ export function App() {
   const historyDepthRef = useRef<number>(historyDepth);
   const queueLenRef = useRef(0);
   const toastTimer = useRef<number | null>(null);
+  const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
+  const updateSWRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
+  const checkingUpdateRef = useRef(false);
+  const lastUpdateCheckRef = useRef(0);
 
   runsRef.current = runs;
   priorsRef.current = priors;
@@ -256,6 +280,104 @@ export function App() {
     []
   );
 
+  const checkForUpdates = useCallback(
+    async (manual = false) => {
+      if (checkingUpdateRef.current) return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setUpdateState((prev) => ({
+          ...prev,
+          online: false,
+          checkError: "Offline",
+        }));
+        if (manual) notify("Offline — reconnect to check for updates");
+        return;
+      }
+
+      checkingUpdateRef.current = true;
+      lastUpdateCheckRef.current = Date.now();
+      setUpdateState((prev) => ({ ...prev, checking: true, checkError: null, online: true }));
+
+      try {
+        const [, remote] = await Promise.all([
+          swRegRef.current?.update().catch(() => undefined),
+          fetchRemoteBuildInfo().catch(() => null),
+        ]);
+
+        const swWaiting = Boolean(swRegRef.current?.waiting);
+        const swActive = Boolean(
+          swRegRef.current?.active ||
+            (typeof navigator !== "undefined" && navigator.serviceWorker?.controller)
+        );
+        const remoteIsNewer = remote ? isRemoteBuildNewer(BUILD_INFO, remote) : false;
+
+        let foundUpdate = false;
+        setUpdateState((prev) => {
+          const nextSwWaiting = prev.swWaiting || swWaiting;
+          const nextUpdateAvailable = prev.updateAvailable || nextSwWaiting || remoteIsNewer;
+          foundUpdate = nextUpdateAvailable;
+          return {
+            ...prev,
+            swActive,
+            swWaiting: nextSwWaiting,
+            remoteBuild: remote ?? prev.remoteBuild,
+            updateAvailable: nextUpdateAvailable,
+            checking: false,
+            lastCheckedAt: Date.now(),
+            checkError: remote ? null : "Could not fetch version manifest",
+          };
+        });
+
+        if (manual) {
+          if (foundUpdate) {
+            notify(
+              remote && remoteIsNewer
+                ? `Update available: ${formatBuildTag(remote)}`
+                : "A newer version of twain is ready to reload"
+            );
+          } else if (!remote) {
+            notify("Could not check for updates right now");
+          } else {
+            notify(`Up to date (${formatBuildTag(BUILD_INFO)})`);
+          }
+        }
+      } finally {
+        checkingUpdateRef.current = false;
+      }
+    },
+    [notify]
+  );
+
+  const applyUpdate = useCallback(async () => {
+    if (runningRef.current || queueLenRef.current > 0) {
+      notify("Wait for the active run to finish before reloading");
+      return;
+    }
+    if (updateSWRef.current) {
+      await updateSWRef.current(true);
+      return;
+    }
+    if (swRegRef.current) {
+      try {
+        await swRegRef.current.update();
+      } catch {
+        // ignore
+      }
+      if (swRegRef.current.waiting) {
+        let reloaded = false;
+        const doReload = () => {
+          if (reloaded) return;
+          reloaded = true;
+          window.location.reload();
+        };
+        navigator.serviceWorker?.addEventListener("controllerchange", doReload, { once: true });
+        swRegRef.current.waiting.postMessage({ type: "SKIP_WAITING" });
+        window.setTimeout(doReload, 1500);
+        return;
+      }
+    }
+    window.location.reload();
+  }, [notify]);
+
   useEffect(() => {
     void (async () => {
       try {
@@ -287,14 +409,73 @@ export function App() {
     })();
 
     const updateSW = registerSW({
+      onRegisteredSW(_swUrl, registration) {
+        swRegRef.current = registration ?? null;
+        setUpdateState((prev) => ({
+          ...prev,
+          swActive: Boolean(registration?.active || navigator.serviceWorker?.controller),
+          swWaiting: prev.swWaiting || Boolean(registration?.waiting),
+          updateAvailable: prev.updateAvailable || Boolean(registration?.waiting),
+        }));
+        void checkForUpdates(false);
+      },
       onNeedRefresh() {
-        setUpdateAvailable(() => () => updateSW(true));
+        updateSWRef.current = updateSW;
+        setUpdateState((prev) => ({
+          ...prev,
+          swWaiting: true,
+          updateAvailable: true,
+        }));
+        void fetchRemoteBuildInfo()
+          .then((remote) => {
+            if (remote) {
+              setUpdateState((prev) => ({ ...prev, remoteBuild: remote }));
+            }
+          })
+          .catch(() => undefined);
       },
       onOfflineReady() {
-        // Ready silently
+        setUpdateState((prev) => ({ ...prev, offlineReady: true, swActive: true }));
       },
     });
-  }, [notify, refreshStorage, navigateRoute]);
+
+    // Fallback initial check if no SW registers (e.g. dev mode or SW disabled)
+    const initialTimer = window.setTimeout(() => {
+      if (lastUpdateCheckRef.current === 0) {
+        void checkForUpdates(false);
+      }
+    }, 1500);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastUpdateCheckRef.current > 60_000) {
+        void checkForUpdates(false);
+      }
+    };
+    const onOnline = () => {
+      setUpdateState((prev) => ({ ...prev, online: true, checkError: null }));
+      void checkForUpdates(false);
+    };
+    const onOffline = () => {
+      setUpdateState((prev) => ({ ...prev, online: false }));
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible" && navigator.onLine) {
+        void checkForUpdates(false);
+      }
+    }, 15 * 60_000);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [notify, refreshStorage, navigateRoute, checkForUpdates]);
 
   const resolvePanelForRun = useCallback(
     (run: RunRecord): MergedPanelPayload => {
@@ -861,6 +1042,7 @@ export function App() {
         queuedRuns={queuedSummaries}
         storageUsageBytes={storageInfo.twainTotalBytes}
         theme={theme}
+        updateAvailable={updateState.updateAvailable}
         onNavigate={(r) => {
           setSidebarOpen(false);
           navigateRoute(r, "push");
@@ -880,12 +1062,40 @@ export function App() {
           data-width={pageWidth}
           data-fill={isFillWorkspace ? "true" : undefined}
         >
-          {updateAvailable && !activeRun && queue.length === 0 && (
-            <div className="alert-banner info" style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <span>A newer version of twain is ready offline.</span>
-              <button className="btn primary sm" onClick={() => updateAvailable()}>
-                Reload
-              </button>
+          {updateState.updateAvailable && (
+            <div className="alert-banner info" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+              <span>
+                <strong>Update available</strong>
+                {updateState.remoteBuild && isRemoteBuildNewer(BUILD_INFO, updateState.remoteBuild) ? (
+                  <>
+                    {" "}
+                    (<code>{BUILD_INFO.shortCommit}</code> → <code>{updateState.remoteBuild.shortCommit}</code>)
+                    {compareUrl(BUILD_INFO, updateState.remoteBuild) && (
+                      <>
+                        {" · "}
+                        <a
+                          href={compareUrl(BUILD_INFO, updateState.remoteBuild)!}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: "inherit", textDecoration: "underline" }}
+                        >
+                          changes
+                        </a>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <> — a newer version of twain is ready.</>
+                )}
+                {(activeRun || queue.length > 0) && (
+                  <> Reload once the active run finishes.</>
+                )}
+              </span>
+              {!activeRun && queue.length === 0 && (
+                <button className="btn primary sm" onClick={() => void applyUpdate()}>
+                  Update &amp; Reload
+                </button>
+              )}
             </div>
           )}
 
@@ -947,7 +1157,10 @@ export function App() {
               customPanels={customPanels}
               runs={runs}
               storage={storageInfo}
+              updateState={updateState}
               busy={Boolean(activeRun)}
+              onCheckForUpdates={() => void checkForUpdates(true)}
+              onApplyUpdate={() => void applyUpdate()}
               onUploadPrior={handleUploadPrior}
               onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onDeletePrior={handleDeletePrior}

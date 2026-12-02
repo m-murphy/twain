@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { formatBytes } from "../lib/format";
+import { BUILD_INFO, formatBuildTag, formatBuildTimestamp } from "../lib/version";
 import type { ActiveRunProgress, QueuedRunSummary, RunRecord } from "../types";
 
 export type AppRoute =
@@ -26,6 +27,7 @@ interface SidebarProps {
   queuedRuns: QueuedRunSummary[];
   storageUsageBytes: number;
   theme: "light" | "dark";
+  updateAvailable: boolean;
   onNavigate: (r: AppRoute) => void;
   onRemoveQueued: (queueId: string) => void;
   onToggleTheme: () => void;
@@ -41,6 +43,7 @@ export function Sidebar({
   queuedRuns,
   storageUsageBytes,
   theme,
+  updateAvailable,
   onNavigate,
   onRemoveQueued,
   onToggleTheme,
@@ -161,13 +164,18 @@ export function Sidebar({
       <div className="sidebar-footer">
         <button
           className={`nav-item ${route.kind === "library" ? "active" : ""}`}
-          title="Panels & Priors"
+          title={
+            updateAvailable
+              ? `Panels, Priors & App (${formatBuildTag(BUILD_INFO)} — update available)`
+              : `Panels, Priors & App (${formatBuildTag(BUILD_INFO)})`
+          }
           onClick={() => onNavigate({ kind: "library" })}
         >
           <span className="nav-item-main">
             <Database size={14} />
             {!collapsed && <span className="nav-title">Panels &amp; Priors</span>}
           </span>
+          {!collapsed && updateAvailable && <span className="status-dot running" title="Update available" />}
         </button>
 
         <div className="sidebar-meta-row">
@@ -192,6 +200,18 @@ export function Sidebar({
             {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
           </button>
         </div>
+
+        {!collapsed && (
+          <button
+            type="button"
+            className="sidebar-version-btn"
+            onClick={() => onNavigate({ kind: "library" })}
+            title={`twain ${formatBuildTag(BUILD_INFO)} · built ${formatBuildTimestamp(BUILD_INFO.buildTime)} · click for version & update details`}
+          >
+            <span className="sidebar-version-text">{formatBuildTag(BUILD_INFO)}</span>
+            {updateAvailable && <span className="sidebar-update-pill">Update</span>}
+          </button>
+        )}
       </div>
     </aside>
   );
