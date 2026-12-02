@@ -7,7 +7,7 @@ use js_sys::{Function, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use twain::{annotate, call, contam, demux, filter, pass2, provenance};
+use twain::{annotate, call, chemistry, contam, demux, filter, pass2, provenance};
 use wasm_bindgen::prelude::*;
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -77,6 +77,7 @@ struct DemuxOptsJson {
     min_len: Option<usize>,
     quality: Option<i32>,
     nextseq: Option<bool>,
+    chemistry: Option<String>,
     errors: Option<f64>,
     trim_left: Option<usize>,
     trunc_q: Option<u8>,
@@ -103,6 +104,13 @@ struct DemuxSummaryJson {
     filter_dropped_n: u64,
     filter_dropped_ee: u64,
     filter_dropped_phix: u64,
+    nextseq_used: bool,
+    chemistry_source: String,
+    instrument_id: Option<String>,
+    platform: Option<String>,
+    flowcell_id: Option<String>,
+    sequencing_run: Option<String>,
+    multiple_runs_in_file: bool,
 }
 
 #[wasm_bindgen]
@@ -130,10 +138,15 @@ fn resolve_demux_opts(options_json: Option<&str>) -> Result<demux::StreamOptions
         _ => DemuxOptsJson::default(),
     };
     let def = demux::StreamOptions::default();
+    let chemistry_mode = match parsed.chemistry.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(chemistry::ChemistryMode::parse_str(s).map_err(js_err)?),
+        _ => None,
+    };
     Ok(demux::StreamOptions {
         min_len: parsed.min_len.unwrap_or(def.min_len),
         quality: parsed.quality.unwrap_or(def.quality),
         nextseq: parsed.nextseq.unwrap_or(def.nextseq),
+        chemistry: chemistry_mode,
         errors: parsed.errors.unwrap_or(def.errors),
         filter: filter::FilterParams {
             trim_left: parsed.trim_left.unwrap_or(def.filter.trim_left),
@@ -143,6 +156,20 @@ fn resolve_demux_opts(options_json: Option<&str>) -> Result<demux::StreamOptions
             rm_phix: !parsed.keep_phix.unwrap_or(false),
         },
     })
+}
+
+/// Fast pre-flight probe on a single R1 FASTQ (or `.fastq.gz`) stream: inspects read 1's header
+/// (or up to 500 reads if headers are stripped) and returns `FastqMetadata` JSON with detected
+/// instrument, platform, flowcell, canonical `sequencing_run`, and 2-colour vs. 4-colour chemistry.
+#[wasm_bindgen]
+pub fn probe_fastq_meta(read_r1: Function, sample: &str) -> Result<String, JsValue> {
+    let meta = chemistry::probe_fastq_reader(
+        Box::new(JsChunkReader::new(read_r1)),
+        &format!("{sample}_R1"),
+        chemistry::ChemistryMode::Auto,
+    )
+    .map_err(js_err)?;
+    serde_json::to_string(&meta).map_err(js_err)
 }
 
 /// Streams R1 and R2 FASTQ (or `.fastq.gz`) via synchronous JS chunk callbacks through fused
@@ -185,6 +212,13 @@ pub fn demux_and_merge_stream(
         filter_dropped_n: sum.stats.filter_dropped_n,
         filter_dropped_ee: sum.stats.filter_dropped_ee,
         filter_dropped_phix: sum.stats.filter_dropped_phix,
+        nextseq_used: sum.meta.nextseq_used,
+        chemistry_source: sum.meta.chemistry_source,
+        instrument_id: sum.meta.instrument_id,
+        platform: sum.meta.platform,
+        flowcell_id: sum.meta.flowcell_id,
+        sequencing_run: sum.meta.sequencing_run,
+        multiple_runs_in_file: sum.meta.multiple_runs_in_file,
     })
     .map_err(js_err)?;
     Ok(DemuxOutput { evidence: bytes, summary })

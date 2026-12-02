@@ -208,6 +208,10 @@ enum Command {
         /// Use two-colour (NextSeq/NovaSeq) quality trimming, which also trims poly-G tails.
         #[arg(short = 'g', long)]
         nextseq: bool,
+        /// Per-file chemistry mode: `auto` (detect from FASTQ header / Q-bins / poly-G),
+        /// `2colour` (poly-G trim), or `4colour` (standard trim). Overrides `--nextseq` when set.
+        #[arg(long, value_name = "MODE")]
+        chemistry: Option<String>,
         /// Maximum primer/adapter errors (cutadapt -e): a rate below 1, a count from 1 up.
         /// Mismatches only.
         #[arg(short = 'e', long, default_value_t = 0.0)]
@@ -728,6 +732,7 @@ fn main() -> Result<()> {
             min_len,
             quality,
             nextseq,
+            chemistry,
             errors,
             derep_dir,
             write_fastq,
@@ -740,6 +745,10 @@ fn main() -> Result<()> {
             threads,
             max_inflight_mb,
         } => {
+            let chemistry_mode = match chemistry.as_deref() {
+                Some(s) => Some(twain::chemistry::ChemistryMode::parse_str(s)?),
+                None => None,
+            };
             let filter = filter::FilterParams {
                 trim_left,
                 trunc_q,
@@ -758,6 +767,7 @@ fn main() -> Result<()> {
                     min_len,
                     quality,
                     nextseq,
+                    chemistry: chemistry_mode,
                     errors,
                     derep_dir,
                     level1_dir,
@@ -781,6 +791,7 @@ fn main() -> Result<()> {
                     min_len,
                     quality,
                     nextseq,
+                    chemistry: chemistry_mode,
                     errors,
                     derep_dir,
                     level1_dir,

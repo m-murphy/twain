@@ -12,6 +12,7 @@
 
 use crate::align::{error_rate, BackAligner, PrefixComparer, PrimerMatcher};
 use crate::call::LocusEvidence;
+use crate::chemistry::{self, ChemistryMode, FastqMetadata};
 use crate::derep::{Derep, PairTable};
 use crate::fastq::{mate_id, GzSink, Reader, Record};
 use crate::filter::{filter_pair_detailed, FilterParams, FilterReject, PhixIndex};
@@ -68,6 +69,8 @@ pub struct Options {
     pub min_len: usize,
     pub quality: i32,
     pub nextseq: bool,
+    /// Optional chemistry policy (`Auto`, `TwoColour`, `FourColour`). When `None`, falls back to `nextseq`.
+    pub chemistry: Option<ChemistryMode>,
     /// cutadapt's `-e`: an error rate below 1, a number of errors from 1 up. Applies to the
     /// dimer adapters and both primers (mismatches only; indels are never allowed).
     pub errors: f64,
@@ -90,6 +93,8 @@ pub struct BatchOptions {
     pub min_len: usize,
     pub quality: i32,
     pub nextseq: bool,
+    /// Optional chemistry policy (`Auto`, `TwoColour`, `FourColour`). When `None`, falls back to `nextseq`.
+    pub chemistry: Option<ChemistryMode>,
     pub errors: f64,
     /// Opt-in DADA2 compatibility: write `<sample>.derep.{bin,tsv}` stores here.
     pub derep_dir: Option<PathBuf>,
@@ -216,8 +221,66 @@ struct SampleConfig<'a> {
     write_fastq: bool,
     min_len: usize,
     quality: i32,
-    nextseq: bool,
+    chemistry: ChemistryMode,
     filter: &'a FilterParams,
+}
+
+fn effective_chemistry(chemistry: Option<ChemistryMode>, nextseq: bool) -> ChemistryMode {
+    chemistry.unwrap_or(if nextseq {
+        ChemistryMode::TwoColour
+    } else {
+        ChemistryMode::FourColour
+    })
+}
+
+/// Peeks read 1 (or up to `PROBE_READS` when `mode == Auto` and the FASTQ header lacks a known
+/// instrument prefix) to resolve per-file 2-colour vs. 4-colour chemistry and sequencing run ID,
+/// returning the resolved `FastqMetadata` and the buffered pairs to replay before streaming.
+fn resolve_pair_stream_chemistry(
+    mode: ChemistryMode,
+    rd1: &mut Reader,
+    rd2: &mut Reader,
+    label1: &str,
+    label2: &str,
+) -> Result<(FastqMetadata, Vec<(Record, Record)>, Option<Vec<u8>>)> {
+    let mut a = Record::default();
+    let mut b = Record::default();
+    let (m1, m2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
+    match (m1, m2) {
+        (false, false) => return Ok((chemistry::resolve_metadata(mode, None, &[]), Vec::new(), None)),
+        (true, true) => {}
+        _ => bail!("{label1} and {label2} have different numbers of reads"),
+    }
+    let header = chemistry::parse_header(&a.head);
+    let first_run_prefix = chemistry::run_prefix_bytes(&a.head).map(|p| p.to_vec());
+    let need_content =
+        mode == ChemistryMode::Auto && header.as_ref().and_then(|h| h.is_two_colour).is_none();
+
+    let mut buffered = Vec::with_capacity(if need_content { chemistry::PROBE_READS } else { 1 });
+    buffered.push((a, b));
+
+    if !need_content {
+        let meta = chemistry::resolve_metadata(mode, header.as_ref(), &[]);
+        return Ok((meta, buffered, first_run_prefix));
+    }
+
+    while buffered.len() < chemistry::PROBE_READS {
+        let mut na = Record::default();
+        let mut nb = Record::default();
+        let (more1, more2) = (rd1.next_into(&mut na)?, rd2.next_into(&mut nb)?);
+        match (more1, more2) {
+            (false, false) => break,
+            (true, true) => buffered.push((na, nb)),
+            _ => bail!("{label1} and {label2} have different numbers of reads"),
+        }
+    }
+
+    let slices: Vec<(&[u8], &[u8])> = buffered
+        .iter()
+        .map(|(r1, _)| (r1.seq.as_slice(), r1.qual.as_slice()))
+        .collect();
+    let meta = chemistry::resolve_metadata(mode, header.as_ref(), &slices);
+    Ok((meta, buffered, first_run_prefix))
 }
 
 /// Primers as v1.0's `create_primer_files.sh` wrote them, in amplicon-table order.
@@ -452,16 +515,37 @@ fn process_sample(
     }
 
     let (mut rd1, mut rd2) = (Reader::open(&job.r1)?, Reader::open(&job.r2)?);
+    let (mut meta, buffered, first_run_prefix) = resolve_pair_stream_chemistry(
+        cfg.chemistry,
+        &mut rd1,
+        &mut rd2,
+        &job.r1.display().to_string(),
+        &job.r2.display().to_string(),
+    )?;
+    let use_nextseq = meta.nextseq_used;
+    let mut buffered_iter = buffered.into_iter();
     let (mut a, mut b) = (Record::default(), Record::default());
     let min = cfg.min_len;
     let (mut qual_min, mut qual_max) = (u8::MAX, 0u8);
 
     loop {
-        let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
-        match (more1, more2) {
-            (false, false) => break,
-            (true, true) => {}
-            _ => bail!("{} and {} have different numbers of reads", job.r1.display(), job.r2.display()),
+        if let Some((ba, bb)) = buffered_iter.next() {
+            a = ba;
+            b = bb;
+        } else {
+            let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
+            match (more1, more2) {
+                (false, false) => break,
+                (true, true) => {}
+                _ => bail!("{} and {} have different numbers of reads", job.r1.display(), job.r2.display()),
+            }
+        }
+        if !meta.multiple_runs_in_file {
+            if let (Some(ref exp), Some(cur)) = (&first_run_prefix, chemistry::run_prefix_bytes(&a.head)) {
+                if cur != exp.as_slice() {
+                    meta.multiple_runs_in_file = true;
+                }
+            }
         }
         if mate_id(&a.head) != mate_id(&b.head) {
             bail!(
@@ -498,8 +582,8 @@ fn process_sample(
         counts.stats.no_dimers += 1;
 
         // Pass 2: forward primer on R1.
-        v1 = quality_trimmed(v1, &a, cfg.quality, cfg.nextseq);
-        v2 = quality_trimmed(v2, &b, cfg.quality, cfg.nextseq);
+        v1 = quality_trimmed(v1, &a, cfg.quality, use_nextseq);
+        v2 = quality_trimmed(v2, &b, cfg.quality, use_nextseq);
         let hit = ctx.fwd.find(v1.seq(&a));
         if let Some((_, removed)) = hit {
             v1 = v1.sub((removed.min(v1.len()), v1.len()));
@@ -516,8 +600,8 @@ fn process_sample(
         };
 
         // Pass 3: reverse primer on R2 (cutadapt's input1), R1 rides along as the mate.
-        v2 = quality_trimmed(v2, &b, cfg.quality, cfg.nextseq);
-        v1 = quality_trimmed(v1, &a, cfg.quality, cfg.nextseq);
+        v2 = quality_trimmed(v2, &b, cfg.quality, use_nextseq);
+        v1 = quality_trimmed(v1, &a, cfg.quality, use_nextseq);
         let rev = &ctx.rev_of[i];
         let matched = rev.locate(v2.seq(&b)).is_some();
         if matched {
@@ -716,7 +800,7 @@ pub fn run(opts: &Options) -> Result<()> {
         write_fastq: opts.write_fastq,
         min_len: opts.min_len,
         quality: opts.quality,
-        nextseq: opts.nextseq,
+        chemistry: effective_chemistry(opts.chemistry, opts.nextseq),
         filter: &opts.filter,
     };
     let out = process_sample(&ctx, &job, &cfg).with_context(|| format!("sample {sample}"))?;
@@ -799,7 +883,7 @@ pub fn run_batch(opts: &BatchOptions) -> Result<()> {
         write_fastq: opts.write_fastq,
         min_len: opts.min_len,
         quality: opts.quality,
-        nextseq: opts.nextseq,
+        chemistry: effective_chemistry(opts.chemistry, opts.nextseq),
         filter: &opts.filter,
     };
 
@@ -1054,6 +1138,8 @@ pub struct StreamOptions {
     pub min_len: usize,
     pub quality: i32,
     pub nextseq: bool,
+    /// Optional chemistry policy (`Auto`, `TwoColour`, `FourColour`). When `None`, falls back to `nextseq`.
+    pub chemistry: Option<ChemistryMode>,
     pub errors: f64,
     pub filter: FilterParams,
 }
@@ -1064,6 +1150,7 @@ impl Default for StreamOptions {
             min_len: 100,
             quality: 20,
             nextseq: false,
+            chemistry: None,
             errors: 0.0,
             filter: FilterParams {
                 trim_left: 1,
@@ -1086,6 +1173,7 @@ pub struct DemuxSummary {
     pub merged_pairs: u64,
     pub dropped_pairs: u64,
     pub stats: DemuxStats,
+    pub meta: FastqMetadata,
 }
 
 /// Fused streaming demux + trim + DADA2 filter + derep + Pass-1 pair merging from arbitrary `Read`
@@ -1114,17 +1202,39 @@ pub fn demux_to_evidence(
 
     let mut rd1 = Reader::from_reader(r1, &format!("{sample}_R1"))?;
     let mut rd2 = Reader::from_reader(r2, &format!("{sample}_R2"))?;
+    let mode = effective_chemistry(opts.chemistry, opts.nextseq);
+    let (mut meta, buffered, first_run_prefix) = resolve_pair_stream_chemistry(
+        mode,
+        &mut rd1,
+        &mut rd2,
+        &format!("{sample}_R1"),
+        &format!("{sample}_R2"),
+    )?;
+    let use_nextseq = meta.nextseq_used;
+    let mut buffered_iter = buffered.into_iter();
     let (mut a, mut b) = (Record::default(), Record::default());
     let min = opts.min_len;
     let (mut qual_min, mut qual_max) = (u8::MAX, 0u8);
     let mut stats = DemuxStats::default();
 
     loop {
-        let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
-        match (more1, more2) {
-            (false, false) => break,
-            (true, true) => {}
-            _ => bail!("{sample}: R1 and R2 have different numbers of reads"),
+        if let Some((ba, bb)) = buffered_iter.next() {
+            a = ba;
+            b = bb;
+        } else {
+            let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
+            match (more1, more2) {
+                (false, false) => break,
+                (true, true) => {}
+                _ => bail!("{sample}: R1 and R2 have different numbers of reads"),
+            }
+        }
+        if !meta.multiple_runs_in_file {
+            if let (Some(ref exp), Some(cur)) = (&first_run_prefix, chemistry::run_prefix_bytes(&a.head)) {
+                if cur != exp.as_slice() {
+                    meta.multiple_runs_in_file = true;
+                }
+            }
         }
         if mate_id(&a.head) != mate_id(&b.head) {
             bail!(
@@ -1159,8 +1269,8 @@ pub fn demux_to_evidence(
         }
         stats.no_dimers += 1;
 
-        v1 = quality_trimmed(v1, &a, opts.quality, opts.nextseq);
-        v2 = quality_trimmed(v2, &b, opts.quality, opts.nextseq);
+        v1 = quality_trimmed(v1, &a, opts.quality, use_nextseq);
+        v2 = quality_trimmed(v2, &b, opts.quality, use_nextseq);
         let hit = ctx.fwd.find(v1.seq(&a));
         if let Some((_, removed)) = hit {
             v1 = v1.sub((removed.min(v1.len()), v1.len()));
@@ -1176,8 +1286,8 @@ pub fn demux_to_evidence(
             continue;
         };
 
-        v2 = quality_trimmed(v2, &b, opts.quality, opts.nextseq);
-        v1 = quality_trimmed(v1, &a, opts.quality, opts.nextseq);
+        v2 = quality_trimmed(v2, &b, opts.quality, use_nextseq);
+        v1 = quality_trimmed(v1, &a, opts.quality, use_nextseq);
         let rev = &ctx.rev_of[i];
         let matched = rev.locate(v2.seq(&b)).is_some();
         if matched {
@@ -1239,6 +1349,7 @@ pub fn demux_to_evidence(
         merged_pairs,
         dropped_pairs,
         stats,
+        meta,
     };
     Ok((ev, summary))
 }

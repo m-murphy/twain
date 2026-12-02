@@ -1,6 +1,7 @@
 pub mod align;
 pub mod annotate;
 pub mod call;
+pub mod chemistry;
 pub mod contam;
 #[cfg(feature = "native")]
 pub mod db;
