@@ -1,0 +1,894 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Menu } from "lucide-react";
+import { registerSW } from "virtual:pwa-register";
+import { LibraryView } from "./components/LibraryView";
+import { NewRunView, type RunSubmission } from "./components/NewRunView";
+import { RunDetailView } from "./components/RunDetailView";
+import { RunProgressView } from "./components/RunProgressView";
+import { Sidebar, type AppRoute } from "./components/Sidebar";
+import { executeNewRun, executeRecallRun } from "./engine/runner";
+import { inspectPriorDb } from "./lib/priorDb";
+import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
+import {
+  BUILTIN_QC_PROFILES,
+  getActiveProfile,
+  getAllProfiles,
+  getEffectiveThresholds,
+  loadQcProfileStore,
+  normalizeQcThresholds,
+  saveQcProfileStore,
+  type QcProfile,
+  type QcProfileStore,
+  type QcThresholds,
+} from "./lib/qcThresholds";
+import { parseSampleSheet } from "./lib/sampleSheet";
+import {
+  DEFAULT_RUN_VIEW,
+  appStateEquals,
+  parseAppLocation,
+  syncBrowserHistory,
+  type AppUrlState,
+  type RunViewState,
+} from "./lib/urlState";
+import {
+  buildCustomPanelPayload,
+  normalizeCustomAmpliconInfo,
+  resolvePresetPanel,
+  type MergedPanelPayload,
+} from "./panels/catalog";
+import {
+  clearAllTwainDb,
+  deleteCustomPanelRecord,
+  deletePriorRecord,
+  deleteRunRecord,
+  listCustomPanels,
+  listPriors,
+  listRuns,
+  saveCustomPanelRecord,
+  savePriorRecord,
+  saveRun,
+} from "./storage/db";
+import {
+  clearAllTwainOpfs,
+  deletePriorSnapshot,
+  deleteRunEvidence,
+  deleteRunFiles,
+  inspectTwainStorage,
+  readRunOutputText,
+  requestPersistentStorage,
+  sweepOrphanedTwainStorage,
+  writePriorSnapshot,
+  type TwainStorageBreakdown,
+} from "./storage/opfs";
+import type {
+  ActiveRunProgress,
+  CustomPanelRecord,
+  MatchedFastqPair,
+  PriorDbRecord,
+  QueuedRunSummary,
+  RunOptions,
+  RunRecord,
+  SampleMeta,
+} from "./types";
+
+type QueuedJob =
+  | {
+      queueId: string;
+      kind: "new-run";
+      runName: string;
+      pairs: MatchedFastqPair[];
+      panel: MergedPanelPayload;
+      prior: PriorDbRecord | null;
+      sampleMeta: Record<string, SampleMeta>;
+      options: RunOptions;
+    }
+  | {
+      queueId: string;
+      kind: "recall";
+      runId: string;
+      runName: string;
+      sampleCount: number;
+      panelLabel: string;
+      priorId: string | null;
+      priorLabel: string;
+      options: RunOptions;
+    };
+
+function getInitialTheme(): "light" | "dark" {
+  const saved = localStorage.getItem("twain-theme");
+  if (saved === "light" || saved === "dark") return saved;
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+export function App() {
+  const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("twain-sidebar-collapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [priors, setPriors] = useState<PriorDbRecord[]>([]);
+  const [customPanels, setCustomPanels] = useState<CustomPanelRecord[]>([]);
+  const [qcProfileStore, setQcProfileStore] = useState<QcProfileStore>(loadQcProfileStore);
+
+  const qcProfiles = useMemo(() => getAllProfiles(qcProfileStore), [qcProfileStore]);
+  const activeQcProfile = useMemo(() => getActiveProfile(qcProfileStore), [qcProfileStore]);
+  const qcThresholds = useMemo(() => getEffectiveThresholds(qcProfileStore), [qcProfileStore]);
+
+  // Runs with verdicts dynamically evaluated against the active global QC profile (keeps Sidebar dots in sync!)
+  const evaluatedRuns = useMemo(
+    () => runs.map((r) => ({ ...r, qc: reapplyQcThresholds(r.qc, qcThresholds) })),
+    [runs, qcThresholds]
+  );
+
+  useEffect(() => {
+    saveQcProfileStore(qcProfileStore);
+  }, [qcProfileStore]);
+  const initialParsed = useMemo(
+    () => parseAppLocation(window.location.hash, window.history.state),
+    []
+  );
+  const [navState, setNavState] = useState<AppUrlState>(initialParsed.state);
+  const [historyDepth, setHistoryDepth] = useState<number>(initialParsed.depth);
+  const route = navState.route;
+  const runView = navState.runView;
+
+  const [activeRun, setActiveRun] = useState<ActiveRunProgress | null>(null);
+  const [queue, setQueue] = useState<QueuedJob[]>([]);
+  const [drainTick, setDrainTick] = useState(0);
+  const [storageInfo, setStorageInfo] = useState<TwainStorageBreakdown>({
+    outputsBytes: 0,
+    evidenceBytes: 0,
+    priorsBytes: 0,
+    orphanedBytes: 0,
+    twainTotalBytes: 0,
+    originUsageBytes: 0,
+    quotaBytes: 0,
+    persisted: false,
+  });
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState<(() => void) | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const runningRef = useRef(false);
+  const runsRef = useRef<RunRecord[]>(runs);
+  const priorsRef = useRef<PriorDbRecord[]>(priors);
+  const routeRef = useRef<AppRoute>(route);
+  const navStateRef = useRef<AppUrlState>(navState);
+  const historyDepthRef = useRef<number>(historyDepth);
+  const queueLenRef = useRef(0);
+  const toastTimer = useRef<number | null>(null);
+
+  runsRef.current = runs;
+  priorsRef.current = priors;
+  routeRef.current = route;
+  navStateRef.current = navState;
+  historyDepthRef.current = historyDepth;
+  queueLenRef.current = queue.length;
+
+  const commitNav = useCallback(
+    (next: AppUrlState, mode: "push" | "replace" | "none" = "push") => {
+      setNavState(next);
+      if (mode === "none") return;
+      const nextDepth = mode === "push" ? historyDepthRef.current + 1 : historyDepthRef.current;
+      const changed = syncBrowserHistory(next, mode, nextDepth);
+      if (mode === "push" && changed) {
+        setHistoryDepth(nextDepth);
+      }
+    },
+    []
+  );
+
+  const navigateRoute = useCallback(
+    (nextRoute: AppRoute, mode: "push" | "replace" = "push") => {
+      commitNav({ route: nextRoute, runView: { ...DEFAULT_RUN_VIEW } }, mode);
+    },
+    [commitNav]
+  );
+
+  const updateRunView = useCallback(
+    (nextRunView: RunViewState, mode: "push" | "replace" | "none" = "push") => {
+      commitNav({ route: navStateRef.current.route, runView: nextRunView }, mode);
+    },
+    [commitNav]
+  );
+
+  // Sync with browser Back / Forward buttons and manual hash edits
+  useEffect(() => {
+    const onPopOrHash = () => {
+      const parsed = parseAppLocation(window.location.hash, window.history.state);
+      setNavState((prev) => (appStateEquals(prev, parsed.state) ? prev : parsed.state));
+      setHistoryDepth(parsed.depth);
+    };
+    window.addEventListener("popstate", onPopOrHash);
+    window.addEventListener("hashchange", onPopOrHash);
+    return () => {
+      window.removeEventListener("popstate", onPopOrHash);
+      window.removeEventListener("hashchange", onPopOrHash);
+    };
+  }, []);
+
+  const notify = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToastMsg(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("twain-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("twain-sidebar-collapsed", String(sidebarCollapsed));
+    } catch {
+      // ignore
+    }
+  }, [sidebarCollapsed]);
+
+  // Global ⌘\ / Ctrl+\ shortcut to toggle collapsible sidebar rail
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+        e.preventDefault();
+        setSidebarCollapsed((c) => !c);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const refreshStorage = useCallback(
+    async (explicitRuns?: RunRecord[], explicitPriors?: PriorDbRecord[]) => {
+      const rList = explicitRuns ?? runsRef.current;
+      const pList = explicitPriors ?? priorsRef.current;
+      const info = await inspectTwainStorage(
+        rList.map((r) => r.id),
+        pList.map((p) => p.contentHash)
+      );
+      setStorageInfo(info);
+    },
+    []
+  );
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [r, p, cp] = await Promise.all([listRuns(), listPriors(), listCustomPanels()]);
+        setRuns(r);
+        setPriors(p);
+        setCustomPanels(cp);
+        const current = parseAppLocation(window.location.hash, window.history.state);
+        if (!current.hasExplicitHash) {
+          const defaultRoute: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
+          navigateRoute(defaultRoute, "replace");
+        } else if (
+          current.state.route.kind === "run" &&
+          !r.some((run) => run.id === (current.state.route as { kind: "run"; runId: string }).runId)
+        ) {
+          const fallback: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
+          navigateRoute(fallback, "replace");
+        } else if (current.state.route.kind === "running" && !runningRef.current) {
+          const fallback: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
+          navigateRoute(fallback, "replace");
+        } else {
+          // Ensure initial history entry has canonical depth/state
+          syncBrowserHistory(current.state, "replace", current.depth);
+        }
+        await refreshStorage(r, p);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to initialize local storage");
+      }
+    })();
+
+    const updateSW = registerSW({
+      onNeedRefresh() {
+        setUpdateAvailable(() => () => updateSW(true));
+      },
+      onOfflineReady() {
+        // Ready silently
+      },
+    });
+  }, [notify, refreshStorage, navigateRoute]);
+
+  const resolvePanelForRun = useCallback(
+    (run: RunRecord): MergedPanelPayload => {
+      if (run.panel.isCustom) {
+        const found = customPanels.find((c) => c.id === run.panel.id);
+        if (!found) {
+          throw new Error(`Custom panel '${run.panel.label}' is no longer in local storage.`);
+        }
+        return buildCustomPanelPayload(found);
+      }
+      return resolvePresetPanel(run.panel.id);
+    },
+    [customPanels]
+  );
+
+  // FIFO Queue Drainer: executes exactly one worker pool at a time so peak WASM RAM stays flat.
+  useEffect(() => {
+    if (runningRef.current || queue.length === 0) return;
+
+    const job = queue[0]!;
+    runningRef.current = true;
+    setQueue((prev) => prev.slice(1));
+
+    const ac = new AbortController();
+    abortRef.current = ac;
+
+    void (async () => {
+      try {
+        if (job.kind === "new-run") {
+          const record = await executeNewRun({
+            runName: job.runName,
+            pairs: job.pairs,
+            panel: job.panel,
+            prior: job.prior,
+            sampleMeta: job.sampleMeta,
+            options: job.options,
+            signal: ac.signal,
+            onProgress: (p) => setActiveRun(p),
+          });
+          const nextRuns = [record, ...runsRef.current];
+          setRuns(nextRuns);
+          await refreshStorage(nextRuns);
+          notify(`${record.name} complete (${record.sampleNames.length} samples)`);
+          if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+            navigateRoute({ kind: "run", runId: record.id }, "replace");
+          }
+        } else {
+          const targetRun = runsRef.current.find((r) => r.id === job.runId);
+          if (!targetRun) {
+            notify(`Skipped queued re-call — run '${job.runName}' was deleted`);
+            return;
+          }
+          const panel = resolvePanelForRun(targetRun);
+          const prior = job.priorId ? priors.find((p) => p.id === job.priorId) ?? null : null;
+          const updated = await executeRecallRun({
+            run: targetRun,
+            panel,
+            prior,
+            options: job.options,
+            signal: ac.signal,
+            onProgress: (p) => setActiveRun(p),
+          });
+          setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          await refreshStorage();
+          notify(`Re-called ${updated.name} (${prior ? prior.name : "neutral prior"})`);
+          if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+            navigateRoute({ kind: "run", runId: updated.id }, "replace");
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          notify(`Cancelled ${job.runName}`);
+        } else {
+          notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
+        }
+      } finally {
+        abortRef.current = null;
+        runningRef.current = false;
+        setActiveRun(null);
+        setDrainTick((t) => t + 1);
+      }
+    })();
+  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, notify, navigateRoute]);
+
+  // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
+  useEffect(() => {
+    if (route.kind === "running" && !activeRun && queue.length === 0 && !runningRef.current) {
+      navigateRoute(runs[0] ? { kind: "run", runId: runs[0].id } : { kind: "new-run" }, "replace");
+    }
+  }, [route.kind, activeRun, queue.length, runs, navigateRoute]);
+
+  const queuedSummaries: QueuedRunSummary[] = useMemo(
+    () =>
+      queue.map((j) =>
+        j.kind === "new-run"
+          ? {
+              queueId: j.queueId,
+              kind: "new-run",
+              runName: j.runName,
+              sampleCount: j.pairs.length,
+              panelLabel: j.panel.selection.label,
+              priorLabel: j.prior ? j.prior.name : "No prior",
+            }
+          : {
+              queueId: j.queueId,
+              kind: "recall",
+              runName: j.runName,
+              sampleCount: j.sampleCount,
+              panelLabel: j.panelLabel,
+              priorLabel: j.priorLabel,
+            }
+      ),
+    [queue]
+  );
+
+  const handleUploadPrior = useCallback(
+    async (file: File): Promise<PriorDbRecord> => {
+      const text = await file.text();
+      const parsed = await inspectPriorDb(text);
+      if (parsed.rowCount === 0) {
+        throw new Error("No allele rows found in db.tsv file.");
+      }
+      const existing = priors.find((p) => p.contentHash === parsed.contentHash);
+      if (existing) {
+        notify(`Prior '${existing.name}' is already saved locally`);
+        return existing;
+      }
+      const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, text);
+      const record: PriorDbRecord = {
+        id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name.replace(/\.(tsv|txt)$/i, ""),
+        fileName: file.name,
+        contentHash: parsed.contentHash,
+        rowCount: parsed.rowCount,
+        byteSize: file.size,
+        compressedBytes,
+        runs: parsed.runs,
+        headerLines: parsed.headerLines,
+        createdAt: Date.now(),
+      };
+      await savePriorRecord(record);
+      const nextPriors = [record, ...priorsRef.current];
+      setPriors(nextPriors);
+      await refreshStorage(undefined, nextPriors);
+      notify(`Imported ${record.name} (${record.rowCount.toLocaleString()} alleles)`);
+      return record;
+    },
+    [priors, notify, refreshStorage]
+  );
+
+  const handleDeletePrior = useCallback(
+    async (prior: PriorDbRecord) => {
+      await deletePriorRecord(prior.id);
+      await deletePriorSnapshot(prior.contentHash);
+      const nextPriors = priorsRef.current.filter((p) => p.id !== prior.id);
+      setPriors(nextPriors);
+      await refreshStorage(undefined, nextPriors);
+      notify(`Removed prior '${prior.name}'`);
+    },
+    [notify, refreshStorage]
+  );
+
+  const handleSaveCustomPanel = useCallback(
+    async (name: string, ampliconInfo: string, referenceFasta: string): Promise<CustomPanelRecord> => {
+      const norm = normalizeCustomAmpliconInfo(ampliconInfo, name);
+      const record: CustomPanelRecord = {
+        id: `custom:${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        targetCount: norm.targetCount,
+        ampliconInfo: norm.tsv,
+        referenceFasta,
+        createdAt: Date.now(),
+      };
+      await saveCustomPanelRecord(record);
+      setCustomPanels((prev) => [record, ...prev]);
+      notify(`Saved custom panel '${name}' (${norm.targetCount} loci)`);
+      return record;
+    },
+    [notify]
+  );
+
+  const handleDeleteCustomPanel = useCallback(
+    async (id: string) => {
+      await deleteCustomPanelRecord(id);
+      setCustomPanels((prev) => prev.filter((p) => p.id !== id));
+      notify("Removed custom panel");
+    },
+    [notify]
+  );
+
+  const handleEnqueueRuns = useCallback(
+    (submissions: RunSubmission[]) => {
+      if (submissions.length === 0) return;
+      const willQueue = Boolean(activeRun || runningRef.current);
+      const jobs: QueuedJob[] = submissions.map((s, idx) => ({
+        queueId: `q_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: "new-run",
+        runName: s.runName,
+        pairs: s.pairs,
+        panel: s.panel,
+        prior: s.prior,
+        sampleMeta: s.sampleMeta,
+        options: s.options,
+      }));
+      setQueue((prev) => [...prev, ...jobs]);
+      if (willQueue) {
+        notify(
+          submissions.length === 1
+            ? `Queued ${submissions[0]!.runName} (${submissions[0]!.pairs.length} samples)`
+            : `Queued ${submissions.length} runs by sequencing flowcell`
+        );
+      } else {
+        if (submissions.length > 1) {
+          notify(`Starting ${submissions[0]!.runName} (+${submissions.length - 1} queued)`);
+        }
+        navigateRoute({ kind: "running" }, "push");
+      }
+    },
+    [activeRun, notify, navigateRoute]
+  );
+
+  const handleEnqueueRecall = useCallback(
+    (run: RunRecord, priorId: string | null, options: RunOptions) => {
+      const willQueue = Boolean(activeRun || runningRef.current);
+      const priorName = priorId ? priors.find((p) => p.id === priorId)?.name ?? "Prior" : "No prior";
+      const job: QueuedJob = {
+        queueId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: "recall",
+        runId: run.id,
+        runName: run.name,
+        sampleCount: run.sampleNames.length,
+        panelLabel: run.panel.label,
+        priorId,
+        priorLabel: priorName,
+        options,
+      };
+      setQueue((prev) => [...prev, job]);
+      if (willQueue) {
+        notify(`Queued re-call for ${run.name}`);
+      } else {
+        navigateRoute({ kind: "running" }, "push");
+      }
+    },
+    [activeRun, priors, notify, navigateRoute]
+  );
+
+  const handleRemoveQueued = useCallback(
+    (queueId: string) => {
+      setQueue((prev) => prev.filter((j) => j.queueId !== queueId));
+      notify("Removed from queue");
+    },
+    [notify]
+  );
+
+  const handleClearQueue = useCallback(() => {
+    setQueue([]);
+    notify("Cleared queued runs");
+  }, [notify]);
+
+  const handleAttachPlateMap = useCallback(
+    async (run: RunRecord, file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseSampleSheet(text, run.sampleNames);
+        if (parsed.matchedCount === 0) {
+          notify("No sample IDs in that file matched this run");
+          return;
+        }
+        const mergedMeta = { ...run.sampleMeta, ...parsed.metaBySample };
+        const panel = resolvePanelForRun(run);
+        const callsOut = run.outputs.find((o) => o.fileName === "calls.tsv");
+        const callsTsv = callsOut ? await readRunOutputText(run.id, callsOut.opfsKey) : "";
+        const qc = computeRunQc({
+          demuxSummaries: run.demuxSummaries,
+          callSummaries: run.callSummaries,
+          contamSummary: run.contamSummary,
+          contamEnabled: run.options.contamination,
+          callsTsv,
+          locusToPool: panel.locusToPool,
+          sampleMeta: mergedMeta,
+          negativePatterns: run.options.negativePatterns,
+        });
+        const updated: RunRecord = {
+          ...run,
+          sampleMeta: mergedMeta,
+          qc,
+          updatedAt: Date.now(),
+        };
+        await saveRun(updated);
+        setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        const negsChanged =
+          run.options.contamination &&
+          qc.negTotal !== (run.contamSummary?.negatives ?? 0);
+        const notes: string[] = [];
+        if (parsed.hasDensities && run.hasEvidenceCache) notes.push("density priors");
+        if (negsChanged && run.hasEvidenceCache) notes.push("negative-control cross-talk");
+        notify(
+          `Attached ${parsed.matchedCount} rows` +
+            (notes.length > 0 ? ` — click Re-call to apply ${notes.join(" & ")}` : "")
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to parse plate map");
+      }
+    },
+    [resolvePanelForRun, notify]
+  );
+
+  const handleDeleteRun = useCallback(
+    async (runId: string) => {
+      await deleteRunRecord(runId);
+      await deleteRunFiles(runId);
+      setQueue((prev) => prev.filter((j) => j.kind !== "recall" || j.runId !== runId));
+      const nextRuns = runsRef.current.filter((r) => r.id !== runId);
+      setRuns(nextRuns);
+      if (route.kind === "run" && route.runId === runId) {
+        navigateRoute(nextRuns[0] ? { kind: "run", runId: nextRuns[0].id } : { kind: "new-run" }, "replace");
+      }
+      await refreshStorage(nextRuns);
+      notify("Run deleted from local storage");
+    },
+    [route, notify, refreshStorage, navigateRoute]
+  );
+
+  const handlePruneRunEvidence = useCallback(
+    async (runId: string) => {
+      const target = runsRef.current.find((r) => r.id === runId);
+      if (!target || !target.hasEvidenceCache) return;
+      await deleteRunEvidence(runId);
+      const freed = target.evidenceBytes;
+      const updated: RunRecord = { ...target, hasEvidenceCache: false, evidenceBytes: 0 };
+      await saveRun(updated);
+      const nextRuns = runsRef.current.map((r) => (r.id === runId ? updated : r));
+      setRuns(nextRuns);
+      await refreshStorage(nextRuns);
+      notify(`Pruned Pass-1 cache for ${target.name} (${(freed / (1024 * 1024)).toFixed(1)} MB freed)`);
+    },
+    [notify, refreshStorage]
+  );
+
+  const handlePruneAllEvidence = useCallback(async () => {
+    let freed = 0;
+    const updatedRuns: RunRecord[] = [];
+    for (const r of runs) {
+      if (r.hasEvidenceCache) {
+        await deleteRunEvidence(r.id);
+        freed += r.evidenceBytes;
+        const next: RunRecord = { ...r, hasEvidenceCache: false, evidenceBytes: 0 };
+        await saveRun(next);
+        updatedRuns.push(next);
+      } else {
+        updatedRuns.push(r);
+      }
+    }
+    setRuns(updatedRuns);
+    await refreshStorage(updatedRuns);
+    notify(`Cleared ${(freed / (1024 * 1024)).toFixed(1)} MB of Pass-1 caches (call tables kept)`);
+  }, [runs, notify, refreshStorage]);
+
+  const handleSweepOrphans = useCallback(async () => {
+    const freed = await sweepOrphanedTwainStorage(
+      runsRef.current.map((r) => r.id),
+      priorsRef.current.map((p) => p.contentHash)
+    );
+    await refreshStorage();
+    notify(`Cleaned ${(freed / (1024 * 1024)).toFixed(1)} MB of orphaned scratch files`);
+  }, [notify, refreshStorage, navigateRoute]);
+
+  const handleRequestPersist = useCallback(async () => {
+    const granted = await requestPersistentStorage();
+    await refreshStorage();
+    notify(
+      granted
+        ? "Persistent browser storage granted"
+        : "Browser kept standard storage (install the PWA for persistence)"
+    );
+  }, [notify, refreshStorage, navigateRoute]);
+
+  const handleClearAllData = useCallback(async () => {
+    await clearAllTwainOpfs();
+    await clearAllTwainDb();
+    setRuns([]);
+    setPriors([]);
+    setCustomPanels([]);
+    setQueue([]);
+    navigateRoute({ kind: "new-run" }, "replace");
+    await refreshStorage([], []);
+    notify("Cleared all local twain runs, priors, and caches");
+  }, [notify, refreshStorage, navigateRoute]);
+
+  const handleSelectQcProfile = useCallback(
+    (profileId: string) => {
+      setQcProfileStore((prev) => ({
+        ...prev,
+        activeProfileId: profileId,
+        workingThresholds: null,
+      }));
+      const found = qcProfiles.find((p) => p.id === profileId);
+      if (found) notify(`Switched QC profile to ${found.name}`);
+    },
+    [qcProfiles, notify]
+  );
+
+  const handleChangeQcThresholds = useCallback((patch: Partial<QcThresholds>) => {
+    setQcProfileStore((prev) => {
+      const active = getActiveProfile(prev);
+      const current = getEffectiveThresholds(prev);
+      const next = normalizeQcThresholds({ ...current, ...patch });
+      if (active.builtIn) {
+        return { ...prev, workingThresholds: next };
+      }
+      return {
+        ...prev,
+        workingThresholds: null,
+        customProfiles: prev.customProfiles.map((p) =>
+          p.id === active.id ? { ...p, thresholds: next } : p
+        ),
+      };
+    });
+  }, []);
+
+  const handleSaveNewQcProfile = useCallback(
+    (name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const newProfile: QcProfile = {
+        id: `qc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: trimmed,
+        builtIn: false,
+        thresholds: { ...qcThresholds },
+      };
+      setQcProfileStore((prev) => ({
+        activeProfileId: newProfile.id,
+        customProfiles: [...prev.customProfiles, newProfile],
+        workingThresholds: null,
+      }));
+      notify(`Saved QC profile '${trimmed}'`);
+    },
+    [qcThresholds, notify]
+  );
+
+  const handleDeleteQcProfile = useCallback(
+    (profileId: string) => {
+      const target = qcProfileStore.customProfiles.find((p) => p.id === profileId);
+      setQcProfileStore((prev) => ({
+        activeProfileId:
+          prev.activeProfileId === profileId
+            ? BUILTIN_QC_PROFILES[0]!.id
+            : prev.activeProfileId,
+        customProfiles: prev.customProfiles.filter((p) => p.id !== profileId),
+        workingThresholds: null,
+      }));
+      if (target) notify(`Deleted QC profile '${target.name}'`);
+    },
+    [qcProfileStore.customProfiles, notify]
+  );
+
+  const handleResetQcProfile = useCallback(() => {
+    setQcProfileStore((prev) => ({ ...prev, workingThresholds: null }));
+    notify(`Reset '${activeQcProfile.name}' to defaults`);
+  }, [activeQcProfile.name, notify]);
+
+  const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
+  const pageWidth =
+    route.kind === "run"
+      ? "wide"
+      : route.kind === "new-run" || route.kind === "running"
+        ? "narrow"
+        : "default";
+  const isFillWorkspace = route.kind === "run" && Boolean(selectedRun) && runView.tab !== "qc";
+
+  return (
+    <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      <header className="mobile-bar">
+        <button className="btn ghost sm" onClick={() => setSidebarOpen((o) => !o)}>
+          <Menu size={16} /> twain
+        </button>
+        <button
+          className="btn primary sm"
+          onClick={() => {
+            setSidebarOpen(false);
+            navigateRoute({ kind: "new-run" }, "push");
+          }}
+        >
+          + New Run
+        </button>
+      </header>
+
+      <Sidebar
+        open={sidebarOpen}
+        collapsed={sidebarCollapsed}
+        route={route}
+        runs={evaluatedRuns}
+        activeRun={activeRun}
+        queuedRuns={queuedSummaries}
+        storageUsageBytes={storageInfo.twainTotalBytes}
+        theme={theme}
+        onNavigate={(r) => {
+          setSidebarOpen(false);
+          navigateRoute(r, "push");
+        }}
+        onRemoveQueued={handleRemoveQueued}
+        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+      />
+
+      <main
+        className="main-scroll"
+        data-fill={isFillWorkspace ? "true" : undefined}
+        onClick={() => sidebarOpen && setSidebarOpen(false)}
+      >
+        <div
+          className="main-inner"
+          data-width={pageWidth}
+          data-fill={isFillWorkspace ? "true" : undefined}
+        >
+          {updateAvailable && !activeRun && queue.length === 0 && (
+            <div className="alert-banner info" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <span>A newer version of twain is ready offline.</span>
+              <button className="btn primary sm" onClick={() => updateAvailable()}>
+                Reload
+              </button>
+            </div>
+          )}
+
+          {route.kind === "new-run" && (
+            <NewRunView
+              priors={priors}
+              customPanels={customPanels}
+              activeRunName={activeRun?.runName ?? null}
+              queuedCount={queue.length}
+              onUploadPrior={handleUploadPrior}
+              onSaveCustomPanel={handleSaveCustomPanel}
+              onStartRuns={handleEnqueueRuns}
+            />
+          )}
+
+          {route.kind === "running" && activeRun && (
+            <RunProgressView
+              progress={activeRun}
+              queuedRuns={queuedSummaries}
+              onCancel={() => abortRef.current?.abort()}
+              onRemoveQueued={handleRemoveQueued}
+              onClearQueue={handleClearQueue}
+            />
+          )}
+
+          {route.kind === "run" && selectedRun && (
+            <RunDetailView
+              key={selectedRun.id}
+              run={selectedRun}
+              priors={priors}
+              busy={Boolean(activeRun)}
+              viewState={runView}
+              canGoBack={historyDepth > 0}
+              onGoBack={() => window.history.back()}
+              onChangeView={updateRunView}
+              qcProfiles={qcProfiles}
+              activeQcProfile={activeQcProfile}
+              qcThresholds={qcThresholds}
+              onSelectQcProfile={handleSelectQcProfile}
+              onChangeQcThresholds={handleChangeQcThresholds}
+              onSaveNewQcProfile={handleSaveNewQcProfile}
+              onDeleteQcProfile={handleDeleteQcProfile}
+              onResetQcProfile={handleResetQcProfile}
+              onRecall={(priorId, opts) => handleEnqueueRecall(selectedRun, priorId, opts)}
+              onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}
+              onDeleteRun={(id) => void handleDeleteRun(id)}
+              onNotify={notify}
+            />
+          )}
+
+          {route.kind === "library" && (
+            <LibraryView
+              priors={priors}
+              customPanels={customPanels}
+              runs={runs}
+              storage={storageInfo}
+              busy={Boolean(activeRun)}
+              onUploadPrior={handleUploadPrior}
+              onDeletePrior={handleDeletePrior}
+              onSaveCustomPanel={handleSaveCustomPanel}
+              onDeleteCustomPanel={handleDeleteCustomPanel}
+              onPruneRunEvidence={handlePruneRunEvidence}
+              onDeleteRun={handleDeleteRun}
+              onPruneAllEvidence={handlePruneAllEvidence}
+              onSweepOrphans={handleSweepOrphans}
+              onRequestPersist={handleRequestPersist}
+              onClearAllData={handleClearAllData}
+            />
+          )}
+        </div>
+      </main>
+
+      {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+}

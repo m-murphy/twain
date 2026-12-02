@@ -1,0 +1,198 @@
+import {
+  Clock,
+  Database,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Sun,
+  X,
+} from "lucide-react";
+import { formatBytes } from "../lib/format";
+import type { ActiveRunProgress, QueuedRunSummary, RunRecord } from "../types";
+
+export type AppRoute =
+  | { kind: "new-run" }
+  | { kind: "running" }
+  | { kind: "run"; runId: string }
+  | { kind: "library" };
+
+interface SidebarProps {
+  open: boolean;
+  collapsed: boolean;
+  route: AppRoute;
+  runs: RunRecord[];
+  activeRun: ActiveRunProgress | null;
+  queuedRuns: QueuedRunSummary[];
+  storageUsageBytes: number;
+  theme: "light" | "dark";
+  onNavigate: (r: AppRoute) => void;
+  onRemoveQueued: (queueId: string) => void;
+  onToggleTheme: () => void;
+  onToggleCollapse: () => void;
+}
+
+export function Sidebar({
+  open,
+  collapsed,
+  route,
+  runs,
+  activeRun,
+  queuedRuns,
+  storageUsageBytes,
+  theme,
+  onNavigate,
+  onRemoveQueued,
+  onToggleTheme,
+  onToggleCollapse,
+}: SidebarProps) {
+  return (
+    <aside className={`sidebar ${open ? "open" : ""} ${collapsed ? "collapsed" : ""}`}>
+      <div className="brand">
+        <div className="brand-left">
+          <img src="/favicon.svg" alt="twain" width={24} height={24} />
+          {!collapsed && (
+            <div>
+              <div className="brand-name">twain</div>
+              <div className="brand-host">twain.eppi.center</div>
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          className="btn ghost sm sidebar-collapse-btn"
+          style={{ padding: 4 }}
+          onClick={onToggleCollapse}
+          title={collapsed ? "Expand sidebar (⌘\\)" : "Collapse sidebar (⌘\\)"}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+        >
+          {collapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
+        </button>
+      </div>
+
+      <button
+        className="btn-new-run"
+        title="New Run"
+        onClick={() => onNavigate({ kind: "new-run" })}
+      >
+        <Plus size={15} />
+        {!collapsed && <span>New Run</span>}
+      </button>
+
+      <div className="nav-section">
+        {!collapsed && (
+          <div className="nav-section-title">
+            <span>Runs</span>
+            {runs.length > 0 && <span>{runs.length}</span>}
+          </div>
+        )}
+
+        {activeRun && (
+          <button
+            className={`nav-item ${route.kind === "running" ? "active" : ""}`}
+            title={`${activeRun.runName} (${activeRun.percent}%)`}
+            onClick={() => onNavigate({ kind: "running" })}
+          >
+            <span className="nav-item-main">
+              <span className="status-dot running" />
+              {!collapsed && <span className="nav-title">{activeRun.runName}</span>}
+            </span>
+            {!collapsed && <span className="nav-meta">{activeRun.percent}%</span>}
+          </button>
+        )}
+
+        {!collapsed &&
+          queuedRuns.map((q) => (
+            <div
+              key={q.queueId}
+              className="nav-item"
+              style={{ cursor: "pointer" }}
+              onClick={() => onNavigate({ kind: "running" })}
+            >
+              <span className="nav-item-main">
+                <Clock size={12} style={{ color: "var(--fg-3)", flexShrink: 0 }} />
+                <span className="nav-title">
+                  {q.kind === "recall" ? `Re-call: ${q.runName}` : q.runName}
+                </span>
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <span className="nav-meta">queued</span>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  style={{ padding: 2 }}
+                  title="Remove from queue"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveQueued(q.queueId);
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            </div>
+          ))}
+
+        {!collapsed && runs.length === 0 && !activeRun && queuedRuns.length === 0 && (
+          <div style={{ padding: "8px 9px", fontSize: 12, color: "var(--fg-3)" }}>
+            No saved runs yet
+          </div>
+        )}
+
+        {runs.map((r) => {
+          const isActive = route.kind === "run" && route.runId === r.id;
+          return (
+            <button
+              key={r.id}
+              className={`nav-item ${isActive ? "active" : ""}`}
+              title={`${r.name} (${r.sampleNames.length} samples · ${r.qc.verdict})`}
+              onClick={() => onNavigate({ kind: "run", runId: r.id })}
+            >
+              <span className="nav-item-main">
+                <span className={`status-dot ${r.qc.verdict}`} />
+                {!collapsed && <span className="nav-title">{r.name}</span>}
+              </span>
+              {!collapsed && <span className="nav-meta">{r.sampleNames.length}</span>}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="sidebar-footer">
+        <button
+          className={`nav-item ${route.kind === "library" ? "active" : ""}`}
+          title="Panels & Priors"
+          onClick={() => onNavigate({ kind: "library" })}
+        >
+          <span className="nav-item-main">
+            <Database size={14} />
+            {!collapsed && <span className="nav-title">Panels &amp; Priors</span>}
+          </span>
+        </button>
+
+        <div className="sidebar-meta-row">
+          {!collapsed && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              style={{ padding: "2px 4px", fontSize: 11, color: "var(--fg-3)" }}
+              title="Manage local twain storage"
+              onClick={() => onNavigate({ kind: "library" })}
+            >
+              {formatBytes(storageUsageBytes)} stored
+            </button>
+          )}
+          <button
+            className="btn ghost sm"
+            style={{ padding: "3px 6px" }}
+            onClick={onToggleTheme}
+            title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+          >
+            {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}

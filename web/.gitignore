@@ -1,0 +1,4 @@
+node_modules
+dist
+src/panels/embeddedData.ts
+.DS_Store

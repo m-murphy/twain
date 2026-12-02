@@ -1,0 +1,63 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_RUN_VIEW,
+  appStateEquals,
+  parseAppLocation,
+  serializeAppHash,
+  type AppUrlState,
+} from "../src/lib/urlState";
+
+describe("URL hash & history state routing", () => {
+  it("serializes default run view cleanly without noisy query params", () => {
+    const state: AppUrlState = {
+      route: { kind: "run", runId: "run_123" },
+      runView: { ...DEFAULT_RUN_VIEW },
+    };
+    const hash = serializeAppHash(state);
+    expect(hash).toBe("#/run/run_123");
+    const parsed = parseAppLocation(hash, { depth: 0 });
+    expect(parsed.hasExplicitHash).toBe(true);
+    expect(appStateEquals(parsed.state, state)).toBe(true);
+  });
+
+  it("round-trips drill-down tabs, filters, expanded sample/locus, and brushed selections", () => {
+    const state: AppUrlState = {
+      route: { kind: "run", runId: "run_AE_RND3" },
+      runView: {
+        ...DEFAULT_RUN_VIEW,
+        tab: "samples",
+        sampleFilter: "pool-dropout",
+        sampleQuery: "Zanz_MH_07",
+        expandedSample: "Zanz_MH_07_A1",
+        brushedSamples: ["Zanz_MH_07_A1", "Zanz_MH_07_B2"],
+        locusPool: "R1.2",
+        locusStatus: "low",
+        expandedLocus: "Pf3D7_07_v3-403222-403470-1B",
+        brushedLoci: ["Pf3D7_07_v3-403222-403470-1B"],
+      },
+    };
+    const hash = serializeAppHash(state);
+    expect(hash).toContain("tab=samples");
+    expect(hash).toContain("filter=pool-dropout");
+    expect(hash).toContain("sample=Zanz_MH_07_A1");
+
+    const parsed = parseAppLocation(hash, {
+      brushedSamples: state.runView.brushedSamples,
+      brushedLoci: state.runView.brushedLoci,
+      depth: 3,
+    });
+    expect(parsed.depth).toBe(3);
+    expect(appStateEquals(parsed.state, state)).toBe(true);
+  });
+
+  it("falls back safely on empty or unknown hashes", () => {
+    const empty = parseAppLocation("", null);
+    expect(empty.hasExplicitHash).toBe(false);
+    expect(empty.state.route.kind).toBe("new-run");
+
+    const lib = parseAppLocation("#/library", { depth: 2 });
+    expect(lib.hasExplicitHash).toBe(true);
+    expect(lib.state.route.kind).toBe("library");
+    expect(lib.depth).toBe(2);
+  });
+});

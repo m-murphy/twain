@@ -1,0 +1,420 @@
+import { useRef, useState } from "react";
+import { HardDrive, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { formatBytes, formatRelativeTime } from "../lib/format";
+import { PANEL_PRESETS } from "../panels/catalog";
+import type { TwainStorageBreakdown } from "../storage/opfs";
+import type { CustomPanelRecord, PriorDbRecord, RunRecord } from "../types";
+
+interface LibraryViewProps {
+  priors: PriorDbRecord[];
+  customPanels: CustomPanelRecord[];
+  runs: RunRecord[];
+  storage: TwainStorageBreakdown;
+  busy: boolean;
+  onUploadPrior: (file: File) => Promise<PriorDbRecord>;
+  onDeletePrior: (prior: PriorDbRecord) => Promise<void>;
+  onSaveCustomPanel: (name: string, ampliconInfo: string, referenceFasta: string) => Promise<CustomPanelRecord>;
+  onDeleteCustomPanel: (id: string) => Promise<void>;
+  onPruneRunEvidence: (runId: string) => Promise<void>;
+  onDeleteRun: (runId: string) => Promise<void>;
+  onPruneAllEvidence: () => Promise<void>;
+  onSweepOrphans: () => Promise<void>;
+  onRequestPersist: () => Promise<void>;
+  onClearAllData: () => Promise<void>;
+}
+
+export function LibraryView({
+  priors,
+  customPanels,
+  runs,
+  storage,
+  busy,
+  onUploadPrior,
+  onDeletePrior,
+  onSaveCustomPanel,
+  onDeleteCustomPanel,
+  onPruneRunEvidence,
+  onDeleteRun,
+  onPruneAllEvidence,
+  onSweepOrphans,
+  onRequestPersist,
+  onClearAllData,
+}: LibraryViewProps) {
+  const priorRef = useRef<HTMLInputElement>(null);
+  const [showAddPanel, setShowAddPanel] = useState(false);
+  const [panelName, setPanelName] = useState("");
+  const [ampFile, setAmpFile] = useState<File | null>(null);
+  const [fastaFile, setFastaFile] = useState<File | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const [confirmWipe, setConfirmWipe] = useState(false);
+
+  const otherOriginBytes = Math.max(0, storage.originUsageBytes - storage.twainTotalBytes);
+  const barTotal = Math.max(1, storage.twainTotalBytes);
+
+  const handlePriorFile = async (f: File) => {
+    setError(null);
+    setWorking(true);
+    try {
+      await onUploadPrior(f);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to import db.tsv");
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handleAddPanel = async () => {
+    if (!ampFile || !fastaFile) {
+      setError("Select both amplicon_info.tsv and reference.fasta.");
+      return;
+    }
+    setError(null);
+    setWorking(true);
+    try {
+      const [ampText, fastaText] = await Promise.all([ampFile.text(), fastaFile.text()]);
+      await onSaveCustomPanel(panelName.trim() || ampFile.name.replace(/\.[^.]+$/, ""), ampText, fastaText);
+      setShowAddPanel(false);
+      setPanelName("");
+      setAmpFile(null);
+      setFastaFile(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save custom panel");
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      <div>
+        <div className="page-title">Panels, Priors &amp; Storage</div>
+        <div className="page-sub">
+          Everything runs and saves locally in your browser via OPFS and IndexedDB.
+        </div>
+      </div>
+
+      {error && <div className="alert-banner err">{error}</div>}
+
+      {/* Storage Manager */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="card-head" style={{ marginBottom: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <HardDrive size={15} style={{ color: "var(--fg-2)" }} />
+            <div className="card-title">Local Storage</div>
+            <span className={`pill ${storage.persisted ? "ok" : ""}`}>
+              {storage.persisted ? "Persistent" : "Standard"}
+            </span>
+          </div>
+          <span style={{ fontFamily: "var(--f-mono)", fontSize: 12.5, fontWeight: 600 }}>
+            {formatBytes(storage.twainTotalBytes)} used by twain
+            {storage.quotaBytes > 0 ? (
+              <span style={{ fontWeight: 400, color: "var(--fg-2)" }}>
+                {" "}
+                · {formatBytes(storage.quotaBytes)} available
+              </span>
+            ) : null}
+          </span>
+        </div>
+
+        {/* Breakdown bar */}
+        <div>
+          <div className="funnel-bar" style={{ marginBottom: 8 }}>
+            {storage.twainTotalBytes === 0 ? (
+              <div style={{ width: "100%", background: "var(--bg-sub)" }} />
+            ) : (
+              <>
+                {storage.outputsBytes > 0 && (
+                  <div
+                    style={{ width: `${(storage.outputsBytes / barTotal) * 100}%`, background: "var(--brand)" }}
+                    title={`Call outputs: ${formatBytes(storage.outputsBytes)}`}
+                  />
+                )}
+                {storage.evidenceBytes > 0 && (
+                  <div
+                    style={{ width: `${(storage.evidenceBytes / barTotal) * 100}%`, background: "var(--ok)" }}
+                    title={`Pass-1 evidence caches: ${formatBytes(storage.evidenceBytes)}`}
+                  />
+                )}
+                {storage.priorsBytes > 0 && (
+                  <div
+                    style={{ width: `${(storage.priorsBytes / barTotal) * 100}%`, background: "var(--warn)" }}
+                    title={`Saved prior DBs: ${formatBytes(storage.priorsBytes)}`}
+                  />
+                )}
+                {storage.orphanedBytes > 0 && (
+                  <div
+                    style={{ width: `${(storage.orphanedBytes / barTotal) * 100}%`, background: "var(--err)" }}
+                    title={`Orphaned scratch: ${formatBytes(storage.orphanedBytes)}`}
+                  />
+                )}
+              </>
+            )}
+          </div>
+          <div className="funnel-legend">
+            <span className="fl-item">
+              <span className="fl-dot" style={{ background: "var(--brand)" }} />
+              Call outputs {formatBytes(storage.outputsBytes)}
+            </span>
+            <span className="fl-item">
+              <span className="fl-dot" style={{ background: "var(--ok)" }} />
+              Pass-1 caches {formatBytes(storage.evidenceBytes)}
+            </span>
+            <span className="fl-item">
+              <span className="fl-dot" style={{ background: "var(--warn)" }} />
+              Prior DBs {formatBytes(storage.priorsBytes)}
+            </span>
+            {storage.orphanedBytes > 0 && (
+              <span className="fl-item">
+                <span className="fl-dot" style={{ background: "var(--err)" }} />
+                Orphaned scratch {formatBytes(storage.orphanedBytes)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Per-run storage breakdown */}
+        {runs.length > 0 && (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th className="num">Samples</th>
+                  <th className="num">Outputs</th>
+                  <th className="num">Pass-1 Cache</th>
+                  <th style={{ textAlign: "right" }}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {runs.map((r) => {
+                  const outBytes = r.outputs.reduce((a, o) => a + o.compressedBytes, 0);
+                  return (
+                    <tr key={r.id}>
+                      <td style={{ fontWeight: 550 }}>{r.name}</td>
+                      <td className="num">{r.sampleNames.length}</td>
+                      <td className="num">{formatBytes(outBytes)}</td>
+                      <td className="num">
+                        {r.hasEvidenceCache ? formatBytes(r.evidenceBytes) : <span style={{ color: "var(--fg-3)" }}>Pruned</span>}
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <div style={{ display: "inline-flex", gap: 4 }}>
+                          {r.hasEvidenceCache && (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              disabled={busy}
+                              title="Delete Pass-1 blobs (keeps all call tables & QC; disables Re-call)"
+                              onClick={() => void onPruneRunEvidence(r.id)}
+                            >
+                              Prune cache
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn danger sm"
+                            disabled={busy}
+                            title="Delete run and all stored outputs"
+                            onClick={() => void onDeleteRun(r.id)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Storage actions */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {!storage.persisted && (
+              <button type="button" className="btn sm" onClick={() => void onRequestPersist()}>
+                <ShieldCheck size={13} /> Request persistent storage
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busy || storage.evidenceBytes === 0}
+              onClick={() => void onPruneAllEvidence()}
+            >
+              Prune Pass-1 caches ({formatBytes(storage.evidenceBytes)})
+            </button>
+            {storage.orphanedBytes > 0 && (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy}
+                onClick={() => void onSweepOrphans()}
+              >
+                Clean orphaned scratch ({formatBytes(storage.orphanedBytes)})
+              </button>
+            )}
+          </div>
+
+          {storage.twainTotalBytes > 0 || runs.length > 0 || priors.length > 0 || customPanels.length > 0 ? (
+            confirmWipe ? (
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <span style={{ fontSize: 12, color: "var(--err)" }}>Delete all twain data?</span>
+                <button
+                  type="button"
+                  className="btn sm"
+                  style={{ background: "var(--err)", borderColor: "var(--err)", color: "#fff" }}
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirmWipe(false);
+                    void onClearAllData();
+                  }}
+                >
+                  Confirm wipe
+                </button>
+                <button type="button" className="btn sm" onClick={() => setConfirmWipe(false)}>
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn danger sm"
+                disabled={busy}
+                onClick={() => setConfirmWipe(true)}
+              >
+                Clear all twain data
+              </button>
+            )
+          ) : null}
+        </div>
+
+        {otherOriginBytes > 10 * 1024 * 1024 && (
+          <div style={{ fontSize: 11.5, color: "var(--fg-3)", borderTop: "1px solid var(--bd)", paddingTop: 10 }}>
+            Note: Your browser also reports {formatBytes(otherOriginBytes)} from other apps or caches sharing this origin
+            ({window.location.origin}) — that is outside <code>twain</code> and untouched by these controls.
+          </div>
+        )}
+      </div>
+
+      {/* Prior DBs */}
+      <div className="card">
+        <div className="card-head">
+          <div className="card-title">Saved Allele Prior DBs (<code>db.tsv</code>)</div>
+          <button type="button" className="btn sm" disabled={working} onClick={() => priorRef.current?.click()}>
+            <Upload size={13} /> Upload db.tsv
+          </button>
+          <input
+            ref={priorRef}
+            type="file"
+            accept=".tsv,.txt"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handlePriorFile(f);
+              e.target.value = "";
+            }}
+          />
+        </div>
+
+        {priors.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--fg-2)" }}>
+            No allele prior snapshots imported yet. Upload any compiled <code>twain db-build</code> /{" "}
+            <code>db-merge</code> <code>db.tsv</code> file to use it as a prior across runs and instant re-calls.
+          </div>
+        ) : (
+          priors.map((p) => (
+            <div key={p.id} className="lib-row">
+              <div>
+                <div style={{ fontWeight: 550 }}>{p.name}</div>
+                <div style={{ fontSize: 12, color: "var(--fg-2)" }}>
+                  {p.rowCount.toLocaleString()} alleles · {formatBytes(p.byteSize)} ({formatBytes(p.compressedBytes)} stored)
+                  {p.runs.length > 0 ? ` · ${p.runs.length} runs` : ""} · sha256:{p.contentHash.slice(0, 8)} ·{" "}
+                  {formatRelativeTime(p.createdAt)}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn danger sm"
+                disabled={busy}
+                onClick={() => void onDeletePrior(p)}
+                title="Remove prior snapshot"
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Embedded & Custom Panels */}
+      <div className="card">
+        <div className="card-head">
+          <div className="card-title">MADHatTeR &amp; Companion Panels</div>
+          <button type="button" className="btn sm" onClick={() => setShowAddPanel((v) => !v)}>
+            + Custom Panel
+          </button>
+        </div>
+
+        {showAddPanel && (
+          <div className="adv-panel" style={{ marginBottom: 14, marginTop: 0 }}>
+            <div className="field">
+              <label>Panel name</label>
+              <input
+                type="text"
+                placeholder="e.g. Custom Panel v1"
+                value={panelName}
+                onChange={(e) => setPanelName(e.target.value)}
+              />
+            </div>
+            <div className="form-grid-2">
+              <div className="field">
+                <label>amplicon_info.tsv</label>
+                <input type="file" accept=".tsv,.txt" onChange={(e) => setAmpFile(e.target.files?.[0] ?? null)} />
+              </div>
+              <div className="field">
+                <label>reference.fasta</label>
+                <input type="file" accept=".fasta,.fa,.fna" onChange={(e) => setFastaFile(e.target.files?.[0] ?? null)} />
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn sm" onClick={() => setShowAddPanel(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn primary sm" disabled={working} onClick={() => void handleAddPanel()}>
+                Save Panel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {customPanels.map((cp) => (
+          <div key={cp.id} className="lib-row">
+            <div>
+              <div style={{ fontWeight: 550 }}>
+                {cp.name} <span className="pill brand" style={{ marginLeft: 6 }}>Custom</span>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--fg-2)" }}>
+                {cp.targetCount} targets · added {formatRelativeTime(cp.createdAt)}
+              </div>
+            </div>
+            <button type="button" className="btn danger sm" onClick={() => void onDeleteCustomPanel(cp.id)}>
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+
+        {PANEL_PRESETS.map((p) => (
+          <div key={p.id} className="lib-row">
+            <div>
+              <div style={{ fontWeight: 550 }}>{p.label}</div>
+              <div style={{ fontSize: 12, color: "var(--fg-2)" }}>{p.description}</div>
+            </div>
+            <span className="pill ok">Embedded</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

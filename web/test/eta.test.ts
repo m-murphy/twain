@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vitest";
+import { BatchEtaTracker, formatEta } from "../src/lib/eta";
+
+describe("BatchEtaTracker", () => {
+  it("stays smooth and monotonic across heterogeneous sample sizes", () => {
+    const totalBytes = 100 * 1024 * 1024; // 100 MB compressed
+    const tracker = new BatchEtaTracker({
+      totalDemuxBytes: totalBytes,
+      sampleCount: 10,
+      workerCount: 4,
+      hasPriorDb: false,
+      runContam: true,
+      runAnnotate: true,
+      nowMs: 0,
+    });
+
+    // Very early tiny sample should return null (Estimating...)
+    const s0 = tracker.updateDemux({
+      bytesReadTotal: 20 * 1024,
+      samplesDone: 1,
+      evidenceBytesSoFar: 40 * 1024,
+      nowMs: 100,
+    });
+    expect(s0.etaSeconds).toBeNull();
+
+    // Midway at 20 MB/s across 4 workers -> 50 MB read in 2.5s -> ~2.5s demux + pass2 left
+    const s1 = tracker.updateDemux({
+      bytesReadTotal: 50 * 1024 * 1024,
+      samplesDone: 4,
+      evidenceBytesSoFar: 1.6 * 1024 * 1024,
+      nowMs: 2500,
+    });
+    expect(s1.etaSeconds).not.toBeNull();
+    expect(s1.etaSeconds!).toBeGreaterThanOrEqual(2);
+    expect(s1.etaSeconds!).toBeLessThanOrEqual(10);
+    expect(s1.percent).toBeGreaterThan(25);
+    expect(s1.percent).toBeLessThan(70);
+
+    // Further progress must never decrease percent
+    const s2 = tracker.updateDemux({
+      bytesReadTotal: 90 * 1024 * 1024,
+      samplesDone: 8,
+      evidenceBytesSoFar: 3.2 * 1024 * 1024,
+      nowMs: 4500,
+    });
+    expect(s2.percent).toBeGreaterThanOrEqual(s1.percent);
+    expect(s2.etaSeconds!).toBeLessThanOrEqual(s1.etaSeconds!);
+  });
+
+  it("formats ETAs into human-friendly strings", () => {
+    expect(formatEta(null)).toBe("Estimating…");
+    expect(formatEta(0)).toBe("Almost done…");
+    expect(formatEta(3)).toBe("< 5s left");
+    expect(formatEta(42)).toBe("~42s left");
+    expect(formatEta(135)).toBe("~2m 15s left");
+    expect(formatEta(3720)).toBe("~1h 2m left");
+  });
+});

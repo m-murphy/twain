@@ -1,0 +1,383 @@
+const ROOT_DIR = "twain-pwa";
+
+function toBlobPart(input: Uint8Array): BlobPart {
+  if (input.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  return input.slice();
+}
+
+export async function gzipBytes(input: Uint8Array): Promise<Uint8Array> {
+  if (typeof CompressionStream === "undefined") return input;
+  const stream = new Blob([toBlobPart(input)]).stream().pipeThrough(new CompressionStream("gzip"));
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+export async function gunzipBytes(input: Uint8Array): Promise<Uint8Array> {
+  // Check gzip magic bytes 0x1f 0x8b
+  if (input.length < 2 || input[0] !== 0x1f || input[1] !== 0x8b) return input;
+  if (typeof DecompressionStream === "undefined") return input;
+  const stream = new Blob([toBlobPart(input)]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+export async function gzipString(text: string): Promise<{ rawBytes: number; gz: Uint8Array }> {
+  const blob = new Blob([text]);
+  const rawBytes = blob.size;
+  if (typeof CompressionStream === "undefined") {
+    return { rawBytes, gz: new Uint8Array(await blob.arrayBuffer()) };
+  }
+  const stream = blob.stream().pipeThrough(new CompressionStream("gzip"));
+  const buf = await new Response(stream).arrayBuffer();
+  return { rawBytes, gz: new Uint8Array(buf) };
+}
+
+export async function gunzipToString(gz: Uint8Array): Promise<string> {
+  const raw = await gunzipBytes(gz);
+  return new TextDecoder().decode(raw);
+}
+
+async function getDir(segments: string[], create: boolean): Promise<FileSystemDirectoryHandle> {
+  if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) {
+    throw new Error("Origin Private File System (OPFS) is unavailable in this browser context.");
+  }
+  let dir = await navigator.storage.getDirectory();
+  for (const seg of [ROOT_DIR, ...segments]) {
+    dir = await dir.getDirectoryHandle(seg, { create });
+  }
+  return dir;
+}
+
+async function writeFileHandle(handle: FileSystemFileHandle, bytes: Uint8Array): Promise<void> {
+  const view = new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+  if (typeof handle.createSyncAccessHandle === "function") {
+    const sync = await handle.createSyncAccessHandle();
+    try {
+      sync.truncate(0);
+      sync.write(view, { at: 0 });
+      sync.flush();
+    } finally {
+      sync.close();
+    }
+    return;
+  }
+  const writable = await handle.createWritable();
+  await writable.write(view);
+  await writable.close();
+}
+
+async function readFileHandle(handle: FileSystemFileHandle): Promise<Uint8Array> {
+  if (typeof handle.createSyncAccessHandle === "function") {
+    const sync = await handle.createSyncAccessHandle();
+    try {
+      const buf = new Uint8Array(sync.getSize());
+      sync.read(buf, { at: 0 });
+      return buf;
+    } finally {
+      sync.close();
+    }
+  }
+  const file = await handle.getFile();
+  return new Uint8Array(await file.arrayBuffer());
+}
+
+export function safeFileKey(name: string): string {
+  return encodeURIComponent(name);
+}
+
+export async function writeEvidenceBlob(runId: string, sample: string, bytes: Uint8Array): Promise<void> {
+  const dir = await getDir(["runs", runId, "evidence"], true);
+  const handle = await dir.getFileHandle(`${safeFileKey(sample)}.tpe1`, { create: true });
+  await writeFileHandle(handle, bytes);
+}
+
+export async function readEvidenceBlob(runId: string, sample: string): Promise<Uint8Array> {
+  const dir = await getDir(["runs", runId, "evidence"], false);
+  const handle = await dir.getFileHandle(`${safeFileKey(sample)}.tpe1`);
+  return readFileHandle(handle);
+}
+
+export async function ensureRunOutputsDir(runId: string): Promise<void> {
+  await getDir(["runs", runId, "outputs"], true);
+}
+
+export async function writeRunOutputText(
+  runId: string,
+  fileName: string,
+  text: string
+): Promise<{ opfsKey: string; rawBytes: number; compressedBytes: number }> {
+  const { rawBytes, gz } = await gzipString(text);
+  const dir = await getDir(["runs", runId, "outputs"], true);
+  const opfsKey = `${safeFileKey(fileName)}.gz`;
+  const handle = await dir.getFileHandle(opfsKey, { create: true });
+  await writeFileHandle(handle, gz);
+  return { opfsKey, rawBytes, compressedBytes: gz.byteLength };
+}
+
+export async function readRunOutputText(runId: string, opfsKey: string): Promise<string> {
+  const dir = await getDir(["runs", runId, "outputs"], false);
+  const handle = await dir.getFileHandle(opfsKey);
+  const gz = await readFileHandle(handle);
+  return gunzipToString(gz);
+}
+
+export async function readRunOutputBytes(runId: string, opfsKey: string): Promise<Uint8Array> {
+  const dir = await getDir(["runs", runId, "outputs"], false);
+  const handle = await dir.getFileHandle(opfsKey);
+  const gz = await readFileHandle(handle);
+  return gunzipBytes(gz);
+}
+
+export async function writePriorSnapshot(contentHash: string, text: string): Promise<{ compressedBytes: number }> {
+  const { gz } = await gzipString(text);
+  const dir = await getDir(["priors"], true);
+  const handle = await dir.getFileHandle(`${contentHash}.tsv.gz`, { create: true });
+  await writeFileHandle(handle, gz);
+  return { compressedBytes: gz.byteLength };
+}
+
+export async function readPriorSnapshotText(contentHash: string): Promise<string> {
+  const dir = await getDir(["priors"], false);
+  const handle = await dir.getFileHandle(`${contentHash}.tsv.gz`);
+  const gz = await readFileHandle(handle);
+  return gunzipToString(gz);
+}
+
+export async function deletePriorSnapshot(contentHash: string): Promise<void> {
+  try {
+    const dir = await getDir(["priors"], false);
+    await dir.removeEntry(`${contentHash}.tsv.gz`);
+  } catch {
+    // already absent
+  }
+}
+
+export async function deleteRunEvidence(runId: string): Promise<void> {
+  try {
+    const dir = await getDir(["runs", runId], false);
+    await dir.removeEntry("evidence", { recursive: true });
+  } catch {
+    // already absent
+  }
+}
+
+export async function deleteRunFiles(runId: string): Promise<void> {
+  try {
+    const dir = await getDir(["runs"], false);
+    await dir.removeEntry(runId, { recursive: true });
+  } catch {
+    // already absent
+  }
+}
+
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.storage?.persist) return false;
+  try {
+    const already = await navigator.storage.persisted?.();
+    if (already) return true;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}
+
+export interface TwainStorageBreakdown {
+  outputsBytes: number;
+  evidenceBytes: number;
+  priorsBytes: number;
+  orphanedBytes: number;
+  twainTotalBytes: number;
+  originUsageBytes: number;
+  quotaBytes: number;
+  persisted: boolean;
+}
+
+async function sumDirectoryBytes(dir: FileSystemDirectoryHandle): Promise<number> {
+  let total = 0;
+  // @ts-expect-error FileSystemDirectoryHandle.values() is standard in modern browsers
+  for await (const handle of dir.values() as AsyncIterable<FileSystemHandle>) {
+    if (handle.kind === "file") {
+      try {
+        const f = await (handle as FileSystemFileHandle).getFile();
+        total += f.size;
+      } catch {
+        // ignore transient locked file
+      }
+    } else if (handle.kind === "directory") {
+      total += await sumDirectoryBytes(handle as FileSystemDirectoryHandle);
+    }
+  }
+  return total;
+}
+
+/**
+ * Measures ONLY `twain-pwa/` OPFS storage (split into outputs, Pass-1 evidence, prior DBs,
+ * and orphaned scratch from crashed/cancelled runs), alongside the browser origin estimate.
+ */
+export async function inspectTwainStorage(
+  knownRunIds: string[],
+  knownPriorHashes: string[]
+): Promise<TwainStorageBreakdown> {
+  const base = await getStorageInfo();
+  const knownRuns = new Set(knownRunIds);
+  const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
+
+  let outputsBytes = 0;
+  let evidenceBytes = 0;
+  let priorsBytes = 0;
+  let orphanedBytes = 0;
+
+  try {
+    const root = await getDir([], false);
+    // Walk `runs/`
+    try {
+      const runsDir = await root.getDirectoryHandle("runs", { create: false });
+      // @ts-expect-error values() async iterator
+      for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
+        if (entry.kind !== "directory") {
+          const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
+          orphanedBytes += f?.size ?? 0;
+          continue;
+        }
+        const runDir = entry as FileSystemDirectoryHandle;
+        if (!knownRuns.has(runDir.name)) {
+          orphanedBytes += await sumDirectoryBytes(runDir);
+          continue;
+        }
+        try {
+          const outDir = await runDir.getDirectoryHandle("outputs", { create: false });
+          outputsBytes += await sumDirectoryBytes(outDir);
+        } catch {
+          // none
+        }
+        try {
+          const evDir = await runDir.getDirectoryHandle("evidence", { create: false });
+          evidenceBytes += await sumDirectoryBytes(evDir);
+        } catch {
+          // none
+        }
+      }
+    } catch {
+      // no runs dir yet
+    }
+
+    // Walk `priors/`
+    try {
+      const priorsDir = await root.getDirectoryHandle("priors", { create: false });
+      // @ts-expect-error values() async iterator
+      for await (const entry of priorsDir.values() as AsyncIterable<FileSystemHandle>) {
+        if (entry.kind !== "file") continue;
+        const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
+        const sz = f?.size ?? 0;
+        if (knownPriors.has(entry.name)) {
+          priorsBytes += sz;
+        } else {
+          orphanedBytes += sz;
+        }
+      }
+    } catch {
+      // no priors dir yet
+    }
+  } catch {
+    // twain-pwa root doesn't exist yet -> 0 bytes
+  }
+
+  const twainTotalBytes = outputsBytes + evidenceBytes + priorsBytes + orphanedBytes;
+  return {
+    outputsBytes,
+    evidenceBytes,
+    priorsBytes,
+    orphanedBytes,
+    twainTotalBytes,
+    originUsageBytes: base.usageBytes,
+    quotaBytes: base.quotaBytes,
+    persisted: base.persisted,
+  };
+}
+
+/** Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB. */
+export async function sweepOrphanedTwainStorage(
+  knownRunIds: string[],
+  knownPriorHashes: string[]
+): Promise<number> {
+  const knownRuns = new Set(knownRunIds);
+  const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
+  let freed = 0;
+
+  try {
+    const root = await getDir([], false);
+    try {
+      const runsDir = await root.getDirectoryHandle("runs", { create: false });
+      const toRemove: string[] = [];
+      // @ts-expect-error values() async iterator
+      for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
+        if (entry.kind === "directory" && !knownRuns.has(entry.name)) {
+          freed += await sumDirectoryBytes(entry as FileSystemDirectoryHandle);
+          toRemove.push(entry.name);
+        } else if (entry.kind === "file") {
+          const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
+          freed += f?.size ?? 0;
+          toRemove.push(entry.name);
+        }
+      }
+      for (const name of toRemove) {
+        await runsDir.removeEntry(name, { recursive: true });
+      }
+    } catch {
+      // no runs dir
+    }
+
+    try {
+      const priorsDir = await root.getDirectoryHandle("priors", { create: false });
+      const toRemove: string[] = [];
+      // @ts-expect-error values() async iterator
+      for await (const entry of priorsDir.values() as AsyncIterable<FileSystemHandle>) {
+        if (entry.kind === "file" && !knownPriors.has(entry.name)) {
+          const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
+          freed += f?.size ?? 0;
+          toRemove.push(entry.name);
+        }
+      }
+      for (const name of toRemove) {
+        await priorsDir.removeEntry(name);
+      }
+    } catch {
+      // no priors dir
+    }
+  } catch {
+    // nothing to sweep
+  }
+  return freed;
+}
+
+/** Deletes the entire `twain-pwa/` OPFS directory (does not touch other apps on the origin). */
+export async function clearAllTwainOpfs(): Promise<void> {
+  if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(ROOT_DIR, { recursive: true });
+  } catch {
+    // already absent
+  }
+}
+
+export async function getStorageInfo(): Promise<{
+  usageBytes: number;
+  quotaBytes: number;
+  persisted: boolean;
+}> {
+  if (typeof navigator === "undefined" || !navigator.storage?.estimate) {
+    return { usageBytes: 0, quotaBytes: 0, persisted: false };
+  }
+  const [est, persisted] = await Promise.all([
+    navigator.storage.estimate().catch(() => ({ usage: 0, quota: 0 })),
+    navigator.storage.persisted?.().catch(() => false) ?? Promise.resolve(false),
+  ]);
+  return {
+    usageBytes: est.usage ?? 0,
+    quotaBytes: est.quota ?? 0,
+    persisted: Boolean(persisted),
+  };
+}
