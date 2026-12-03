@@ -97,6 +97,16 @@ describe("sweepOrphanedTwainStorage", () => {
     expect(freed).toBe(30);
     expect(fs.list("twain-pwa/runs")).toEqual(["run_checkpointed", "run_saved"]);
   });
+
+  it("keeps a run another tab started or saved after the sweep listed what it knows (asked again before removing)", async () => {
+    const fs = useOpfs();
+    await writeEvidenceBlob("run_saved_elsewhere", "A", bytes(10));
+    await writeEvidenceBlob("run_orphan", "A", bytes(30));
+    // The sweep's lists predate the other tab's save; the recheck sees it.
+    const freed = await sweepOrphanedTwainStorage([], [], [], async () => ["run_saved_elsewhere"]);
+    expect(freed).toBe(30);
+    expect(fs.list("twain-pwa/runs")).toEqual(["run_saved_elsewhere"]);
+  });
 });
 
 describe("inspectTwainStorage", () => {

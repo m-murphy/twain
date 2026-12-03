@@ -114,6 +114,53 @@ async function stored(store: MemoryCheckpointStore, runId: string): Promise<RunC
 }
 
 describe("run controller", () => {
+  it("takes the run's lease before writing its active checkpoint, so no tab sees it as interrupted", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const heldAtWrite: boolean[] = [];
+    const put = store.put.bind(store);
+    store.put = async (cp) => {
+      if (cp.status === "active") heldAtWrite.push(registry.heldNames().includes(`twain-run:${cp.runId}`));
+      await put(cp);
+    };
+    const { controller, runner } = tabOver(store, registry.tab());
+    const done = controller.startNewRun(job("run_l1"), { onProgress: () => {} });
+    await tick();
+    expect(heldAtWrite).toEqual([true]);
+    await runner.calls[0]!.finish();
+    await done;
+  });
+
+  it("lists checkpointed runs and runs any tab holds as in use (for the orphan sweep)", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const other = tabOver(store, registry.tab());
+    const here = tabOver(store, registry.tab());
+    await here.controller.submit([job("run_queued")]);
+    // Another tab holds a run whose checkpoint is already gone (its record is being saved).
+    const lease = await createRunLeases({ locks: registry.tab(), heartbeat: async () => {} }).acquire("run_saving");
+    expect((await other.controller.inUseRunIds()).sort()).toEqual(["run_queued", "run_saving"]);
+    await lease.release();
+  });
+
+  it("re-checks leases per run directory when cleaning temp downloads", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const deleted: string[] = [];
+    const files = {
+      ...opfs,
+      listRunDirIds: async () => ["run_free", "run_started_meanwhile"],
+      deleteRunTempFastqs: async (id: string) => {
+        deleted.push(id);
+        // While the sweep runs, another tab starts the next run.
+        if (id === "run_free") await createRunLeases({ locks: registry.tab(), heartbeat: async () => {} }).acquire("run_started_meanwhile");
+      },
+    };
+    const { controller } = tabOver(store, registry.tab(), new Set(), { files });
+    await controller.recover();
+    expect(deleted).toEqual(["run_free"]);
+  });
+
   it("writes an active checkpoint with the run's config before running, and removes it after saving", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();

@@ -247,6 +247,11 @@ export interface RunController {
   discard(runId: string): Promise<void>;
   /** Every checkpoint's run ID (unreadable ones included), for the orphan sweep and storage figure. */
   checkpointRunIds(): Promise<string[]>;
+  /**
+   * Runs whose OPFS directory must survive an orphan sweep although they may have no saved record
+   * yet: every checkpoint, plus every run a tab holds the lease of (Web Locks, when available).
+   */
+  inUseRunIds(): Promise<string[]>;
   /** Interrupted checkpoints that can continue without the user, oldest first. */
   autoResumable(): Promise<string[]>;
   /** What resuming a stored new-run checkpoint needs now (`null` for unreadable or re-call ones). */
@@ -392,14 +397,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
    * reused), plus `own`: the run this tab is about to resume under its own lease.
    */
   const cleanTempFastqs = async (classified: readonly ClassifiedCheckpoint[], own?: string) => {
-    const held = new Set([
-      ...((await leases.heldAnywhere()) ?? []),
-      ...leases.heldHere(),
-      ...classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId),
-    ]);
-    if (own) held.delete(own);
+    const inUse = new Set(classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId));
     for (const runId of await files.listRunDirIds()) {
-      if (!held.has(runId)) await files.deleteRunTempFastqs(runId);
+      if (runId !== own && inUse.has(runId)) continue;
+      // Asked again per directory: a tab may have started one of these runs since the sweep began.
+      const heldNow = runId !== own && ((await leases.heldAnywhere())?.has(runId) || leases.heldHere().has(runId));
+      if (!heldNow) await files.deleteRunTempFastqs(runId);
     }
   };
 
@@ -538,25 +541,30 @@ export function createRunController(deps: RunControllerDeps): RunController {
   const runLive = async (job: NewRunJob, hooks: RunHooks): Promise<NewRunOutcome> => {
     const lease = await leases.acquire(job.runId);
     try {
-      const entry = await store.get(job.runId);
-      if (entry?.ok && entry.checkpoint.status !== "active") await store.setStatus(job.runId, "active");
-      const { onWaiting: _onWaiting, ...runHooks } = hooks;
-      const outcome = await runWithCheckpoint(job.runId, {
-        ...runHooks,
-        runId: job.runId,
-        runName: job.runName,
-        pairs: job.pairs,
-        panel: job.panel,
-        prior: job.prior,
-        sampleMeta: job.sampleMeta,
-        sampleSheetSources: job.sampleSheetSources,
-        options: job.options,
-      });
-      if (outcome.status === "completed") forget(job.runId);
-      return outcome;
+      return await runLeased(job, hooks);
     } finally {
       await lease.release();
     }
+  };
+
+  /** `runLive` for a caller that already holds the run's lease. */
+  const runLeased = async (job: NewRunJob, hooks: RunHooks): Promise<NewRunOutcome> => {
+    const entry = await store.get(job.runId);
+    if (entry?.ok && entry.checkpoint.status !== "active") await store.setStatus(job.runId, "active");
+    const { onWaiting: _onWaiting, ...runHooks } = hooks;
+    const outcome = await runWithCheckpoint(job.runId, {
+      ...runHooks,
+      runId: job.runId,
+      runName: job.runName,
+      pairs: job.pairs,
+      panel: job.panel,
+      prior: job.prior,
+      sampleMeta: job.sampleMeta,
+      sampleSheetSources: job.sampleSheetSources,
+      options: job.options,
+    });
+    if (outcome.status === "completed") forget(job.runId);
+    return outcome;
   };
 
   const resumeRun = async (
@@ -760,8 +768,14 @@ export function createRunController(deps: RunControllerDeps): RunController {
   return {
     startNewRun: (job, hooks) =>
       exclusive(async () => {
-        await storeJob(job, "active", now());
-        return runLive(job, hooks);
+        // Lease first: no other tab ever sees the `active` checkpoint without its lease (as interrupted).
+        const lease = await leases.acquire(job.runId);
+        try {
+          await storeJob(job, "active", now());
+          return await runLeased(job, hooks);
+        } finally {
+          await lease.release();
+        }
       }),
 
     async recover() {
@@ -791,6 +805,14 @@ export function createRunController(deps: RunControllerDeps): RunController {
 
     async checkpointRunIds() {
       return (await store.list()).map((e) => e.runId);
+    },
+
+    async inUseRunIds() {
+      // Leases before checkpoints: a run holds its lease from before its checkpoint is written until
+      // after it's removed (and its record saved), so a run between states shows in one of them.
+      const held = [...((await leases.heldAnywhere()) ?? []), ...leases.heldHere()];
+      const checkpointed = (await store.list()).map((e) => e.runId);
+      return [...new Set([...held, ...checkpointed])];
     },
 
     autoResumable,

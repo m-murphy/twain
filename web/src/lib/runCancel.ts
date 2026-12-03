@@ -51,3 +51,33 @@ export function calledCompletedMessage(record: Pick<RunRecord, "name" | "sampleN
   }
   return msg;
 }
+
+/**
+ * What Cancel does for the job executing here: ask (Call completed samples now or Discard) when a new
+ * run or resume has finished samples; otherwise stop at once. Cancelling Call completed samples now
+ * itself never asks again (that would restart it): it just stops, and the run stays paused.
+ */
+export function cancelAction(kind: "new-run" | "resume" | "call-completed" | "recall", completed: number): "ask" | "stop" {
+  if (kind === "call-completed" || kind === "recall") return "stop";
+  return completed > 0 ? "ask" : "stop";
+}
+
+/** The notice when Call completed samples now was cancelled: the run keeps its finished samples. */
+export function callCompletedStoppedMessage(runName: string): string {
+  return `Stopped calling ${runName}'s completed samples. Its finished samples are kept; open it from the sidebar.`;
+}
+
+/**
+ * The Running view when this tab runs nothing: queued runs held by a Pause here, waiting for the
+ * tab that owns the queue, or none.
+ */
+export function idleRunningMessage({ held, heldCount, startable }: { held: boolean; heldCount: number; startable: number }): string {
+  if (held && heldCount > 0) {
+    return `The queue is paused here (${heldCount} waiting). Resume a run or start the queue to continue.`;
+  }
+  if (startable > 0) {
+    const runs = startable === 1 ? "run is" : "runs are";
+    return `${startable} queued ${runs} waiting. Another twain tab is running the queue; they start here if that tab closes.`;
+  }
+  return "No runs are queued.";
+}

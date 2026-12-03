@@ -367,11 +367,14 @@ export async function inspectTwainStorage(
 /**
  * Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB.
  * `extraKnownRunIds` keeps run directories that have no saved run record yet (checkpointed runs).
+ * `stillInUse`, when given, is asked once more after the directories are listed and before any is
+ * removed, so a run another tab started (or saved) meanwhile is kept.
  */
 export async function sweepOrphanedTwainStorage(
   knownRunIds: string[],
   knownPriorHashes: string[],
-  extraKnownRunIds: string[] = []
+  extraKnownRunIds: string[] = [],
+  stillInUse?: () => Promise<Iterable<string>>
 ): Promise<number> {
   const knownRuns = new Set([...knownRunIds, ...extraKnownRunIds]);
   const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
@@ -381,20 +384,21 @@ export async function sweepOrphanedTwainStorage(
     const root = await getDir([], false);
     try {
       const runsDir = await root.getDirectoryHandle("runs", { create: false });
-      const toRemove: string[] = [];
+      const toRemove: Array<{ name: string; bytes: number; dir: boolean }> = [];
       // @ts-expect-error values() async iterator
       for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
         if (entry.kind === "directory" && !knownRuns.has(entry.name)) {
-          freed += await sumDirectoryBytes(entry as FileSystemDirectoryHandle);
-          toRemove.push(entry.name);
+          toRemove.push({ name: entry.name, bytes: await sumDirectoryBytes(entry as FileSystemDirectoryHandle), dir: true });
         } else if (entry.kind === "file") {
           const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
-          freed += f?.size ?? 0;
-          toRemove.push(entry.name);
+          toRemove.push({ name: entry.name, bytes: f?.size ?? 0, dir: false });
         }
       }
-      for (const name of toRemove) {
+      const keep = new Set(stillInUse ? await stillInUse() : []);
+      for (const { name, bytes, dir } of toRemove) {
+        if (dir && keep.has(name)) continue;
         await runsDir.removeEntry(name, { recursive: true });
+        freed += bytes;
       }
     } catch {
       // no runs dir

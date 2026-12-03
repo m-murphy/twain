@@ -15,7 +15,14 @@ import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
-import { calledCompletedMessage, cancelledMessage, type CancelChoice as CancelChoiceKind } from "./lib/runCancel";
+import {
+  callCompletedStoppedMessage,
+  calledCompletedMessage,
+  cancelAction,
+  cancelledMessage,
+  idleRunningMessage,
+  type CancelChoice as CancelChoiceKind,
+} from "./lib/runCancel";
 import {
   createRunController,
   RunInputsMissingError,
@@ -312,12 +319,19 @@ export function App() {
   /** Set while a resume waits for the browser to come online (ENA). */
   const [waitingRun, setWaitingRun] = useState<{ runName: string } | null>(null);
   const runningRef = useRef(false);
+  /** `runningRef` as state: this tab is taking or running a job (the Running view's empty state). */
+  const [drainBusy, setDrainBusy] = useState(false);
   /** Soft stop (Pause) for the executing new run or resume; null when it can't be paused. */
   const stopRef = useRef<AbortController | null>(null);
   const [pausable, setPausable] = useState(false);
   const [pausing, setPausing] = useState(false);
   /** The checkpointed job executing here (Cancel asks the controller how many samples finished). */
-  const currentJobRef = useRef<{ runId: string; runName: string } | null>(null);
+  const currentJobRef = useRef<{ runId: string; runName: string; kind: QueuedRun["kind"] } | null>(null);
+  /**
+   * Startup found startable queued runs: the route it landed on (as JSON), so the Running view opens
+   * only once this tab actually takes a job (another tab may own the queue) and the user hasn't moved.
+   */
+  const landOnRunningRef = useRef<string | null>(null);
   /** What the user chose in the cancel dialog, by run ID, read once the aborted job settles. */
   const cancelChoicesRef = useRef(new Map<string, CancelChoiceKind>());
   /** The cancel dialog for the job executing here, while it's open. */
@@ -594,7 +608,11 @@ export function App() {
           // Land on the interrupted (else queued) run that needs the user, so its resume card shows.
           navigateRoute({ kind: "checkpoint", runId: needsYou }, "replace");
         } else if (startsNow && free) {
-          navigateRoute({ kind: "running" }, "replace");
+          // The Running view opens when this tab takes a job (the drainer below); until then, and
+          // for good when another tab owns the queue, the usual landing page shows.
+          const landing = defaultRoute(r);
+          landOnRunningRef.current = JSON.stringify(landing);
+          navigateRoute(landing, "replace");
         } else if (!current.hasExplicitHash) {
           navigateRoute(defaultRoute(r), "replace");
         } else if (shown.kind === "run" && !r.some((run) => run.id === shown.runId)) {
@@ -726,7 +744,7 @@ export function App() {
     abortRef.current = ac;
     const stop = new AbortController();
     const checkpointed = job.kind !== "recall";
-    if (checkpointed) currentJobRef.current = { runId: job.runId, runName: job.runName };
+    if (checkpointed) currentJobRef.current = { runId: job.runId, runName: job.runName, kind: job.kind };
     if (job.kind === "new-run" || job.kind === "resume") {
       stopRef.current = stop;
       setPausable(true);
@@ -814,6 +832,10 @@ export function App() {
     } catch (err) {
       if (isAbortError(err) && !checkpointed) {
         notify(`Cancelled ${job.runName}`);
+      } else if (isAbortError(err) && job.kind === "call-completed") {
+        // Cancelling Call completed samples now only stops it: the run stays paused with its
+        // finished samples, and its card offers the same choices again.
+        notify(callCompletedStoppedMessage(job.runName));
       } else if (isAbortError(err)) {
         // Finished samples wait in a paused checkpoint for the choice; with none, nothing is asked.
         const choice = cancelChoicesRef.current.get(job.runId) ?? "discard";
@@ -851,6 +873,7 @@ export function App() {
       setPausedRun(null);
       setWaitingRun(null);
       runningRef.current = false;
+      setDrainBusy(false);
       setActiveRun(null);
       setDrainTick((t) => t + 1);
       // A failed run keeps its checkpoint, paused with the error ("Failed: …" on its card).
@@ -864,6 +887,7 @@ export function App() {
   useEffect(() => {
     if (!drainReadyRef.current || runningRef.current) return;
     runningRef.current = true;
+    setDrainBusy(true);
     void (async () => {
       let job: QueuedRun | null = null;
       try {
@@ -871,21 +895,29 @@ export function App() {
       } catch (err) {
         notify(err instanceof Error ? err.message : "Couldn't read the run queue");
       }
+      const landing = landOnRunningRef.current;
+      landOnRunningRef.current = null;
       if (!job) {
         runningRef.current = false;
+        setDrainBusy(false);
         void refreshCheckpoints();
         return;
       }
+      // Startup wanted the Running view: open it now that this tab really runs something.
+      if (landing !== null && JSON.stringify(routeRef.current) === landing) navigateRoute({ kind: "running" }, "replace");
       await runQueuedJob(job);
     })();
-  }, [drainTick, controller, notify, refreshCheckpoints, runQueuedJob]);
+  }, [drainTick, controller, notify, refreshCheckpoints, runQueuedJob, navigateRoute]);
 
   /** Cancel: asks first when the executing run has finished samples, otherwise cancels at once. */
   const handleCancelRun = useCallback(async () => {
     const current = currentJobRef.current;
-    const completed = current ? await controller.completedCount(current.runId).catch(() => 0) : 0;
-    if (current && completed > 0 && currentJobRef.current === current) setCancelPrompt({ runId: current.runId, completed });
-    else abortRef.current?.abort();
+    // Call completed samples now has nothing to choose between: cancelling it just stops it (paused).
+    const completed =
+      current && current.kind !== "call-completed" ? await controller.completedCount(current.runId).catch(() => 0) : 0;
+    if (current && cancelAction(current.kind, completed) === "ask" && currentJobRef.current === current) {
+      setCancelPrompt({ runId: current.runId, completed });
+    } else abortRef.current?.abort();
   }, [controller]);
 
   const handleCancelChoice = useCallback(
@@ -1343,15 +1375,20 @@ export function App() {
   }, [runs, notify, refreshStorage]);
 
   const handleSweepOrphans = useCallback(async () => {
-    // Checkpointed runs aren't orphans: their evidence is what resume needs.
+    // Checkpointed runs and runs a tab holds aren't orphans: their evidence is what resume needs.
+    // Read fresh from IndexedDB (another tab may have saved a run since this tab listed them), and
+    // the in-use runs before the saved ones: a finishing run saves its record before it lets go.
+    const inUse = await controller.inUseRunIds();
+    const [savedIds, savedPriors] = await Promise.all([listRunIds(), listPriors()]);
     const freed = await sweepOrphanedTwainStorage(
-      runsRef.current.map((r) => r.id),
-      priorsRef.current.map((p) => p.contentHash),
-      await controller.checkpointRunIds()
+      savedIds,
+      savedPriors.map((p) => p.contentHash),
+      inUse,
+      async () => [...(await controller.inUseRunIds()), ...(await listRunIds())]
     );
     await refreshStorage();
     notify(`Cleaned ${(freed / (1024 * 1024)).toFixed(1)} MB of orphaned scratch files`);
-  }, [notify, refreshStorage, navigateRoute, controller]);
+  }, [notify, refreshStorage, controller]);
 
   const handleDiscardCheckpoint = useCallback(
     async (runId: string) => {
@@ -1429,7 +1466,7 @@ export function App() {
         ? "Persistent browser storage granted"
         : "Browser kept standard storage (install the PWA for persistence)"
     );
-  }, [notify, refreshStorage, navigateRoute]);
+  }, [notify, refreshStorage]);
 
   const handleClearAllData = useCallback(async () => {
     // Clearing the database below removes the queued checkpoints anyway.
@@ -1667,6 +1704,15 @@ export function App() {
                 <button type="button" className="btn danger sm" onClick={() => void handleCancelRun()}>
                   Cancel
                 </button>
+              </div>
+            </div>
+          )}
+
+          {route.kind === "running" && !activeRun && !waitingRun && !drainBusy && (
+            <div className="card" role="status" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="page-title">Nothing is running in this tab</div>
+              <div style={{ fontSize: 13, color: "var(--fg-2)" }}>
+                {idleRunningMessage({ held: queueHeld, heldCount, startable: startableCount })}
               </div>
             </div>
           )}
