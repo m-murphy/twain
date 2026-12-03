@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { createHash, createHmac } from "node:crypto";
 import { canonicalize, presignUrl } from "../src/lib/s3/sigv4";
 
 /** The AWS docs' example credentials ("Authenticating Requests: Using Query Parameters"). */
@@ -33,15 +32,18 @@ describe("presignUrl", () => {
 });
 
 /**
- * Independent signature check: Node's own HMAC/SHA-256 over a literal canonical request taken
- * from the SigV4 rules, not from the code under test.
+ * Independent signature check: raw WebCrypto HMAC/SHA-256 over a literal canonical request written
+ * out from the SigV4 rules, not produced by the code under test.
  */
-function nodeSignature(secret: string, scope: string, amzDateStr: string, canonicalRequest: string): string {
+async function referenceSignature(secret: string, scope: string, amzDateStr: string, canonicalRequest: string): Promise<string> {
+  const enc = new TextEncoder();
+  const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+  const h = async (key: ArrayBuffer | Uint8Array<ArrayBuffer>, data: string) =>
+    crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), enc.encode(data));
   const [date, region, service] = scope.split("/") as [string, string, string];
-  const h = (key: Buffer | string, data: string) => createHmac("sha256", key).update(data, "utf8").digest();
-  const key = h(h(h(h(`AWS4${secret}`, date), region), service), "aws4_request");
-  const sts = ["AWS4-HMAC-SHA256", amzDateStr, scope, createHash("sha256").update(canonicalRequest, "utf8").digest("hex")].join("\n");
-  return createHmac("sha256", key).update(sts, "utf8").digest("hex");
+  const key = await h(await h(await h(await h(enc.encode(`AWS4${secret}`), date), region), service), "aws4_request");
+  const hashed = hex(await crypto.subtle.digest("SHA-256", enc.encode(canonicalRequest)));
+  return hex(await h(key, ["AWS4-HMAC-SHA256", amzDateStr, scope, hashed].join("\n")));
 }
 
 const AUG_30_2015 = Date.UTC(2015, 7, 30, 12, 36, 0);
@@ -90,7 +92,7 @@ describe("canonicalize (SigV4 test-suite canonicalisation cases, S3 rules)", () 
     const path = "/example bucket//ሴ~.fastq.gz";
     const url = await presignUrl({ ...base, path });
     const canonicalRequest = `GET\n/example%20bucket//%E1%88%B4~.fastq.gz\n${AUTH_QUERY}\nhost:example.amazonaws.com\n\nhost\nUNSIGNED-PAYLOAD`;
-    const sig = nodeSignature(AWS_EXAMPLE.secretAccessKey, "20150830/us-east-1/s3/aws4_request", "20150830T123600Z", canonicalRequest);
+    const sig = await referenceSignature(AWS_EXAMPLE.secretAccessKey, "20150830/us-east-1/s3/aws4_request", "20150830T123600Z", canonicalRequest);
     expect(url).toBe(`https://example.amazonaws.com/example%20bucket//%E1%88%B4~.fastq.gz?${AUTH_QUERY}&X-Amz-Signature=${sig}`);
   });
 
@@ -100,7 +102,7 @@ describe("canonicalize (SigV4 test-suite canonicalisation cases, S3 rules)", () 
     const query =
       AUTH_QUERY.replace("&X-Amz-SignedHeaders", "&X-Amz-Security-Token=FQoGZXIvYXdzE%2B%2Ftoken%3D%3D&X-Amz-SignedHeaders");
     const canonicalRequest = `GET\n/k\n${query}\nhost:example.amazonaws.com\n\nhost\nUNSIGNED-PAYLOAD`;
-    const sig = nodeSignature(AWS_EXAMPLE.secretAccessKey, "20150830/us-east-1/s3/aws4_request", "20150830T123600Z", canonicalRequest);
+    const sig = await referenceSignature(AWS_EXAMPLE.secretAccessKey, "20150830/us-east-1/s3/aws4_request", "20150830T123600Z", canonicalRequest);
     expect(url).toBe(`https://example.amazonaws.com/k?${query}&X-Amz-Signature=${sig}`);
   });
 
@@ -118,7 +120,7 @@ describe("canonicalize (SigV4 test-suite canonicalisation cases, S3 rules)", () 
       "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20150830%2Fauto%2Fs3%2Faws4_request" +
       "&X-Amz-Date=20150830T123600Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host";
     const canonicalRequest = `PUT\n/bucket/out.tsv\n${query}\nhost:0123abcd.r2.cloudflarestorage.com\n\nhost\nUNSIGNED-PAYLOAD`;
-    const sig = nodeSignature(AWS_EXAMPLE.secretAccessKey, "20150830/auto/s3/aws4_request", "20150830T123600Z", canonicalRequest);
+    const sig = await referenceSignature(AWS_EXAMPLE.secretAccessKey, "20150830/auto/s3/aws4_request", "20150830T123600Z", canonicalRequest);
     expect(url).toBe(`https://0123abcd.r2.cloudflarestorage.com/bucket/out.tsv?${query}&X-Amz-Signature=${sig}`);
   });
 
