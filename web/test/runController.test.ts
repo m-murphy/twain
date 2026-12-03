@@ -1436,6 +1436,28 @@ describe("the persisted queue", () => {
     expect(await drainOne(reloaded)).toBe("run_4");
   });
 
+  it("a Pause in tab A frees the queue: tab B submits a run and drains it", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const a = tabOver(store, registry.tab());
+    const b = tabOver(store, registry.tab());
+    await a.controller.submit([job("run_a")]);
+    const first = await a.controller.next();
+    expect(registry.heldNames()).toContain("twain-queue-owner");
+    const stopped = first!.run({ onProgress: () => {}, stopSignal: new AbortController().signal });
+    await tick();
+    a.runner.calls[0]!.pause();
+    await stopped;
+    // The app asks for the next job after every run; a held queue answers null and lets go of the lock.
+    expect(await a.controller.next()).toBeNull();
+    await tick();
+    expect(registry.heldNames()).not.toContain("twain-queue-owner");
+
+    await b.controller.submit([job("run_b")]);
+    expect(await drainOne(b)).toBe("run_b");
+    expect(b.runner.calls.map((c) => c.args.runId)).toEqual(["run_b"]);
+  });
+
   it("after a reload, names the interrupted run that needs the user first, else the first queued one", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();

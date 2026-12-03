@@ -847,7 +847,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
     queue: () => queueEntries(),
 
     async next() {
-      if (held) return null;
+      if (held) {
+        // A paused tab isn't draining: let another tab own the queue meanwhile.
+        releaseOwner?.();
+        releaseOwner = null;
+        return null;
+      }
       for (const e of await queueEntries()) {
         if (e.needsInput) continue;
         const at = front.findIndex((f) => f.runId === e.runId);
