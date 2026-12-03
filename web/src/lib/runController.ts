@@ -12,7 +12,10 @@
  * Pause: the caller's `hooks.stopSignal` reaches the runner as a soft stop; when the runner returns
  * `paused` the checkpoint is saved as `paused` before the lease is released, so no tab ever sees it
  * as interrupted. A paused run never auto-resumes; `resume()` continues it like an interrupted one.
- * Later tickets add cancel-choice and the persisted queue here.
+ * Cancel: an abort with completed samples keeps the checkpoint as `paused` (lease released) for the
+ * user's choice: `callCompleted()` runs Pass 2 over the finished samples under the same run ID, and
+ * `discard()` frees everything. An abort with none discards at once.
+ * Later tickets add the persisted queue here.
  */
 import type { ExecuteNewRunArgs, NewRunOutcome } from "../engine/runner";
 import type { MergedPanelPayload } from "../panels/catalog";
@@ -29,6 +32,7 @@ import type {
 import { abortError, isAbortError } from "./abort";
 import type { LocalFolderSelection } from "./localFolder";
 import {
+  checkpointProgress,
   everyLocalMateHasPath,
   newRunCheckpoint,
   resumeOf,
@@ -126,6 +130,12 @@ export type ResumeOutcome =
   /** It can't continue without the user; it stays where it is. `unmet` is what `bindings` left open. */
   | { status: "needs-input"; plan: ResumePlan; unmet: ResumeRequirement[] };
 
+/** How a `callCompleted()` call ended. */
+export type CallCompletedOutcome =
+  | { status: "completed"; record: RunRecord }
+  /** No finished sample's evidence was left, so the run was discarded instead. */
+  | { status: "discarded" };
+
 export interface RunControllerDeps {
   store: CheckpointStore;
   leases: RunLeases;
@@ -174,6 +184,15 @@ export interface RunController {
    * other requirements are left.
    */
   resume(runId: string, hooks: RunHooks, bindings?: ResumeBindings): Promise<ResumeOutcome>;
+  /** Completed samples in the run's checkpoint (0 when there's none): whether Cancel offers a choice. */
+  completedCount(runId: string): Promise<number>;
+  /**
+   * Cancel -> Call completed samples now, for a paused or interrupted checkpoint (a cancelled run is
+   * paused). Under the run's lease it verifies the evidence, then runs Pass 2 over the completed
+   * samples only (`subset: "completed-only"`); the rest are recorded as not processed and the
+   * checkpoint is removed once the record is saved. With no usable evidence it discards the run.
+   */
+  callCompleted(runId: string, hooks: Omit<RunHooks, "stopSignal" | "onWaiting">): Promise<CallCompletedOutcome>;
 }
 
 export function createRunController(deps: RunControllerDeps): RunController {
@@ -215,9 +234,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
       if (outcome.status === "paused") await store.setStatus(runId, "paused");
       return outcome;
     } catch (err) {
-      // Cancel still discards everything until the cancel choice (ticket 06) lands. Any other
-      // failure keeps the checkpoint, so the run shows as interrupted.
-      if (isAbortError(err)) await discardFiles(runId);
+      // Cancel: finished samples wait (paused, so nothing auto-resumes them) for the user's choice;
+      // with none there's nothing to choose. Any other failure keeps the checkpoint (interrupted).
+      if (isAbortError(err)) {
+        if ((await completedCount(runId)) > 0) await store.setStatus(runId, "paused");
+        else await discardFiles(runId);
+      }
       throw err;
     }
   };
@@ -229,6 +251,37 @@ export function createRunController(deps: RunControllerDeps): RunController {
       deps.savedRunIds(),
     ]);
     return classifyCheckpoints(entries, { heldHere: leases.heldHere(), heldAnywhere, savedRunIds, now: now() });
+  };
+
+  const completedCount = async (runId: string): Promise<number> => {
+    const entry = await store.get(runId);
+    return entry?.ok ? checkpointProgress(entry.checkpoint).completed : 0;
+  };
+
+  /** A paused or interrupted new-run checkpoint, under this tab's lease, with damaged evidence dropped. */
+  const leaseStopped = async (runId: string) => {
+    const current = (await classify()).find((c) => c.runId === runId);
+    if (!current) throw new Error(`There's no saved progress for run ${runId}.`);
+    if (current.state === "running-elsewhere") throw new LeaseHeldError(runId);
+    if (current.state !== "interrupted" && current.state !== "paused") {
+      throw new Error(`Run ${runId} can't be resumed (${current.state}).`);
+    }
+    const lease = await leases.acquire(runId);
+    try {
+      const entry = await store.get(runId);
+      if (!entry?.ok || entry.checkpoint.job !== "new-run") throw new Error(`Run ${runId} can't be resumed.`);
+      let cp: NewRunCheckpoint = entry.checkpoint;
+      const expected = Object.fromEntries(Object.entries(cp.completed).map(([s, d]) => [s, d.evidenceByteLength]));
+      const damaged = await files.verifyRunEvidence(runId, expected);
+      if (damaged.length > 0) {
+        cp = withEvidenceMissing(cp, damaged, now()) as NewRunCheckpoint;
+        await store.put(cp);
+      }
+      return { state: current.state, cp, lease };
+    } catch (err) {
+      await lease.release();
+      throw err;
+    }
   };
 
   const discardFiles = async (runId: string) => {
@@ -334,24 +387,9 @@ export function createRunController(deps: RunControllerDeps): RunController {
 
     resume: (runId, { onWaiting, ...hooks }, bindings = {}) =>
       exclusive(async () => {
-        const current = (await classify()).find((c) => c.runId === runId);
-        if (!current) throw new Error(`There's no saved progress for run ${runId}.`);
-        if (current.state === "running-elsewhere") throw new LeaseHeldError(runId);
-        if (current.state !== "interrupted" && current.state !== "paused") {
-          throw new Error(`Run ${runId} can't be resumed (${current.state}).`);
-        }
-        const lease = await leases.acquire(runId);
+        const { state, cp, lease } = await leaseStopped(runId);
         try {
-          const entry = await store.get(runId);
-          if (!entry?.ok || entry.checkpoint.job !== "new-run") throw new Error(`Run ${runId} can't be resumed.`);
-          let cp: NewRunCheckpoint = entry.checkpoint;
-          const expected = Object.fromEntries(Object.entries(cp.completed).map(([s, d]) => [s, d.evidenceByteLength]));
-          const damaged = await files.verifyRunEvidence(runId, expected);
-          if (damaged.length > 0) {
-            cp = withEvidenceMissing(cp, damaged, now()) as NewRunCheckpoint;
-            await store.put(cp);
-          }
-          const c: PlannableCheckpoint = { runId, state: current.state, checkpoint: cp };
+          const c: PlannableCheckpoint = { runId, state, checkpoint: cp };
           let plan = await planFor(c);
           let unmet = unmetRequirements(plan.requirements, bindings);
           if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
@@ -388,6 +426,39 @@ export function createRunController(deps: RunControllerDeps): RunController {
             options: cp.options,
             resume: resumeOf(cp),
           });
+        } finally {
+          await lease.release();
+        }
+      }),
+
+    completedCount,
+
+    callCompleted: (runId, hooks) =>
+      exclusive(async (): Promise<CallCompletedOutcome> => {
+        const { cp, lease } = await leaseStopped(runId);
+        try {
+          if (Object.keys(cp.completed).length === 0) {
+            await discardFiles(runId);
+            return { status: "discarded" };
+          }
+          const { panel, prior } = await deps.resolveRun(cp);
+          await files.deleteRunTempFastqs(runId);
+          if (cp.status !== "active") await store.setStatus(runId, "active");
+          const outcome = await runWithCheckpoint(runId, {
+            ...hooks,
+            runId,
+            runName: cp.runName,
+            pairs: cp.pairs,
+            panel,
+            prior,
+            sampleMeta: cp.sampleMeta,
+            sampleSheetSources: cp.sampleSheetSources,
+            options: cp.options,
+            resume: resumeOf(cp),
+            subset: "completed-only",
+          });
+          if (outcome.status !== "completed") throw new Error(`Run ${runId} stopped before its record was saved.`);
+          return outcome;
         } finally {
           await lease.release();
         }

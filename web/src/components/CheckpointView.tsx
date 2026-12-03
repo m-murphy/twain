@@ -14,6 +14,7 @@ import {
   type ReconnectRequirement,
   type ResumePlan,
 } from "../lib/runRecovery";
+import { CancelChoice } from "./CancelChoice";
 import { RebindResult } from "./RebindResult";
 
 type Provider = ReconnectRequirement["provider"];
@@ -31,6 +32,8 @@ interface CheckpointViewProps {
    * buttons met every reconnect requirement.
    */
   onResume?: (runId: string, bindings?: ResumeBindings) => void;
+  /** Cancel -> Call completed samples now: Pass 2 over the finished samples, saved as a run record. */
+  onCallCompleted?: (runId: string) => void;
 }
 
 function explanation(c: ClassifiedCheckpoint): string {
@@ -51,7 +54,14 @@ function explanation(c: ClassifiedCheckpoint): string {
 }
 
 /** The resume card for a paused, interrupted or unreadable run checkpoint. */
-export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHandle, onResume }: CheckpointViewProps) {
+export function CheckpointView({
+  checkpoint: c,
+  onDiscard,
+  loadPlan,
+  loadDirHandle,
+  onResume,
+  onCallCompleted,
+}: CheckpointViewProps) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -108,6 +118,9 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHand
   const waitingForNetwork = Boolean(plan?.requirements.some((r) => r.kind === "online"));
   const userSteps = plan?.requirements.filter((r) => r.kind !== "online" && r.kind !== "blocked") ?? [];
   const canResume = Boolean(onResume) && resumable && plan !== null && !blocked && userSteps.length === 0;
+  // Cancel offers the choice when there are finished samples to call (and their panel and prior exist).
+  const canCallCompleted =
+    Boolean(onCallCompleted) && resumable && cp?.job === "new-run" && plan !== null && !blocked && (progress?.completed ?? 0) > 0;
   const permissionStep = userSteps.find((r) => r.kind === "local-permission");
   // Folder access is offered when it's the only thing the user has to do.
   const canAllowAccess =
@@ -267,7 +280,15 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHand
                 Resume
               </button>
             )}
-            {confirm ? (
+            {confirm && canCallCompleted ? (
+              <CancelChoice
+                completed={progress!.completed}
+                keepLabel="Keep"
+                busy={busy}
+                onChoose={(choice) => (choice === "discard" ? void discard() : onCallCompleted?.(c.runId))}
+                onKeep={() => setConfirm(false)}
+              />
+            ) : confirm ? (
               <>
                 <span style={{ fontSize: 12, color: "var(--err)" }}>
                   Delete this run's finished samples and downloads?
@@ -287,7 +308,7 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHand
               </>
             ) : (
               <button type="button" className="btn danger sm" onClick={() => setConfirm(true)}>
-                Discard
+                {canCallCompleted ? "Cancel run" : "Discard"}
               </button>
             )}
           </div>

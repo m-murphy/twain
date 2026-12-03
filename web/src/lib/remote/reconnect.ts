@@ -6,6 +6,7 @@
  */
 import type { PausedState } from "../../engine/remoteDispatch";
 import type { RemoteFastqFile, RemoteFastqKind } from "../../types";
+import { cancelledMessage, type CancelChoice } from "../runCancel";
 
 /** What a reconnect is for: the descriptors that must be readable afterwards (for example the BaseSpace projects or S3 connections they name). */
 export interface ReconnectTarget {
@@ -85,16 +86,23 @@ export async function reconnectForResume<P extends RemoteFastqKind>(
   return reconnected;
 }
 
-/** The notice after the user cancels a run that was paused for re-authorisation. */
+/**
+ * The notice after the user cancels a run that was paused for re-authorisation: what happened to
+ * its `completed` finished samples (`choice`).
+ */
 export function cancelledWhilePausedMessage({
   runName,
   paused,
+  choice,
+  completed,
   lookup = getReconnect,
 }: {
   runName: string;
   paused: Pick<PausedState, "providerKind">;
+  choice: CancelChoice;
+  completed: number;
   lookup?: ReconnectLookup;
 }): string {
   const label = lookup(paused.providerKind)?.label ?? paused.providerKind;
-  return `Cancelled ${runName} while it was waiting for you to reconnect ${label}. The run wasn't saved, and its temporary downloads were removed.`;
+  return cancelledMessage({ runName, choice, completed, waitingFor: label });
 }

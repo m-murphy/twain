@@ -8,6 +8,7 @@ import type { MergedPanelPayload } from "../panels/catalog";
 import { saveRun } from "../storage/db";
 import type { RunCheckpointSink } from "../storage/checkpointStore";
 import type { FailedSample, ResumablePair, RunResume } from "../lib/runCheckpoint";
+import { NOT_PROCESSED_MESSAGE } from "../lib/runCancel";
 import {
   deleteRunEvidence,
   deleteRunTempFastqs,
@@ -536,6 +537,12 @@ export interface ExecuteNewRunArgs {
    * the run returns `{ status: "paused" }` without saving a record. Once saving starts it's ignored.
    */
   stopSignal?: AbortSignal;
+  /**
+   * `"completed-only"` (Cancel -> Call completed samples now, with `resume`): nothing is dispatched;
+   * Pass 2 runs over the completed samples and every other sample is recorded in `failedSamples`
+   * as `NOT_PROCESSED_MESSAGE` (`lib/runCancel.ts`).
+   */
+  subset?: "completed-only";
 }
 
 /** How `executeNewRun` ended: a saved record, or paused by `stopSignal` (the checkpoint holds the progress). */
@@ -570,6 +577,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
   const allPairs = args.pairs.map(normalizePairInputs);
   const carriedFailures = new Map((resume?.failedSamples ?? []).map((f) => [f.sample, f.error]));
   const carriedDone = (sample: string) => !carriedFailures.has(sample) && Boolean(resume?.completed[sample]);
+  if (args.subset === "completed-only") {
+    for (const p of allPairs) {
+      if (!carriedDone(p.sample) && !carriedFailures.has(p.sample)) carriedFailures.set(p.sample, NOT_PROCESSED_MESSAGE);
+    }
+  }
   // Earlier failures aren't retried; they're merged back into `failedSamples` at the end.
   const candidatePairs = allPairs.filter((p) => !carriedFailures.has(p.sample));
   const toDispatch = candidatePairs.filter((p) => !carriedDone(p.sample));
