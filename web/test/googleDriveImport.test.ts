@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GoogleApiError } from "../src/lib/google/errors";
+import { driveFolderImportSource, drivePickedImportSource } from "../src/lib/google/driveImport";
 import { downloadDriveFile, listFolderChildren } from "../src/lib/google/rest/drive";
 
 const noSleep = { sleep: async () => {}, random: () => 0 };
@@ -60,5 +61,57 @@ describe("Drive file download", () => {
     );
     expect(await downloadDriveFile(drive.deps, { fileId: "f1", resourceKey: "rk" })).toEqual(new Uint8Array([1, 2, 3]));
     expect(drive.calls[0]!.headers.get("X-Goog-Drive-Resource-Keys")).toBe("f1/rk");
+  });
+});
+
+describe("Drive export folder as an import source", () => {
+  const FOLDER = "application/vnd.google-apps.folder";
+  const tree: Record<string, { id: string; name: string; mimeType: string; size?: string }[]> = {
+    exp: [
+      { id: "m", name: "twain_run.json", mimeType: "application/json", size: "3" },
+      { id: "c", name: "calls.tsv", mimeType: "text/tab-separated-values", size: "2" },
+      { id: "ev", name: "evidence", mimeType: FOLDER },
+      { id: "junk", name: "notes", mimeType: FOLDER },
+    ],
+    ev: [{ id: "s1", name: "S1.tpe1", mimeType: "application/octet-stream", size: "4" }],
+    junk: [{ id: "n", name: "readme.txt", mimeType: "text/plain" }],
+  };
+  const bodies: Record<string, Uint8Array> = { m: new Uint8Array([1, 2, 3]), s1: new Uint8Array([9, 9, 9, 9]) };
+  const drive = () =>
+    fakeDrive((url) => {
+      if (url.pathname === "/drive/v3/files") {
+        const parent = /^'(.+)' in parents/.exec(url.searchParams.get("q") ?? "")?.[1] ?? "";
+        return json({ files: tree[parent] ?? [] });
+      }
+      const body = bodies[url.pathname.split("/").pop()!];
+      return body ? new Response(body, { status: 200 }) : undefined;
+    });
+
+  it("maps a picked export folder to relative paths, descending into evidence/", async () => {
+    const d = drive();
+    const source = await driveFolderImportSource(d.deps, { folderId: "exp" });
+    expect(source.provider).toBe("gdrive");
+    expect(source.locator).toBe("exp");
+    expect([...source.paths].sort()).toEqual(["calls.tsv", "evidence/S1.tpe1", "twain_run.json"]);
+    expect(await source.read("evidence/S1.tpe1")).toEqual(new Uint8Array([9, 9, 9, 9]));
+    // Only the evidence subfolder is listed, not unrelated folders.
+    expect(d.calls.some((c) => c.url.searchParams.get("q")?.startsWith("'junk'"))).toBe(false);
+  });
+
+  it("builds a source from files picked inside a shared folder, listing a picked evidence folder", async () => {
+    const d = drive();
+    const source = await drivePickedImportSource(d.deps, [
+      { id: "m", name: "twain_run.json", mimeType: "application/json", parentId: "exp" },
+      { id: "c", name: "calls.tsv", mimeType: "text/tab-separated-values", parentId: "exp" },
+      { id: "ev", name: "evidence", mimeType: FOLDER, parentId: "exp" },
+    ]);
+    expect(source.locator).toBe("exp");
+    expect([...source.paths].sort()).toEqual(["calls.tsv", "evidence/S1.tpe1", "twain_run.json"]);
+    expect(await source.read("twain_run.json")).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it("rejects reading a path the folder doesn't have", async () => {
+    const source = await driveFolderImportSource(drive().deps, { folderId: "exp" });
+    await expect(source.read("allele_data.txt")).rejects.toThrow(/allele_data\.txt/);
   });
 });
