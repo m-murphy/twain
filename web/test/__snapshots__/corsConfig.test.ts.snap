@@ -1,0 +1,233 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`generateCorsConfig snapshots > aws read-only 1`] = `
+"## S3 CORS configuration (cors.json)
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": [
+        "https://twain.eppi.center"
+      ],
+      "AllowedMethods": [
+        "GET",
+        "HEAD"
+      ],
+      "AllowedHeaders": [
+        "Range"
+      ],
+      "ExposeHeaders": [
+        "Content-Range",
+        "Content-Length",
+        "ETag"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+
+## Apply with the AWS CLI
+aws s3api put-bucket-cors --bucket my-bucket --cors-configuration file://cors.json"
+`;
+
+exports[`generateCorsConfig snapshots > aws read-write 1`] = `
+"## S3 CORS configuration (cors.json)
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": [
+        "https://twain.eppi.center"
+      ],
+      "AllowedMethods": [
+        "GET",
+        "HEAD",
+        "PUT"
+      ],
+      "AllowedHeaders": [
+        "Range",
+        "Content-Type",
+        "x-amz-*"
+      ],
+      "ExposeHeaders": [
+        "Content-Range",
+        "Content-Length",
+        "ETag"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+
+## Apply with the AWS CLI
+aws s3api put-bucket-cors --bucket my-bucket --cors-configuration file://cors.json"
+`;
+
+exports[`generateCorsConfig snapshots > gcs read-only 1`] = `
+"## GCS cors.json (cors.json)
+[
+  {
+    "origin": [
+      "https://twain.eppi.center"
+    ],
+    "method": [
+      "GET",
+      "HEAD"
+    ],
+    "responseHeader": [
+      "Range",
+      "Content-Range",
+      "Content-Length",
+      "ETag"
+    ],
+    "maxAgeSeconds": 3600
+  }
+]
+
+## Apply with gcloud
+gcloud storage buckets update gs://my-bucket --cors-file=cors.json"
+`;
+
+exports[`generateCorsConfig snapshots > gcs read-write 1`] = `
+"## GCS cors.json (cors.json)
+[
+  {
+    "origin": [
+      "https://twain.eppi.center"
+    ],
+    "method": [
+      "GET",
+      "HEAD",
+      "PUT"
+    ],
+    "responseHeader": [
+      "Range",
+      "Content-Type",
+      "Content-Range",
+      "Content-Length",
+      "ETag"
+    ],
+    "maxAgeSeconds": 3600
+  }
+]
+
+## Apply with gcloud
+gcloud storage buckets update gs://my-bucket --cors-file=cors.json"
+`;
+
+exports[`generateCorsConfig snapshots > minio read-only 1`] = `
+"## S3 CORS configuration (cors.json)
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": [
+        "https://twain.eppi.center"
+      ],
+      "AllowedMethods": [
+        "GET",
+        "HEAD"
+      ],
+      "AllowedHeaders": [
+        "Range"
+      ],
+      "ExposeHeaders": [
+        "Content-Range",
+        "Content-Length",
+        "ETag"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+
+## Apply with the AWS CLI
+aws s3api put-bucket-cors --endpoint-url https://YOUR-MINIO-HOST --bucket my-bucket --cors-configuration file://cors.json
+
+## Or allow the origin server-wide with mc
+mc admin config set ALIAS api cors_allow_origin="https://twain.eppi.center"
+mc admin service restart ALIAS"
+`;
+
+exports[`generateCorsConfig snapshots > minio read-write 1`] = `
+"## S3 CORS configuration (cors.json)
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": [
+        "https://twain.eppi.center"
+      ],
+      "AllowedMethods": [
+        "GET",
+        "HEAD",
+        "PUT"
+      ],
+      "AllowedHeaders": [
+        "Range",
+        "Content-Type",
+        "x-amz-*"
+      ],
+      "ExposeHeaders": [
+        "Content-Range",
+        "Content-Length",
+        "ETag"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+
+## Apply with the AWS CLI
+aws s3api put-bucket-cors --endpoint-url https://YOUR-MINIO-HOST --bucket my-bucket --cors-configuration file://cors.json
+
+## Or allow the origin server-wide with mc
+mc admin config set ALIAS api cors_allow_origin="https://twain.eppi.center"
+mc admin service restart ALIAS"
+`;
+
+exports[`generateCorsConfig snapshots > r2 read-only 1`] = `
+"## R2 CORS policy (r2-cors.json)
+[
+  {
+    "AllowedOrigins": [
+      "https://twain.eppi.center"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "HEAD"
+    ],
+    "AllowedHeaders": [
+      "Range"
+    ],
+    "ExposeHeaders": [
+      "Content-Range",
+      "Content-Length",
+      "ETag"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]"
+`;
+
+exports[`generateCorsConfig snapshots > r2 read-write 1`] = `
+"## R2 CORS policy (r2-cors.json)
+[
+  {
+    "AllowedOrigins": [
+      "https://twain.eppi.center"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "HEAD",
+      "PUT"
+    ],
+    "AllowedHeaders": [
+      "Range",
+      "Content-Type"
+    ],
+    "ExposeHeaders": [
+      "Content-Range",
+      "Content-Length",
+      "ETag"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]"
+`;
