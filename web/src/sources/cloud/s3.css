@@ -1,0 +1,75 @@
+/* Cloud storage → S3-compatible bucket (Connect card and prefix browser). */
+.s3-secret-input {
+  width: 100%;
+  border: 1px solid var(--bd-strong);
+  background: var(--bg-card);
+  color: var(--fg);
+  border-radius: var(--r-sm);
+  padding: 7px 10px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+.s3-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.s3-privacy {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  line-height: 1.45;
+}
+.s3-privacy svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--ok);
+}
+.s3-title {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.s3-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--f-mono);
+}
+.s3-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.s3-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  font-size: 12.5px;
+  font-family: var(--f-mono);
+}
+.s3-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--fg-2);
+}
+.s3-crumb-current {
+  color: var(--fg);
+  font-weight: 600;
+}
+.s3-list {
+  max-height: 340px;
+}
+.s3-object {
+  cursor: default;
+}
+.s3-object.disabled {
+  opacity: 0.5;
+}
