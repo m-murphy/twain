@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Download, HardDrive, Info, Layers, RefreshCw, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { CloudDownload, Download, HardDrive, Info, Layers, RefreshCw, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior } from "../engine/runner";
 import { formatBytes, formatRelativeTime, triggerDownload } from "../lib/format";
 import {
@@ -35,6 +35,8 @@ interface LibraryViewProps {
   onSweepOrphans: () => Promise<void>;
   onRequestPersist: () => Promise<void>;
   onClearAllData: () => Promise<void>;
+  /** Opens "Import run from Google Drive…"; absent when Google isn't configured for this build. */
+  onImportFromDrive?: () => void;
 }
 
 export function LibraryView({
@@ -57,6 +59,7 @@ export function LibraryView({
   onSweepOrphans,
   onRequestPersist,
   onClearAllData,
+  onImportFromDrive,
 }: LibraryViewProps) {
   const priorRef = useRef<HTMLInputElement>(null);
   const [showAddPanel, setShowAddPanel] = useState(false);
@@ -279,15 +282,32 @@ export function LibraryView({
               {storage.persisted ? "Persistent" : "Standard"}
             </span>
           </div>
-          <span style={{ fontFamily: "var(--f-mono)", fontSize: 12.5, fontWeight: 600 }}>
-            {formatBytes(storage.twainTotalBytes)} used by twain
-            {storage.quotaBytes > 0 ? (
-              <span style={{ fontWeight: 400, color: "var(--fg-2)" }}>
-                {" "}
-                · {formatBytes(storage.quotaBytes)} available
-              </span>
-            ) : null}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontFamily: "var(--f-mono)", fontSize: 12.5, fontWeight: 600 }}>
+              {formatBytes(storage.twainTotalBytes)} used by twain
+              {storage.quotaBytes > 0 ? (
+                <span style={{ fontWeight: 400, color: "var(--fg-2)" }}>
+                  {" "}
+                  · {formatBytes(storage.quotaBytes)} available
+                </span>
+              ) : null}
+            </span>
+            {onImportFromDrive && (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy}
+                title={
+                  busy
+                    ? "Wait for the active run to finish before importing"
+                    : "Add a run exported with “Save to Google Drive…” on another device"
+                }
+                onClick={onImportFromDrive}
+              >
+                <CloudDownload size={13} /> Import run from Google Drive…
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Breakdown bar */}

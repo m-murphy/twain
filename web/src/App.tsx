@@ -1,7 +1,9 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Menu } from "lucide-react";
 import { registerSW } from "virtual:pwa-register";
+import { DriveImportDialog } from "./components/google/DriveImportDialog";
 import { LibraryView } from "./components/LibraryView";
+import { isGoogleConfigured } from "./lib/google/config";
 import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
 import { RunPauseBanner } from "./components/RunPauseBanner";
@@ -226,6 +228,7 @@ export function App() {
     persisted: false,
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [driveImportOpen, setDriveImportOpen] = useState(false);
   const [updateState, setUpdateState] = useState<AppUpdateState>(() => ({
     offlineReady: false,
     swActive: typeof navigator !== "undefined" && Boolean(navigator.serviceWorker?.controller),
@@ -1040,6 +1043,30 @@ export function App() {
     notify(`Cleaned ${(freed / (1024 * 1024)).toFixed(1)} MB of orphaned scratch files`);
   }, [notify, refreshStorage, navigateRoute]);
 
+  const handleRunImported = useCallback(
+    async (run: RunRecord) => {
+      setDriveImportOpen(false);
+      const nextRuns = [run, ...runsRef.current];
+      setRuns(nextRuns);
+      navigateRoute({ kind: "run", runId: run.id });
+      notify(
+        run.hasEvidenceCache
+          ? `Imported ${run.name} with Pass-1 evidence — re-call is available`
+          : `Imported ${run.name} (read-only: the export has no Pass-1 evidence)`
+      );
+      await refreshStorage(nextRuns);
+    },
+    [navigateRoute, notify, refreshStorage]
+  );
+
+  const handleOpenImportedRun = useCallback(
+    (run: RunRecord) => {
+      setDriveImportOpen(false);
+      navigateRoute({ kind: "run", runId: run.id });
+    },
+    [navigateRoute]
+  );
+
   const handleRequestPersist = useCallback(async () => {
     const granted = await requestPersistentStorage();
     await refreshStorage();
@@ -1311,6 +1338,15 @@ export function App() {
               onSweepOrphans={handleSweepOrphans}
               onRequestPersist={handleRequestPersist}
               onClearAllData={handleClearAllData}
+              onImportFromDrive={isGoogleConfigured() ? () => setDriveImportOpen(true) : undefined}
+            />
+          )}
+          {driveImportOpen && (
+            <DriveImportDialog
+              existingRuns={runs}
+              onImported={(run) => void handleRunImported(run)}
+              onOpenExisting={handleOpenImportedRun}
+              onClose={() => setDriveImportOpen(false)}
             />
           )}
           </ViewErrorBoundary>
