@@ -27,6 +27,13 @@ export interface StagePayload {
   sourceLabel: string;
   /** Non-secret per-source hints for input-source provenance. */
   inputSourceHints?: Record<string, string>;
+  /**
+   * The folder `files` came from, when the browser gave a directory handle (Chrome, Edge folder
+   * picker or drop). A run over these files stores it so it can resume with one permission click.
+   */
+  directoryHandle?: FileSystemDirectoryHandle;
+  /** Each staged file's path inside that folder, starting with the folder's name. */
+  relativePaths?: ReadonlyMap<File, string>;
 }
 
 /** The hints minus any entry whose key or value looks like a credential or signed URL. */

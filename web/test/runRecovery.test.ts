@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { newRunCheckpoint, type CheckpointEntry, type CheckpointStatus } from "../src/lib/runCheckpoint";
-import { blockedMessage, checkpointStatusLabel, classifyCheckpoints, planResume, requirementMessage, resumedChip } from "../src/lib/runRecovery";
+import {
+  blockedMessage,
+  checkpointStatusLabel,
+  classifyCheckpoints,
+  planResume,
+  rebindLocal,
+  rebindSummary,
+  requirementMessage,
+  resumedChip,
+} from "../src/lib/runRecovery";
 import type { NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import type { RemoteFastqFile } from "../src/types";
 import { DEFAULT_RUN_OPTIONS } from "../src/types";
@@ -192,5 +201,104 @@ describe("resume card copy", () => {
       "Reconnect BaseSpace to download the 2 remaining samples."
     );
     expect(requirementMessage({ kind: "local-reselect", samples: ["a"] })).toBe("Re-select the folder to resume the 1 remaining sample.");
+  });
+});
+
+describe("rebindLocal", () => {
+  const fp = (name: string, size: number, relativePath?: string) => ({
+    kind: "local" as const,
+    name,
+    size,
+    lastModified: 1,
+    ...(relativePath ? { relativePath } : {}),
+  });
+  const file = (name: string, size: number) => new File([new Uint8Array(size)], name);
+
+  /** Samples A and B, each with R1/R2 fingerprints under `run1/<sample>/`. */
+  function localCp(opts: { done?: string[]; failed?: string[]; paths?: boolean } = {}): NewRunCheckpoint {
+    const e = entry("r");
+    if (!e.ok || e.checkpoint.job !== "new-run") throw new Error("fixture");
+    const withPath = opts.paths ?? true;
+    const pair = (sample: string, size: number) => ({
+      sample,
+      r1: fp(`${sample}_R1.fastq.gz`, size, withPath ? `run1/${sample}/${sample}_R1.fastq.gz` : undefined),
+      r2: fp(`${sample}_R2.fastq.gz`, size + 1, withPath ? `run1/${sample}/${sample}_R2.fastq.gz` : undefined),
+      totalBytes: 2 * size + 1,
+      detectedRole: "sample" as const,
+    });
+    return {
+      ...e.checkpoint,
+      localSource: "directory-handle",
+      pairs: [pair("A", 10), pair("B", 20)],
+      completed: Object.fromEntries((opts.done ?? []).map((s) => [s, { demux: {} as never, evidenceByteLength: 1 }])),
+      failedSamples: (opts.failed ?? []).map((sample) => ({ sample, error: "x" })),
+    };
+  }
+
+  it("binds each remaining sample's mates by relative path and size", () => {
+    // Two files share a name: only the relative path tells them apart.
+    const a1 = file("A_R1.fastq.gz", 10);
+    const a1Elsewhere = file("A_R1.fastq.gz", 10);
+    const a2 = file("A_R2.fastq.gz", 11);
+    const b1 = file("B_R1.fastq.gz", 20);
+    const b2 = file("B_R2.fastq.gz", 21);
+    const paths = new Map<File, string>([
+      [a1Elsewhere, "run1/old/A_R1.fastq.gz"],
+      [a1, "run1/A/A_R1.fastq.gz"],
+      [a2, "run1/A/A_R2.fastq.gz"],
+      [b1, "run1/B/B_R1.fastq.gz"],
+      [b2, "run1/B/B_R2.fastq.gz"],
+    ]);
+    const result = rebindLocal(localCp(), [...paths.keys()], (f) => paths.get(f));
+    expect(result.bound.get("A")?.r1).toBe(a1);
+    expect(result.bound.get("A")?.r2).toBe(a2);
+    expect(result.bound.get("B")).toEqual({ r1: b1, r2: b2 });
+    expect(result.missing).toEqual([]);
+    expect(result.sizeMismatch).toEqual([]);
+  });
+
+  it("falls back to name and size when a side has no path (a file input, or a moved folder)", () => {
+    const files = ["A_R1.fastq.gz:10", "A_R2.fastq.gz:11", "B_R1.fastq.gz:20", "B_R2.fastq.gz:21"].map((s) => {
+      const [name, size] = s.split(":");
+      return file(name!, Number(size));
+    });
+    // No paths on the files: matched by name and size.
+    expect([...rebindLocal(localCp(), files, () => undefined).bound.keys()]).toEqual(["A", "B"]);
+    // Paths on both sides that don't agree (the folder was renamed): still matched by name and size.
+    expect([...rebindLocal(localCp(), files, (f) => `renamed/${f.name}`).bound.keys()]).toEqual(["A", "B"]);
+    // No paths in the checkpoint.
+    expect([...rebindLocal(localCp({ paths: false }), files, (f) => `run1/${f.name}`).bound.keys()]).toEqual(["A", "B"]);
+  });
+
+  it("never binds a file whose size differs, and reports it apart from missing files", () => {
+    const files = [file("A_R1.fastq.gz", 10), file("A_R2.fastq.gz", 99), file("B_R1.fastq.gz", 20)];
+    const result = rebindLocal(localCp(), files, () => undefined);
+    expect([...result.bound.keys()]).toEqual([]);
+    expect(result.sizeMismatch).toEqual([{ sample: "A", mate: "r2", name: "A_R2.fastq.gz", size: 11, actualSize: 99 }]);
+    expect(result.missing).toEqual([{ sample: "B", mate: "r2", name: "B_R2.fastq.gz", size: 21 }]);
+  });
+
+  it("ignores completed and failed samples", () => {
+    const result = rebindLocal(localCp({ done: ["A"] }), [], () => undefined);
+    expect(result.missing.map((m) => m.sample)).toEqual(["B", "B"]);
+    const none = rebindLocal(localCp({ done: ["A"], failed: ["B"] }), [], () => undefined);
+    expect(none).toEqual({ bound: new Map(), missing: [], sizeMismatch: [] });
+  });
+});
+
+describe("rebindSummary", () => {
+  it("says how many samples were found and lists each missing or wrong-sized file", () => {
+    const result = {
+      bound: new Map([["A", { r1: new File([], "a"), r2: new File([], "b") }]]),
+      missing: [{ sample: "B", mate: "r2" as const, name: "B_R2.fastq.gz", size: 21 }],
+      sizeMismatch: [{ sample: "C", mate: "r1" as const, name: "C_R1.fastq.gz", size: 10, actualSize: 99 }],
+    };
+    expect(rebindSummary(result)).toEqual({
+      found: "Found files for 1 sample.",
+      missing: ["B_R2.fastq.gz (sample B) wasn't found."],
+      sizeMismatch: ["C_R1.fastq.gz (sample C) is 99 B, expected 10 B."],
+      complete: false,
+    });
+    expect(rebindSummary({ bound: new Map(), missing: [], sizeMismatch: [] }).complete).toBe(true);
   });
 });

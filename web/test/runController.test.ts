@@ -7,11 +7,13 @@ import type { ExecuteNewRunArgs } from "../src/engine/runner";
 import { abortError } from "../src/lib/abort";
 import { createRunController, RunInputsMissingError, type NewRunJob, type RunControllerDeps } from "../src/lib/runController";
 import { checkpointProgress, type RunCheckpoint } from "../src/lib/runCheckpoint";
+import { readDirectory, rebindFromDirectoryHandle } from "../src/lib/localFolder";
 import { createRunLeases } from "../src/lib/runLease";
 import type { MergedPanelPayload } from "../src/panels/catalog";
 import { createMemoryCheckpointStore, type MemoryCheckpointStore } from "../src/storage/checkpointStore";
 import * as opfs from "../src/storage/opfs";
 import { DEFAULT_RUN_OPTIONS, type DemuxSummary, type EnaRemoteFastq, type MatchedFastqPair, type RunRecord } from "../src/types";
+import { memoryFolder } from "./fixtures/memoryFolder";
 import { memoryLockRegistry } from "./fixtures/memoryLocks";
 import { memoryOpfs, type MemoryOpfs } from "./fixtures/memoryOpfs";
 
@@ -559,5 +561,107 @@ describe("resuming interrupted Pass 1 runs", () => {
     expect(runner.calls[0]!.args.pairs[1]!.r1).toMatchObject({ kind: "gdrive", fileId: "G2a" });
     await runner.calls[0]!.finish();
     expect((await done).status).toBe("completed");
+  });
+});
+
+describe("local folders staged through a directory handle", () => {
+  /** S1 and S2 in a picked folder `run1`, staged as the Local Files tab stages them. */
+  async function pickedFolder() {
+    const folder = memoryFolder("run1", {
+      "S1_R1.fastq.gz": new File([new Uint8Array(3)], "S1_R1.fastq.gz", { lastModified: 11 }),
+      "S1_R2.fastq.gz": new File([new Uint8Array(4)], "S1_R2.fastq.gz", { lastModified: 12 }),
+      "sub/S2_R1.fastq.gz": new File([new Uint8Array(3)], "S2_R1.fastq.gz", { lastModified: 11 }),
+      "sub/S2_R2.fastq.gz": new File([new Uint8Array(4)], "S2_R2.fastq.gz", { lastModified: 12 }),
+    });
+    const selection = await readDirectory(folder.handle);
+    const f = (path: string) => folder.files.get(path)!;
+    const pairs: MatchedFastqPair[] = [
+      { sample: "S1", r1: f("S1_R1.fastq.gz"), r2: f("S1_R2.fastq.gz"), totalBytes: 7, detectedRole: "sample" },
+      { sample: "S2", r1: f("sub/S2_R1.fastq.gz"), r2: f("sub/S2_R2.fastq.gz"), totalBytes: 7, detectedRole: "sample" },
+    ];
+    return { folder, selection, pairs };
+  }
+
+  it("stores the handle and records fingerprints with folder paths, never File objects", async () => {
+    const store = createMemoryCheckpointStore();
+    const { selection, pairs } = await pickedFolder();
+    const { controller } = tabOver(store, memoryLockRegistry().tab());
+    void controller.startNewRun(job("run_dir", { pairs, localFolder: selection }), { onProgress: () => {} });
+    await tick();
+
+    const cp = await stored(store, "run_dir");
+    expect(cp).toMatchObject({
+      localSource: "directory-handle",
+      pairs: [
+        { r1: { kind: "local", name: "S1_R1.fastq.gz", size: 3, lastModified: 11, relativePath: "run1/S1_R1.fastq.gz" } },
+        { r2: { kind: "local", name: "S2_R2.fastq.gz", size: 4, lastModified: 12, relativePath: "run1/sub/S2_R2.fastq.gz" } },
+      ],
+    });
+    expect(JSON.parse(JSON.stringify(cp))).toEqual(cp);
+    expect(await store.getDirHandle("run_dir")).toBe(selection.handle);
+  });
+
+  it("keeps the plain files source when some local pair isn't under the handle", async () => {
+    const store = createMemoryCheckpointStore();
+    const { selection, pairs } = await pickedFolder();
+    const { controller } = tabOver(store, memoryLockRegistry().tab());
+    void controller.startNewRun(job("run_mixed", { pairs: [...pairs, localPair("S3")], localFolder: selection }), {
+      onProgress: () => {},
+    });
+    await tick();
+    expect(await stored(store, "run_mixed")).toMatchObject({ localSource: "files" });
+    expect(await store.getDirHandle("run_mixed")).toBeUndefined();
+  });
+
+  it("an interrupted run asks for folder permission, and falls back to re-select when the handle is gone", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const { selection, pairs } = await pickedFolder();
+    const locks = registry.tab();
+    void tabOver(store, locks).controller.startNewRun(job("run_dir", { pairs, localFolder: selection }), {
+      onProgress: () => {},
+    });
+    await tick();
+    locks.kill();
+
+    const { controller } = tabOver(store, registry.tab());
+    expect((await controller.plan("run_dir"))?.requirements).toEqual([{ kind: "local-permission", samples: ["S1", "S2"] }]);
+    expect(await controller.dirHandle("run_dir")).toBe(selection.handle);
+    await store.deleteDirHandle("run_dir");
+    expect((await controller.plan("run_dir"))?.requirements).toEqual([{ kind: "local-reselect", samples: ["S1", "S2"] }]);
+  });
+
+  it("after a reload, re-granting access binds the remaining samples from the folder and resumes; a denial keeps the checkpoint", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const { folder, selection, pairs } = await pickedFolder();
+    const locks = registry.tab();
+    const first = tabOver(store, locks);
+    void first.controller.startNewRun(job("run_dir", { pairs, localFolder: selection }), { onProgress: () => {} });
+    await tick();
+    fs.put("twain-pwa/runs/run_dir/evidence/S1.tpe1", new Uint8Array(9));
+    await first.runner.calls[0]!.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    locks.kill();
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    const handle = (await controller.dirHandle("run_dir"))!;
+    const cp = (await stored(store, "run_dir"))!;
+    if (cp.job !== "new-run") throw new Error("fixture");
+
+    folder.onRequest = "denied";
+    expect(await rebindFromDirectoryHandle(handle, cp)).toEqual({ status: "denied" });
+    expect(await stored(store, "run_dir")).toBeDefined();
+
+    folder.onRequest = "granted";
+    const outcome = await rebindFromDirectoryHandle(handle, cp);
+    if (outcome.status !== "read") throw new Error(outcome.status);
+    expect([...outcome.result.bound.keys()]).toEqual(["S2"]);
+    const done = controller.resume("run_dir", { onProgress: () => {} }, { inputs: outcome.result.bound });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(runner.calls[0]!.args.pairs[1]!.r1).toBe(folder.files.get("sub/S2_R1.fastq.gz"));
+    expect(Object.keys(runner.calls[0]!.args.resume!.completed)).toEqual(["S1"]);
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+    expect(await store.getDirHandle("run_dir")).toBeUndefined();
   });
 });

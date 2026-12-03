@@ -24,7 +24,9 @@ import type {
   SampleSheetSourceRef,
 } from "../types";
 import { abortError, isAbortError } from "./abort";
+import type { LocalFolderSelection } from "./localFolder";
 import {
+  everyLocalMateHasPath,
   newRunCheckpoint,
   resumeOf,
   withEvidenceMissing,
@@ -53,6 +55,11 @@ export interface NewRunJob {
   sampleMeta: Record<string, SampleMeta>;
   sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
+  /**
+   * The folder the local pairs were staged from through a directory handle. When every local mate
+   * is under it, the handle is stored so the run resumes with one permission click.
+   */
+  localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
 }
 
 /** What the caller wires to the UI for one run. */
@@ -148,6 +155,8 @@ export interface RunController {
   autoResumable(): Promise<string[]>;
   /** What resuming a stored new-run checkpoint needs now (`null` for unreadable or re-call ones). */
   plan(runId: string): Promise<ResumePlan | null>;
+  /** The run's stored local-folder handle (Allow access & Resume), if any. */
+  dirHandle(runId: string): Promise<FileSystemDirectoryHandle | undefined>;
   /**
    * Continues a paused or interrupted checkpoint in this tab. It verifies the completed samples'
    * evidence first: a missing or damaged `.tpe1` puts that sample back to remaining (and the run
@@ -176,8 +185,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
       throw err;
     }
   };
-  const planFor = async (c: PlannableCheckpoint): Promise<ResumePlan> =>
-    planResume(c, env(), c.checkpoint.job === "new-run" ? { blocked: await blockedReason(c.checkpoint) } : {});
+  const planFor = async (c: PlannableCheckpoint): Promise<ResumePlan> => {
+    const cp = c.checkpoint;
+    if (cp.job !== "new-run") return planResume(c, env());
+    const hasDirHandle = cp.localSource === "directory-handle" ? Boolean(await store.getDirHandle(c.runId)) : undefined;
+    return planResume(c, env(), { blocked: await blockedReason(cp), hasDirHandle });
+  };
 
   // One worker pool at a time: jobs started through this controller run one after another.
   let tail: Promise<unknown> = Promise.resolve();
@@ -215,6 +228,10 @@ export function createRunController(deps: RunControllerDeps): RunController {
 
   return {
     startNewRun: (job, hooks) => exclusive(async () => {
+      const relativePathOf = job.localFolder ? (f: File) => job.localFolder!.relativePaths.get(f) : undefined;
+      const dirHandleStored = Boolean(relativePathOf && everyLocalMateHasPath(job.pairs, relativePathOf));
+      // The handle goes in first: a checkpoint never says "directory-handle" without one stored.
+      if (dirHandleStored) await store.putDirHandle(job.runId, job.localFolder!.handle);
       await store.put(
         newRunCheckpoint({
           runId: job.runId,
@@ -228,6 +245,8 @@ export function createRunController(deps: RunControllerDeps): RunController {
           options: job.options,
           sampleMeta: job.sampleMeta,
           sampleSheetSources: job.sampleSheetSources,
+          relativePathOf,
+          dirHandleStored,
         })
       );
       const lease = await leases.acquire(job.runId);
@@ -300,6 +319,8 @@ export function createRunController(deps: RunControllerDeps): RunController {
       if (!c?.checkpoint || c.checkpoint.job !== "new-run") return null;
       return planFor(c);
     },
+
+    dirHandle: (runId) => store.getDirHandle(runId),
 
     resume: (runId, { onWaiting, ...hooks }, bindings = {}) =>
       exclusive(async () => {

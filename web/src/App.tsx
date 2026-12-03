@@ -14,7 +14,8 @@ import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type P
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
-import { createRunController, RunInputsMissingError } from "./lib/runController";
+import { createRunController, RunInputsMissingError, type ResumeBindings } from "./lib/runController";
+import type { LocalFolderSelection } from "./lib/localFolder";
 import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
 import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
@@ -110,6 +111,8 @@ type QueuedJob =
       sampleMeta: Record<string, SampleMeta>;
       sampleSheetSources?: SampleSheetSourceRef[];
       options: RunOptions;
+      /** Memory only: the staged folder's handle, stored with the checkpoint when the run starts. */
+      localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
     }
   | {
       queueId: string;
@@ -131,6 +134,8 @@ type QueuedJob =
       sampleCount: number;
       panelLabel: string;
       priorLabel: string;
+      /** Memory only: live inputs the user supplied for the remaining samples (never persisted). */
+      bindings?: ResumeBindings;
     };
 
 function getInitialTheme(): "light" | "dark" {
@@ -736,12 +741,16 @@ export function App() {
     void (async () => {
       try {
         if (job.kind === "resume") {
-          const outcome = await controller.resume(job.runId, {
-            signal: ac.signal,
-            onProgress: (p) => setActiveRun(p),
-            onPause,
-            onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
-          });
+          const outcome = await controller.resume(
+            job.runId,
+            {
+              signal: ac.signal,
+              onProgress: (p) => setActiveRun(p),
+              onPause,
+              onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
+            },
+            job.bindings
+          );
           if (outcome.status === "completed") {
             await finishNewRun(outcome.record);
           } else {
@@ -767,6 +776,7 @@ export function App() {
               sampleMeta: job.sampleMeta,
               sampleSheetSources: job.sampleSheetSources,
               options: job.options,
+              localFolder: job.localFolder,
             },
             { signal: ac.signal, onProgress: (p) => setActiveRun(p), onPause }
           );
@@ -999,6 +1009,7 @@ export function App() {
         sampleMeta: s.sampleMeta,
         sampleSheetSources: s.sampleSheetSources,
         options: s.options,
+        ...(s.localFolder ? { localFolder: s.localFolder } : {}),
       }));
       setQueue((prev) => [...prev, ...jobs]);
       if (willQueue) {
@@ -1233,7 +1244,7 @@ export function App() {
 
   /** Queues a checkpoint to continue in this tab (the controller verifies and plans it first). */
   const handleResumeCheckpoint = useCallback(
-    (runId: string) => {
+    (runId: string, bindings?: ResumeBindings) => {
       const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
       if (cp?.job !== "new-run") return;
       setQueue((prev) =>
@@ -1249,6 +1260,7 @@ export function App() {
                 sampleCount: cp.pairs.length,
                 panelLabel: cp.panel.label,
                 priorLabel: cp.prior ? cp.prior.name : "No prior",
+                ...(bindings ? { bindings } : {}),
               },
             ]
       );
@@ -1533,6 +1545,7 @@ export function App() {
               checkpoint={selectedCheckpoint}
               onDiscard={handleDiscardCheckpoint}
               loadPlan={controller.plan}
+              loadDirHandle={controller.dirHandle}
               onResume={handleResumeCheckpoint}
             />
           )}
