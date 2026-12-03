@@ -115,7 +115,6 @@ export async function uploadBundleToDrive(
     state: "pending",
   }));
   const errors: string[] = [];
-  let current = "";
 
   // Subfolders (`evidence/`) are created once, when their first file starts.
   const subfolders = new Map<string, Promise<DriveFile>>();
@@ -130,34 +129,35 @@ export async function uploadBundleToDrive(
     }
     return made;
   };
-  const emit = () => {
+  /** Reports progress; `path` is the file this update is about ("" before any file starts). */
+  const emit = (path = "") => {
     const done = files.filter((f) => f.state === "done" || f.state === "failed").length;
     ctx.onProgress({
       done,
       total: files.length,
-      path: current,
+      path,
       bytesDone: files.reduce((n, f) => n + f.bytesDone, 0),
       bytesTotal: files.reduce((n, f) => n + (f.bytesTotal ?? 0), 0),
       files: files.map((f) => ({ ...f })),
     });
   };
 
-  const upload = async (index: number) => {
+  const uploadEntry = async (index: number) => {
     cancelled(signal);
     const entry = bundle[index]!;
     const file = files[index]!;
-    current = entry.relativePath;
+    const report = () => emit(file.path);
     file.state = "active";
-    emit();
+    report();
     try {
       const { dir, name } = splitPath(entry.relativePath);
       const parentId = dir ? (await subfolder(dir)).id : folder.id;
       // One file's bytes at a time per worker; evidence is never concatenated.
       const bytes = await entry.read();
       file.bytesTotal = bytes.byteLength;
-      emit();
-      const upload = bytes.byteLength >= MULTIPART_MAX_BYTES ? uploadResumable : uploadMultipart;
-      await upload(deps.rest, {
+      report();
+      const send = bytes.byteLength >= MULTIPART_MAX_BYTES ? uploadResumable : uploadMultipart;
+      await send(deps.rest, {
         name,
         parentId,
         contentType: entry.contentType,
@@ -165,7 +165,7 @@ export async function uploadBundleToDrive(
         signal,
         onProgress: (n) => {
           file.bytesDone = n;
-          emit();
+          report();
         },
       });
       file.state = "done";
@@ -174,7 +174,7 @@ export async function uploadBundleToDrive(
       file.state = "failed";
       errors.push(describeGoogleError(err));
     }
-    emit();
+    report();
   };
 
   const indices = bundle.map((_, i) => i);
@@ -182,15 +182,15 @@ export async function uploadBundleToDrive(
   const contentIndices = manifestIndex < 0 ? indices : indices.slice(0, -1);
 
   emit();
-  await forEachLimited(contentIndices, deps.concurrency ?? DRIVE_EXPORT_CONCURRENCY, upload);
+  await forEachLimited(contentIndices, deps.concurrency ?? DRIVE_EXPORT_CONCURRENCY, uploadEntry);
   if (contentIndices.length > 0 && contentIndices.every((i) => files[i]!.state === "failed")) {
     throw new Error(errors[0] ?? "Couldn't upload any files to Google Drive.");
   }
   if (manifestIndex >= 0) {
-    if (errors.length === 0) await upload(manifestIndex);
+    if (errors.length === 0) await uploadEntry(manifestIndex);
     else {
       files[manifestIndex]!.state = "failed";
-      emit();
+      emit(files[manifestIndex]!.path);
     }
   }
 

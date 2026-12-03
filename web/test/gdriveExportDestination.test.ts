@@ -253,6 +253,20 @@ describe("Google Drive export destination", () => {
     expect(progress.some((p) => p.files!.some((f) => f.state === "active"))).toBe(true);
   });
 
+  it("names the file each progress event is about, even with uploads running in parallel", async () => {
+    const { plugin } = setup();
+    const { progress } = await exportRun(plugin, choice());
+    let checked = 0;
+    for (let i = 1; i < progress.length; i++) {
+      const before = progress[i - 1]!.files!;
+      const changed = progress[i]!.files!.filter((f, j) => f.state !== before[j]!.state || f.bytesDone !== before[j]!.bytesDone);
+      if (changed.length !== 1) continue;
+      expect(progress[i]!.path).toBe(changed[0]!.path);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(7);
+  });
+
   it("stores no token anywhere in the receipt", async () => {
     const { drive, plugin } = setup();
     const { receipt } = await exportRun(plugin, choice());

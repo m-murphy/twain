@@ -13,7 +13,7 @@ export interface ExportProgress {
   /** Entries finished so far. */
   done: number;
   total: number;
-  /** Entry being written. */
+  /** The entry this update is about (with parallel uploads, not the only one in flight). */
   path: string;
   /** Bytes written across all entries, when the destination tracks bytes. */
   bytesDone?: number;
