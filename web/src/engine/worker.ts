@@ -39,7 +39,9 @@ import {
   type CredentialErrorReason,
   type FetchPlan,
   type MateVerification,
+  type WorkerFastqInput,
 } from "../lib/remote/fetchPlan";
+import type { RemoteFastqKind } from "../types";
 import { RemoteFetchError, probeRemoteFastq, withRemoteTempFastqs, type RemoteMate } from "../lib/remote/fetchPipeline";
 
 let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
@@ -75,9 +77,6 @@ function makeBlobChunkReader(
   };
 }
 
-/** A FASTQ input as the worker receives it: a local `File` or a main-thread-resolved fetch plan. */
-export type WorkerFastqInput = File | FetchPlan;
-
 function isFetchPlan(input: WorkerFastqInput): input is FetchPlan {
   return !(input instanceof Blob) && typeof (input as FetchPlan).url === "string";
 }
@@ -92,9 +91,19 @@ export interface DemuxMateResult extends MateVerification {
 export interface PlanRequestMessage {
   id: number;
   planRequest: true;
+  progress?: undefined;
   requestId: number;
   /** 0 = R1, 1 = R2. */
   index: number;
+}
+
+/** Worker → runner byte progress for a running request. */
+export interface WorkerProgressMessage {
+  id: number;
+  progress: true;
+  bytesRead: number;
+  wasmMemoryBytes: number;
+  planRequest?: undefined;
 }
 
 /** Runner → worker control messages (no `id` reply expected). */
@@ -105,7 +114,7 @@ export type WorkerControlMessage =
 export interface SerializedWorkerError {
   message: string;
   errorName?: string;
-  credentialKind?: string;
+  credentialKind?: RemoteFastqKind;
   credentialReason?: CredentialErrorReason;
 }
 
@@ -288,7 +297,13 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
         const now = performance.now();
         if (now - lastReport >= 250) {
           lastReport = now;
-          self.postMessage({ id, progress: true, bytesRead: Math.max(0, bytesRead), wasmMemoryBytes: wasmBytes() });
+          const progress: WorkerProgressMessage = {
+            id,
+            progress: true,
+            bytesRead: Math.max(0, bytesRead),
+            wasmMemoryBytes: wasmBytes(),
+          };
+          self.postMessage(progress);
         }
       };
 

@@ -389,7 +389,8 @@ export interface InputSourceRecord {
 }
 
 /** Export destination providers. Feature branches add destination plug-ins for the non-ZIP kinds. */
-export type ExportProvider = "zip" | "gdrive" | "s3" | "presigned";
+export const EXPORT_PROVIDERS = ["zip", "gdrive", "s3", "presigned"] as const;
+export type ExportProvider = (typeof EXPORT_PROVIDERS)[number];
 
 /** What a run remembers about one export. Never holds tokens, credentials or presigned query strings. */
 export interface ExportReceipt {

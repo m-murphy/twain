@@ -13,25 +13,27 @@
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
  */
 import { abortError, isAbortError } from "../lib/abort";
-import { isRemoteFastq, type FastqInput, type RemoteFastqFile } from "../types";
-import { isCredentialError, type CredentialError, type FetchPlan } from "../lib/remote/fetchPlan";
+import { isRemoteFastq, type FastqInput, type RemoteFastqFile, type RemoteFastqKind } from "../types";
+import {
+  isCredentialError,
+  type CredentialError,
+  type FetchPlan,
+  type WorkerFastqInput,
+} from "../lib/remote/fetchPlan";
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
 import type { ResolvePurpose } from "../lib/remote/resolver";
 import { retryTransient, type RetryDeps } from "../lib/remote/fetchPipeline";
 
 export interface PausedState {
-  providerKind: string;
+  providerKind: RemoteFastqKind;
   message: string;
   resume(): void;
 }
 
-/** What a worker may receive for one FASTQ input. */
-export type DispatchInput = File | FetchPlan;
-
 export interface DispatchContext {
   slot: number;
   /** Inputs in the same order as `inputsOf(item)`, remote ones replaced by fetch plans. */
-  inputs: DispatchInput[];
+  inputs: WorkerFastqInput[];
   /** Re-resolves input `index` (hook + resolver) for a worker retry. */
   freshPlan(index: number): Promise<FetchPlan>;
   signal: AbortSignal;
@@ -118,11 +120,11 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
     return resolveWithRetry(d);
   };
 
-  const prepare = async (item: T): Promise<DispatchInput[]> => {
+  const prepare = async (item: T): Promise<WorkerFastqInput[]> => {
     const inputs = opts.inputsOf(item);
     const remotes = inputs.filter(isRemoteFastq);
     if (remotes.length > 0) await registry.refreshBeforeDispatch(remotes, { signal });
-    const out: DispatchInput[] = [];
+    const out: WorkerFastqInput[] = [];
     for (const input of inputs) out.push(isRemoteFastq(input) ? await resolveWithRetry(input) : input);
     return out;
   };

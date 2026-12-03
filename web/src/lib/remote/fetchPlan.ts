@@ -2,6 +2,7 @@
  * Fetch plans and the errors shared by the main-thread resolvers and the worker pipeline.
  * This module must stay provider-free: the worker imports it.
  */
+import type { RemoteFastqKind } from "../../types";
 
 /**
  * A short-lived, in-memory instruction for fetching one remote FASTQ. Resolvers build it on the
@@ -18,6 +19,9 @@ export interface FetchPlan {
   displayName: string;
 }
 
+/** What a worker receives for one FASTQ input: a local `File` or a main-thread-resolved fetch plan. */
+export type WorkerFastqInput = File | FetchPlan;
+
 /** Per-mate verification reported by the worker after a remote download. */
 export interface MateVerification {
   bytes: number;
@@ -33,10 +37,10 @@ export type CredentialErrorReason = "needs-user-gesture" | "expired" | "rejected
  * `needs-user-gesture` pauses the run; `expired` and `rejected` fail only the affected sample.
  */
 export class CredentialError extends Error {
-  readonly kind: string;
+  readonly kind: RemoteFastqKind;
   readonly reason: CredentialErrorReason;
 
-  constructor(kind: string, reason: CredentialErrorReason, message: string) {
+  constructor(kind: RemoteFastqKind, reason: CredentialErrorReason, message: string) {
     super(message);
     this.name = "CredentialError";
     this.kind = kind;

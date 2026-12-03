@@ -1,14 +1,15 @@
 import { isShareableUrl } from "../lib/secrets";
 import { normalizeInputSources } from "../lib/inputSources";
-import type {
-  CustomPanelRecord,
-  DemuxSummary,
-  ExportProvider,
-  ExportReceipt,
-  FunnelTotals,
-  PriorDbRecord,
-  RunRecord,
-  SampleSheetSourceRef,
+import {
+  EXPORT_PROVIDERS,
+  type CustomPanelRecord,
+  type DemuxSummary,
+  type ExportProvider,
+  type ExportReceipt,
+  type FunnelTotals,
+  type PriorDbRecord,
+  type RunRecord,
+  type SampleSheetSourceRef,
 } from "../types";
 
 function finiteNum(v: unknown, fallback = 0): number {
@@ -88,7 +89,7 @@ function normalizeSampleSheetSources(raw: unknown): SampleSheetSourceRef[] | und
   ).map((s) => ({ ...s, rowsMatched: finiteNum(s.rowsMatched) }));
 }
 
-const EXPORT_PROVIDERS: ReadonlySet<string> = new Set<ExportProvider>(["zip", "gdrive", "s3", "presigned"]);
+const EXPORT_PROVIDER_SET: ReadonlySet<string> = new Set(EXPORT_PROVIDERS);
 
 /**
  * Keeps only the declared `ExportReceipt` fields, so nothing a destination stashed by mistake
@@ -97,7 +98,7 @@ const EXPORT_PROVIDERS: ReadonlySet<string> = new Set<ExportProvider>(["zip", "g
 export function normalizeExportReceipt(raw: unknown): ExportReceipt | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.provider !== "string" || !EXPORT_PROVIDERS.has(r.provider)) return null;
+  if (typeof r.provider !== "string" || !EXPORT_PROVIDER_SET.has(r.provider)) return null;
   if (typeof r.destinationId !== "string" || typeof r.exportedAt !== "string") return null;
   const receipt: ExportReceipt = {
     provider: r.provider as ExportProvider,
