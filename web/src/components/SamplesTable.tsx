@@ -32,6 +32,7 @@ import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
 import { SampleInspector } from "./SelectionInspector";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildIndexContext } from "../lib/indexContext";
+import { annotateContamSources, bestPlateMatch } from "../lib/qcIndexContext";
 
 // Cache parsed calls.tsv per run so inspecting rows is instant at 192+ samples
 const callsCache = new Map<string, Map<string, ParsedCallEntry[]>>();
@@ -1148,7 +1149,10 @@ export function SamplesTable({
               indexInfo={indexContext.samples.get(selectedSampleObj.sample)}
               calls={sampleCalls}
               loadingCalls={loadingCalls}
-              contamSources={contamSources}
+              contamSources={annotateContamSources(indexContext, selectedSampleObj.sample, contamSources)}
+              plateMatch={
+                sampleCalls ? bestPlateMatch(indexContext, selectedSampleObj.sample, sampleCalls) : null
+              }
               displayMap={displayMap}
               thresholds={thresholds}
               positionLabel={
