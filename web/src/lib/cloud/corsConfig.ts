@@ -54,13 +54,19 @@ interface CorsRule {
   exposeHeaders: string[];
 }
 
+/**
+ * The `x-amz-*` request headers an S3 client may send, spelled out for dialects whose allowed-header
+ * lists take no wildcards (R2, and GCS `responseHeader`).
+ */
+const AMZ_REQUEST_HEADERS = ["x-amz-content-sha256", "x-amz-date", "x-amz-security-token", "x-amz-user-agent"];
+
 function ruleFor(access: CorsAccess, wildcardHeaders: boolean): CorsRule {
   if (access === "read-only") {
     return { methods: ["GET", "HEAD"], allowedHeaders: ["Range"], exposeHeaders: ["Content-Range", "Content-Length", "ETag"] };
   }
   return {
     methods: ["GET", "HEAD", "PUT"],
-    allowedHeaders: wildcardHeaders ? ["Range", "Content-Type", "x-amz-*"] : ["Range", "Content-Type"],
+    allowedHeaders: ["Range", "Content-Type", ...(wildcardHeaders ? ["x-amz-*"] : AMZ_REQUEST_HEADERS)],
     exposeHeaders: ["Content-Range", "Content-Length", "ETag"],
   };
 }

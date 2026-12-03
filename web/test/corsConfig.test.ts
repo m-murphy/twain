@@ -43,6 +43,15 @@ describe("generateCorsConfig rules", () => {
     expect(rule.AllowedOrigins).toEqual([origin]);
   });
 
+  it("read-write R2 and GCS (no header wildcards) allow Content-Type and the x-amz-* headers S3 clients send", () => {
+    const amz = ["x-amz-content-sha256", "x-amz-date", "x-amz-security-token", "x-amz-user-agent"];
+    const r2 = (JSON.parse(generateCorsConfig({ provider: "r2", origin, access: "read-write" }).snippets[0]!.text) as Array<{ AllowedHeaders: string[] }>)[0]!;
+    expect(r2.AllowedHeaders).toEqual(["Range", "Content-Type", ...amz]);
+    const gcs = (JSON.parse(generateCorsConfig({ provider: "gcs", origin, access: "read-write" }).snippets[0]!.text) as Array<{ responseHeader: string[] }>)[0]!;
+    expect(gcs.responseHeader).toEqual(expect.arrayContaining(["Content-Type", ...amz]));
+    expect(gcs.responseHeader.some((h) => h.includes("*"))).toBe(false);
+  });
+
   it("GCS uses the gcloud cors.json shape", () => {
     const gcs = JSON.parse(generateCorsConfig({ provider: "gcs", origin }).snippets[0]!.text);
     expect(gcs).toEqual([

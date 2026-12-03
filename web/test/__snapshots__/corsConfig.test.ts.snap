@@ -101,6 +101,10 @@ exports[`generateCorsConfig snapshots > gcs read-write 1`] = `
     "responseHeader": [
       "Range",
       "Content-Type",
+      "x-amz-content-sha256",
+      "x-amz-date",
+      "x-amz-security-token",
+      "x-amz-user-agent",
       "Content-Range",
       "Content-Length",
       "ETag"
@@ -220,7 +224,11 @@ exports[`generateCorsConfig snapshots > r2 read-write 1`] = `
     ],
     "AllowedHeaders": [
       "Range",
-      "Content-Type"
+      "Content-Type",
+      "x-amz-content-sha256",
+      "x-amz-date",
+      "x-amz-security-token",
+      "x-amz-user-agent"
     ],
     "ExposeHeaders": [
       "Content-Range",
