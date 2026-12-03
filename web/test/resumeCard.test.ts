@@ -13,7 +13,7 @@ import {
   skipUnbound,
   unmetSteps,
 } from "../src/lib/resumeCard";
-import type { LocalRebindResult, ResumePlan, ResumeRequirement } from "../src/lib/runRecovery";
+import type { LocalRebindResult, PresignedRebindResult, ResumePlan, ResumeRequirement } from "../src/lib/runRecovery";
 
 const file = (name: string) => new File([new Uint8Array(1)], name);
 const live = (s: string) => ({ r1: file(`${s}_R1.fastq.gz`), r2: file(`${s}_R2.fastq.gz`) });
@@ -114,6 +114,21 @@ describe("outstandingRebind", () => {
     expect(out.missing).toEqual([]);
     expect(out.sizeMismatch).toEqual(result.sizeMismatch);
     expect([...out.bound.keys()]).toEqual(["L1", "L2"]);
+  });
+
+  it("does the same for a re-paste: earlier-bound samples are no longer missing or duplicated", () => {
+    const result: PresignedRebindResult = {
+      bound: new Map(),
+      missing: [{ sample: "P1", mate: "r1", name: "P1_R1.fastq.gz" }],
+      duplicates: [{ sample: "P1", mate: "r2", name: "P1_R2.fastq.gz", count: 2 }, { sample: "P2", mate: "r1", name: "P2_R1.fastq.gz", count: 2 }],
+      extra: ["https://x/Z.fastq.gz"],
+    };
+    const state = contribute(plan([]), emptyResumeCard, { inputs: new Map([["P1", live("P1")]]) }).state;
+    const out = outstandingRebind(result, state);
+    expect(out.missing).toEqual([]);
+    expect(out.duplicates.map((d) => d.sample)).toEqual(["P2"]);
+    expect(out.extra).toEqual(result.extra);
+    expect([...out.bound.keys()]).toEqual(["P1"]);
   });
 });
 

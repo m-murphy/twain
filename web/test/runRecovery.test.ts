@@ -5,7 +5,9 @@ import {
   checkpointStatusLabel,
   classifyCheckpoints,
   planResume,
+  presignedRebindSummary,
   rebindLocal,
+  rebindPresigned,
   rebindSummary,
   reconnectActionLabel,
   reconnectDescriptors,
@@ -13,8 +15,9 @@ import {
   resumedChip,
   type ReconnectRequirement,
 } from "../src/lib/runRecovery";
-import type { NewRunCheckpoint } from "../src/lib/runCheckpoint";
-import type { RemoteFastqFile } from "../src/types";
+import { withPresignedLinks, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
+import { createPresignedLinkStore } from "../src/lib/remote/presignedLinkStore";
+import type { PresignedRemoteFastq, RemoteFastqFile } from "../src/types";
 import { DEFAULT_RUN_OPTIONS } from "../src/types";
 
 const NOW = 1_000_000;
@@ -323,5 +326,125 @@ describe("rebindSummary", () => {
       complete: false,
     });
     expect(rebindSummary({ bound: new Map(), missing: [], sizeMismatch: [] }).complete).toBe(true);
+  });
+});
+
+describe("rebindPresigned", () => {
+  const HOST = "https://bucket.s3.amazonaws.com/run1";
+  const signed = (name: string, sig = "abc") => `${HOST}/${name}?X-Amz-Signature=${sig}&X-Amz-Expires=3600`;
+  const desc = (name: string): PresignedRemoteFastq => ({
+    kind: "presigned",
+    name,
+    size: 100,
+    linkId: `link_old_${name}`,
+    displayUrl: `${HOST}/${name}`,
+    sourceAttributes: { host: "bucket.s3.amazonaws.com" },
+  });
+
+  /** Samples A, B and C from presigned links; `done`/`failed` as in a real checkpoint. */
+  function presignedCp(opts: { done?: string[]; failed?: string[] } = {}): NewRunCheckpoint {
+    const e = entry("r");
+    if (!e.ok || e.checkpoint.job !== "new-run") throw new Error("fixture");
+    const pair = (sample: string) => ({
+      sample,
+      r1: desc(`${sample}_R1.fastq.gz`),
+      r2: desc(`${sample}_R2.fastq.gz`),
+      totalBytes: 200,
+      detectedRole: "sample" as const,
+    });
+    return {
+      ...e.checkpoint,
+      pairs: [pair("A"), pair("B"), pair("C")],
+      completed: Object.fromEntries((opts.done ?? []).map((s) => [s, { demux: {} as never, evidenceByteLength: 1 }])),
+      failedSamples: (opts.failed ?? []).map((sample) => ({ sample, error: "x" })),
+    };
+  }
+
+  it("matches pasted links to remaining samples by file name and gives them fresh link ids", () => {
+    const store = createPresignedLinkStore();
+    // Pasted in a different order, with a fresh signature; A is already done.
+    const urls = [signed("C_R2.fastq.gz", "new"), signed("B_R1.fastq.gz", "new"), signed("C_R1.fastq.gz", "new"), signed("B_R2.fastq.gz", "new")];
+    const result = rebindPresigned(presignedCp({ done: ["A"] }), urls, store);
+    expect([...result.bound.keys()]).toEqual(["B", "C"]);
+    const b1 = result.bound.get("B")!.r1 as PresignedRemoteFastq;
+    expect(b1).toMatchObject({ kind: "presigned", name: "B_R1.fastq.gz", size: 100, displayUrl: `${HOST}/B_R1.fastq.gz` });
+    expect(b1.linkId).not.toBe("link_old_B_R1.fastq.gz");
+    expect(store.get(b1.linkId)).toBe(signed("B_R1.fastq.gz", "new"));
+    expect(result.missing).toEqual([]);
+    expect(result.duplicates).toEqual([]);
+    expect(result.extra).toEqual([]);
+  });
+
+  it("matches on the file name even when the link's host or folder changed", () => {
+    const store = createPresignedLinkStore();
+    const urls = ["https://other.example/x/C_R1.fastq.gz?sig=1", "https://other.example/y/C_R2.fastq.gz?sig=2"];
+    const result = rebindPresigned(presignedCp({ done: ["A", "B"] }), urls, store);
+    expect((result.bound.get("C")!.r2 as PresignedRemoteFastq).displayUrl).toBe("https://other.example/y/C_R2.fastq.gz");
+  });
+
+  it("lists remaining files with no link, and binds a sample only when both mates have one", () => {
+    const store = createPresignedLinkStore();
+    const result = rebindPresigned(presignedCp({ failed: ["C"] }), [signed("A_R1.fastq.gz"), signed("A_R2.fastq.gz"), signed("B_R1.fastq.gz")], store);
+    expect([...result.bound.keys()]).toEqual(["A"]);
+    expect(result.missing).toEqual([{ sample: "B", mate: "r2", name: "B_R2.fastq.gz" }]);
+    // B's R1 link isn't kept anywhere: B doesn't resume from it.
+    const kept = ["A_R1.fastq.gz", "A_R2.fastq.gz"].map((n) => (result.bound.get("A")![n.includes("R1") ? "r1" : "r2"] as PresignedRemoteFastq).linkId);
+    expect(kept.map((id) => store.get(id))).toEqual([signed("A_R1.fastq.gz"), signed("A_R2.fastq.gz")]);
+  });
+
+  it("flags a file name pasted twice with different links and binds neither", () => {
+    const store = createPresignedLinkStore();
+    const urls = [signed("A_R1.fastq.gz", "one"), signed("A_R1.fastq.gz", "two"), signed("A_R2.fastq.gz"), signed("A_R2.fastq.gz")];
+    const result = rebindPresigned(presignedCp({ done: ["B", "C"] }), urls, store);
+    expect(result.bound.size).toBe(0);
+    // The exact same link pasted twice isn't a conflict.
+    expect(result.duplicates).toEqual([{ sample: "A", mate: "r1", name: "A_R1.fastq.gz", count: 2 }]);
+    expect(result.missing).toEqual([]);
+  });
+
+  it("ignores extra links (completed samples, other files) and reports them redacted", () => {
+    const store = createPresignedLinkStore();
+    const urls = [signed("A_R1.fastq.gz"), signed("A_R2.fastq.gz"), signed("B_R1.fastq.gz"), signed("B_R2.fastq.gz"), signed("Z_R1.fastq.gz")];
+    const result = rebindPresigned(presignedCp({ done: ["A"], failed: ["C"] }), urls, store);
+    expect([...result.bound.keys()]).toEqual(["B"]);
+    expect(result.extra).toEqual([`${HOST}/A_R1.fastq.gz`, `${HOST}/A_R2.fastq.gz`, `${HOST}/Z_R1.fastq.gz`]);
+  });
+
+  it("puts no signed URL or query string in the result or the checkpoint patch", () => {
+    const store = createPresignedLinkStore();
+    const cp = presignedCp({ done: ["A"] });
+    const urls = ["B_R1", "B_R2", "C_R1", "C_R2", "A_R1"].map((s) => signed(`${s}.fastq.gz`, "SECRET"));
+    const result = rebindPresigned(cp, urls, store);
+    const patched = withPresignedLinks(cp, result.bound, NOW);
+    for (const text of [JSON.stringify({ ...result, bound: [...result.bound] }), JSON.stringify(patched)]) {
+      expect(text).not.toContain("SECRET");
+      expect(text).not.toContain("?");
+      expect(text).not.toContain("X-Amz");
+    }
+    // The patch swaps only remaining samples' presigned mates for the fresh link ids.
+    expect(patched.pairs[0]).toEqual(cp.pairs[0]);
+    expect((patched.pairs[1]!.r1 as PresignedRemoteFastq).linkId).toBe((result.bound.get("B")!.r1 as PresignedRemoteFastq).linkId);
+    expect(patched.updatedAt).toBe(NOW);
+  });
+});
+
+describe("presignedRebindSummary", () => {
+  it("says how many samples were found and lists missing, duplicated and extra links", () => {
+    const d = { kind: "presigned" as const, name: "a", size: 1, linkId: "l", displayUrl: "https://x/a" };
+    expect(
+      presignedRebindSummary({
+        bound: new Map([["A", { r1: d, r2: d }]]),
+        missing: [{ sample: "B", mate: "r2", name: "B_R2.fastq.gz" }],
+        duplicates: [{ sample: "C", mate: "r1", name: "C_R1.fastq.gz", count: 2 }],
+        extra: ["https://x/Z_R1.fastq.gz"],
+      })
+    ).toEqual({
+      found: "Found links for 1 sample.",
+      missing: ["B_R2.fastq.gz (sample B) has no link."],
+      sizeMismatch: [],
+      duplicates: ["C_R1.fastq.gz (sample C) was pasted 2 times with different links. Paste one."],
+      extra: ["https://x/Z_R1.fastq.gz"],
+      complete: false,
+    });
   });
 });

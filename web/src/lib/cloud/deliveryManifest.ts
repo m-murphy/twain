@@ -476,6 +476,16 @@ export function parseDeliveryManifest(text: string): DeliveryManifest {
   return parseTable(lines, sheetLine) ?? parseUrlListManifest(body, sheetLine);
 }
 
+/**
+ * The FASTQ links in pasted text, for re-pasting links to resume a run: every link of a URL list
+ * or delivery email (an R1 without its R2 too), or the R1/R2 links of a manifest.
+ */
+export function pastedLinkUrls(text: string): string[] {
+  const manifest = parseDeliveryManifest(text);
+  if (manifest.urlList) return manifest.urlList.links.map((l) => l.url);
+  return manifest.pairs.flatMap((p) => [p.r1.url, p.r2.url]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Template
 // ---------------------------------------------------------------------------------------------
