@@ -46,6 +46,11 @@ export function breadcrumbsFor(bucket: string, prefix: string): Breadcrumb[] {
   return crumbs;
 }
 
+/** Whether an object key names a FASTQ file (`.fastq`/`.fq`, optionally gzipped). */
+export function isFastqKey(key: string): boolean {
+  return /\.(?:fastq|fq)(?:\.gz)?$/i.test(key);
+}
+
 /** A folder or object key relative to its parent prefix. */
 export function prefixLabel(key: string, parent: string): string {
   return key.startsWith(parent) ? key.slice(parent.length) : key;

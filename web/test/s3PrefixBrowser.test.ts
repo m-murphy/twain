@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ListObjectsOptions, ListObjectsPage, S3Client } from "../src/lib/s3/client";
-import { breadcrumbsFor, listPrefix, parsePrefixInput, prefixLabel } from "../src/lib/s3/prefixBrowser";
+import { breadcrumbsFor, isFastqKey, listPrefix, parsePrefixInput, prefixLabel } from "../src/lib/s3/prefixBrowser";
 
 describe("parsePrefixInput", () => {
   it("accepts plain prefixes and normalizes them to folder form", () => {
@@ -36,6 +36,15 @@ describe("breadcrumbsFor", () => {
       { label: "plate-7", prefix: "runs/2026-11/plate-7/" },
     ]);
     expect(breadcrumbsFor("seq-runs", "")).toEqual([{ label: "seq-runs", prefix: "" }]);
+  });
+});
+
+describe("isFastqKey", () => {
+  it("recognises FASTQ objects by extension", () => {
+    expect(isFastqKey("runs/a_R1.fastq.gz")).toBe(true);
+    expect(isFastqKey("runs/a_R1.FQ")).toBe(true);
+    expect(isFastqKey("runs/samples.tsv")).toBe(false);
+    expect(isFastqKey("runs/fastq.gz/")).toBe(false);
   });
 });
 
