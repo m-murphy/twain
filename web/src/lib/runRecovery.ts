@@ -3,7 +3,7 @@
  * what each one is right now; `planResume`, `rebindLocal` and `rebindPresigned` (tickets 03–10)
  * say what resuming one needs.
  */
-import type { CheckpointEntry, RunCheckpoint } from "./runCheckpoint";
+import { checkpointProgress, type CheckpointEntry, type RunCheckpoint } from "./runCheckpoint";
 import { HEARTBEAT_STALE_MS } from "./runLease";
 
 export type CheckpointState =
@@ -50,4 +50,21 @@ export function classifyCheckpoints(entries: readonly CheckpointEntry[], env: Le
     }
     return { runId, state: "interrupted", checkpoint };
   });
+}
+
+const CHIPS: Record<CheckpointState, string> = {
+  queued: "Queued",
+  "running-here": "Running",
+  "running-elsewhere": "Running in another tab",
+  paused: "Paused",
+  interrupted: "Interrupted",
+  unreadable: "Can't resume",
+  saved: "Saved",
+};
+
+/** The sidebar status chip and "N/M done" for a classified checkpoint. */
+export function checkpointStatusLabel(c: ClassifiedCheckpoint): { chip: string; progress: string | null } {
+  if (!c.checkpoint || c.checkpoint.job !== "new-run") return { chip: CHIPS[c.state], progress: null };
+  const { completed, total } = checkpointProgress(c.checkpoint);
+  return { chip: CHIPS[c.state], progress: `${completed}/${total} done` };
 }

@@ -3,6 +3,7 @@ import {
   DEFAULT_RUN_VIEW,
   appStateEquals,
   parseAppLocation,
+  routeEquals,
   serializeAppHash,
   type AppUrlState,
 } from "../src/lib/urlState";
@@ -103,5 +104,17 @@ describe("New Run deep-link params", () => {
     expect(appStateEquals(plain, linked)).toBe(false);
     expect(appStateEquals(linked, other)).toBe(false);
     expect(appStateEquals(linked, parseAppLocation("#/new?acc=SRR33216419&source=ena", null).state)).toBe(true);
+  });
+});
+
+describe("checkpoint route", () => {
+  it("round-trips a paused or interrupted run's resume card", () => {
+    const state = { route: { kind: "checkpoint" as const, runId: "run_1 x" }, runView: { ...DEFAULT_RUN_VIEW } };
+    const hash = serializeAppHash(state);
+    expect(hash).toBe("#/checkpoint/run_1%20x");
+    const parsed = parseAppLocation(hash, null);
+    expect(parsed.state.route).toEqual({ kind: "checkpoint", runId: "run_1 x" });
+    expect(appStateEquals(parsed.state, state)).toBe(true);
+    expect(routeEquals({ kind: "checkpoint", runId: "a" }, { kind: "checkpoint", runId: "b" })).toBe(false);
   });
 });

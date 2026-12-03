@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { formatBytes } from "../lib/format";
 import { BUILD_INFO, formatBuildTag, formatBuildTimestamp } from "../lib/version";
+import { checkpointStatusLabel, type ClassifiedCheckpoint } from "../lib/runRecovery";
 import type { ActiveRunProgress, QueuedRunSummary, RunRecord } from "../types";
 
 export type AppRoute =
@@ -17,6 +18,8 @@ export type AppRoute =
   | { kind: "new-run"; params?: Readonly<Record<string, string>> }
   | { kind: "running" }
   | { kind: "run"; runId: string }
+  /** A paused, interrupted or unreadable run checkpoint's resume card. */
+  | { kind: "checkpoint"; runId: string }
   | { kind: "library" };
 
 interface SidebarProps {
@@ -26,6 +29,8 @@ interface SidebarProps {
   runs: RunRecord[];
   activeRun: ActiveRunProgress | null;
   queuedRuns: QueuedRunSummary[];
+  /** Stored run checkpoints; the ones running in this tab are left out of the group. */
+  checkpoints: ClassifiedCheckpoint[];
   storageUsageBytes: number;
   theme: "light" | "dark";
   updateAvailable: boolean;
@@ -42,6 +47,7 @@ export function Sidebar({
   runs,
   activeRun,
   queuedRuns,
+  checkpoints,
   storageUsageBytes,
   theme,
   updateAvailable,
@@ -82,6 +88,46 @@ export function Sidebar({
         <Plus size={15} />
         {!collapsed && <span>New Run</span>}
       </button>
+
+      {(() => {
+        const shown = checkpoints.filter((c) => c.state !== "running-here");
+        if (shown.length === 0) return null;
+        return (
+          <div className="nav-section">
+            {!collapsed && (
+              <div className="nav-section-title">
+                <span>Paused &amp; interrupted</span>
+                <span>{shown.length}</span>
+              </div>
+            )}
+            {shown.map((c) => {
+              const { chip, progress } = checkpointStatusLabel(c);
+              const name = c.checkpoint?.runName ?? c.runId;
+              const isActive = route.kind === "checkpoint" && route.runId === c.runId;
+              const dot = c.state === "running-elsewhere" ? "running" : c.state === "unreadable" ? "fail" : "warn";
+              return (
+                <button
+                  key={c.runId}
+                  className={`nav-item ${isActive ? "active" : ""}`}
+                  title={`${name} (${chip}${progress ? `, ${progress}` : ""})`}
+                  onClick={() => onNavigate({ kind: "checkpoint", runId: c.runId })}
+                >
+                  <span className="nav-item-main">
+                    <span className={`status-dot ${dot}`} />
+                    {!collapsed && <span className="nav-title">{name}</span>}
+                  </span>
+                  {!collapsed && (
+                    <span className="nav-meta">
+                      {chip}
+                      {progress ? ` · ${progress}` : ""}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       <div className="nav-section">
         {!collapsed && (

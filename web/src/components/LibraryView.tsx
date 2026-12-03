@@ -335,6 +335,12 @@ export function LibraryView({
                     title={`Saved prior DBs: ${formatBytes(storage.priorsBytes)}`}
                   />
                 )}
+                {storage.checkpointBytes > 0 && (
+                  <div
+                    style={{ width: `${(storage.checkpointBytes / barTotal) * 100}%`, background: "var(--fg-3)" }}
+                    title={`Paused & interrupted runs: ${formatBytes(storage.checkpointBytes)}`}
+                  />
+                )}
                 {storage.orphanedBytes > 0 && (
                   <div
                     style={{ width: `${(storage.orphanedBytes / barTotal) * 100}%`, background: "var(--err)" }}
@@ -357,6 +363,12 @@ export function LibraryView({
               <span className="fl-dot" style={{ background: "var(--warn)" }} />
               Prior DBs {formatBytes(storage.priorsBytes)}
             </span>
+            {storage.checkpointBytes > 0 && (
+              <span className="fl-item">
+                <span className="fl-dot" style={{ background: "var(--fg-3)" }} />
+                Paused &amp; interrupted runs {formatBytes(storage.checkpointBytes)}
+              </span>
+            )}
             {storage.orphanedBytes > 0 && (
               <span className="fl-item">
                 <span className="fl-dot" style={{ background: "var(--err)" }} />

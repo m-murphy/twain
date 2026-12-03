@@ -459,11 +459,15 @@ export function normalizeRunCheckpoint(raw: unknown): RunCheckpoint {
 }
 
 const DB_NAME = "twain-pwa-db";
-const DB_VERSION = 1;
+/** v2 adds `checkpoints` and `localDirHandles` (both keyed by run ID); the upgrade only adds stores. */
+const DB_VERSION = 2;
+export const CHECKPOINTS_STORE = "checkpoints";
+export const DIR_HANDLES_STORE = "localDirHandles";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
-function openDb(): Promise<IDBDatabase> {
+/** The app database (shared with the checkpoint adapter in `idbCheckpointStore.ts`). */
+export function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -480,6 +484,12 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains("customPanels")) {
         db.createObjectStore("customPanels", { keyPath: "id" });
       }
+      if (!db.objectStoreNames.contains(CHECKPOINTS_STORE)) {
+        db.createObjectStore(CHECKPOINTS_STORE);
+      }
+      if (!db.objectStoreNames.contains(DIR_HANDLES_STORE)) {
+        db.createObjectStore(DIR_HANDLES_STORE);
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error("Failed to open IndexedDB"));
@@ -487,7 +497,7 @@ function openDb(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-function txDone<T>(req: IDBRequest<T>): Promise<T> {
+export function txDone<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
@@ -499,6 +509,14 @@ export async function listRuns(): Promise<RunRecord[]> {
   const tx = db.transaction("runs", "readonly");
   const all = await txDone<RunRecord[]>(tx.objectStore("runs").getAll());
   return all.map(normalizeRunRecord).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/** IDs of saved run records (cheap: keys only). */
+export async function listRunIds(): Promise<string[]> {
+  const db = await openDb();
+  const tx = db.transaction("runs", "readonly");
+  const keys = await txDone(tx.objectStore("runs").getAllKeys());
+  return keys.map(String);
 }
 
 export async function saveRun(run: RunRecord): Promise<void> {
@@ -553,10 +571,7 @@ export async function deleteCustomPanelRecord(id: string): Promise<void> {
 
 export async function clearAllTwainDb(): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(["runs", "priors", "customPanels"], "readwrite");
-  await Promise.all([
-    txDone(tx.objectStore("runs").clear()),
-    txDone(tx.objectStore("priors").clear()),
-    txDone(tx.objectStore("customPanels").clear()),
-  ]);
+  const stores = ["runs", "priors", "customPanels", CHECKPOINTS_STORE, DIR_HANDLES_STORE];
+  const tx = db.transaction(stores, "readwrite");
+  await Promise.all(stores.map((name) => txDone(tx.objectStore(name).clear())));
 }
