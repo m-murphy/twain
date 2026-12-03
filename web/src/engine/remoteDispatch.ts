@@ -9,6 +9,7 @@
  * - `CredentialError("expired" | "rejected")` fails only that item.
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
  */
+import { abortError, isAbortError } from "../lib/abort";
 import { isRemoteFastq, type FastqInput, type RemoteFastqFile } from "../types";
 import { isCredentialError, type CredentialError, type FetchPlan } from "../lib/remote/fetchPlan";
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
@@ -50,14 +51,6 @@ export interface DispatchOptions<T, R> {
   pauseOnUserGesture?: boolean;
   /** Extra errors (besides expired/rejected credentials) that fail only the item. */
   isSampleFailure?(err: unknown): boolean;
-}
-
-function abortError(): DOMException {
-  return new DOMException("Run cancelled", "AbortError");
-}
-
-function isAbort(err: unknown): boolean {
-  return err instanceof DOMException && err.name === "AbortError";
 }
 
 function needsGesture(err: unknown): err is CredentialError {
@@ -148,7 +141,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
         });
         results[idx] = { ok: true, value };
       } catch (err) {
-        if (signal.aborted || isAbort(err)) throw abortError();
+        if (signal.aborted || isAbortError(err)) throw abortError();
         if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
           queue.unshift(idx);
           enterPause(err);

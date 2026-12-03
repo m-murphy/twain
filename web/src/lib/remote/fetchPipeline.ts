@@ -4,6 +4,7 @@
  * OPFS temp FASTQ, bounded retries with a fresh plan per retry, size and MD5 verification,
  * `AbortSignal` cancellation, sanitised errors, and temp-file deletion.
  */
+import { abortError, isAbortError } from "../abort";
 import { Md5 } from "./md5";
 import { scrubUrls, stripQuery, type FetchPlan, type MateVerification } from "./fetchPlan";
 
@@ -71,12 +72,8 @@ export class RemoteFetchError extends Error {
   }
 }
 
-function abortError(): DOMException {
-  return new DOMException("Run cancelled", "AbortError");
-}
-
 function isAbort(err: unknown, signal?: AbortSignal): boolean {
-  return Boolean(signal?.aborted) || (err instanceof DOMException && err.name === "AbortError");
+  return Boolean(signal?.aborted) || isAbortError(err);
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {

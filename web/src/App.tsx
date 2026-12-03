@@ -7,6 +7,7 @@ import { RunDetailView } from "./components/RunDetailView";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
+import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
@@ -624,7 +625,7 @@ export function App() {
           }
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") {
+        if (isAbortError(err)) {
           notify(`Cancelled ${job.runName}`);
         } else {
           notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);

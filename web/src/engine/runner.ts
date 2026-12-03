@@ -1,3 +1,4 @@
+import { abortError, throwIfAborted } from "../lib/abort";
 import { BatchEtaTracker } from "../lib/eta";
 import { detectRoleFromName } from "../lib/fastqMatch";
 import { parseDemuxSummary } from "../lib/demuxSummary";
@@ -179,7 +180,7 @@ function workerError(reply: WorkerReply): Error {
   if (info?.errorName === "CredentialError" && info.credentialKind && info.credentialReason) {
     return new CredentialError(info.credentialKind, info.credentialReason, message);
   }
-  if (info?.errorName === "AbortError") return new DOMException(message, "AbortError");
+  if (info?.errorName === "AbortError") return abortError(message);
   const e = new Error(message);
   if (info?.errorName === "RemoteFetchError") e.name = "RemoteFetchError";
   return e;
@@ -241,7 +242,7 @@ class Pool {
     await Promise.all(
       Array.from({ length: active }, async (_, wi) => {
         while (cursor < items.length) {
-          if (signal?.aborted) throw new DOMException("Run cancelled", "AbortError");
+          throwIfAborted(signal);
           const idx = cursor++;
           out[idx] = await fn(items[idx]!, idx, wi);
         }
@@ -682,7 +683,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     const tDemux = performance.now() - tDemux0;
     const inputSources = buildInputSources(pairs, mateVerification, registry);
 
-    if (signal?.aborted) throw new DOMException("Run cancelled", "AbortError");
+    throwIfAborted(signal);
 
     const sampleNames = pairs.map((p) => p.sample);
     const evidenceBytes = demuxSummaries.reduce((acc, s) => acc + s.evidence_bytes, 0);

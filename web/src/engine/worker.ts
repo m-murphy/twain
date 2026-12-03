@@ -24,6 +24,7 @@ import init, {
   WasmCaller,
   WasmContamBuilder,
 } from "@twain-wasm";
+import { abortError, isAbortError } from "../lib/abort";
 import {
   readEvidenceBlob,
   readPriorSnapshotText,
@@ -114,7 +115,7 @@ function serializeError(err: unknown): SerializedWorkerError {
     return { message, errorName: "CredentialError", credentialKind: err.kind, credentialReason: err.reason };
   }
   if (err instanceof RemoteFetchError) return { message, errorName: "RemoteFetchError" };
-  if (err instanceof DOMException && err.name === "AbortError") return { message, errorName: "AbortError" };
+  if (isAbortError(err)) return { message, errorName: "AbortError" };
   return { message };
 }
 
@@ -122,7 +123,7 @@ function deserializeError(e: SerializedWorkerError): Error {
   if (e.errorName === "CredentialError" && e.credentialKind && e.credentialReason) {
     return new CredentialError(e.credentialKind, e.credentialReason, e.message);
   }
-  if (e.errorName === "AbortError") return new DOMException(e.message, "AbortError");
+  if (e.errorName === "AbortError") return abortError(e.message);
   return new Error(e.message);
 }
 
