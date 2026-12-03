@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { FileSpreadsheet, Loader2, X } from "lucide-react";
 import { isGoogleConfigured } from "../../lib/google/config";
 import { describeGoogleError } from "../../lib/google/errors";
 import { pick } from "../../lib/google/picker";
-import { getSpreadsheet, type GoogleRestDeps, type SpreadsheetMeta } from "../../lib/google/rest/sheets";
+import { getSpreadsheet, type GoogleRestDeps, type SheetTab, type SpreadsheetMeta } from "../../lib/google/rest/sheets";
 import { googleSession } from "../../lib/google/session";
+import { useOnline } from "../../components/google/useGoogleSession";
 import { importSheetTabs, refreshSheetLayer } from "../gsheetsLayers";
 import type { SampleSheetAddActionProps, SampleSheetProducer } from "../types";
 
@@ -21,10 +22,23 @@ function sheetsDeps(): GoogleRestDeps {
   };
 }
 
+/** Tabs ticked when the tab list opens: the first tab, per the spec. */
+export function defaultSelectedTabs(sheets: readonly SheetTab[]): ReadonlySet<number> {
+  const first = sheets[0];
+  return new Set(first ? [first.sheetId] : []);
+}
+
 function GoogleSheetsAction({ addLayers, onError }: SampleSheetAddActionProps) {
   const [busy, setBusy] = useState(false);
   const [spreadsheet, setSpreadsheet] = useState<SpreadsheetMeta | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
+  const online = useOnline();
+
+  // Load Identity Services while the panel is open, so the consent popup from "Import from Google
+  // Sheets" or a layer's Refresh (same panel) opens inside the click instead of being blocked.
+  useEffect(() => {
+    if (online) void googleSession.prepare();
+  }, [online]);
 
   const run = async (work: () => Promise<void>) => {
     setBusy(true);
@@ -49,7 +63,7 @@ function GoogleSheetsAction({ addLayers, onError }: SampleSheetAddActionProps) {
       if (!file) return;
       const meta = await getSpreadsheet(sheetsDeps(), file.id);
       setSpreadsheet(meta);
-      setSelected(new Set(meta.sheets.length === 1 ? [meta.sheets[0]!.sheetId] : []));
+      setSelected(defaultSelectedTabs(meta.sheets));
     });
 
   const handleImport = (meta: SpreadsheetMeta) =>

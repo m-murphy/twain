@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import gsheets from "../src/sampleSheet/producers/gsheets";
+import gsheets, { defaultSelectedTabs } from "../src/sampleSheet/producers/gsheets";
 import { listSampleSheetProducers } from "../src/sampleSheet/registry";
 
 afterEach(() => {
@@ -21,5 +21,15 @@ describe("Google Sheets sample-sheet producer", () => {
     vi.stubEnv("VITE_GOOGLE_API_KEY", "key");
     vi.stubEnv("VITE_GOOGLE_PROJECT_NUMBER", "123");
     expect(gsheets.available()).toBe(true);
+  });
+});
+
+describe("Google Sheets tab picker", () => {
+  const tab = (sheetId: number, title: string) => ({ sheetId, title, index: sheetId, rowCount: 10, columnCount: 4 });
+
+  it("selects the first tab by default, however many tabs there are", () => {
+    expect([...defaultSelectedTabs([tab(7, "Plate"), tab(3, "qPCR"), tab(9, "Notes")])]).toEqual([7]);
+    expect([...defaultSelectedTabs([tab(5, "Only")])]).toEqual([5]);
+    expect([...defaultSelectedTabs([])]).toEqual([]);
   });
 });
