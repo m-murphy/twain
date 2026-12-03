@@ -685,6 +685,9 @@ export function NewRunView({
               stagedSampleIds={stagedSampleIds}
               onAddLayers={(added) => setSheetLayers((prev) => [...prev, ...added])}
               onRemoveLayer={(id) => setSheetLayers((prev) => prev.filter((l) => l.id !== id))}
+              onReplaceLayer={(id, replacements) =>
+                setSheetLayers((prev) => prev.flatMap((l) => (l.id === id ? replacements : [l])))
+              }
               onAcceptLayer={(id) =>
                 setSheetLayers((prev) => prev.map((l) => (l.id === id ? { ...l, proposed: false } : l)))
               }

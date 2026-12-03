@@ -1,9 +1,10 @@
 import { HardDrive } from "lucide-react";
+import { DriveFastqPicker } from "../../components/google/DriveFastqPicker";
 import { GoogleConnect } from "../../components/google/GoogleConnect";
 import { isGoogleConfigured } from "../../lib/google/config";
 import type { FastqSourceTab, FastqSourceTabProps } from "../sourceTab";
 
-function GoogleDriveSourceTab(_props: FastqSourceTabProps) {
+function GoogleDriveSourceTab(props: FastqSourceTabProps) {
   return (
     <GoogleConnect
       title="Connect Google Drive"
@@ -13,7 +14,9 @@ function GoogleDriveSourceTab(_props: FastqSourceTabProps) {
           into local WebAssembly. twain can only see the files you pick.
         </>
       }
-    />
+    >
+      {() => <DriveFastqPicker {...props} />}
+    </GoogleConnect>
   );
 }
 

@@ -7,9 +7,6 @@
  * - create folder + multipart upload (09), resumable upload (10)
  * - list children of a twain-created folder + download (11)
  */
-import { GoogleApiError } from "../errors";
-import { createGoogleFetch, DRIVE_API, DRIVE_UPLOAD_API, readGoogleJson, type GoogleRestDeps } from "./http";
-
 export type { GoogleRestDeps } from "./http";
 export { DRIVE_API, DRIVE_UPLOAD_API } from "./http";
 
@@ -61,8 +58,81 @@ export interface DriveUploadArgs {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ticket 09: create folder + multipart upload (run export destination).
+// 05: file metadata + media request for the `gdrive` FASTQ resolver
+// (imports kept inside this block so parallel tickets' blocks merge cleanly)
 // ---------------------------------------------------------------------------------------------
+import { GoogleApiError } from "../errors";
+import { createGoogleFetch, DRIVE_API, readGoogleJson, type GoogleRestDeps } from "./http";
+
+/** Fields `getDriveFile` asks for. */
+const DRIVE_FILE_FIELDS = "id,name,mimeType,size,md5Checksum,resourceKey,parents,driveId";
+
+export interface DriveFileRef {
+  fileId: string;
+  /** Required by Drive for some link-shared files. */
+  resourceKey?: string;
+}
+
+function resourceKeyHeader({ fileId, resourceKey }: DriveFileRef): Record<string, string> {
+  return resourceKey ? { "X-Goog-Drive-Resource-Keys": `${fileId}/${resourceKey}` } : {};
+}
+
+/** The `alt=media` download request for one file. The caller owns the token. */
+export function driveMediaRequest(args: DriveFileRef & { token: string }): DriveMediaRequest {
+  return {
+    url: `${DRIVE_API}/files/${encodeURIComponent(args.fileId)}?alt=media&supportsAllDrives=true`,
+    headers: { Authorization: `Bearer ${args.token}`, ...resourceKeyHeader(args) },
+  };
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
+/** Validates a `files.get` body; `null` when it isn't a file. */
+function parseDriveFile(value: unknown): DriveFile | null {
+  if (typeof value !== "object" || value === null) return null;
+  const get = (key: string): unknown => Reflect.get(value, key);
+  const id = optionalString(get("id"));
+  if (!id) return null;
+  const file: DriveFile = { id, name: optionalString(get("name")) ?? id, mimeType: optionalString(get("mimeType")) ?? "" };
+  const size = get("size");
+  if (typeof size === "string" && /^\d+$/.test(size)) file.size = size;
+  const md5 = optionalString(get("md5Checksum"));
+  if (md5) file.md5Checksum = md5;
+  const resourceKey = optionalString(get("resourceKey"));
+  if (resourceKey) file.resourceKey = resourceKey;
+  const parents = get("parents");
+  if (Array.isArray(parents)) {
+    const ids = parents.filter((p): p is string => typeof p === "string" && p !== "");
+    if (ids.length > 0) file.parents = ids;
+  }
+  const driveId = optionalString(get("driveId"));
+  if (driveId) file.driveId = driveId;
+  return file;
+}
+
+/** `files.get` metadata (size, MD5, parents) for a picked file, in My Drive or a shared drive. */
+export async function getDriveFile(deps: GoogleRestDeps, ref: DriveFileRef & { signal?: AbortSignal }): Promise<DriveFile> {
+  const what = "read the Drive file details";
+  const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS, supportsAllDrives: "true" });
+  const res = await createGoogleFetch(deps)(`${DRIVE_API}/files/${encodeURIComponent(ref.fileId)}?${params}`, {
+    what,
+    headers: resourceKeyHeader(ref),
+    signal: ref.signal,
+  });
+  const file = parseDriveFile(await readGoogleJson(res, what));
+  if (!file) {
+    throw new GoogleApiError({ kind: "server", status: res.status, message: `Couldn't ${what}: Google returned an unreadable response.` });
+  }
+  return file;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 09: create folder + multipart upload (run export destination)
+// (imports kept inside this block so parallel tickets' blocks merge cleanly)
+// ---------------------------------------------------------------------------------------------
+import { DRIVE_UPLOAD_API } from "./http";
 
 /** The fields twain asks for on files it creates. */
 const CREATED_FIELDS = "id,name,mimeType,size,parents,driveId";
