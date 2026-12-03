@@ -49,6 +49,7 @@ function sourceAttributes(run: EnaRun): Record<string, string> {
     secondary_sample_accession: run.secondarySampleAccession,
     experiment_accession: run.experimentAccession,
     instrument_model: run.instrumentModel,
+    ena_query_time: run.queriedAt,
   };
   return Object.fromEntries(Object.entries(attrs).filter(([, v]) => v !== ""));
 }

@@ -68,6 +68,8 @@ interface EnaRunFields {
   firstPublic: string;
   /** Sum of every listed FASTQ file's size, including files that can't be staged. */
   totalBytes: number;
+  /** When ENA answered the `filereport` query that listed this run, as an ISO 8601 UTC timestamp. */
+  queriedAt: string;
 }
 
 /** A run that can be staged: exactly one `_1` and one `_2` mate on the ENA FASTQ host. */
@@ -106,6 +108,8 @@ export interface ResolveEnaOptions {
   signal?: AbortSignal;
   /** Accession kinds to resolve. Others are reported as `unsupported-kind`. Defaults to runs only. */
   kinds?: readonly EnaAccessionKind[];
+  /** Clock for each run's `queriedAt`. Defaults to the current time. */
+  now?: () => Date;
 }
 
 export function filereportUrl(accession: string): string {
@@ -203,7 +207,7 @@ function availabilityOf(row: FilereportRow): Availability {
   };
 }
 
-function normaliseRow(row: FilereportRow): EnaRun {
+function normaliseRow(row: FilereportRow, queriedAt: string): EnaRun {
   const fields: EnaRunFields = {
     runAccession: row("run_accession"),
     studyAccession: row("study_accession"),
@@ -223,6 +227,7 @@ function normaliseRow(row: FilereportRow): EnaRun {
     baseCount: toCount(row("base_count")),
     firstPublic: row("first_public"),
     totalBytes: splitList(row("fastq_bytes")).reduce((acc, b) => acc + (toCount(b) ?? 0), 0),
+    queriedAt,
   };
   const avail = availabilityOf(row);
   return avail.availability === "ok"
@@ -242,7 +247,8 @@ type FilereportResult = { ok: true; runs: EnaRun[] } | { ok: false; error: EnaAc
 async function fetchFilereport(
   { accession }: EnaAccession,
   doFetch: typeof fetch,
-  signal: AbortSignal | undefined
+  signal: AbortSignal | undefined,
+  now: () => Date
 ): Promise<FilereportResult> {
   const fail = (reason: EnaAccessionErrorReason, message: string): FilereportResult => ({
     ok: false,
@@ -270,7 +276,8 @@ async function fetchFilereport(
   if (rows.length === 0) {
     return fail("no-public-reads", `${accession}: ENA has no public reads for this accession.`);
   }
-  return { ok: true, runs: rows.map(normaliseRow) };
+  const queriedAt = now().toISOString();
+  return { ok: true, runs: rows.map((row) => normaliseRow(row, queriedAt)) };
 }
 
 const KIND_LABEL: Record<EnaAccessionKind, string> = {
@@ -298,7 +305,7 @@ export async function resolveEnaAccessions(text: string, opts: ResolveEnaOptions
       });
       continue;
     }
-    const result = await fetchFilereport(acc, doFetch, opts.signal);
+    const result = await fetchFilereport(acc, doFetch, opts.signal, opts.now ?? (() => new Date()));
     if (!result.ok) {
       errors.push(result.error);
       continue;

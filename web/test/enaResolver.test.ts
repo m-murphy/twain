@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { resolverRegistry } from "../src/lib/remote/resolverRegistry";
-import type { EnaRemoteFastq } from "../src/types";
+import { assertInputSourceSecretFree, buildInputSources } from "../src/lib/inputSources";
+import type { EnaRemoteFastq, InputSourceRecord, MatchedFastqPair } from "../src/types";
 
 const desc: EnaRemoteFastq = {
   kind: "ena",
@@ -44,10 +45,72 @@ describe("ENA resolver", () => {
     }
   });
 
-  it("records the public URL and run accession as the input source", () => {
-    expect(resolverRegistry.toInputSource(desc)).toEqual({
+  it("records the public URL and the ENA accessions as the input source", () => {
+    const full: EnaRemoteFastq = {
+      ...desc,
+      sourceAttributes: {
+        study_accession: "PRJNA428490",
+        secondary_study_accession: "SRP128900",
+        run_accession: "SRR11867614",
+        sample_accession: "SAMN15037156",
+        secondary_sample_accession: "SRS6729676",
+        experiment_accession: "SRX8418045",
+        instrument_model: "Illumina MiSeq",
+        ena_query_time: "2026-12-03T10:00:00.000Z",
+        unrelated: "dropped",
+      },
+    };
+    expect(resolverRegistry.toInputSource(full)).toEqual({
+      uri: desc.url,
+      attributes: {
+        study_accession: "PRJNA428490",
+        secondary_study_accession: "SRP128900",
+        run_accession: "SRR11867614",
+        sample_accession: "SAMN15037156",
+        experiment_accession: "SRX8418045",
+        instrument_model: "Illumina MiSeq",
+        ena_query_time: "2026-12-03T10:00:00.000Z",
+      },
+    });
+    expect(resolverRegistry.toInputSource({ ...desc, sourceAttributes: undefined })).toEqual({
       uri: desc.url,
       attributes: { run_accession: "SRR11867614" },
     });
+  });
+
+  it("builds a secret-free input source record that links to the ENA browser", () => {
+    const r2: EnaRemoteFastq = {
+      ...desc,
+      name: "SRR11867614_2.fastq.gz",
+      url: desc.url.replace("_1.fastq.gz", "_2.fastq.gz"),
+      mate: 2,
+      sourceAttributes: {
+        study_accession: "PRJNA428490",
+        run_accession: "SRR11867614",
+        sample_accession: "SAMN15037156",
+      },
+    };
+    const pair: MatchedFastqPair = { sample: "S1", r1: desc, r2, totalBytes: 1, detectedRole: "sample" };
+    const [record] = buildInputSources([pair], {}, resolverRegistry);
+    expect(record!.provider).toBe("ena");
+    expect(record!.mates.map((m) => m.uri)).toEqual([desc.url, r2.url]);
+    expect(() => assertInputSourceSecretFree(record!)).not.toThrow();
+    expect(resolverRegistry.presentInputSource(record!)).toEqual([
+      { label: "ENA study PRJNA428490", href: "https://www.ebi.ac.uk/ena/browser/view/PRJNA428490" },
+      { label: "ENA sample SAMN15037156", href: "https://www.ebi.ac.uk/ena/browser/view/SAMN15037156" },
+      { label: "ENA run SRR11867614", href: "https://www.ebi.ac.uk/ena/browser/view/SRR11867614" },
+    ]);
+  });
+
+  it("links only the accessions a record carries, and never a malformed one", () => {
+    const record: InputSourceRecord = {
+      sample: "S1",
+      provider: "ena",
+      mates: [],
+      attributes: { run_accession: "SRR11867614", study_accession: "../evil?x=1" },
+    };
+    expect(resolverRegistry.presentInputSource(record)).toEqual([
+      { label: "ENA run SRR11867614", href: "https://www.ebi.ac.uk/ena/browser/view/SRR11867614" },
+    ]);
   });
 });
