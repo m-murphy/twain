@@ -135,6 +135,8 @@ export function createTransferSession<T extends TransferItem>(
       await Promise.all(Array.from({ length: width }, worker));
     } finally {
       controller = null;
+      // New snapshot so subscribers that compare `items()` by reference see `running()` flip.
+      states = [...states];
       for (const l of listeners) l();
     }
   }
