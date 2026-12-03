@@ -165,7 +165,7 @@ export function NewRunView({
   const proposeSheetLayer = (layer: SampleSheetLayer) =>
     setSheetLayers((prev) => [...prev.filter((l) => l.id !== layer.id), { ...layer, proposed: true }]);
 
-  const runAutomaticSheetProducers = (stagedIds: string[], source: string) => {
+  const runAutomaticSheetProducers = (pairs: MatchedFastqPair[], source: string) => {
     stagingAbortRef.current?.abort();
     const ac = new AbortController();
     stagingAbortRef.current = ac;
@@ -173,7 +173,8 @@ export function NewRunView({
       if (!p.onStaged || !p.available()) continue;
       void Promise.resolve(
         p.onStaged({
-          stagedSampleIds: stagedIds,
+          stagedSampleIds: pairs.map((p) => p.sample),
+          pairs,
           matchSource: source,
           proposeLayer: (layer) => {
             if (!ac.signal.aborted) proposeSheetLayer(layer);
@@ -191,7 +192,7 @@ export function NewRunView({
     setMatchSource(source);
     // Drop layers that describe the previous staging; manual layers re-resolve automatically.
     setSheetLayers((prev) => prev.filter((l) => !l.tiedToStaging));
-    runAutomaticSheetProducers(res.pairs.map((p) => p.sample), source.id);
+    runAutomaticSheetProducers(res.pairs, source.id);
     if (suggestedName && !runNameManual) {
       setRunName(suggestedName);
     }
