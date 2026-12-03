@@ -83,6 +83,21 @@ describe("groupPairsByRun", () => {
     expect(groups[1]!.fourColourCount).toBe(1);
   });
 
+  it("counts an explicit run chemistry over archive hints and header detection", () => {
+    const pairs = [enaPair("SRR1", "Illumina NextSeq 500", "2colour"), localPair("x")];
+    const probed = { SRR1: meta(), x: meta({ sequencing_run: "NB5:7:FC2", nextseq_used: true }) };
+    const forced = groupPairsByRun(pairs, probed, { chemistry: "4colour" });
+    expect(forced.map((g) => [g.twoColourCount, g.fourColourCount])).toEqual([
+      [0, 1],
+      [0, 1],
+    ]);
+    const auto = groupPairsByRun(pairs, probed, { chemistry: "auto" });
+    expect(auto.map((g) => [g.twoColourCount, g.fourColourCount])).toEqual([
+      [1, 0],
+      [1, 0],
+    ]);
+  });
+
   it("names split submissions after the instrument model", () => {
     const groups = groupPairsByRun([enaPair("SRR1", "Illumina NextSeq 500"), localPair("x")], {
       SRR1: meta(),

@@ -119,8 +119,8 @@ export function NewRunView({
 
   // Group matched pairs by detected sequencing run, or by archive instrument model when headers have none
   const runGroups = useMemo(
-    () => (match && probedMeta ? groupPairsByRun(match.pairs, probedMeta) : []),
-    [match, probedMeta]
+    () => (match && probedMeta ? groupPairsByRun(match.pairs, probedMeta, { chemistry: options.chemistry }) : []),
+    [match, probedMeta, options.chemistry]
   );
 
   const distinctDetectedRuns = runGroups.filter((g) => g.kind !== "unknown");

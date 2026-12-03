@@ -3,7 +3,7 @@
  * canonical `<instrument>:<run>:<flowcell>` sequencing run from their headers; archive reads whose
  * headers were normalised away (`@SRR….1 1/1`) group by the archive's instrument model instead.
  */
-import { isRemoteFastq, type FastqMeta, type MatchedFastqPair } from "../types";
+import { isRemoteFastq, type ChemistryMode, type FastqMeta, type MatchedFastqPair } from "../types";
 import { INSTRUMENT_MODEL_ATTRIBUTE } from "./ena/endpoints";
 
 export type RunGroupKind = "run" | "instrument" | "unknown";
@@ -34,10 +34,20 @@ function groupIdentity(pair: MatchedFastqPair, m: FastqMeta | undefined): Pick<R
   return { key: UNKNOWN_KEY, kind: "unknown", label: "Unidentified run" };
 }
 
-/** Groups pairs, largest group first. Pairs without probed metadata still group by instrument model. */
+/** Whether a pair will demux as 2-colour: an explicit run chemistry, else its archive hint, else its headers. */
+function demuxesTwoColour(pair: MatchedFastqPair, m: FastqMeta | undefined, runChemistry: ChemistryMode): boolean {
+  if (runChemistry !== "auto") return runChemistry === "2colour";
+  return pair.chemistryHint ? pair.chemistryHint === "2colour" : Boolean(m?.nextseq_used);
+}
+
+/**
+ * Groups pairs, largest group first. Pairs without probed metadata still group by instrument model.
+ * `chemistry` is the run option; when it isn't `auto` it decides every pair's chemistry count.
+ */
 export function groupPairsByRun(
   pairs: readonly MatchedFastqPair[],
-  probedMeta: Readonly<Record<string, FastqMeta | undefined>>
+  probedMeta: Readonly<Record<string, FastqMeta | undefined>>,
+  { chemistry = "auto" }: { chemistry?: ChemistryMode } = {}
 ): RunGroup[] {
   const byKey = new Map<string, RunGroup>();
   for (const pair of pairs) {
@@ -57,8 +67,7 @@ export function groupPairsByRun(
     }
     g.pairs.push(pair);
     if (m?.platform) g.platforms.add(m.platform);
-    const twoColour = pair.chemistryHint ? pair.chemistryHint === "2colour" : Boolean(m?.nextseq_used);
-    if (twoColour) g.twoColourCount += 1;
+    if (demuxesTwoColour(pair, m, chemistry)) g.twoColourCount += 1;
     else g.fourColourCount += 1;
   }
   return [...byKey.values()].sort((a, b) => b.pairs.length - a.pairs.length);
