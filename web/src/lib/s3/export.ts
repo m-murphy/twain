@@ -7,10 +7,17 @@
  * Keys stay in the credential session. Presigned PUT URLs are made per attempt and never leave the
  * transfer runner; receipts, notices and errors carry `s3://bucket/key` only.
  */
-import { abortError } from "../abort";
-import type { ExportFileOption, ExportNotice, ExportTransferUi } from "../cloud/exportTransfer";
+import {
+  bytesToBlob,
+  runExportTransfer,
+  settleFileTransfers,
+  type ExportFileOption,
+  type ExportNotice,
+  type ExportTransferUi,
+} from "../cloud/exportTransfer";
+import { plural } from "../cloud/plural";
 import { putToPresignedUrl } from "../cloud/presignedPut";
-import { createTransferSession, summariseTransfers } from "../cloud/transferSession";
+import { createTransferSession } from "../cloud/transferSession";
 import { isOriginAllowed } from "../csp/allowed";
 import type { RunExportCategory } from "../export/bundle";
 import type { ExportDestinationPlugin } from "../export/destinationRegistry";
@@ -131,12 +138,7 @@ export interface S3ExportDestinationDeps {
 /** Stop paging the overwrite check after this many pages and check the remaining keys one by one. */
 const MAX_LIST_PAGES = 20;
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const isPreselected = (category: RunExportCategory) => category !== "output";
-
-function toBlob(data: Uint8Array, type: string): Blob {
-  return new Blob([data as BlobPart], { type });
-}
 
 export const exportKey = (prefix: string, relativePath: string) => `${prefix}${relativePath}`;
 
@@ -236,68 +238,57 @@ export function createS3ExportDestination(deps: S3ExportDestinationDeps): Export
         selected: isPreselected(e.category),
       }));
 
-      const transferSession = await deps.ui.transfer({
-        title: "Upload run files to an S3-compatible bucket",
-        destinationLabel: label,
-        files,
-        notices,
-        corsAccess: "read-write",
-        actionLabel: "Upload files",
-        createSession(paths) {
-          const items = paths.flatMap((path) => {
-            const entry = byPath.get(path);
-            return entry ? [{ id: path, label: keyOf(path), bytes: entry.size, entry }] : [];
-          });
-          const s = createTransferSession(items, async (item, { signal, report }) => {
-            report("Reading");
-            const data = await item.entry.read();
-            signal.throwIfAborted();
-            let url: string;
-            try {
-              // Signed per attempt, so a retry never reuses a stale signature.
-              url = await client.presignPutObject(item.label);
-            } catch (err) {
-              return { ok: false, error: err instanceof Error ? err.message : "Couldn't sign the upload." };
-            }
-            report(`Uploading ${formatBytes(data.byteLength)}`);
-            const outcome = await putToPresignedUrl(
-              url,
-              toBlob(data, item.entry.contentType),
-              { subject: item.label, contentType: item.entry.contentType },
-              { fetch: deps.fetch, isAllowed, now, signal }
-            );
-            if (!outcome.ok && outcome.diagnosis?.code === "expired") session.markNeedsReconnect(choice.connectionId, "expired");
-            return outcome;
-          });
-          const onAbort = () => s.cancel();
-          ctx.signal.addEventListener("abort", onAbort, { once: true });
-          s.subscribe(() => {
-            const sum = summariseTransfers(s.items());
-            const active = s.items().find((i) => i.status === "active");
-            ctx.onProgress({ done: sum.done + sum.failed, total: sum.total, path: active?.label ?? "" });
-          });
-          return s;
+      const transferSession = await runExportTransfer(
+        deps.ui.transfer,
+        {
+          title: "Upload run files to an S3-compatible bucket",
+          destinationLabel: label,
+          files,
+          notices,
+          corsAccess: "read-write",
+          actionLabel: "Upload files",
+          createSession(paths) {
+            const items = paths.flatMap((path) => {
+              const entry = byPath.get(path);
+              return entry ? [{ id: path, label: keyOf(path), bytes: entry.size, entry }] : [];
+            });
+            return createTransferSession(items, async (item, { signal, report }) => {
+              report("Reading");
+              const data = await item.entry.read();
+              signal.throwIfAborted();
+              let url: string;
+              try {
+                // Signed per attempt, so a retry never reuses a stale signature.
+                url = await client.presignPutObject(item.label);
+              } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : "Couldn't sign the upload." };
+              }
+              report(`Uploading ${formatBytes(data.byteLength)}`);
+              const outcome = await putToPresignedUrl(
+                url,
+                bytesToBlob(data, item.entry.contentType),
+                { subject: item.label, contentType: item.entry.contentType },
+                { fetch: deps.fetch, isAllowed, now, signal }
+              );
+              if (!outcome.ok && outcome.diagnosis?.code === "expired") session.markNeedsReconnect(choice.connectionId, "expired");
+              return outcome;
+            });
+          },
         },
-      });
-
-      const attempted = transferSession?.items().filter((i) => i.attempts > 0) ?? [];
-      if (attempted.length === 0) throw abortError("Export cancelled");
-      const sum = summariseTransfers(attempted);
-      if (sum.done === 0) throw new Error(attempted.find((i) => i.error)?.error ?? "Nothing was uploaded");
-      ctx.notify(
-        sum.failed === 0
-          ? `Uploaded ${plural(sum.done, "file")} to ${label}`
-          : `Uploaded ${sum.done} of ${plural(attempted.length, "file")} to ${label}; ${sum.failed} failed`
+        ctx
       );
-      const okPaths = new Set(attempted.filter((i) => i.status === "done").map((i) => i.id));
+
+      const settled = settleFileTransfers(transferSession);
+      ctx.notify(settled.message(label));
+      const okPaths = new Set(settled.files.filter((f) => f.ok).map((f) => f.path));
       return {
         provider: "s3",
         destinationId: "s3",
         destinationLabel: label,
         exportedAt: new Date(now()).toISOString(),
         includedEvidence: bundle.some((e) => e.category === "evidence" && okPaths.has(e.relativePath)),
-        files: attempted.map((i) => ({ path: i.id, bytes: i.status === "done" ? (i.bytesSent ?? 0) : 0, ok: i.status === "done" })),
-        partial: sum.failed > 0,
+        files: settled.files,
+        partial: settled.partial,
       };
     },
   };

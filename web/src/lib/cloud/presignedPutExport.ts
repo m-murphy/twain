@@ -7,18 +7,18 @@
  * The signed URLs live only in the chosen destination object (memory). Receipts, notices and
  * errors carry host/path only.
  */
-import { abortError } from "../abort";
 import { isOriginAllowed } from "../csp/allowed";
 import type { ExportDestinationPlugin } from "../export/destinationRegistry";
 import type { RunExportEntry } from "../export/bundle";
 import { formatBytes } from "../format";
 import { buildZipBlob, type ZipEntry } from "../zip";
 import type { ExportReceipt, RunRecord } from "../../types";
-import type { ExportFileOption, ExportNotice, ExportTransferUi } from "./exportTransfer";
+import { bytesToBlob, runExportTransfer, settleFileTransfers, type ExportFileOption, type ExportNotice, type ExportTransferUi } from "./exportTransfer";
 import { expiryStatus, inspectPresignedUrl } from "./presignedUrl";
 import { preflightPutUrl, putToPresignedUrl, type PresignedPutDeps } from "./presignedPut";
 import { matchPutManifest, type PutManifestEntry } from "./putManifest";
-import { createTransferSession, summariseTransfers, type TransferItem, type TransferSession } from "./transferSession";
+import { createTransferSession, type TransferItem } from "./transferSession";
+import { plural } from "./plural";
 
 export type PresignedPutChoice =
   | { mode: "single"; url: string; includeEvidence: boolean }
@@ -41,11 +41,6 @@ export interface PresignedPutDestinationDeps {
 const EXPIRES_SOON_MS = 15 * 60 * 1000;
 
 const withoutScheme = (displayUrl: string) => displayUrl.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
-function toBlob(data: Uint8Array, type = ""): Blob {
-  return new Blob([data as BlobPart], type ? { type } : {});
-}
 
 function hostsLabel(urls: readonly string[]): string {
   const hosts = [...new Set(urls.map((u) => inspectPresignedUrl(u).host))];
@@ -91,29 +86,6 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
   const preflight = (url: string, subject: string) =>
     preflightPutUrl(url, subject, { isAllowed: deps.isAllowed ?? ((u) => isOriginAllowed(u)), now });
 
-  /** Runs the dialog and turns a session that never started (or a cancel) into an abort. */
-  async function runTransfer(
-    request: Parameters<ExportTransferUi>[0],
-    ctx: { signal: AbortSignal; onProgress: (p: { done: number; total: number; path: string }) => void }
-  ): Promise<TransferSession> {
-    const session = await deps.ui.transfer({
-      ...request,
-      createSession(paths) {
-        const s = request.createSession(paths);
-        const onAbort = () => s.cancel();
-        ctx.signal.addEventListener("abort", onAbort, { once: true });
-        s.subscribe(() => {
-          const sum = summariseTransfers(s.items());
-          const active = s.items().find((i) => i.status === "active");
-          ctx.onProgress({ done: sum.done + sum.failed, total: sum.total, path: active?.label ?? "" });
-        });
-        return s;
-      },
-    });
-    if (!session || session.items().every((i) => i.attempts === 0)) throw abortError("Export cancelled");
-    return session;
-  }
-
   async function exportSingle(
     bundle: RunExportEntry[],
     choice: Extract<PresignedPutChoice, { mode: "single" }>,
@@ -131,7 +103,8 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
     let cached: { key: string; blob: Blob } | null = null;
 
     const notices = [expiringSoonNotice([{ label, url: choice.url }], now())].filter((n): n is ExportNotice => n !== null);
-    const session = await runTransfer(
+    const session = await runExportTransfer(
+      deps.ui.transfer,
       {
         title: "Upload run ZIP to a presigned URL",
         destinationLabel: label,
@@ -168,8 +141,8 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
       ctx
     );
 
-    const zip = session.items()[0]!;
-    if (zip.status !== "done") throw new Error(zip.error ?? `${zipName}: upload failed`);
+    const [zip] = session.items();
+    if (zip?.status !== "done") throw new Error(zip?.error ?? `${zipName}: upload failed`);
     ctx.notify(`Uploaded ${zipName} (${formatBytes(zip.bytesSent ?? 0)}) to ${info.host}`);
     return receiptBase(
       bundle,
@@ -206,8 +179,9 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
     );
     if (blocked.size === match.matched.length) throw new Error([...blocked.values()][0]!.message);
 
-    const files: ExportFileOption[] = match.matched.map(({ path }) => {
-      const entry = byPath.get(path)!;
+    const files: ExportFileOption[] = match.matched.flatMap(({ path }) => {
+      const entry = byPath.get(path);
+      if (!entry) return [];
       const d = blocked.get(path);
       const option: ExportFileOption = { path, size: entry.size, category: entry.category, selected: !d };
       if (d) option.disabledReason = d.code === "expired" ? "Upload URL expired" : d.title;
@@ -237,7 +211,8 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
     if (soon) notices.push(soon);
 
     const label = `${plural(match.matched.length, "presigned URL")} (${choice.manifestName})`;
-    const session = await runTransfer(
+    const session = await runExportTransfer(
+      deps.ui.transfer,
       {
         title: "Upload run files to presigned URLs",
         destinationLabel: label,
@@ -248,37 +223,26 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
         createSession(paths) {
           const items = paths.flatMap((path) => {
             const entry = byPath.get(path);
-            return entry && urlFor.has(path) && !blocked.has(path) ? [{ id: path, label: path, bytes: entry.size, entry }] : [];
+            const target = urlFor.get(path);
+            return entry && target && !blocked.has(path) ? [{ id: path, label: path, bytes: entry.size, entry, target }] : [];
           });
           return createTransferSession(items, async (item, { signal, report }) => {
             report("Reading");
             const data = await item.entry.read();
             signal.throwIfAborted();
             report(`Uploading ${formatBytes(data.byteLength)}`);
-            const target = urlFor.get(item.id)!;
-            const contentType = target.contentType ?? item.entry.contentType;
-            return putToPresignedUrl(target.url, toBlob(data), { subject: item.id, contentType }, putDeps(signal));
+            const contentType = item.target.contentType ?? item.entry.contentType;
+            return putToPresignedUrl(item.target.url, bytesToBlob(data), { subject: item.id, contentType }, putDeps(signal));
           });
         },
       },
       ctx
     );
 
-    const attempted = session.items().filter((i) => i.attempts > 0);
-    const sum = summariseTransfers(attempted);
-    if (sum.done === 0) throw new Error(attempted.find((i) => i.error)?.error ?? "Nothing was uploaded");
-    const where = hostsLabel(attempted.map((i) => urlFor.get(i.id)!.url));
-    ctx.notify(
-      sum.failed === 0
-        ? `Uploaded ${plural(sum.done, "file")} to ${where}`
-        : `Uploaded ${sum.done} of ${plural(attempted.length, "file")} to ${where}; ${sum.failed} failed`
-    );
-    return receiptBase(
-      bundle,
-      label,
-      attempted.map((i) => ({ path: i.id, bytes: i.status === "done" ? (i.bytesSent ?? 0) : 0, ok: i.status === "done" })),
-      sum.failed > 0
-    );
+    const settled = settleFileTransfers(session);
+    const where = hostsLabel(settled.attempted.flatMap((i) => urlFor.get(i.id)?.url ?? []));
+    ctx.notify(settled.message(where));
+    return receiptBase(bundle, label, settled.files, settled.partial);
   }
 
   return {

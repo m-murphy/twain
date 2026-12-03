@@ -18,11 +18,11 @@ import {
 import type { FastqSourceTabProps } from "../sourceTab";
 import { CLOUD_SOURCE_LABEL } from "./cloudMode";
 import { S3PrefixBrowser } from "./S3PrefixBrowser";
+import { plural } from "../../lib/cloud/plural";
 
 /** Object rows rendered at once (the listing itself can be larger). */
 const MAX_ROWS = 1000;
 
-const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
 export interface S3SelectableBrowserProps extends Pick<FastqSourceTabProps, "onStage" | "onError"> {
   connectionId: string;

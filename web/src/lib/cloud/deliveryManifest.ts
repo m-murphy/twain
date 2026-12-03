@@ -19,6 +19,7 @@ import { pairParsedLinks, type PlannedPair } from "./presignedStaging";
 import { inspectPresignedUrl } from "./presignedUrl";
 import { firstArrayField, isRecord } from "./records";
 import { parseUrlList, type ParsedLink, type UrlListParseResult } from "./urlList";
+import { plural } from "./plural";
 
 export type ManifestFormat = "tsv" | "csv" | "json" | "url-list";
 
@@ -134,10 +135,6 @@ interface RawRow {
   r1: string;
   r2: string;
   meta: Array<[string, string]>;
-}
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
 }
 
 function sampleFromName(fileName: string): string | undefined {

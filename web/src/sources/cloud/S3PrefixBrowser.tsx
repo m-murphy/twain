@@ -4,6 +4,7 @@ import { formatBytes } from "../../lib/format";
 import { breadcrumbsFor, isFastqKey, parsePrefixInput, prefixLabel, type PrefixListing } from "../../lib/s3/prefixBrowser";
 import { DiagnosisSummary } from "./DiagnosisSummary";
 import { useS3PrefixListing } from "./useS3PrefixListing";
+import { plural } from "../../lib/cloud/plural";
 
 /** Rows rendered at once; the running count still covers the whole listing. */
 const MAX_ROWS = 1000;
@@ -24,7 +25,6 @@ export interface S3PrefixBrowserProps {
   footer?: (listing: PrefixListing | null, loading: boolean) => ReactNode;
 }
 
-const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
 /** Folder-style browser for one prefix: breadcrumbs, jump-to-prefix, transparent pagination. */
 export function S3PrefixBrowser({ connectionId, bucket, prefix, onNavigate, renderObjects, toolbar, footer }: S3PrefixBrowserProps) {

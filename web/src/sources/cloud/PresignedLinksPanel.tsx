@@ -21,6 +21,7 @@ import { presignedLinkStore } from "../../lib/remote/presignedLinkStore";
 import type { FastqSourceTabProps } from "../sourceTab";
 import { CLOUD_SOURCE_LABEL } from "./cloudMode";
 import { DiagnosisSummary, type DiagnosedItem } from "./DiagnosisSummary";
+import { plural } from "../../lib/cloud/plural";
 
 type CheckResult = Omit<LinkCheckResult, "id">;
 
@@ -56,10 +57,6 @@ function formatExpiry(r: CheckResult, now: number): string | null {
   const hours = mins / 60;
   if (hours < 48) return `expires in ${Math.round(hours)} h`;
   return `expires in ${Math.round(hours / 24)} d`;
-}
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
 }
 
 function skippedSummary(list: UrlListParseResult): string | null {
