@@ -7,6 +7,7 @@
  * into the browser (an example picker, a search result, a deep link).
  */
 import { isAbortError } from "../abort";
+import { isBrowserOnline } from "../online";
 import { resolveEnaAccessions, type EnaCatalog, type EnaRun } from "./catalog";
 import { enaDeepLinkParams, type EnaDeepLink } from "./deepLink";
 import {
@@ -77,8 +78,6 @@ export interface EnaBrowserStoreDeps {
   online?: () => boolean;
 }
 
-const browserOnline = () => typeof navigator === "undefined" || navigator.onLine !== false;
-
 const INITIAL: EnaBrowserState = {
   text: "",
   status: "idle",
@@ -97,7 +96,7 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
   const listeners = new Set<() => void>();
   let current: AbortController | null = null;
   let lastDeepLink: string | null = null;
-  const online = deps.online ?? browserOnline;
+  const online = deps.online ?? isBrowserOnline;
 
   const set = (patch: Partial<EnaBrowserState>) => {
     state = { ...state, ...patch };

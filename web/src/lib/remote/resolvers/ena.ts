@@ -5,6 +5,7 @@
 import type { InputSourceRecord } from "../../../types";
 import { classifyAccession, type EnaAccessionKind } from "../../ena/accessions";
 import { isEnaFastqUrl } from "../../ena/catalog";
+import { ENA_FASTQ_ORIGIN, INSTRUMENT_MODEL_ATTRIBUTE, enaBrowserUrl } from "../../ena/endpoints";
 import { RemoteFetchError } from "../fetchPipeline";
 import type { FetchPlan } from "../fetchPlan";
 import { defineResolver, type InputSourceLink, type RemoteFetchResolver } from "../resolver";
@@ -16,11 +17,9 @@ const INPUT_SOURCE_ATTRIBUTES = [
   "run_accession",
   "sample_accession",
   "experiment_accession",
-  "instrument_model",
+  INSTRUMENT_MODEL_ATTRIBUTE,
   "ena_query_time",
 ] as const;
-
-const ENA_BROWSER_VIEW = "https://www.ebi.ac.uk/ena/browser/view/";
 
 const LINKED_ACCESSIONS: ReadonlyArray<readonly [attribute: string, kind: EnaAccessionKind]> = [
   ["study_accession", "study"],
@@ -35,7 +34,7 @@ function enaBrowserLinks(record: InputSourceRecord): InputSourceLink[] {
     const value = record.attributes[attribute];
     const acc = value === undefined ? null : classifyAccession(value);
     if (acc?.kind !== kind) continue;
-    links.push({ label: `ENA ${kind} ${acc.accession}`, href: `${ENA_BROWSER_VIEW}${acc.accession}` });
+    links.push({ label: `ENA ${kind} ${acc.accession}`, href: enaBrowserUrl(acc.accession) });
   }
   return links;
 }
@@ -62,7 +61,7 @@ export function createEnaResolver(): RemoteFetchResolver<"ena"> {
         throw new RemoteFetchError({
           plan,
           failure: "http",
-          detail: "not an ENA FASTQ URL on https://ftp.sra.ebi.ac.uk",
+          detail: `not an ENA FASTQ URL on ${ENA_FASTQ_ORIGIN}`,
           retryable: false,
         });
       }

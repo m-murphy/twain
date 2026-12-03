@@ -4,7 +4,7 @@
  * OPFS temp FASTQ, bounded retries with a fresh plan per retry, size and MD5 verification,
  * `AbortSignal` cancellation, sanitised errors, and temp-file deletion.
  */
-import { abortError, isAbortError } from "../abort";
+import { abortableSleep, abortError, isAbortError } from "../abort";
 import { Md5 } from "./md5";
 import { isCredentialError, scrubUrls, stripQuery, type FetchPlan, type MateVerification } from "./fetchPlan";
 
@@ -76,21 +76,6 @@ function isAbort(err: unknown, signal?: AbortSignal): boolean {
   return Boolean(signal?.aborted) || isAbortError(err);
 }
 
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(abortError());
-    const t = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(t);
-      reject(abortError());
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function backoffMs(attempt: number, random: () => number): number {
   const ceiling = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (attempt - 1));
   return Math.round(ceiling * (0.5 + random() * 0.5));
@@ -139,7 +124,7 @@ export interface RetryDeps {
  * exponential backoff between tries. Anything else, including an abort, is rethrown at once.
  */
 export async function retryTransient<T>(attempt: (n: number) => Promise<T>, deps: RetryDeps = {}): Promise<T> {
-  const sleep = deps.sleep ?? defaultSleep;
+  const sleep = deps.sleep ?? abortableSleep;
   const random = deps.random ?? Math.random;
   for (let n = 1; ; n++) {
     try {

@@ -151,7 +151,7 @@ describe("resolveEnaAccessions", () => {
       "SRR10000001: ENA rejected this accession. Accession(s) SRR1 not valid for search requests on read_run data."
     );
     expect(res.errors[1]!.message).toMatch(/no public reads/);
-    expect(res.errors[2]!.message).toMatch(/browser blocked the request or the network is unavailable/);
+    expect(res.errors[2]!.message).toMatch(/SRR10000003: The browser blocked access to ENA/);
   });
 
   it("resolves study, secondary study, experiment and sample accessions to their runs", async () => {

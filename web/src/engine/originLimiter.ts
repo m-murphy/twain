@@ -6,12 +6,16 @@
  */
 import { isRemoteFastq, type FastqInput } from "../types";
 import { abortError } from "../lib/abort";
+import { ENA_FASTQ_ORIGIN } from "../lib/ena/endpoints";
 
 /** Maximum samples in flight per origin (`https://host[:port]`). */
 export type OriginLimits = Readonly<Record<string, number>>;
 
+/** Samples in flight at once from ENA's FASTQ host, which is HTTP/1.1. */
+export const ENA_FASTQ_SAMPLE_LIMIT = 3;
+
 /** Limits for the download dispatch: ENA's FASTQ host is HTTP/1.1. */
-export const DOWNLOAD_ORIGIN_LIMITS: OriginLimits = { "https://ftp.sra.ebi.ac.uk": 3 };
+export const DOWNLOAD_ORIGIN_LIMITS: OriginLimits = { [ENA_FASTQ_ORIGIN]: ENA_FASTQ_SAMPLE_LIMIT };
 
 export function originOf(url: string): string | null {
   try {

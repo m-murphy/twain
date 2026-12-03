@@ -3,6 +3,8 @@
  * selection summary (totals, ETA, peak temp storage) and selection warnings. The browser component
  * keeps only state and layout; everything it derives from the catalog goes through here.
  */
+import { ENA_FASTQ_SAMPLE_LIMIT } from "../../engine/originLimiter";
+import { DEMUX_PRIOR_BYTES_PER_SEC } from "../eta";
 import { formatBytes } from "../format";
 import type { EnaRun, EnaStageableRun } from "./catalog";
 
@@ -172,15 +174,12 @@ export function pageOf<T>(rows: readonly T[], page: number, pageSize: number): C
   return { rows: rows.slice(start, start + pageSize), page: clamped, pageCount, start };
 }
 
-/**
- * Samples downloading at once from ENA. `ftp.sra.ebi.ac.uk` is HTTP/1.1, so a page gets about 6
- * connections to it and each sample opens 2.
- */
-export const ENA_IN_FLIGHT_SAMPLES = 3;
+/** Samples downloading at once from ENA: the download dispatch's limit for the ENA FASTQ host. */
+export const ENA_IN_FLIGHT_SAMPLES = ENA_FASTQ_SAMPLE_LIMIT;
 /** Assumed download throughput per in-flight sample (both mates together). */
 export const ENA_DOWNLOAD_BYTES_PER_SEC = 4 * 1024 * 1024;
 /** Demux throughput per worker on compressed FASTQ, the same prior as the run ETA tracker. */
-export const DEMUX_BYTES_PER_SEC = 5.5 * 1024 * 1024;
+export const DEMUX_BYTES_PER_SEC = DEMUX_PRIOR_BYTES_PER_SEC;
 
 export interface SelectionSummaryOptions {
   /** Samples in flight at once. Defaults to `ENA_IN_FLIGHT_SAMPLES`. */

@@ -4,6 +4,7 @@
  * headers were normalised away (`@SRR….1 1/1`) group by the archive's instrument model instead.
  */
 import { isRemoteFastq, type FastqMeta, type MatchedFastqPair } from "../types";
+import { INSTRUMENT_MODEL_ATTRIBUTE } from "./ena/endpoints";
 
 export type RunGroupKind = "run" | "instrument" | "unknown";
 
@@ -22,7 +23,7 @@ const UNKNOWN_KEY = "__unknown__";
 
 function archiveInstrumentModel(pair: MatchedFastqPair): string | null {
   if (!isRemoteFastq(pair.r1)) return null;
-  const model = pair.r1.sourceAttributes?.instrument_model?.trim();
+  const model = pair.r1.sourceAttributes?.[INSTRUMENT_MODEL_ATTRIBUTE]?.trim();
   return model ? model : null;
 }
 

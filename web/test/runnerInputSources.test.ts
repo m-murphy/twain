@@ -8,7 +8,6 @@ import type { MergedPanelPayload } from "../src/panels/catalog";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
 import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
-import type { FetchPlan } from "../src/lib/remote/fetchPlan";
 import {
   DEFAULT_RUN_OPTIONS,
   type ActiveRunProgress,
@@ -289,7 +288,7 @@ describe("ENA downloads through the runner", () => {
       peak = Math.max(peak, inFlight);
       await new Promise((r) => setTimeout(r, 2));
       inFlight -= 1;
-      expect((msg.r1 as FetchPlan).expected).toEqual({ bytes: 500, md5: "052bbcdb980600ff9d7a8d42c72cc942" });
+      expect(msg.r1).toHaveProperty("expected", { bytes: 500, md5: "052bbcdb980600ff9d7a8d42c72cc942" });
       return { ok: true, summaryJson: JSON.stringify(SUMMARY), mates: verifiedMates };
     };
     const active = { demux: new Set<number>(), later: new Set<number>() };

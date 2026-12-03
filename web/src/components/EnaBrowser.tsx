@@ -18,10 +18,12 @@ import {
 } from "../lib/ena/catalogView";
 import { CHEMISTRY_HINT_LABELS } from "../lib/ena/chemistry";
 import { enaDeepLinkFromCatalog, enaShareUrl } from "../lib/ena/deepLink";
+import { ENA_FASTQ_HOST, enaBrowserUrl } from "../lib/ena/endpoints";
 import { enaStagePayload } from "../lib/ena/staging";
 import { PANEL_PRESETS } from "../panels/catalog";
 import { EnaDiscover } from "./EnaDiscover";
 import { formatBytes } from "../lib/format";
+import { isBrowserOnline, subscribeOnline } from "../lib/online";
 import type { StagePayload } from "../sources/staging";
 
 interface EnaBrowserProps {
@@ -77,17 +79,7 @@ function useStorageEstimate(): { quota: number; usage: number } | undefined {
 
 /** `navigator.onLine`, kept current through the `online` / `offline` events. */
 function useOnline(): boolean {
-  const [online, setOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine !== false);
-  useEffect(() => {
-    const update = () => setOnline(navigator.onLine !== false);
-    window.addEventListener("online", update);
-    window.addEventListener("offline", update);
-    return () => {
-      window.removeEventListener("online", update);
-      window.removeEventListener("offline", update);
-    };
-  }, []);
-  return online;
+  return useSyncExternalStore(subscribeOnline, isBrowserOnline);
 }
 
 /** Copies text and briefly reports which action copied it. */
@@ -199,7 +191,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
         Paste ENA, SRA or DDBJ accessions: studies (<code>PRJNA…</code>, <code>SRP…</code>), experiments (
         <code>SRX…</code>), samples (<code>SAMN…</code>, <code>SRS…</code>) or runs (<code>SRR…</code>). twain looks them
         up in the ENA Portal API and, when you start the run, downloads the public paired <code>.fastq.gz</code> files
-        from <code>ftp.sra.ebi.ac.uk</code> straight into this browser. Data only flows in; nothing is uploaded.
+        from <code>{ENA_FASTQ_HOST}</code> straight into this browser. Data only flows in; nothing is uploaded.
       </div>
 
       {!online && (
@@ -275,7 +267,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
             {studies.map((s) => (
               <div key={s.accession} style={{ fontSize: 12.5 }}>
                 <span style={{ fontWeight: 600 }}>{s.title || "Untitled study"}</span>{" "}
-                <a href={`https://www.ebi.ac.uk/ena/browser/view/${s.accession}`} target="_blank" rel="noreferrer">
+                <a href={enaBrowserUrl(s.accession)} target="_blank" rel="noreferrer">
                   <code>{s.accession}</code>
                 </a>
                 <span className="bs-list-sub">

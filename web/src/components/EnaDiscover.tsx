@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { BookOpen, Loader2, Search } from "lucide-react";
 import type { EnaBrowserStore } from "../lib/ena/browserStore";
 import { CURATED_EXAMPLES } from "../lib/ena/curatedExamples";
+import { enaBrowserUrl } from "../lib/ena/endpoints";
 import { searchEnaStudies, type EnaStudyHit } from "../lib/ena/studySearch";
 import { formatBytes } from "../lib/format";
 import { PANEL_PRESETS } from "../panels/catalog";
@@ -50,7 +51,7 @@ export function EnaDiscover({ store, offline, busy }: EnaDiscoverProps) {
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
             <BookOpen size={13} style={{ color: "var(--brand)" }} />
             <span style={{ fontWeight: 600 }}>{ex.label}</span>
-            <a href={`https://www.ebi.ac.uk/ena/browser/view/${ex.study}`} target="_blank" rel="noreferrer">
+            <a href={enaBrowserUrl(ex.study)} target="_blank" rel="noreferrer">
               <code>{ex.study}</code>
             </a>
           </div>

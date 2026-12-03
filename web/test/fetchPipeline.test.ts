@@ -430,8 +430,8 @@ describe("ENA-shaped download (resolver plan → pipeline)", () => {
       { fetch: f.fn, sleep: async () => {} },
       async () => "unreachable"
     ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(RemoteFetchError);
-    const message = (err as RemoteFetchError).message;
+    if (!(err instanceof RemoteFetchError)) throw new Error(`expected a RemoteFetchError, got ${String(err)}`);
+    const message = err.message;
     expect(message).toContain("SRR11867614_2.fastq.gz");
     expect(message).toContain(`${base}_2.fastq.gz`);
     expect(message).toMatch(/MD5/);

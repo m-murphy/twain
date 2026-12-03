@@ -60,6 +60,16 @@ describe("searchEnaStudies", () => {
     const offline: typeof fetch = async () => {
       throw new TypeError("Failed to fetch");
     };
-    await expect(searchEnaStudies("malaria", { fetch: offline })).rejects.toThrow(/couldn't reach ENA/);
+    await expect(searchEnaStudies("malaria", { fetch: offline })).rejects.toThrow(/ENA search failed: The browser blocked access to ENA/);
+  });
+
+  it("skips study and run rows without a study accession", async () => {
+    const studyTsv = `${studies.trimEnd()}\n\tSRP000001\tNo accession\n`;
+    const runTsv = `${readRuns.trimEnd()}\n\t1000;1000\n`;
+    const { fetch, queries } = recordingFetch({ study: studyTsv, read_run: runTsv });
+    const hits = await searchEnaStudies("MAD4HatTeR", { fetch });
+    expect(hits.map((h) => h.accession)).toEqual(["PRJNA1252738"]);
+    expect(hits[0]!.runCount).toBe(5);
+    expect(queries.read_run).not.toContain('study_accession=""');
   });
 });

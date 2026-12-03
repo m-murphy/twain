@@ -1,3 +1,6 @@
+/** Prior demux throughput per worker: ~5.5 MiB compressed FASTQ/s (empirical WASM median on MADHatTeR). */
+export const DEMUX_PRIOR_BYTES_PER_SEC = 5.5 * 1024 * 1024;
+
 export type PipelinePhase = "demux" | "calibrate" | "call" | "contam" | "annotate" | "saving";
 
 export interface EtaSnapshot {
@@ -121,8 +124,7 @@ export class BatchEtaTracker {
     this.evidenceBytesSoFar = args.evidenceBytesSoFar;
 
     const elapsedS = Math.max(0.05, (now - this.demuxStartMs) / 1000);
-    // Prior throughput: ~5.5 MB compressed/s/worker (empirical WASM median on MADHatTeR)
-    const priorRateBps = 5.5 * 1024 * 1024 * this.demuxWorkerCount;
+    const priorRateBps = DEMUX_PRIOR_BYTES_PER_SEC * this.demuxWorkerCount;
     // Bayesian blend: prior worth 6 MB * workers so tiny initial reads don't spike ETA
     const priorBytes = 6 * 1024 * 1024 * this.demuxWorkerCount;
     const priorTime = priorBytes / priorRateBps;

@@ -5,6 +5,7 @@
  */
 import type { ChemistryHint, ChemistryMode, InputSourceRecord } from "../../types";
 import { INPUT_PROVIDER_LABELS } from "../inputSources";
+import { INSTRUMENT_MODEL_ATTRIBUTE } from "./endpoints";
 
 /** Matched against the model with any leading "Illumina " removed, case-insensitively. */
 const INSTRUMENT_CHEMISTRY: ReadonlyArray<readonly [RegExp, ChemistryHint]> = [
@@ -39,9 +40,9 @@ export function chemistrySourceLabel(args: {
 }): string {
   const { runChemistry, inputSource } = args;
   if (runChemistry !== "auto") return `Run option (${CHEMISTRY_HINT_LABELS[runChemistry]})`;
-  const model = inputSource?.attributes.instrument_model;
+  const model = inputSource?.attributes[INSTRUMENT_MODEL_ATTRIBUTE];
   if (inputSource && model && chemistryHintForInstrument(model)) {
-    return `${INPUT_PROVIDER_LABELS[inputSource.provider]} instrument_model: ${model}`;
+    return `${INPUT_PROVIDER_LABELS[inputSource.provider]} ${INSTRUMENT_MODEL_ATTRIBUTE}: ${model}`;
   }
   return "Detected from reads";
 }

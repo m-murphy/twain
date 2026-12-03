@@ -6,6 +6,7 @@
 import type { ExplicitFastqPair, StagePayload } from "../../sources/staging";
 import type { EnaRemoteFastq } from "../../types";
 import type { EnaFastqFile, EnaRun, EnaStageableRun } from "./catalog";
+import { INSTRUMENT_MODEL_ATTRIBUTE } from "./endpoints";
 
 export const ENA_SOURCE_LABEL = "ENA";
 
@@ -48,7 +49,7 @@ function sourceAttributes(run: EnaRun): Record<string, string> {
     sample_accession: run.sampleAccession,
     secondary_sample_accession: run.secondarySampleAccession,
     experiment_accession: run.experimentAccession,
-    instrument_model: run.instrumentModel,
+    [INSTRUMENT_MODEL_ATTRIBUTE]: run.instrumentModel,
     ena_query_time: run.queriedAt,
   };
   return Object.fromEntries(Object.entries(attrs).filter(([, v]) => v !== ""));

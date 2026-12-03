@@ -6,13 +6,14 @@
  * replay recorded responses. Requests are plain GETs with no custom headers, so the browser sends
  * them without a CORS preflight.
  */
-import { abortError, isAbortError, throwIfAborted } from "../abort";
+import { abortableSleep, abortError, isAbortError, throwIfAborted } from "../abort";
 import type { ChemistryHint } from "../../types";
 import { classifyAccessions, type EnaAccession } from "./accessions";
 import { chemistryHintForInstrument } from "./chemistry";
+import { ENA_FASTQ_HOST, INSTRUMENT_MODEL_ATTRIBUTE } from "./endpoints";
+import { enaUnreachableMessage, parseEnaTsv } from "./portalApi";
 
 export const ENA_FILEREPORT_URL = "https://www.ebi.ac.uk/ena/portal/api/filereport";
-export const ENA_FASTQ_HOST = "ftp.sra.ebi.ac.uk";
 
 export const FILEREPORT_FIELDS = [
   "run_accession",
@@ -165,16 +166,7 @@ export function isEnaFastqUrl(url: string): boolean {
 }
 
 function parseFilereportTsv(text: string): FilereportRow[] {
-  const lines = text.split(/\r?\n/).filter((l) => l.length > 0);
-  const header = lines[0]?.split("\t") ?? [];
-  const column = new Map(header.map((name, i) => [name, i]));
-  return lines.slice(1).map((line) => {
-    const cells = line.split("\t");
-    return (field) => {
-      const i = column.get(field);
-      return i === undefined ? "" : (cells[i] ?? "").trim();
-    };
-  });
+  return parseEnaTsv(text).map((record) => (field) => record[field] ?? "");
 }
 
 function toCount(value: string): number | null {
@@ -242,7 +234,7 @@ function normaliseRow(row: FilereportRow, queriedAt: string): EnaRun {
     sampleTitle: row("sample_title"),
     studyTitle: row("study_title"),
     instrumentPlatform: row("instrument_platform"),
-    instrumentModel: row("instrument_model"),
+    instrumentModel: row(INSTRUMENT_MODEL_ATTRIBUTE),
     libraryLayout: row("library_layout"),
     libraryStrategy: row("library_strategy"),
     librarySource: row("library_source"),
@@ -330,10 +322,7 @@ async function fetchFilereport({ accession }: EnaAccession, deps: FilereportDeps
     return fail("network", `${accession}: the ENA request timed out after ${Math.round(deps.timeoutMs / 1000)} s.`);
   }
   if (attempt.kind === "network") {
-    return fail(
-      "network",
-      `${accession}: couldn't reach ENA. The browser blocked the request or the network is unavailable.`
-    );
+    return fail("network", `${accession}: ${enaUnreachableMessage(filereportUrl(accession))}`);
   }
   const { res, body } = attempt;
   if (res.status === 400) {
@@ -348,20 +337,6 @@ async function fetchFilereport({ accession }: EnaAccession, deps: FilereportDeps
   }
   const queriedAt = deps.now().toISOString();
   return { ok: true, runs: rows.map((row) => normaliseRow(row, queriedAt)) };
-}
-
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(t);
-      reject(abortError());
-    };
-    const t = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /** Runs `task` over `items` with at most `limit` in flight; results keep input order. */
@@ -383,7 +358,7 @@ export async function resolveEnaAccessions(text: string, opts: ResolveEnaOptions
   const deps: FilereportDeps = {
     fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
     signal: opts.signal,
-    sleep: opts.sleep ?? defaultSleep,
+    sleep: opts.sleep ?? abortableSleep,
     timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     now: opts.now ?? (() => new Date()),
   };
