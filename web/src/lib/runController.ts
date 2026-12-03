@@ -15,7 +15,13 @@
  * Cancel: an abort with completed samples keeps the checkpoint as `paused` (lease released) for the
  * user's choice: `callCompleted()` runs Pass 2 over the finished samples under the same run ID, and
  * `discard()` frees everything. An abort with none discards at once.
- * Later tickets add the persisted queue here.
+ * Queue: `submit()` writes a `queued` checkpoint per job, in order (`queueOrder`); the jobs' live
+ * inputs (local `File`s, the merged panel) stay in a memory-only map keyed by run ID. `next()` takes
+ * the first job that can start, under the `twain-queue-owner` lock so only one tab drains. Requests
+ * this session made (auto-resumes of interrupted runs, Call completed samples now) go ahead of the
+ * queued checkpoints. A queued job that needs the user (after a reload its local files are gone,
+ * credentials died with the tab) waits with its resume card while the jobs behind it continue;
+ * `requestResume()` supplies what its card collected.
  */
 import type { ExecuteNewRunArgs, NewRunOutcome } from "../engine/runner";
 import type { MergedPanelPayload } from "../panels/catalog";
@@ -35,12 +41,15 @@ import {
   checkpointProgress,
   everyLocalMateHasPath,
   newRunCheckpoint,
+  newRunId,
   resumeOf,
   withEvidenceMissing,
   withFailed,
   withPresignedLinks,
   type NewRunCheckpoint,
+  type RecallCheckpoint,
   type ResumablePair,
+  type RunCheckpoint,
 } from "./runCheckpoint";
 import { LeaseHeldError, type RunLeases } from "./runLease";
 import {
@@ -69,6 +78,17 @@ export interface NewRunJob {
    * is under it, the handle is stored so the run resumes with one permission click.
    */
   localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
+}
+
+/** A new run as submitted to the queue; `submit()` mints the run ID when it has none. */
+export type SubmittedRun = Omit<NewRunJob, "runId"> & { runId?: string };
+
+/** A re-call as submitted to the queue (it runs under its own run ID; the record keeps the target's). */
+export interface SubmittedRecall {
+  targetRunId: string;
+  runName: string;
+  priorId: string | null;
+  options: RunOptions;
 }
 
 /** What the caller wires to the UI for one run. */
@@ -147,6 +167,33 @@ export type CallCompletedOutcome =
   /** No finished sample's evidence was left, so the run was discarded instead. */
   | { status: "discarded" };
 
+/** A job waiting its turn, in the order `next()` would consider it. */
+export interface QueueEntry {
+  runId: string;
+  checkpoint: RunCheckpoint;
+  /** A request this session made for a stopped checkpoint (not itself a queued checkpoint). */
+  request?: "resume" | "call-completed";
+  /** It can't start until the user meets `unmet` on its card; the jobs behind it go first. */
+  needsInput: boolean;
+  unmet: ResumeRequirement[];
+}
+
+/** The job `next()` took; `run()` executes it in this tab (one at a time). */
+export interface QueuedRun {
+  runId: string;
+  runName: string;
+  /** `new-run`: a queued run with no progress yet; `resume`: one that continues earlier progress. */
+  kind: "new-run" | "resume" | "call-completed" | "recall";
+  run(hooks: RunHooks): Promise<QueueOutcome>;
+}
+
+/** How a queued job ended. */
+export type QueueOutcome =
+  | ResumeOutcome
+  | CallCompletedOutcome
+  /** Dropped without running: its re-call target was deleted, or it was gone by the time it started. */
+  | { status: "skipped"; reason: "target-run-missing" | "gone" };
+
 export interface RunControllerDeps {
   store: CheckpointStore;
   leases: RunLeases;
@@ -163,6 +210,13 @@ export interface RunControllerDeps {
   online?: () => boolean;
   /** Resolves when the browser comes back online. Defaults to the window `online` event. */
   whenOnline?: (signal?: AbortSignal) => Promise<void>;
+  /**
+   * Runs a queued re-call (the app's `executeRecallRun`) and returns the updated record. Throws
+   * `RunInputsMissingError("target-run-missing")` when the run it re-calls was deleted.
+   */
+  runRecall?: (checkpoint: RecallCheckpoint, hooks: Pick<RunHooks, "signal" | "onProgress">) => Promise<RunRecord>;
+  /** Mints run IDs for submissions without one (defaults to `newRunId`). */
+  mintRunId?: () => string;
   now?: () => number;
 }
 
@@ -204,6 +258,34 @@ export interface RunController {
    * checkpoint is removed once the record is saved. With no usable evidence it discards the run.
    */
   callCompleted(runId: string, hooks: Omit<RunHooks, "stopSignal" | "onWaiting">): Promise<CallCompletedOutcome>;
+  /** Writes a `queued` checkpoint per job, in order, and keeps their live inputs in memory. Returns the run IDs. */
+  submit(jobs: SubmittedRun[]): Promise<string[]>;
+  /** Queues a re-call as a `queued` checkpoint; returns its run ID. */
+  submitRecall(job: SubmittedRecall): Promise<string>;
+  /** The jobs waiting their turn, in order (running and stopped checkpoints left out). */
+  queue(): Promise<QueueEntry[]>;
+  /**
+   * Takes the first job that can start, or `null` when none can (or another tab owns the queue).
+   * The `twain-queue-owner` lock is held from the first job taken until `next()` finds nothing.
+   */
+  next(): Promise<QueuedRun | null>;
+  /**
+   * The resume card's action: a queued checkpoint remembers `bindings` (it keeps its place); a
+   * paused or interrupted one is queued at the back with them.
+   */
+  requestResume(runId: string, bindings?: ResumeBindings): Promise<void>;
+  /** Cancel -> Call completed samples now for a stopped checkpoint, ahead of the queue. */
+  requestCallCompleted(runId: string): void;
+  /** Startup: interrupted runs that need nothing from the user go ahead of the queue (oldest first). */
+  queueAutoResumes(): Promise<string[]>;
+  /** Remove: drops a request, or discards a queued checkpoint. */
+  removeQueued(runId: string): Promise<void>;
+  /** Clear: drops every request and discards every queued checkpoint. */
+  clearQueue(): Promise<void>;
+  /** Discards queued re-calls of a run (it was deleted). */
+  dropRecallsOf(targetRunId: string): Promise<void>;
+  /** Renames queued re-calls of a run. */
+  renameRecallsOf(targetRunId: string, runName: string): Promise<void>;
 }
 
 export function createRunController(deps: RunControllerDeps): RunController {
@@ -274,7 +356,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     const current = (await classify()).find((c) => c.runId === runId);
     if (!current) throw new Error(`There's no saved progress for run ${runId}.`);
     if (current.state === "running-elsewhere") throw new LeaseHeldError(runId);
-    if (current.state !== "interrupted" && current.state !== "paused") {
+    if (current.state !== "interrupted" && current.state !== "paused" && current.state !== "queued") {
       throw new Error(`Run ${runId} can't be resumed (${current.state}).`);
     }
     const lease = await leases.acquire(runId);
@@ -295,51 +377,303 @@ export function createRunController(deps: RunControllerDeps): RunController {
     }
   };
 
+  const autoResumable = async (): Promise<string[]> => {
+    const interrupted = (await classify()).filter(
+      (c): c is PlannableCheckpoint => c.state === "interrupted" && Boolean(c.checkpoint)
+    );
+    const eligible: PlannableCheckpoint[] = [];
+    for (const c of interrupted) if ((await planFor(c)).auto) eligible.push(c);
+    return eligible
+      .sort((a, b) => a.checkpoint.createdAt - b.checkpoint.createdAt || a.checkpoint.queueOrder - b.checkpoint.queueOrder)
+      .map((c) => c.runId);
+  };
+
   const discardFiles = async (runId: string) => {
     await files.deleteRunFiles(runId);
     await store.delete(runId);
+    forget(runId);
+  };
+
+  // Memory only: live inputs of jobs submitted in this tab, what resume cards supplied, and this
+  // session's requests that go ahead of the queued checkpoints.
+  const live = new Map<string, NewRunJob>();
+  const supplied = new Map<string, ResumeBindings>();
+  const front: Array<{ runId: string; request: "resume" | "call-completed" }> = [];
+  let releaseOwner: (() => void) | null = null;
+  const mintRunId = deps.mintRunId ?? newRunId;
+
+  const forget = (runId: string) => {
+    live.delete(runId);
+    supplied.delete(runId);
+    removeRequest(runId);
+  };
+  const removeRequest = (runId: string): boolean => {
+    const at = front.findIndex((f) => f.runId === runId);
+    if (at < 0) return false;
+    front.splice(at, 1);
+    return true;
+  };
+
+  /** What this tab can supply for a run: its live staged inputs, plus what its resume card collected. */
+  const bindingsFor = (runId: string): ResumeBindings => {
+    const job = live.get(runId);
+    const fromJob: ResumeBindings = job ? { inputs: new Map(job.pairs.map((p) => [p.sample, { r1: p.r1, r2: p.r2 }])) } : {};
+    return mergeBindings(fromJob, supplied.get(runId) ?? {});
+  };
+
+  /** After every stored checkpoint, so a new submission goes to the back. */
+  const nextQueueOrder = async (): Promise<number> => {
+    const orders = (await store.list()).flatMap((e) => (e.ok ? [e.checkpoint.queueOrder] : []));
+    return Math.max(now(), ...orders.map((o) => o + 1));
+  };
+
+  /** Writes a new job's checkpoint (its folder handle first, so "directory-handle" always has one). */
+  const storeJob = async (job: NewRunJob, status: "queued" | "active", queueOrder: number) => {
+    const relativePathOf = job.localFolder ? (f: File) => job.localFolder!.relativePaths.get(f) : undefined;
+    const dirHandleStored = Boolean(relativePathOf && everyLocalMateHasPath(job.pairs, relativePathOf));
+    if (dirHandleStored) await store.putDirHandle(job.runId, job.localFolder!.handle);
+    await store.put(
+      newRunCheckpoint({
+        runId: job.runId,
+        runName: job.runName,
+        status,
+        queueOrder,
+        now: now(),
+        pairs: job.pairs,
+        panel: job.panel.selection,
+        prior: job.prior,
+        options: job.options,
+        sampleMeta: job.sampleMeta,
+        sampleSheetSources: job.sampleSheetSources,
+        relativePathOf,
+        dirHandleStored,
+      })
+    );
+  };
+
+  /** Runs a job with its live inputs under its lease (its checkpoint is already stored). */
+  const runLive = async (job: NewRunJob, hooks: RunHooks): Promise<NewRunOutcome> => {
+    const lease = await leases.acquire(job.runId);
+    try {
+      const entry = await store.get(job.runId);
+      if (entry?.ok && entry.checkpoint.status !== "active") await store.setStatus(job.runId, "active");
+      const { onWaiting: _onWaiting, ...runHooks } = hooks;
+      const outcome = await runWithCheckpoint(job.runId, {
+        ...runHooks,
+        runId: job.runId,
+        runName: job.runName,
+        pairs: job.pairs,
+        panel: job.panel,
+        prior: job.prior,
+        sampleMeta: job.sampleMeta,
+        sampleSheetSources: job.sampleSheetSources,
+        options: job.options,
+      });
+      if (outcome.status === "completed") forget(job.runId);
+      return outcome;
+    } finally {
+      await lease.release();
+    }
+  };
+
+  const resumeRun = async (
+    runId: string,
+    { onWaiting, ...hooks }: RunHooks,
+    bindings: ResumeBindings = {}
+  ): Promise<ResumeOutcome> => {
+    const { state, cp: leased, lease } = await leaseStopped(runId);
+    let cp = leased;
+    try {
+      const c: PlannableCheckpoint = { runId, state, checkpoint: cp };
+      let plan = await planFor(c);
+      let unmet = unmetRequirements(plan.requirements, bindings);
+      if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
+      // Only the network is missing: hold the lease and wait, never fail samples for it.
+      while (unmet.length > 0) {
+        onWaiting?.("network");
+        try {
+          await whenOnline(hooks.signal);
+        } finally {
+          onWaiting?.(null);
+        }
+        if (hooks.signal?.aborted) throw abortError();
+        plan = await planFor(c);
+        unmet = unmetRequirements(plan.requirements, bindings);
+        if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
+      }
+      const { panel, prior } = await deps.resolveRun(cp);
+      // Leftover partial downloads from the interrupted session are never reused.
+      await files.deleteRunTempFastqs(runId);
+      const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
+      const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
+      if (skipped.length > 0 || repasted) {
+        for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now()) as NewRunCheckpoint;
+        // Re-pasted links: only the fresh (secret-free) link ids and redacted URLs are stored.
+        if (repasted && bindings.inputs) cp = withPresignedLinks(cp, bindings.inputs, now());
+        await store.put(cp);
+      }
+      // A queued run that never started has no progress to carry (and no "Resumed" chip).
+      const fresh = isFresh(leased);
+      if (cp.status !== "active") await store.setStatus(runId, "active");
+      const pairs: ResumablePair[] = cp.pairs.map((p) => {
+        const live = bindings.inputs?.get(p.sample);
+        return live && plan.remaining.includes(p.sample) ? { ...p, r1: live.r1, r2: live.r2 } : p;
+      });
+      const outcome = await runWithCheckpoint(runId, {
+        ...hooks,
+        runId,
+        runName: cp.runName,
+        pairs,
+        panel,
+        prior,
+        sampleMeta: cp.sampleMeta,
+        sampleSheetSources: cp.sampleSheetSources,
+        options: cp.options,
+        ...(fresh && skipped.length === 0 ? {} : { resume: resumeOf(cp) }),
+      });
+      if (outcome.status === "completed") forget(runId);
+      return outcome;
+    } finally {
+      await lease.release();
+    }
+  };
+
+  const callCompletedRun = async (
+    runId: string,
+    hooks: Omit<RunHooks, "stopSignal" | "onWaiting">
+  ): Promise<CallCompletedOutcome> => {
+    const { cp, lease } = await leaseStopped(runId);
+    try {
+      if (Object.keys(cp.completed).length === 0) {
+        await discardFiles(runId);
+        return { status: "discarded" };
+      }
+      const { panel, prior } = await deps.resolveRun(cp);
+      await files.deleteRunTempFastqs(runId);
+      if (cp.status !== "active") await store.setStatus(runId, "active");
+      const outcome = await runWithCheckpoint(runId, {
+        ...hooks,
+        runId,
+        runName: cp.runName,
+        pairs: cp.pairs,
+        panel,
+        prior,
+        sampleMeta: cp.sampleMeta,
+        sampleSheetSources: cp.sampleSheetSources,
+        options: cp.options,
+        resume: resumeOf(cp),
+        subset: "completed-only",
+      });
+      if (outcome.status !== "completed") throw new Error(`Run ${runId} stopped before its record was saved.`);
+      forget(runId);
+      return outcome;
+    } finally {
+      await lease.release();
+    }
+  };
+
+  /** Re-runs a queued re-call under its own lease; its checkpoint goes whatever the outcome. */
+  const recallRun = async (runId: string, hooks: RunHooks): Promise<QueueOutcome> => {
+    const lease = await leases.acquire(runId);
+    try {
+      const entry = await store.get(runId);
+      if (!entry?.ok || entry.checkpoint.job !== "recall") return { status: "skipped", reason: "gone" };
+      if (!deps.runRecall) throw new Error("Re-calls can't run here.");
+      await store.setStatus(runId, "active");
+      try {
+        const record = await deps.runRecall(entry.checkpoint, { signal: hooks.signal, onProgress: hooks.onProgress });
+        return { status: "completed", record };
+      } catch (err) {
+        if (err instanceof RunInputsMissingError && err.reason === "target-run-missing") {
+          return { status: "skipped", reason: "target-run-missing" };
+        }
+        throw err;
+      } finally {
+        // A re-call is fast and restartable: cancelled, failed or done, it leaves the queue.
+        await discardCheckpointOnly(runId);
+      }
+    } finally {
+      await lease.release();
+    }
+  };
+
+  const discardCheckpointOnly = async (runId: string) => {
+    await store.delete(runId);
+    forget(runId);
+  };
+
+  const queueEntries = async (): Promise<QueueEntry[]> => {
+    const classified = await classify();
+    const byId = new Map(classified.map((c) => [c.runId, c]));
+    const entries: QueueEntry[] = [];
+    for (const f of [...front]) {
+      const c = byId.get(f.runId);
+      if (!c?.checkpoint || !(c.state === "interrupted" || c.state === "paused" || c.state === "queued")) {
+        removeRequest(f.runId);
+        continue;
+      }
+      const unmet = f.request === "call-completed" ? [] : await unmetFor(c);
+      entries.push({ runId: c.runId, checkpoint: c.checkpoint, request: f.request, ...waiting(unmet) });
+    }
+    for (const c of classified) {
+      if (c.state !== "queued" || front.some((f) => f.runId === c.runId)) continue;
+      const fresh = c.checkpoint.job === "new-run" && isFresh(c.checkpoint) && live.has(c.runId);
+      const unmet = c.checkpoint.job === "recall" || fresh ? [] : await unmetFor(c);
+      entries.push({ runId: c.runId, checkpoint: c.checkpoint, ...waiting(unmet) });
+    }
+    return entries;
+  };
+
+  const unmetFor = async (c: PlannableCheckpoint): Promise<ResumeRequirement[]> =>
+    unmetRequirements((await planFor(c)).requirements, bindingsFor(c.runId));
+
+  const takeJob = (e: QueueEntry): QueuedRun => {
+    const { runId, checkpoint: cp } = e;
+    const kind: QueuedRun["kind"] =
+      e.request === "call-completed"
+        ? "call-completed"
+        : cp.job === "recall"
+          ? "recall"
+          : !e.request && isFresh(cp)
+            ? "new-run"
+            : "resume";
+    return {
+      runId,
+      runName: cp.runName,
+      kind,
+      run: (hooks) =>
+        exclusive(async (): Promise<QueueOutcome> => {
+          if (kind === "call-completed") return callCompletedRun(runId, hooks);
+          if (kind === "recall") return recallRun(runId, hooks);
+          const job = live.get(runId);
+          if (kind === "new-run" && job) {
+            const entry = await store.get(runId);
+            if (!entry?.ok || entry.checkpoint.status !== "queued") return { status: "skipped", reason: "gone" };
+            return runLive(job, hooks);
+          }
+          try {
+            const outcome = await resumeRun(runId, hooks, bindingsFor(runId));
+            if (outcome.status !== "needs-input") supplied.delete(runId);
+            return outcome;
+          } catch (err) {
+            // A queued run that fails before it starts shows as interrupted (like any failed run),
+            // so the drainer doesn't pick it again straight away.
+            const entry = await store.get(runId).catch(() => undefined);
+            if (!isAbortError(err) && entry?.ok && entry.checkpoint.status === "queued") {
+              await store.setStatus(runId, "active").catch(() => {});
+            }
+            throw err;
+          }
+        }),
+    };
   };
 
   return {
-    startNewRun: (job, hooks) => exclusive(async () => {
-      const relativePathOf = job.localFolder ? (f: File) => job.localFolder!.relativePaths.get(f) : undefined;
-      const dirHandleStored = Boolean(relativePathOf && everyLocalMateHasPath(job.pairs, relativePathOf));
-      // The handle goes in first: a checkpoint never says "directory-handle" without one stored.
-      if (dirHandleStored) await store.putDirHandle(job.runId, job.localFolder!.handle);
-      await store.put(
-        newRunCheckpoint({
-          runId: job.runId,
-          runName: job.runName,
-          status: "active",
-          queueOrder: now(),
-          now: now(),
-          pairs: job.pairs,
-          panel: job.panel.selection,
-          prior: job.prior,
-          options: job.options,
-          sampleMeta: job.sampleMeta,
-          sampleSheetSources: job.sampleSheetSources,
-          relativePathOf,
-          dirHandleStored,
-        })
-      );
-      const lease = await leases.acquire(job.runId);
-      try {
-        return await runWithCheckpoint(job.runId, {
-          ...hooks,
-          runId: job.runId,
-          runName: job.runName,
-          pairs: job.pairs,
-          panel: job.panel,
-          prior: job.prior,
-          sampleMeta: job.sampleMeta,
-          sampleSheetSources: job.sampleSheetSources,
-          options: job.options,
-        });
-      } finally {
-        await lease.release();
-      }
-    }),
+    startNewRun: (job, hooks) =>
+      exclusive(async () => {
+        await storeJob(job, "active", now());
+        return runLive(job, hooks);
+      }),
 
     async recover() {
       const classified = await classify();
@@ -377,112 +711,146 @@ export function createRunController(deps: RunControllerDeps): RunController {
       return (await store.list()).map((e) => e.runId);
     },
 
-    async autoResumable() {
-      const interrupted = (await classify()).filter(
-        (c): c is PlannableCheckpoint => c.state === "interrupted" && Boolean(c.checkpoint)
-      );
-      const eligible: PlannableCheckpoint[] = [];
-      for (const c of interrupted) if ((await planFor(c)).auto) eligible.push(c);
-      return eligible
-        .sort((a, b) => a.checkpoint.createdAt - b.checkpoint.createdAt || a.checkpoint.queueOrder - b.checkpoint.queueOrder)
-        .map((c) => c.runId);
-    },
+    autoResumable,
 
     async plan(runId) {
       const c = (await classify()).find((x) => x.runId === runId);
       if (!c?.checkpoint || c.checkpoint.job !== "new-run") return null;
-      return planFor(c);
+      // What this tab already holds (a queued job's staged files, a card's earlier steps) is met.
+      const plan = await planFor(c);
+      return { ...plan, requirements: unmetRequirements(plan.requirements, bindingsFor(runId)) };
     },
 
     dirHandle: (runId) => store.getDirHandle(runId),
 
-    resume: (runId, { onWaiting, ...hooks }, bindings = {}) =>
-      exclusive(async () => {
-        const { state, cp: leased, lease } = await leaseStopped(runId);
-        let cp = leased;
-        try {
-          const c: PlannableCheckpoint = { runId, state, checkpoint: cp };
-          let plan = await planFor(c);
-          let unmet = unmetRequirements(plan.requirements, bindings);
-          if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
-          // Only the network is missing: hold the lease and wait, never fail samples for it.
-          while (unmet.length > 0) {
-            onWaiting?.("network");
-            try {
-              await whenOnline(hooks.signal);
-            } finally {
-              onWaiting?.(null);
-            }
-            if (hooks.signal?.aborted) throw abortError();
-            plan = await planFor(c);
-            unmet = unmetRequirements(plan.requirements, bindings);
-            if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
-          }
-          const { panel, prior } = await deps.resolveRun(cp);
-          // Leftover partial downloads from the interrupted session are never reused.
-          await files.deleteRunTempFastqs(runId);
-          const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
-          const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
-          if (skipped.length > 0 || repasted) {
-            for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now()) as NewRunCheckpoint;
-            // Re-pasted links: only the fresh (secret-free) link ids and redacted URLs are stored.
-            if (repasted && bindings.inputs) cp = withPresignedLinks(cp, bindings.inputs, now());
-            await store.put(cp);
-          }
-          if (cp.status !== "active") await store.setStatus(runId, "active");
-          const pairs: ResumablePair[] = cp.pairs.map((p) => {
-            const live = bindings.inputs?.get(p.sample);
-            return live && plan.remaining.includes(p.sample) ? { ...p, r1: live.r1, r2: live.r2 } : p;
-          });
-          return await runWithCheckpoint(runId, {
-            ...hooks,
-            runId,
-            runName: cp.runName,
-            pairs,
-            panel,
-            prior,
-            sampleMeta: cp.sampleMeta,
-            sampleSheetSources: cp.sampleSheetSources,
-            options: cp.options,
-            resume: resumeOf(cp),
-          });
-        } finally {
-          await lease.release();
-        }
-      }),
+    resume: (runId, hooks, bindings) => exclusive(() => resumeRun(runId, hooks, bindings)),
 
     completedCount,
 
-    callCompleted: (runId, hooks) =>
-      exclusive(async (): Promise<CallCompletedOutcome> => {
-        const { cp, lease } = await leaseStopped(runId);
-        try {
-          if (Object.keys(cp.completed).length === 0) {
-            await discardFiles(runId);
-            return { status: "discarded" };
-          }
-          const { panel, prior } = await deps.resolveRun(cp);
-          await files.deleteRunTempFastqs(runId);
-          if (cp.status !== "active") await store.setStatus(runId, "active");
-          const outcome = await runWithCheckpoint(runId, {
-            ...hooks,
-            runId,
-            runName: cp.runName,
-            pairs: cp.pairs,
-            panel,
-            prior,
-            sampleMeta: cp.sampleMeta,
-            sampleSheetSources: cp.sampleSheetSources,
-            options: cp.options,
-            resume: resumeOf(cp),
-            subset: "completed-only",
-          });
-          if (outcome.status !== "completed") throw new Error(`Run ${runId} stopped before its record was saved.`);
-          return outcome;
-        } finally {
-          await lease.release();
+    callCompleted: (runId, hooks) => exclusive(() => callCompletedRun(runId, hooks)),
+
+    async submit(jobs) {
+      const first = await nextQueueOrder();
+      const ids: string[] = [];
+      for (const [i, submitted] of jobs.entries()) {
+        const job: NewRunJob = { ...submitted, runId: submitted.runId ?? mintRunId() };
+        live.set(job.runId, job);
+        await storeJob(job, "queued", first + i);
+        ids.push(job.runId);
+      }
+      return ids;
+    },
+
+    async submitRecall(job) {
+      const runId = mintRunId();
+      const t = now();
+      await store.put({
+        version: 1,
+        runId,
+        runName: job.runName,
+        status: "queued",
+        queueOrder: await nextQueueOrder(),
+        createdAt: t,
+        updatedAt: t,
+        job: "recall",
+        targetRunId: job.targetRunId,
+        priorId: job.priorId,
+        options: job.options,
+      });
+      return runId;
+    },
+
+    queue: () => queueEntries(),
+
+    async next() {
+      if (!releaseOwner) {
+        releaseOwner = await leases.acquireQueueOwner();
+        if (!releaseOwner) return null;
+      }
+      const pick = (await queueEntries()).find((e) => !e.needsInput);
+      if (!pick) {
+        releaseOwner();
+        releaseOwner = null;
+        return null;
+      }
+      const at = front.findIndex((f) => f.runId === pick.runId);
+      if (at >= 0) front.splice(at, 1);
+      return takeJob(pick);
+    },
+
+    async requestResume(runId, bindings) {
+      if (bindings) supplied.set(runId, mergeBindings(supplied.get(runId), bindings));
+      const current = (await classify()).find((c) => c.runId === runId);
+      if (!current?.checkpoint) return;
+      if (current.state === "paused" || current.state === "interrupted") {
+        await store.put({ ...current.checkpoint, status: "queued", queueOrder: await nextQueueOrder(), updatedAt: now() });
+      }
+    },
+
+    requestCallCompleted(runId) {
+      if (!front.some((f) => f.runId === runId && f.request === "call-completed")) {
+        removeRequest(runId);
+        front.unshift({ runId, request: "call-completed" });
+      }
+    },
+
+    async queueAutoResumes() {
+      // An interrupted re-call simply runs again from its checkpoint, in its place in the queue.
+      for (const c of await classify()) {
+        if (c.state === "interrupted" && c.checkpoint.job === "recall") await store.setStatus(c.runId, "queued");
+      }
+      const ids = (await autoResumable()).filter((id) => !front.some((f) => f.runId === id));
+      for (const runId of ids) front.push({ runId, request: "resume" });
+      return ids;
+    },
+
+    async removeQueued(runId) {
+      if (removeRequest(runId)) return;
+      const current = (await classify()).find((c) => c.runId === runId);
+      if (current?.state === "queued") await discardFiles(runId);
+    },
+
+    async clearQueue() {
+      front.length = 0;
+      for (const c of await classify()) if (c.state === "queued") await discardFiles(c.runId);
+    },
+
+    async dropRecallsOf(targetRunId) {
+      for (const c of await classify()) {
+        if (c.state === "queued" && c.checkpoint.job === "recall" && c.checkpoint.targetRunId === targetRunId) {
+          await discardFiles(c.runId);
         }
-      }),
+      }
+    },
+
+    async renameRecallsOf(targetRunId, runName) {
+      for (const c of await classify()) {
+        if (c.state === "queued" && c.checkpoint.job === "recall" && c.checkpoint.targetRunId === targetRunId) {
+          await store.put({ ...c.checkpoint, runName, updatedAt: now() });
+        }
+      }
+    },
+  };
+}
+
+/** A new-run checkpoint that never started: nothing completed or failed, still in Pass 1. */
+function isFresh(cp: RunCheckpoint): boolean {
+  return cp.job === "new-run" && cp.stage === "demux" && Object.keys(cp.completed).length === 0 && cp.failedSamples.length === 0;
+}
+
+function waiting(unmet: ResumeRequirement[]): Pick<QueueEntry, "needsInput" | "unmet"> {
+  return { needsInput: unmet.some((r) => r.kind !== "online"), unmet };
+}
+
+/** Bindings from two sources combined (later inputs win per sample). */
+export function mergeBindings(a: ResumeBindings | undefined, b: ResumeBindings): ResumeBindings {
+  const inputs = new Map([...(a?.inputs ?? []), ...(b.inputs ?? [])]);
+  const reconnected = [...new Set([...(a?.reconnected ?? []), ...(b.reconnected ?? [])])];
+  const skip = [...new Set([...(a?.skip ?? []), ...(b.skip ?? [])])];
+  return {
+    ...(inputs.size > 0 ? { inputs } : {}),
+    ...(reconnected.length > 0 ? { reconnected } : {}),
+    ...(skip.length > 0 ? { skip } : {}),
   };
 }
 
