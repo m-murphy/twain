@@ -249,6 +249,99 @@ describe("dispatchWithResolvers", () => {
     expect(workerSignals.every((s) => s.aborted)).toBe(true);
   });
 
+  it("soft stop dispatches nothing new, lets in-flight items finish, and returns the rest as not run", async () => {
+    const { registry } = fakeResolver();
+    const gates = new Map<string, ReturnType<typeof deferred>>();
+    const ran: string[] = [];
+    const items = ["A", "B", "C", "D", "E"].map(item);
+    for (const it of items) gates.set(it.sample, deferred());
+    const stop = new AbortController();
+    let settled = false;
+    const done = dispatchWithResolvers({
+      items,
+      concurrency: 2,
+      registry,
+      purpose: "download",
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        ran.push(it.sample);
+        await gates.get(it.sample)!.promise;
+        return it.sample;
+      },
+    }).finally(() => (settled = true));
+    await tick();
+    gates.get("A")!.resolve();
+    await tick();
+    await tick();
+    expect(ran).toEqual(["A", "B", "C"]);
+
+    stop.abort();
+    await tick();
+    expect(settled).toBe(false); // B and C still in flight
+    gates.get("B")!.resolve();
+    gates.get("C")!.resolve();
+    const results = await done;
+    expect(ran).toEqual(["A", "B", "C"]);
+    expect(results).toEqual([
+      { ok: true, value: "A" },
+      { ok: true, value: "B" },
+      { ok: true, value: "C" },
+      { ok: false, notRun: true },
+      { ok: false, notRun: true },
+    ]);
+  });
+
+  it("soft stop before the first dispatch runs nothing", async () => {
+    const { registry, log } = fakeResolver();
+    const stop = new AbortController();
+    stop.abort();
+    const results = await dispatchWithResolvers({
+      items: ["A", "B"].map(item),
+      concurrency: 2,
+      registry,
+      purpose: "download",
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => it.sample,
+    });
+    expect(results).toEqual([
+      { ok: false, notRun: true },
+      { ok: false, notRun: true },
+    ]);
+    expect(log).toEqual([]);
+  });
+
+  it("soft stop during a credential pause returns instead of waiting for resume()", async () => {
+    const { registry, state } = fakeResolver();
+    const stop = new AbortController();
+    const pauseEvents: Array<PausedState | null> = [];
+    const done = dispatchWithResolvers({
+      items: ["A", "B", "C"].map(item),
+      concurrency: 1,
+      registry,
+      purpose: "download",
+      stopSignal: stop.signal,
+      onPause: (p) => pauseEvents.push(p),
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        state.mode = "gesture";
+        return it.sample;
+      },
+    });
+    await tick();
+    await tick();
+    expect(pauseEvents.at(-1)).not.toBeNull();
+    stop.abort();
+    const results = await done;
+    expect(results).toEqual([
+      { ok: true, value: "A" },
+      { ok: false, notRun: true },
+      { ok: false, notRun: true },
+    ]);
+    expect(pauseEvents.at(-1)).toBeNull();
+  });
+
   it("reports an unregistered kind by naming the missing resolver", async () => {
     const results = dispatchWithResolvers({
       items: [item("A")],

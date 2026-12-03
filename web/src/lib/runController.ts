@@ -9,9 +9,12 @@
  * plan, then run the remaining samples with the checkpoint's progress. Source-specific flows meet
  * a plan's requirements by passing `ResumeBindings` (live inputs, reconnected providers) to
  * `resume()`. This tab runs one job at a time.
- * Later tickets add pause, cancel-choice and the persisted queue here.
+ * Pause: the caller's `hooks.stopSignal` reaches the runner as a soft stop; when the runner returns
+ * `paused` the checkpoint is saved as `paused` before the lease is released, so no tab ever sees it
+ * as interrupted. A paused run never auto-resumes; `resume()` continues it like an interrupted one.
+ * Later tickets add cancel-choice and the persisted queue here.
  */
-import type { ExecuteNewRunArgs } from "../engine/runner";
+import type { ExecuteNewRunArgs, NewRunOutcome } from "../engine/runner";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { checkpointSink, type CheckpointStore } from "../storage/checkpointStore";
 import type {
@@ -56,7 +59,7 @@ export interface NewRunJob {
 }
 
 /** What the caller wires to the UI for one run. */
-export type RunHooks = Pick<ExecuteNewRunArgs, "signal" | "onProgress" | "onPause" | "resolvers"> & {
+export type RunHooks = Pick<ExecuteNewRunArgs, "signal" | "stopSignal" | "onProgress" | "onPause" | "resolvers"> & {
   /** A resume is waiting for something outside the app (`"network"`), or no longer (`null`). */
   onWaiting?: (waiting: "network" | null) => void;
 };
@@ -111,13 +114,15 @@ export interface ResolvedRunInputs {
 /** How a `resume()` call ended. */
 export type ResumeOutcome =
   | { status: "completed"; record: RunRecord }
+  /** Paused again (`hooks.stopSignal`); the checkpoint is `paused`. */
+  | { status: "paused" }
   /** It can't continue without the user; it stays where it is. `unmet` is what `bindings` left open. */
   | { status: "needs-input"; plan: ResumePlan; unmet: ResumeRequirement[] };
 
 export interface RunControllerDeps {
   store: CheckpointStore;
   leases: RunLeases;
-  runNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>;
+  runNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutcome>;
   files: RunFiles;
   /** IDs of saved run records. */
   savedRunIds(): Promise<ReadonlySet<string>>;
@@ -134,8 +139,11 @@ export interface RunControllerDeps {
 }
 
 export interface RunController {
-  /** Checkpoints, leases and runs a new job in this tab; resolves with the saved record. */
-  startNewRun(job: NewRunJob, hooks: RunHooks): Promise<RunRecord>;
+  /**
+   * Checkpoints, leases and runs a new job in this tab; resolves with the saved record, or `paused`
+   * when `hooks.stopSignal` stopped it (checkpoint `paused`, lease released).
+   */
+  startNewRun(job: NewRunJob, hooks: RunHooks): Promise<NewRunOutcome>;
   /** Startup pass: cleans up, then returns the checkpoints to show (never post-save leftovers). */
   recover(): Promise<ClassifiedCheckpoint[]>;
   /** Classifies the stored checkpoints without side effects (rechecks), leftovers omitted. */
@@ -187,10 +195,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
     return next;
   };
 
-  /** Runs with the checkpoint sink while the caller holds the lease. */
+  /** Runs with the checkpoint sink while the caller holds the lease (a pause is saved before it's released). */
   const runWithCheckpoint = async (runId: string, args: Omit<ExecuteNewRunArgs, "checkpoint">) => {
     try {
-      return await deps.runNewRun({ ...args, checkpoint: checkpointSink(store, runId) });
+      const outcome = await deps.runNewRun({ ...args, checkpoint: checkpointSink(store, runId) });
+      if (outcome.status === "paused") await store.setStatus(runId, "paused");
+      return outcome;
     } catch (err) {
       // Cancel still discards everything until the cancel choice (ticket 06) lands. Any other
       // failure keeps the checkpoint, so the run shows as interrupted.
@@ -345,7 +355,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
             const live = bindings.inputs?.get(p.sample);
             return live && plan.remaining.includes(p.sample) ? { ...p, r1: live.r1, r2: live.r2 } : p;
           });
-          const record = await runWithCheckpoint(runId, {
+          return await runWithCheckpoint(runId, {
             ...hooks,
             runId,
             runName: cp.runName,
@@ -357,7 +367,6 @@ export function createRunController(deps: RunControllerDeps): RunController {
             options: cp.options,
             resume: resumeOf(cp),
           });
-          return { status: "completed", record };
         } finally {
           await lease.release();
         }
