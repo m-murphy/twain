@@ -674,7 +674,13 @@ pub fn build_plate_provenance_json(
     contam_options_json: Option<String>,
     annotate_enabled: bool,
     annotate_options_json: Option<String>,
+    input_sources_json: Option<String>,
 ) -> Result<String, JsValue> {
+    let input_sources = input_sources_json
+        .as_deref()
+        .map(provenance::parse_input_sources_json)
+        .transpose()
+        .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
     let demux_opts = resolve_demux_opts(demux_options_json.as_deref())?;
     let (call_params, _site_rates, leave_one_out) =
         resolve_call_opts(call_options_json.as_deref(), HashMap::new())?;
@@ -736,6 +742,7 @@ pub fn build_plate_provenance_json(
             masking: a.masking,
             homopolymer_threshold: if a.masking { a.homopolymer_threshold } else { None },
         }),
+        input_sources,
     };
     provenance::to_pretty_json(&prov).map_err(js_err)
 }

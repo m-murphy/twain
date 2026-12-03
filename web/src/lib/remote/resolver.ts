@@ -4,7 +4,7 @@
  * the main thread only: they hold the credential path and turn secret-free descriptors into
  * short-lived fetch plans for the worker.
  */
-import type { RemoteFastqFile, RemoteFastqKind } from "../../types";
+import type { InputSourceRecord, RemoteFastqFile, RemoteFastqKind } from "../../types";
 import type { FetchPlan } from "./fetchPlan";
 
 export type ResolvePurpose = "probe" | "download";
@@ -12,6 +12,19 @@ export type ResolvePurpose = "probe" | "download";
 export interface ResolveContext {
   purpose: ResolvePurpose;
   signal?: AbortSignal;
+}
+
+/** What a resolver contributes to a mate's input-source record. Must be secret-free. */
+export interface InputSourceFields {
+  /** Stable identifier such as `basespace://files/<id>`, never a presigned or token-bearing URL. */
+  uri?: string;
+  attributes: Record<string, string>;
+}
+
+/** A provider-specific link shown next to an input source in Run Detail. */
+export interface InputSourceLink {
+  label: string;
+  href: string;
 }
 
 export type RemoteFastqOf<K extends RemoteFastqKind> = Extract<RemoteFastqFile, { kind: K }>;
@@ -26,6 +39,10 @@ export interface RemoteFetchResolver<K extends RemoteFastqKind = RemoteFastqKind
    * the run until the user re-authorises.
    */
   refreshBeforeDispatch?(descriptors: RemoteFastqOf<K>[], ctx: { signal?: AbortSignal }): Promise<void>;
+  /** Secret-free provenance for one descriptor (`uri` plus attributes). */
+  toInputSource(descriptor: RemoteFastqOf<K>): InputSourceFields;
+  /** Optional links (e.g. a provider's browser page) for a recorded input source. */
+  presentInputSource?(record: InputSourceRecord): InputSourceLink[];
 }
 
 /** Helper so plug-in modules get the descriptor type narrowed to their kind. */

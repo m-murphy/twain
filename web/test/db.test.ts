@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeDemuxSummary, normalizeFunnelTotals, normalizeRunRecord } from "../src/storage/db";
-import type { ExportReceipt, RunImportOrigin, RunRecord } from "../src/types";
+import type { ExportReceipt, InputSourceRecord, RunImportOrigin, RunRecord } from "../src/types";
 
 describe("legacy IndexedDB RunRecord normalization", () => {
   it("migrates pre-pass1=5 FunnelTotals onto the 7-stage schema", () => {
@@ -217,5 +217,50 @@ describe("RunRecord export receipts and import origin", () => {
       },
     ]);
     expect(JSON.stringify(norm.exports)).not.toMatch(/token|Signature/i);
+  });
+});
+
+describe("RunRecord input sources", () => {
+  const base = {
+    id: "run_1",
+    name: "Run",
+    createdAt: 1,
+    updatedAt: 1,
+    status: "completed",
+    demuxSummaries: [],
+    qc: { funnel: normalizeFunnelTotals({}) },
+    sampleMeta: {},
+  };
+
+  it("loads a legacy record without inputSources unchanged", () => {
+    const legacy = structuredClone(base) as unknown as RunRecord;
+    const norm = normalizeRunRecord(legacy);
+    expect("inputSources" in norm).toBe(false);
+    expect(norm).toEqual(legacy);
+  });
+
+  it("round-trips inputSources", () => {
+    const inputSources: InputSourceRecord[] = [
+      {
+        sample: "S1",
+        provider: "basespace",
+        mates: [
+          { mate: 1, name: "S1_R1.fastq.gz", bytes: 10, uri: "basespace://files/1", md5: "aa", bytesVerified: true, md5Verified: true },
+          { mate: 2, name: "S1_R2.fastq.gz", bytes: null, uri: "basespace://files/2", bytesVerified: false, md5Verified: false },
+        ],
+        attributes: { project_id: "P1" },
+      },
+      {
+        sample: "S2",
+        provider: "local",
+        mates: [
+          { mate: 1, name: "S2_R1.fastq.gz", bytes: 5, bytesVerified: false, md5Verified: false },
+          { mate: 2, name: "S2_R2.fastq.gz", bytes: 6, bytesVerified: false, md5Verified: false },
+        ],
+        attributes: {},
+      },
+    ];
+    const run = { ...base, inputSources } as unknown as RunRecord;
+    expect(normalizeRunRecord(structuredClone(run)).inputSources).toEqual(inputSources);
   });
 });

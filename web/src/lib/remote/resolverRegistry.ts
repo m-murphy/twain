@@ -2,9 +2,15 @@
  * Discovers remote fetch resolver plug-ins from `./resolvers/*.ts` at build time. Adding a provider
  * means adding one file there; nothing else lists resolvers.
  */
-import type { RemoteFastqFile, RemoteFastqKind } from "../../types";
+import type { InputSourceRecord, RemoteFastqFile, RemoteFastqKind } from "../../types";
 import type { FetchPlan } from "./fetchPlan";
-import type { AnyRemoteFetchResolver, RemoteFetchResolver, ResolveContext } from "./resolver";
+import type {
+  AnyRemoteFetchResolver,
+  InputSourceFields,
+  InputSourceLink,
+  RemoteFetchResolver,
+  ResolveContext,
+} from "./resolver";
 
 export interface ResolverRegistry {
   kinds(): RemoteFastqKind[];
@@ -14,6 +20,10 @@ export interface ResolverRegistry {
   resolve(descriptor: RemoteFastqFile, ctx: ResolveContext): Promise<FetchPlan>;
   /** Runs each involved resolver's `refreshBeforeDispatch` hook once with its descriptors. */
   refreshBeforeDispatch(descriptors: readonly RemoteFastqFile[], ctx: { signal?: AbortSignal }): Promise<void>;
+  /** The descriptor's resolver's secret-free provenance fields. */
+  toInputSource(descriptor: RemoteFastqFile): InputSourceFields;
+  /** Links from the record's provider plug-in, or `[]` when it has none (or the record is local). */
+  presentInputSource(record: InputSourceRecord): InputSourceLink[];
 }
 
 export function buildResolverRegistry(resolvers: readonly AnyRemoteFetchResolver[]): ResolverRegistry {
@@ -37,6 +47,8 @@ export function buildResolverRegistry(resolvers: readonly AnyRemoteFetchResolver
     get,
     // The registry keys resolvers by `kind`, so the resolver always matches the descriptor's kind.
     resolve: (descriptor, ctx) => (get(descriptor.kind) as RemoteFetchResolver).resolve(descriptor as never, ctx),
+    toInputSource: (descriptor) => (get(descriptor.kind) as RemoteFetchResolver).toInputSource(descriptor as never),
+    presentInputSource: (record) => byKind.get(record.provider)?.presentInputSource?.(record) ?? [],
     async refreshBeforeDispatch(descriptors, ctx) {
       const groups = new Map<string, RemoteFastqFile[]>();
       for (const d of descriptors) {

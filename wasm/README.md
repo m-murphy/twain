@@ -28,6 +28,15 @@ WASM, and asserts byte-for-byte identity against the native `twain` CLI on `cali
 node wasm/test_node.mjs [optional_fastq_dir]
 ```
 
+## Provenance input-source contract test (Node.js)
+
+Checks that `build_plate_provenance_json` accepts, validates, and deterministically emits the
+trailing optional `input_sources_json` argument (and rejects unknown keys). Needs only `pkg-node`:
+
+```sh
+node wasm/test_provenance_node.mjs
+```
+
 ## Browser demo (Web Workers + `FileReaderSync` + OPFS)
 
 ```sh

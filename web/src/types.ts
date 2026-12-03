@@ -360,6 +360,32 @@ export interface RunRecord {
   exports?: ExportReceipt[];
   /** Set when this run was reconstructed from another device's `twain_run.json`. */
   importedFrom?: RunImportOrigin;
+  /** Where each sample's FASTQs came from (secret-free). Absent on runs created before input-source provenance. */
+  inputSources?: InputSourceRecord[];
+}
+
+/** Where a sample's FASTQs came from: a local file or one of the remote FASTQ kinds. */
+export type InputProvider = "local" | RemoteFastqKind;
+
+export interface InputSourceMate {
+  mate: 1 | 2;
+  name: string;
+  /** Bytes read (or the provider's size when nothing was read); `null` when unknown. */
+  bytes: number | null;
+  /** Stable, secret-free identifier, e.g. `basespace://files/<id>`. Never a signed or token-bearing URL. */
+  uri?: string;
+  md5?: string;
+  bytesVerified: boolean;
+  md5Verified: boolean;
+}
+
+/** One sample's input provenance, recorded on the run and in `provenance.json`. */
+export interface InputSourceRecord {
+  sample: string;
+  provider: InputProvider;
+  mates: InputSourceMate[];
+  /** Non-secret provider attributes (e.g. `project_id`, `endpoint_host`). */
+  attributes: Record<string, string>;
 }
 
 /** Export destination providers. Feature branches add destination plug-ins for the non-ZIP kinds. */

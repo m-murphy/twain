@@ -23,6 +23,7 @@ import type {
   ContamSummary,
   DemuxSummary,
   FastqMeta,
+  InputSourceRecord,
   LiveRunTelemetry,
   MatchedFastqPair,
   PriorDbRecord,
@@ -33,6 +34,7 @@ import type {
   SampleSheetSourceRef,
 } from "../types";
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
+import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
 import { CredentialError } from "../lib/remote/fetchPlan";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
 import type {
@@ -582,10 +584,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample.
     // Input-source provenance (shared-foundation ticket 05) records these on the run.
     const mateVerification: Record<string, DemuxMateResult[]> = {};
+    const registry = args.resolvers ?? resolverRegistry;
     const demuxResults = await dispatchWithResolvers({
       items: indexedScheduled,
       concurrency: workerCount,
-      registry: args.resolvers ?? resolverRegistry,
+      registry,
       purpose: "download",
       signal,
       onPause: args.onPause,
@@ -677,6 +680,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     }
     const demuxSummaries = demuxByOrigIdx as DemuxSummary[];
     const tDemux = performance.now() - tDemux0;
+    const inputSources = buildInputSources(pairs, mateVerification, registry);
 
     if (signal?.aborted) throw new DOMException("Run cancelled", "AbortError");
 
@@ -742,6 +746,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       demuxOptsJson,
       callOptsJson,
       contamOptsJson,
+      inputSources,
       signal,
       emit,
     });
@@ -810,6 +815,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       telemetry: telemetry.snapshot(Date.now(), null, true),
     };
     if (failedSamples.length > 0) record.failedSamples = failedSamples;
+    if (inputSources.length > 0) record.inputSources = inputSources;
 
     await saveRun(record);
     emit("saving", 1, 1, 100, "Complete", 0);
@@ -921,6 +927,8 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       demuxOptsJson: buildDemuxOptionsJson(options),
       callOptsJson: buildCallOptionsJson(options),
       contamOptsJson: buildContamOptionsJson(options),
+      // `...run` below carries the parent's input sources onto the re-call record too.
+      inputSources: run.inputSources,
       signal,
       emit,
     });
@@ -1025,6 +1033,8 @@ async function runPass2Stages(args: {
   demuxOptsJson: string;
   callOptsJson: string;
   contamOptsJson: string;
+  /** Recorded in `provenance.json` when present. */
+  inputSources?: InputSourceRecord[];
   signal?: AbortSignal;
   emit: (
     phase: ActiveRunProgress["phase"],
@@ -1206,6 +1216,7 @@ async function runPass2Stages(args: {
     contamOptionsJson: options.contamination ? contamOptsJson : null,
     annotateEnabled: options.annotate,
     annotateOptionsJson: options.annotate ? "{}" : null,
+    inputSourcesJson: inputSourcesProvenanceJson(args.inputSources),
   });
   outputFiles.push({ fileName: "provenance.json", text: String(provReply.provenanceJson) });
 

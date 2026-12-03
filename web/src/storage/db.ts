@@ -1,4 +1,5 @@
 import { assertSecretFree } from "../lib/export/manifest";
+import { normalizeInputSources } from "../lib/inputSources";
 import type {
   CustomPanelRecord,
   DemuxSummary,
@@ -151,6 +152,11 @@ export function normalizeRunRecord(run: RunRecord): RunRecord {
     normalized.exports = Array.isArray(run.exports)
       ? run.exports.map(normalizeExportReceipt).filter((r): r is ExportReceipt => r !== null)
       : [];
+  }
+  if (run.inputSources !== undefined) {
+    const inputSources = normalizeInputSources(run.inputSources);
+    if (inputSources) normalized.inputSources = inputSources;
+    else delete normalized.inputSources;
   }
   return normalized;
 }

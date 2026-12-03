@@ -1,0 +1,224 @@
+import { describe, expect, it } from "vitest";
+import {
+  assertInputSourceSecretFree,
+  buildInputSources,
+  inputSourceLinks,
+  inputSourcesProvenanceJson,
+  normalizeInputSources,
+  summarizeInputSources,
+} from "../src/lib/inputSources";
+import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
+import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
+import { defineResolver } from "../src/lib/remote/resolver";
+import type { DemuxMateResult } from "../src/engine/worker";
+import type { BaseSpaceRemoteFastq, InputSourceRecord, MatchedFastqPair } from "../src/types";
+
+const bs = (fileId: string, name: string, size: number): BaseSpaceRemoteFastq => ({
+  kind: "basespace",
+  fileId,
+  name,
+  size,
+  apiBase: "https://api.basespace.illumina.com",
+  projectId: "P1",
+  datasetId: "D1",
+});
+
+const localFile = (name: string, bytes: number) => new File([new Uint8Array(bytes)], name);
+
+const pair = (sample: string, r1: MatchedFastqPair["r1"], r2: MatchedFastqPair["r2"]): MatchedFastqPair => ({
+  sample,
+  r1,
+  r2,
+  totalBytes: (r1.size ?? 0) + (r2.size ?? 0),
+  detectedRole: "sample",
+});
+
+const registry = buildResolverRegistry([createBaseSpaceResolver({ getSession: () => null })]);
+
+describe("buildInputSources", () => {
+  it("records local files by name and size", () => {
+    const pairs = [pair("S1", localFile("S1_R1.fastq.gz", 5), localFile("S1_R2.fastq.gz", 7))];
+    const verification: Record<string, DemuxMateResult[]> = {
+      S1: [
+        { mate: 1, remote: false, bytes: 5, bytesVerified: false, md5Verified: false },
+        { mate: 2, remote: false, bytes: 7, bytesVerified: false, md5Verified: false },
+      ],
+    };
+    expect(buildInputSources(pairs, verification, registry)).toEqual([
+      {
+        sample: "S1",
+        provider: "local",
+        mates: [
+          { mate: 1, name: "S1_R1.fastq.gz", bytes: 5, bytesVerified: false, md5Verified: false },
+          { mate: 2, name: "S1_R2.fastq.gz", bytes: 7, bytesVerified: false, md5Verified: false },
+        ],
+        attributes: {},
+      },
+    ]);
+  });
+
+  it("records BaseSpace files as basespace://files/<id> with verification from the worker", () => {
+    const pairs = [
+      pair("S1", { ...bs("11", "S1_R1.fastq.gz", 100), sourceAttributes: { run: "R" } }, bs("12", "S1_R2.fastq.gz", 200)),
+    ];
+    const verification: Record<string, DemuxMateResult[]> = {
+      S1: [
+        { mate: 1, remote: true, bytes: 100, md5: "aa", bytesVerified: true, md5Verified: true },
+        { mate: 2, remote: true, bytes: 200, bytesVerified: true, md5Verified: false },
+      ],
+    };
+    const [rec] = buildInputSources(pairs, verification, registry);
+    expect(rec).toEqual({
+      sample: "S1",
+      provider: "basespace",
+      mates: [
+        { mate: 1, name: "S1_R1.fastq.gz", bytes: 100, uri: "basespace://files/11", md5: "aa", bytesVerified: true, md5Verified: true },
+        { mate: 2, name: "S1_R2.fastq.gz", bytes: 200, uri: "basespace://files/12", bytesVerified: true, md5Verified: false },
+      ],
+      attributes: { project_id: "P1", dataset_id: "D1", run: "R" },
+    });
+  });
+
+  it("keeps descriptor sizes when the worker reported nothing (e.g. a failed sample)", () => {
+    const [rec] = buildInputSources([pair("S1", bs("1", "a", 3), bs("2", "b", 4))], {}, registry);
+    expect(rec!.mates.map((m) => [m.bytes, m.bytesVerified])).toEqual([
+      [3, false],
+      [4, false],
+    ]);
+  });
+
+  it("refuses a resolver that leaks a signed URL", () => {
+    const leaky = defineResolver({
+      kind: "gdrive",
+      resolve: async () => ({ url: "x", displayName: "x" }),
+      toInputSource: (d) => ({ uri: `https://drive.example/${d.fileId}?access_token=abc`, attributes: {} }),
+    });
+    const reg = buildResolverRegistry([leaky]);
+    const g = { kind: "gdrive" as const, fileId: "F", name: "S1_R1.fastq.gz", size: 1 };
+    expect(() => buildInputSources([pair("S1", g, { ...g, fileId: "G" })], {}, reg)).toThrow(/S1/);
+  });
+});
+
+describe("assertInputSourceSecretFree", () => {
+  const base: InputSourceRecord = {
+    sample: "S1",
+    provider: "presigned",
+    mates: [{ mate: 1, name: "S1_R1.fastq.gz", bytes: 1, uri: "https://b.example/k", bytesVerified: false, md5Verified: false }],
+    attributes: { endpoint_host: "b.example" },
+  };
+
+  it("accepts secret-free records", () => {
+    expect(() => assertInputSourceSecretFree(base)).not.toThrow();
+  });
+
+  it.each(["X-Amz-Signature", "X-Goog-Signature", "Signature=", "access_token", "token=", "Authorization"])(
+    "rejects %s in a uri or an attribute",
+    (needle) => {
+      const inUri = structuredClone(base);
+      inUri.mates[0]!.uri = `https://b.example/k?${needle}abc`;
+      expect(() => assertInputSourceSecretFree(inUri)).toThrow(/credential/);
+      const inAttr = structuredClone(base);
+      inAttr.attributes.note = `x ${needle.toLowerCase()} y`;
+      expect(() => assertInputSourceSecretFree(inAttr)).toThrow(/credential/);
+    }
+  );
+});
+
+describe("inputSourcesProvenanceJson", () => {
+  it("emits the snake_case shape the WASM provenance builder accepts", () => {
+    const json = inputSourcesProvenanceJson([
+      {
+        sample: "S1",
+        provider: "basespace",
+        mates: [{ mate: 1, name: "a", bytes: 1, uri: "basespace://files/1", bytesVerified: true, md5Verified: false }],
+        attributes: { b: "2", a: "1" },
+      },
+    ]);
+    expect(JSON.parse(json!)).toEqual([
+      {
+        sample: "S1",
+        provider: "basespace",
+        mates: [{ mate: 1, name: "a", bytes: 1, uri: "basespace://files/1", bytes_verified: true, md5_verified: false }],
+        attributes: { a: "1", b: "2" },
+      },
+    ]);
+  });
+
+  it("is null when there are no records", () => {
+    expect(inputSourcesProvenanceJson(undefined)).toBeNull();
+    expect(inputSourcesProvenanceJson([])).toBeNull();
+  });
+});
+
+describe("summarizeInputSources", () => {
+  it("counts samples, bytes and verified mates per provider", () => {
+    const rec = (sample: string, provider: InputSourceRecord["provider"], bytes: number | null, v: boolean): InputSourceRecord => ({
+      sample,
+      provider,
+      mates: [
+        { mate: 1, name: `${sample}_1`, bytes, bytesVerified: v, md5Verified: v },
+        { mate: 2, name: `${sample}_2`, bytes, bytesVerified: v, md5Verified: false },
+      ],
+      attributes: {},
+    });
+    expect(summarizeInputSources([rec("A", "basespace", 10, true), rec("B", "basespace", null, false), rec("C", "local", 5, false)])).toEqual([
+      { provider: "basespace", samples: 2, mates: 4, bytes: 20, unknownBytes: 2, bytesVerified: 2, md5Verified: 1 },
+      { provider: "local", samples: 1, mates: 2, bytes: 10, unknownBytes: 0, bytesVerified: 0, md5Verified: 0 },
+    ]);
+  });
+});
+
+describe("normalizeInputSources", () => {
+  it("treats a missing or malformed field as absent", () => {
+    expect(normalizeInputSources(undefined)).toBeUndefined();
+    expect(normalizeInputSources("nope")).toBeUndefined();
+  });
+
+  it("drops malformed entries and unsafe values", () => {
+    const good: InputSourceRecord = {
+      sample: "S1",
+      provider: "local",
+      mates: [{ mate: 1, name: "a", bytes: 1, bytesVerified: false, md5Verified: false }],
+      attributes: {},
+    };
+    const leaky = { ...good, sample: "S2", attributes: { u: "https://x/?X-Amz-Signature=1" } };
+    expect(normalizeInputSources([good, null, { sample: "S3" }, { ...good, provider: "ftp" }, leaky])).toEqual([good]);
+  });
+});
+
+describe("presentInputSource", () => {
+  const rec = (sample: string, provider: InputSourceRecord["provider"]): InputSourceRecord => ({
+    sample,
+    provider,
+    mates: [{ mate: 1, name: `${sample}_R1.fastq.gz`, bytes: 1, uri: `gdrive://files/${sample}`, bytesVerified: false, md5Verified: false }],
+    attributes: { folder: "F1" },
+  });
+  const withLinks = buildResolverRegistry([
+    defineResolver({
+      kind: "gdrive",
+      resolve: async () => ({ url: "x", displayName: "x" }),
+      toInputSource: () => ({ attributes: {} }),
+      presentInputSource: (r) => [
+        { label: "Folder", href: `https://drive.example/folders/${r.attributes.folder}` },
+        { label: r.sample, href: `https://drive.example/file/${r.sample}` },
+      ],
+    }),
+  ]);
+
+  it("uses the plug-in's links and returns none for local or link-less providers", () => {
+    expect(withLinks.presentInputSource(rec("A", "gdrive"))).toEqual([
+      { label: "Folder", href: "https://drive.example/folders/F1" },
+      { label: "A", href: "https://drive.example/file/A" },
+    ]);
+    expect(withLinks.presentInputSource(rec("A", "local"))).toEqual([]);
+    expect(registry.presentInputSource(rec("A", "basespace"))).toEqual([]);
+  });
+
+  it("collects unique links across a run's records", () => {
+    expect(inputSourceLinks([rec("A", "gdrive"), rec("B", "gdrive"), rec("C", "local")], withLinks)).toEqual([
+      { label: "Folder", href: "https://drive.example/folders/F1" },
+      { label: "A", href: "https://drive.example/file/A" },
+      { label: "B", href: "https://drive.example/file/B" },
+    ]);
+  });
+});

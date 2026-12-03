@@ -8,7 +8,10 @@ import {
 } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
-import type { LocusQcRow, SampleQcRow, SampleRole } from "../types";
+import { formatBytes } from "../lib/format";
+import { INPUT_PROVIDER_LABELS } from "../lib/inputSources";
+import type { InputSourceLink } from "../lib/remote/resolver";
+import type { InputSourceRecord, LocusQcRow, SampleQcRow, SampleRole } from "../types";
 import { sampleStatusPill } from "./PlateQcCard";
 
 const FLAG_ABBREV: Record<string, string> = {
@@ -46,10 +49,16 @@ interface SampleInspectorProps {
   onJumpToLocus: (locus: string) => void;
   onInspectSample?: (sample: string) => void;
   onChangeRole?: (sample: string, role: SampleRole) => void;
+  /** Where this sample's FASTQs came from, when the run recorded it. */
+  inputSource?: InputSourceRecord;
+  /** Provider links for `inputSource` from its resolver plug-in. */
+  inputSourceLinks?: InputSourceLink[];
 }
 
 export function SampleInspector({
   sample,
+  inputSource,
+  inputSourceLinks = [],
   calls,
   loadingCalls,
   contamSources = [],
@@ -304,6 +313,31 @@ export function SampleInspector({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+
+        {inputSource && (
+          <div className="inspector-note" aria-label="Input source">
+            <div style={{ fontWeight: 600, color: "var(--fg)", marginBottom: 2 }}>
+              Source: {INPUT_PROVIDER_LABELS[inputSource.provider]}
+            </div>
+            {inputSource.mates.map((m) => (
+              <div key={m.mate} className="mono" style={{ fontSize: 11.5, overflowWrap: "anywhere" }}>
+                R{m.mate}: {m.uri ?? m.name}
+                {m.bytes !== null ? ` · ${formatBytes(m.bytes)}` : ""}
+                {m.bytesVerified ? " · size ✓" : ""}
+                {m.md5Verified ? " · MD5 ✓" : ""}
+              </div>
+            ))}
+            {inputSourceLinks.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "2px 10px", marginTop: 2 }}>
+                {inputSourceLinks.map((l) => (
+                  <a key={l.href} href={l.href} target="_blank" rel="noopener noreferrer">
+                    {l.label}
+                  </a>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

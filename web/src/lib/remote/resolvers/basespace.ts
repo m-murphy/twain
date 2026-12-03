@@ -41,6 +41,14 @@ export function createBaseSpaceResolver(deps: BaseSpaceResolverDeps): RemoteFetc
       for (const d of descriptors) tokenFor(session, d);
     },
 
+    toInputSource(d) {
+      const attributes: Record<string, string> = {};
+      if (d.projectId) attributes.project_id = d.projectId;
+      if (d.datasetId) attributes.dataset_id = d.datasetId;
+      if (d.appSessionId) attributes.app_session_id = d.appSessionId;
+      return { uri: `basespace://files/${d.fileId}`, attributes };
+    },
+
     async resolve(d, ctx): Promise<FetchPlan> {
       const token = tokenFor(deps.getSession(), d);
       if (!isBaseSpaceApiBase(d.apiBase)) {

@@ -47,6 +47,8 @@ import type {
   SampleRole,
 } from "../types";
 import { FunnelCard } from "./FunnelCard";
+import { SourcesCard } from "./SourcesCard";
+import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
@@ -1376,6 +1378,10 @@ export function RunDetailView({
             thresholds={qcThresholds}
             onInspectSample={jumpToSample}
           />
+
+          {run.inputSources && run.inputSources.length > 0 && (
+            <SourcesCard inputSources={run.inputSources} registry={resolverRegistry} />
+          )}
         </div>
       )}
 

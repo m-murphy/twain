@@ -9,6 +9,7 @@ use crate::contam;
 use crate::pass2;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -352,6 +353,62 @@ pub struct PlateProvenance {
     pub pass1: Pass1ParamsProvenance,
     pub call: CallParamsProvenance,
     pub annotate: Option<AnnotateParamsProvenance>,
+    /// Where each sample's FASTQs came from (set only by the web app via WASM; the native CLI never
+    /// sets it, so native and parity output stay byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sources: Option<Vec<InputSource>>,
+}
+
+/// Origin of a sample's FASTQ input, mirroring the web app's `InputSourceRecord` in snake_case.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InputProvider {
+    Local,
+    Basespace,
+    Presigned,
+    S3,
+    Gdrive,
+    Ena,
+}
+
+/// One sample's input FASTQs. `uri` values are stable, secret-free identifiers; `attributes` is a
+/// sorted map so serialisation is deterministic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputSource {
+    pub sample: String,
+    pub provider: InputProvider,
+    pub mates: Vec<InputSourceMate>,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputSourceMate {
+    pub mate: u8,
+    pub name: String,
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    pub bytes_verified: bool,
+    pub md5_verified: bool,
+}
+
+/// Parses and validates an `input_sources` JSON array (unknown keys and providers are rejected;
+/// `mate` must be 1 or 2).
+pub fn parse_input_sources_json(json: &str) -> Result<Vec<InputSource>> {
+    let sources: Vec<InputSource> = serde_json::from_str(json).context("invalid input_sources JSON")?;
+    for s in &sources {
+        for m in &s.mates {
+            if m.mate != 1 && m.mate != 2 {
+                anyhow::bail!("input_sources: sample {:?} has mate {} (expected 1 or 2)", s.sample, m.mate);
+            }
+        }
+    }
+    Ok(sources)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -416,5 +473,123 @@ mod tests {
         let b = BuildInfo::current(true);
         assert_eq!(b.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(b.pass1_version.as_deref(), Some(crate::call::PASS1_VERSION));
+    }
+
+    /// A plate record without input sources, exactly as emitted before `input_sources` existed.
+    const PLATE_GOLDEN: &str = r#"{
+  "schema_version": 2,
+  "twain": {
+    "version": "0.0.0",
+    "git_sha": null,
+    "pass1_version": "5"
+  },
+  "run": "RUN",
+  "inputs": {
+    "amplicon_info": {
+      "name": "amplicon_info.tsv",
+      "fnv1a64": "0123456789abcdef"
+    },
+    "reference": {
+      "name": "reference.fasta",
+      "fnv1a64": "0123456789abcdef"
+    },
+    "trf_mask": null,
+    "densities_fnv1a64": null,
+    "calibration": {
+      "pinned": false,
+      "run": "RUN",
+      "samples": 2,
+      "min_parent": 25,
+      "leave_one_out": true,
+      "content_hash": "0123456789abcdef"
+    },
+    "db": null
+  },
+  "demux": {
+    "chemistry": "2colour",
+    "primer_errors": 1.0,
+    "min_len": 20,
+    "quality": 20,
+    "rm_phix": true
+  },
+  "pass1": {
+    "max_ee": 4.0
+  },
+  "call": {
+    "mode": "model",
+    "min_reads": 1,
+    "min_share": 0.0,
+    "model": null,
+    "contamination": null
+  },
+  "annotate": null
+}
+"#;
+
+    #[test]
+    fn plate_input_sources_omitted_when_none() {
+        let prov: PlateProvenance = serde_json::from_str(PLATE_GOLDEN).unwrap();
+        assert_eq!(prov.input_sources, None);
+        assert_eq!(to_pretty_json(&prov).unwrap(), PLATE_GOLDEN);
+    }
+
+    #[test]
+    fn plate_input_sources_serialise_deterministically() {
+        let mut prov: PlateProvenance = serde_json::from_str(PLATE_GOLDEN).unwrap();
+        let sources = parse_input_sources_json(
+            r#"[{"sample":"S1","provider":"basespace","attributes":{"z":"last","a":"first"},
+                "mates":[{"mate":1,"name":"S1_R1.fastq.gz","bytes":10,"uri":"basespace://files/1",
+                          "bytes_verified":true,"md5_verified":false},
+                         {"mate":2,"name":"S1_R2.fastq.gz","bytes":null,"md5":"abc",
+                          "bytes_verified":false,"md5_verified":true}]}]"#,
+        )
+        .unwrap();
+        prov.input_sources = Some(sources);
+        let a = to_pretty_json(&prov).unwrap();
+        assert_eq!(a, to_pretty_json(&prov.clone()).unwrap());
+        let tail = &a[a.find("\"input_sources\"").unwrap()..];
+        assert_eq!(
+            tail,
+            r#""input_sources": [
+    {
+      "sample": "S1",
+      "provider": "basespace",
+      "mates": [
+        {
+          "mate": 1,
+          "name": "S1_R1.fastq.gz",
+          "bytes": 10,
+          "uri": "basespace://files/1",
+          "bytes_verified": true,
+          "md5_verified": false
+        },
+        {
+          "mate": 2,
+          "name": "S1_R2.fastq.gz",
+          "bytes": null,
+          "md5": "abc",
+          "bytes_verified": false,
+          "md5_verified": true
+        }
+      ],
+      "attributes": {
+        "a": "first",
+        "z": "last"
+      }
+    }
+  ]
+}
+"#
+        );
+    }
+
+    #[test]
+    fn input_sources_json_rejects_unknown_keys_and_bad_values() {
+        let ok = r#"[{"sample":"S","provider":"local","mates":[{"mate":1,"name":"a","bytes":1,"bytes_verified":false,"md5_verified":false}]}]"#;
+        assert!(parse_input_sources_json(ok).is_ok());
+        assert!(parse_input_sources_json(&ok.replace("\"sample\"", "\"token\":\"x\",\"sample\"")).is_err());
+        assert!(parse_input_sources_json(&ok.replace("\"mate\":1,", "\"mate\":1,\"extra\":0,")).is_err());
+        assert!(parse_input_sources_json(&ok.replace("local", "ftp")).is_err());
+        assert!(parse_input_sources_json(&ok.replace("\"mate\":1", "\"mate\":3")).is_err());
     }
 }

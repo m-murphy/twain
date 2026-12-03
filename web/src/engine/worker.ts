@@ -225,6 +225,8 @@ export type PwaWorkerPayload =
       contamOptionsJson: string | null;
       annotateEnabled: boolean;
       annotateOptionsJson: string | null;
+      /** Snake_case `input_sources` JSON array, or `null` to omit it. */
+      inputSourcesJson?: string | null;
     };
 
 export type PwaWorkerRequest = PwaWorkerPayload & { id: number };
@@ -553,7 +555,8 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
         msg.contamEnabled,
         msg.contamOptionsJson,
         msg.annotateEnabled,
-        msg.annotateOptionsJson
+        msg.annotateOptionsJson,
+        msg.inputSourcesJson ?? null
       );
       self.postMessage({
         id,

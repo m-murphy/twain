@@ -24,6 +24,7 @@ function fakeResolver() {
   const signals: Array<AbortSignal | undefined> = [];
   const resolver = defineResolver({
     kind: "gdrive",
+    toInputSource: (desc) => ({ uri: `gdrive://files/${desc.fileId}`, attributes: {} }),
     async refreshBeforeDispatch(ds, ctx) {
       signals.push(ctx.signal);
       log.push(`refresh:${ds.map((x) => x.name).join(",")}`);

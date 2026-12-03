@@ -30,6 +30,7 @@ import {
 import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
 import { SampleInspector } from "./SelectionInspector";
+import { resolverRegistry } from "../lib/remote/resolverRegistry";
 
 // Cache parsed calls.tsv per run so inspecting rows is instant at 192+ samples
 const callsCache = new Map<string, Map<string, ParsedCallEntry[]>>();
@@ -481,6 +482,10 @@ export function SamplesTable({
   const selectedSampleObj = useMemo(
     () => (expandedSample ? qc.samples.find((s) => s.sample === expandedSample) ?? null : null),
     [qc.samples, expandedSample]
+  );
+  const selectedInputSource = useMemo(
+    () => (expandedSample ? run.inputSources?.find((s) => s.sample === expandedSample) : undefined),
+    [run.inputSources, expandedSample]
   );
 
   // Scroll selected row into view when selected from plot or keyboard
@@ -1135,6 +1140,8 @@ export function SamplesTable({
             />
             <SampleInspector
               sample={selectedSampleObj}
+              inputSource={selectedInputSource}
+              inputSourceLinks={selectedInputSource ? resolverRegistry.presentInputSource(selectedInputSource) : []}
               calls={sampleCalls}
               loadingCalls={loadingCalls}
               contamSources={contamSources}
