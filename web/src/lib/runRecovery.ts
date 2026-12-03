@@ -12,8 +12,10 @@ import {
   type RunCheckpoint,
 } from "./runCheckpoint";
 import { HEARTBEAT_STALE_MS } from "./runLease";
-import type { FastqInput, RemoteFastqFile } from "../types";
+import type { FastqInput, PresignedRemoteFastq, RemoteFastqFile } from "../types";
 import { formatBytes } from "./format";
+import { inspectPresignedUrl } from "./cloud/presignedUrl";
+import { redactUrlForDisplay, type PresignedLinkStore } from "./remote/presignedLinkStore";
 
 export type CheckpointState =
   | "queued"
@@ -337,13 +339,20 @@ const webkitPath = (file: File): string | undefined =>
   (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
 
 /** The rebind result as the resume card shows it, before the user confirms. */
-export function rebindSummary(result: LocalRebindResult): {
+/** A rebind result as the resume card lists it. */
+export interface RebindSummary {
   found: string;
   missing: string[];
   sizeMismatch: string[];
-  /** Nothing missing and nothing the wrong size: every remaining local sample is bound. */
+  /** Presigned only: file names pasted with more than one link. */
+  duplicates?: string[];
+  /** Presigned only: redacted links nothing remaining needs (ignored). */
+  extra?: string[];
+  /** Every remaining sample of the source is bound. */
   complete: boolean;
-} {
+}
+
+export function rebindSummary(result: LocalRebindResult): RebindSummary {
   const n = result.bound.size;
   return {
     found: `Found files for ${n} sample${n === 1 ? "" : "s"}.`,
@@ -352,5 +361,104 @@ export function rebindSummary(result: LocalRebindResult): {
       (m) => `${m.name} (sample ${m.sample}) is ${formatBytes(m.actualSize)}, expected ${formatBytes(m.size)}.`
     ),
     complete: result.missing.length === 0 && result.sizeMismatch.length === 0,
+  };
+}
+
+/** A remaining presigned file no pasted link matched. */
+export interface UnboundPresignedLink {
+  sample: string;
+  mate: "r1" | "r2";
+  name: string;
+}
+
+/** A remaining file whose name was pasted with `count` different links: none of them is used. */
+export interface DuplicatePresignedLink extends UnboundPresignedLink {
+  count: number;
+}
+
+/** What `rebindPresigned` matched. Holds descriptors and redacted URLs only, never a signed URL. */
+export interface PresignedRebindResult {
+  /** Remaining samples whose presigned mates all got a link (fresh `linkId`s; other mates as stored). */
+  bound: Map<string, { r1: FastqInput; r2: FastqInput }>;
+  missing: UnboundPresignedLink[];
+  duplicates: DuplicatePresignedLink[];
+  /** Redacted URLs of pasted links no remaining file needs (finished samples, other files). */
+  extra: string[];
+}
+
+/** The last path segment, percent-decoded, of a URL with its query string removed. */
+function urlFileName(url: string): string {
+  return inspectPresignedUrl(url).fileName;
+}
+
+/**
+ * Matches re-pasted presigned links to a checkpoint's remaining presigned mates by file name (the
+ * last path segment of the redacted URL, against the descriptor's name and stored display URL).
+ * A sample binds only when every presigned mate has exactly one link; its links then go into
+ * `store` and its descriptors get fresh `linkId`s and the new redacted `displayUrl`. Completed and
+ * failed samples are ignored; their links count as extra.
+ */
+export function rebindPresigned(
+  cp: NewRunCheckpoint,
+  pastedUrls: readonly string[],
+  store: PresignedLinkStore
+): PresignedRebindResult {
+  const byName = new Map<string, string[]>();
+  for (const url of new Set(pastedUrls)) {
+    const name = urlFileName(url);
+    if (!name) continue;
+    byName.set(name, [...(byName.get(name) ?? []), url]);
+  }
+  const failed = new Set(cp.failedSamples.map((f) => f.sample));
+  const result: PresignedRebindResult = { bound: new Map(), missing: [], duplicates: [], extra: [] };
+  const wanted = new Set<string>();
+
+  for (const pair of cp.pairs) {
+    if (cp.completed[pair.sample] || failed.has(pair.sample)) continue;
+    const links: Partial<Record<"r1" | "r2", string>> = {};
+    let ok = true;
+    for (const mate of ["r1", "r2"] as const) {
+      const input = pair[mate];
+      if (input.kind !== "presigned") continue;
+      const names = [input.name, urlFileName(input.displayUrl)];
+      const name = names.find((n) => byName.has(n));
+      for (const n of names) wanted.add(n);
+      const urls = name ? byName.get(name)! : [];
+      const unbound = { sample: pair.sample, mate, name: input.name };
+      if (urls.length === 1) links[mate] = urls[0];
+      else {
+        ok = false;
+        if (urls.length === 0) result.missing.push(unbound);
+        else result.duplicates.push({ ...unbound, count: urls.length });
+      }
+    }
+    if (!ok) continue;
+    const live = (mate: "r1" | "r2"): FastqInput => {
+      const input = pair[mate];
+      const url = links[mate];
+      if (input.kind !== "presigned" || url === undefined) return input as FastqInput;
+      const { linkId, displayUrl } = store.put(url);
+      return { ...input, linkId, displayUrl } satisfies PresignedRemoteFastq;
+    };
+    result.bound.set(pair.sample, { r1: live("r1"), r2: live("r2") });
+  }
+  for (const [name, urls] of byName) {
+    if (!wanted.has(name)) result.extra.push(...urls.map(redactUrlForDisplay));
+  }
+  return result;
+}
+
+/** The presigned rebind result as the resume card shows it, before the user confirms. */
+export function presignedRebindSummary(result: PresignedRebindResult): RebindSummary {
+  const n = result.bound.size;
+  return {
+    found: `Found links for ${n} sample${n === 1 ? "" : "s"}.`,
+    missing: result.missing.map((m) => `${m.name} (sample ${m.sample}) has no link.`),
+    sizeMismatch: [],
+    duplicates: result.duplicates.map(
+      (d) => `${d.name} (sample ${d.sample}) was pasted ${d.count} times with different links. Paste one.`
+    ),
+    extra: result.extra,
+    complete: result.missing.length === 0 && result.duplicates.length === 0,
   };
 }

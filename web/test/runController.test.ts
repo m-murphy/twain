@@ -9,7 +9,9 @@ import { createRunController, RunInputsMissingError, type NewRunJob, type RunCon
 import { checkpointProgress, type RunCheckpoint } from "../src/lib/runCheckpoint";
 import { readDirectory, rebindFromDirectoryHandle } from "../src/lib/localFolder";
 import { createRunLeases } from "../src/lib/runLease";
-import { rebindLocal } from "../src/lib/runRecovery";
+import { rebindLocal, rebindPresigned } from "../src/lib/runRecovery";
+import { presignedDescriptor } from "../src/lib/cloud/presignedDescriptors";
+import { createPresignedLinkStore } from "../src/lib/remote/presignedLinkStore";
 import type { MergedPanelPayload } from "../src/panels/catalog";
 import { createMemoryCheckpointStore, type MemoryCheckpointStore } from "../src/storage/checkpointStore";
 import * as opfs from "../src/storage/opfs";
@@ -859,6 +861,77 @@ describe("re-selecting local files to resume", () => {
     for (let i = 0; i < 5; i++) await tick();
     expect(Object.keys(runner.calls[0]!.args.resume!.completed)).toEqual(["S1"]);
     expect(runner.calls[0]!.args.resume!.failedSamples.map((f) => f.sample)).toEqual(["S3", "S4"]);
+  });
+});
+
+describe("re-pasting presigned links to resume", () => {
+  const signed = (name: string, sig: string) =>
+    `https://bucket.s3.amazonaws.com/run1/${name}?X-Amz-Signature=${sig}&X-Amz-Credential=KEY`;
+
+  /** A presigned run of P1–P3, staged in a tab whose link store died with it; P1 finished. */
+  async function interruptedPresigned(store: MemoryCheckpointStore, registry: ReturnType<typeof memoryLockRegistry>) {
+    const oldLinks = createPresignedLinkStore();
+    const link = (name: string) => presignedDescriptor(oldLinks, { url: signed(name, "OLDSIG"), fileName: name, size: 7 });
+    const pairs: MatchedFastqPair[] = ["P1", "P2", "P3"].map((sample) => ({
+      sample,
+      r1: link(`${sample}_R1.fastq.gz`),
+      r2: link(`${sample}_R2.fastq.gz`),
+      totalBytes: 14,
+      detectedRole: "sample",
+    }));
+    const locks = registry.tab();
+    const tab = tabOver(store, locks);
+    void tab.controller.startNewRun(job("run_ps", { pairs }), { onProgress: () => {} });
+    await tick();
+    fs.put("twain-pwa/runs/run_ps/evidence/P1.tpe1", new Uint8Array(9));
+    await tab.runner.calls[0]!.args.checkpoint!.patchCompleted("P1", { demux: demux("P1"), evidenceByteLength: 9 });
+    locks.kill();
+  }
+
+  it("after a reload, resumes only the remaining samples from fresh links and stores no query string", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptedPresigned(store, registry);
+    const { controller, runner } = tabOver(store, registry.tab());
+    expect((await controller.plan("run_ps"))?.requirements).toEqual([{ kind: "presigned-repaste", samples: ["P2", "P3"] }]);
+
+    const links = createPresignedLinkStore();
+    const cp = (await stored(store, "run_ps"))!;
+    if (cp.job !== "new-run") throw new Error("fixture");
+    const pasted = ["P1", "P2", "P3"].flatMap((s) => [signed(`${s}_R1.fastq.gz`, "NEWSIG"), signed(`${s}_R2.fastq.gz`, "NEWSIG")]);
+    const { bound } = rebindPresigned(cp, pasted, links);
+    const done = controller.resume("run_ps", { onProgress: () => {} }, { inputs: bound });
+    for (let i = 0; i < 5; i++) await tick();
+
+    const args = runner.calls[0]!.args;
+    expect(Object.keys(args.resume!.completed)).toEqual(["P1"]);
+    const p2 = args.pairs.find((p) => p.sample === "P2")!;
+    expect(links.get((p2.r1 as { linkId: string }).linkId)).toBe(signed("P2_R1.fastq.gz", "NEWSIG"));
+
+    const after = (await stored(store, "run_ps"))!;
+    const text = JSON.stringify(after);
+    expect(text).not.toContain("?");
+    expect(text).not.toContain("SIG");
+    expect(text).not.toContain("KEY");
+    if (after.job !== "new-run") throw new Error("fixture");
+    expect(after.pairs[1]!.r1).toEqual(p2.r1);
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+  });
+
+  it("resumes without samples that got no link when the user chooses to", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptedPresigned(store, registry);
+    const { controller, runner } = tabOver(store, registry.tab());
+    const cp = (await stored(store, "run_ps"))!;
+    if (cp.job !== "new-run") throw new Error("fixture");
+    const { bound } = rebindPresigned(cp, [signed("P2_R1.fastq.gz", "N"), signed("P2_R2.fastq.gz", "N")], createPresignedLinkStore());
+    const refused = await controller.resume("run_ps", { onProgress: () => {} }, { inputs: bound });
+    expect(refused).toMatchObject({ status: "needs-input", unmet: [{ kind: "presigned-repaste", samples: ["P3"] }] });
+    void controller.resume("run_ps", { onProgress: () => {} }, { inputs: bound, skip: ["P3"] });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(runner.calls[0]!.args.resume!.failedSamples).toEqual([{ sample: "P3", error: "FASTQ not found when resuming" }]);
   });
 });
 

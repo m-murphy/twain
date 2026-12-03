@@ -18,6 +18,7 @@ import {
   type SampleRole,
   type SampleSheetSourceRef,
 } from "../types";
+import { redactUrlForDisplay } from "./remote/presignedLinkStore";
 
 export const CHECKPOINT_VERSION = 1;
 
@@ -224,6 +225,33 @@ export function withFailed(cp: RunCheckpoint, sample: string, error: string, now
   return {
     ...c,
     failedSamples: [...c.failedSamples.filter((f) => f.sample !== sample), { sample, error }],
+    updatedAt: now,
+  };
+}
+
+/**
+ * Writes re-pasted presigned links back: each remaining sample's presigned mates in `bound` take
+ * the new `linkId` and redacted `displayUrl`. Nothing else changes, so no signed URL can reach the
+ * checkpoint (the display URL is redacted again here).
+ */
+export function withPresignedLinks(
+  cp: RunCheckpoint,
+  bound: ReadonlyMap<string, { r1: FastqInput; r2: FastqInput }>,
+  now: number
+): NewRunCheckpoint {
+  const c = requireNewRun(cp);
+  const failed = new Set(c.failedSamples.map((f) => f.sample));
+  const swap = (stored: CheckpointInput, live: FastqInput | undefined): CheckpointInput =>
+    stored.kind === "presigned" && live && isRemoteFastq(live) && live.kind === "presigned"
+      ? { ...stored, linkId: live.linkId, displayUrl: redactUrlForDisplay(live.displayUrl) }
+      : stored;
+  return {
+    ...c,
+    pairs: c.pairs.map((p) => {
+      const live = bound.get(p.sample);
+      if (!live || c.completed[p.sample] || failed.has(p.sample)) return p;
+      return { ...p, r1: swap(p.r1, live.r1), r2: swap(p.r2, live.r2) };
+    }),
     updatedAt: now,
   };
 }

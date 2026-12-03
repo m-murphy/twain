@@ -38,6 +38,7 @@ import {
   resumeOf,
   withEvidenceMissing,
   withFailed,
+  withPresignedLinks,
   type NewRunCheckpoint,
   type ResumablePair,
 } from "./runCheckpoint";
@@ -421,8 +422,11 @@ export function createRunController(deps: RunControllerDeps): RunController {
           // Leftover partial downloads from the interrupted session are never reused.
           await files.deleteRunTempFastqs(runId);
           const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
-          if (skipped.length > 0) {
+          const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
+          if (skipped.length > 0 || repasted) {
             for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now()) as NewRunCheckpoint;
+            // Re-pasted links: only the fresh (secret-free) link ids and redacted URLs are stored.
+            if (repasted && bindings.inputs) cp = withPresignedLinks(cp, bindings.inputs, now());
             await store.put(cp);
           }
           if (cp.status !== "active") await store.setStatus(runId, "active");

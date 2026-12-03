@@ -12,6 +12,7 @@ import {
   providerLabel,
   reconnectActionLabel,
   type LocalRebindResult,
+  type PresignedRebindResult,
   type ReconnectRequirement,
   type ResumePlan,
   type ResumeRequirement,
@@ -68,16 +69,15 @@ export function skipLabel(n: number, resumes: boolean): string {
 }
 
 /**
- * A rebind result as the card shows it after earlier selections: samples bound before count as
- * found, and their files are no longer reported missing or the wrong size.
+ * A rebind result (local or presigned) as the card shows it after earlier selections or pastes:
+ * samples bound before count as found, and their files are no longer reported missing, the wrong
+ * size or pasted twice.
  */
-export function outstandingRebind(result: LocalRebindResult, state: ResumeCardState): LocalRebindResult {
-  const done = (u: { sample: string }) => !state.inputs.has(u.sample);
-  return {
-    bound: new Map([...state.inputs, ...result.bound]),
-    missing: result.missing.filter(done),
-    sizeMismatch: result.sizeMismatch.filter(done),
-  };
+export function outstandingRebind<R extends LocalRebindResult | PresignedRebindResult>(result: R, state: ResumeCardState): R {
+  const open = <T extends { sample: string }>(list: T[]) => list.filter((u) => !state.inputs.has(u.sample));
+  const out = { ...result, bound: new Map([...state.inputs, ...result.bound]), missing: open<R["missing"][number]>(result.missing) };
+  if ("sizeMismatch" in result) return { ...out, sizeMismatch: open(result.sizeMismatch) } as R;
+  return { ...out, duplicates: open(result.duplicates) } as R;
 }
 
 /** The card's button for a requirement; it says "& Resume" only when it meets the last one. */

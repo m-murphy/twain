@@ -15,6 +15,7 @@ import {
 } from "../lib/runRecovery";
 import { CancelChoice } from "./CancelChoice";
 import { LocalResumeStep } from "./LocalResumeStep";
+import { PresignedResumeStep } from "./PresignedResumeStep";
 
 type Provider = ReconnectRequirement["provider"];
 
@@ -113,6 +114,7 @@ export function CheckpointView({
         r.kind === "local-permission" || r.kind === "local-reselect"
       )
     : undefined;
+  const repasteStep = canAct && userSteps.some((r) => r.kind === "presigned-repaste");
   // Cancel offers the choice when there are finished samples to call (and their panel and prior exist).
   const canCallCompleted =
     Boolean(onCallCompleted) && resumable && cp?.job === "new-run" && plan !== null && !blocked && (progress?.completed ?? 0) > 0;
@@ -219,6 +221,16 @@ export function CheckpointView({
             card={card}
             onContribute={contributeToCard}
             loadDirHandle={loadDirHandle}
+            disabled={reconnecting !== null}
+          />
+        )}
+
+        {canDiscard && repasteStep && cp?.job === "new-run" && plan && !confirm && (
+          <PresignedResumeStep
+            checkpoint={cp}
+            plan={plan}
+            card={card}
+            onContribute={contributeToCard}
             disabled={reconnecting !== null}
           />
         )}

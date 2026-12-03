@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DELIVERY_MANIFEST_TEMPLATE_NAME, buildDeliveryManifestTemplate, parseDeliveryManifest } from "../src/lib/cloud/deliveryManifest";
+import { DELIVERY_MANIFEST_TEMPLATE_NAME, buildDeliveryManifestTemplate, parseDeliveryManifest, pastedLinkUrls } from "../src/lib/cloud/deliveryManifest";
 
 const sig = "?X-Amz-Date=20261203T100000Z&X-Amz-Expires=3600&X-Amz-Signature=abc";
 const u = (name: string) => `https://b.s3.amazonaws.com/run/${name}${sig}`;
@@ -224,5 +224,17 @@ describe("buildDeliveryManifestTemplate", () => {
     expect(m.problems).toEqual([]);
     expect(m.pairs.length).toBeGreaterThan(0);
     expect(m.metadata.some((r) => r.role === "neg")).toBe(true);
+  });
+});
+
+describe("pastedLinkUrls", () => {
+  it("takes every FASTQ link from a pasted list or email, mates or not", () => {
+    const text = `Your data:\n${u("A_R1.fastq.gz")}\n${u("B_R2.fastq.gz")}\n${u("report.html")}`;
+    expect(pastedLinkUrls(text)).toEqual([u("A_R1.fastq.gz"), u("B_R2.fastq.gz")]);
+  });
+
+  it("takes the R1 and R2 links of a manifest", () => {
+    const text = ["sample\tr1_url\tr2_url", `P1-A\t${u("x_R1.fastq.gz")}\t${u("x_R2.fastq.gz")}`].join("\n");
+    expect(pastedLinkUrls(text)).toEqual([u("x_R1.fastq.gz"), u("x_R2.fastq.gz")]);
   });
 });

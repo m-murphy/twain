@@ -10,7 +10,7 @@ import {
 import { actionLabel, outstandingRebind, skipLabel, skipUnbound, unmetSteps, type ResumeCardState } from "../lib/resumeCard";
 import type { ResumeBindings } from "../lib/runController";
 import type { NewRunCheckpoint } from "../lib/runCheckpoint";
-import { rebindLocal, type LocalRebindResult, type ResumePlan, type ResumeRequirement } from "../lib/runRecovery";
+import { rebindLocal, rebindSummary, type LocalRebindResult, type ResumePlan, type ResumeRequirement } from "../lib/runRecovery";
 import { RebindResult } from "./RebindResult";
 
 type LocalRequirement = Extract<ResumeRequirement, { kind: "local-permission" | "local-reselect" }>;
@@ -155,7 +155,7 @@ export function LocalResumeStep({
         <div className="alert-banner warn" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           {attempt.status === "denied" && <div>twain wasn't allowed to read the folder.</div>}
           {attempt.status === "unreadable" && <div>twain couldn't read the folder ({attempt.error}). It may have moved.</div>}
-          {shown && <RebindResult result={shown} />}
+          {shown && <RebindResult summary={rebindSummary(shown)} />}
           <div>
             Your finished samples are kept.{" "}
             {shown ? "Select the folder again to find the rest, or resume without them." : "Re-select the folder below."}
