@@ -87,15 +87,23 @@ export async function importSheetTabs(deps: GoogleRestDeps, args: ImportSheetTab
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The spreadsheet id, title and tabs (id + title) a layer was imported from, or null. */
+/** The spreadsheet id, title and tabs (id, title, recorded layout) a layer was imported from, or null. */
 export function readGsheetsSourceRef(
   value: JsonValue | undefined
-): { spreadsheetId: string; spreadsheetTitle: string; tabs: { sheetId: number; title: string }[] } | null {
+): {
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  tabs: { sheetId: number; title: string; layout: SheetLayout["layout"] }[];
+} | null {
   if (!isRecord(value) || typeof value.spreadsheetId !== "string" || !Array.isArray(value.tabs)) return null;
-  const tabs: { sheetId: number; title: string }[] = [];
+  const tabs: { sheetId: number; title: string; layout: SheetLayout["layout"] }[] = [];
   for (const t of value.tabs) {
     if (!isRecord(t) || typeof t.sheetId !== "number") return null;
-    tabs.push({ sheetId: t.sheetId, title: typeof t.title === "string" ? t.title : String(t.sheetId) });
+    tabs.push({
+      sheetId: t.sheetId,
+      title: typeof t.title === "string" ? t.title : String(t.sheetId),
+      layout: t.layout === "grid" ? "grid" : "long",
+    });
   }
   const spreadsheetTitle = typeof value.spreadsheetTitle === "string" ? value.spreadsheetTitle : value.spreadsheetId;
   return { spreadsheetId: value.spreadsheetId, spreadsheetTitle, tabs };

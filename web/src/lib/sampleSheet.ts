@@ -211,6 +211,11 @@ function locateLongHeader(rows: string[][]): { headerIdx: number; head: string[]
   return { headerIdx, head, iSample: iSample >= 0 ? iSample : 0 };
 }
 
+/** True when a header cell is one of the sample-ID column aliases ("Sample", "sample_id", …). */
+export function isSampleHeaderCell(cell: string): boolean {
+  return SAMPLE_NAMES.has(normHeader(cell));
+}
+
 export interface SheetLayout {
   layout: "long" | "grid";
   /** Raw row index in the cells (title and blank rows included) of a long sheet's header. */
