@@ -433,6 +433,8 @@ export interface LiveSampleTelemetry {
   mergeRate?: number;
   lociWithReads?: number;
   chemistry?: "2-colour" | "4-colour";
+  /** Where the chemistry came from, e.g. "ENA instrument_model: Illumina NextSeq 500". */
+  chemistrySource?: string;
   lociCalled?: number;
   totalCalls?: number;
   minorCalls?: number;

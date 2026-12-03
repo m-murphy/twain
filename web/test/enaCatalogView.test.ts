@@ -16,7 +16,6 @@ import {
   toggleRun,
   viewCatalog,
   type CatalogFilter,
-  type CatalogRow,
 } from "../src/lib/ena/catalogView";
 import prjna1252738 from "./fixtures/ena/filereport-PRJNA1252738.tsv?raw";
 import srp128900 from "./fixtures/ena/filereport-SRP128900.tsv?raw";
@@ -193,7 +192,7 @@ describe("summariseSelection", () => {
 });
 
 describe("selectionWarnings", () => {
-  const kinds = (rows: readonly CatalogRow[]) => selectionWarnings(rows).map((w) => w.kind);
+  const kinds = (rows: readonly EnaRun[]) => selectionWarnings(rows).map((w) => w.kind);
 
   it("warns about a selection spanning studies", async () => {
     const runs = await catalog();
@@ -210,13 +209,13 @@ describe("selectionWarnings", () => {
     expect(w[0]!.message).toMatch(/2 runs.*Targeted-Capture/);
   });
 
-  it("warns about mixed 2-colour and 4-colour chemistry when rows carry a chemistry hint", async () => {
+  it("warns about mixed 2-colour and 4-colour chemistry", async () => {
     const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA428490");
-    const hinted: CatalogRow[] = [
-      { ...runs[0]!, chemistryHint: "4colour" },
-      { ...runs[1]!, instrumentModel: "NextSeq 550", chemistryHint: "2colour" },
-    ];
-    expect(kinds(hinted)).toEqual(["mixed-chemistry"]);
     expect(kinds(runs)).toEqual([]);
+    const mixed: EnaRun[] = [runs[0]!, { ...runs[1]!, instrumentModel: "NextSeq 550", chemistryHint: "2colour" }];
+    expect(kinds(mixed)).toEqual(["mixed-chemistry"]);
+    expect(selectionWarnings(mixed)[0]!.message).toMatch(/1 2-colour run and 1 4-colour run/);
+    const unknown: EnaRun[] = [runs[0]!, { ...runs[1]!, instrumentModel: "454 GS 20", chemistryHint: undefined }];
+    expect(kinds(unknown)).toEqual([]);
   });
 });

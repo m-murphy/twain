@@ -79,7 +79,7 @@ export function parseSampleCallsStats(
 }
 
 export interface LiveTelemetryCollectorArgs {
-  samples: Array<{ sample: string; totalBytes: number }>;
+  samples: Array<{ sample: string; totalBytes: number; chemistrySource?: string }>;
   sampleMeta: Record<string, SampleMeta>;
   negativePatterns: string[];
   targetCount: number;
@@ -162,6 +162,7 @@ export class LiveTelemetryCollector {
         stage: "queued",
         workerIdx: null,
       };
+      if (item.chemistrySource) entry.chemistrySource = item.chemistrySource;
       this.sampleMap.set(item.sample, entry);
       this.sampleOrder.push(entry);
     }

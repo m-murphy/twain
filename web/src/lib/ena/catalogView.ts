@@ -4,14 +4,7 @@
  * keeps only state and layout; everything it derives from the catalog goes through here.
  */
 import { formatBytes } from "../format";
-import type { ChemistryHint } from "../../types";
 import type { EnaRun, EnaStageableRun } from "./catalog";
-
-/**
- * A catalog row. `chemistryHint` is the 2-/4-colour chemistry inferred from `instrument_model`;
- * it's optional because the catalog may not infer it, in which case no mixed-chemistry warning fires.
- */
-export type CatalogRow = EnaRun & { chemistryHint?: ChemistryHint };
 
 export interface CatalogFilter {
   /** Case-insensitive substring over accessions, sample alias and titles. */
@@ -255,7 +248,8 @@ export function isNonAmplicon(run: EnaRun): boolean {
   return run.libraryStrategy !== "" && run.libraryStrategy.toUpperCase() !== "AMPLICON";
 }
 
-export function selectionWarnings(runs: readonly CatalogRow[]): SelectionWarning[] {
+/** Runs with no chemistry hint (an instrument outside the chemistry table) don't count as mixed. */
+export function selectionWarnings(runs: readonly EnaRun[]): SelectionWarning[] {
   const warnings: SelectionWarning[] = [];
   const studies = [...new Set(runs.map((r) => r.studyAccession).filter(Boolean))];
   if (studies.length > 1) {

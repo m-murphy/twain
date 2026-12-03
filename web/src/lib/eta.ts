@@ -21,6 +21,7 @@ export class BatchEtaTracker {
   private readonly totalDemuxBytes: number;
   private readonly sampleCount: number;
   private readonly workerCount: number;
+  private readonly demuxWorkerCount: number;
   private readonly hasPriorDb: boolean;
   private readonly runContam: boolean;
   private readonly runAnnotate: boolean;
@@ -39,6 +40,8 @@ export class BatchEtaTracker {
     totalDemuxBytes: number;
     sampleCount: number;
     workerCount: number;
+    /** Workers that can demux at once when downloads are capped below the pool; defaults to `workerCount`. */
+    demuxWorkerCount?: number;
     hasPriorDb: boolean;
     runContam: boolean;
     runAnnotate: boolean;
@@ -47,6 +50,7 @@ export class BatchEtaTracker {
     this.totalDemuxBytes = Math.max(1, opts.totalDemuxBytes);
     this.sampleCount = Math.max(1, opts.sampleCount);
     this.workerCount = Math.max(1, opts.workerCount);
+    this.demuxWorkerCount = Math.max(1, Math.min(this.workerCount, opts.demuxWorkerCount ?? this.workerCount));
     this.hasPriorDb = opts.hasPriorDb;
     this.runContam = opts.runContam;
     this.runAnnotate = opts.runAnnotate;
@@ -118,9 +122,9 @@ export class BatchEtaTracker {
 
     const elapsedS = Math.max(0.05, (now - this.demuxStartMs) / 1000);
     // Prior throughput: ~5.5 MB compressed/s/worker (empirical WASM median on MADHatTeR)
-    const priorRateBps = 5.5 * 1024 * 1024 * this.workerCount;
+    const priorRateBps = 5.5 * 1024 * 1024 * this.demuxWorkerCount;
     // Bayesian blend: prior worth 6 MB * workers so tiny initial reads don't spike ETA
-    const priorBytes = 6 * 1024 * 1024 * this.workerCount;
+    const priorBytes = 6 * 1024 * 1024 * this.demuxWorkerCount;
     const priorTime = priorBytes / priorRateBps;
     const effectiveRateBps = (this.demuxBytesDone + priorBytes) / (elapsedS + priorTime);
 

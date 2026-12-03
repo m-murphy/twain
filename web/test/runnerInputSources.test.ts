@@ -7,7 +7,16 @@ import { build_plate_provenance_json, initSync } from "../../ts/wasm/twain_wasm.
 import type { MergedPanelPayload } from "../src/panels/catalog";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
-import { DEFAULT_RUN_OPTIONS, type BaseSpaceRemoteFastq, type MatchedFastqPair, type RunRecord } from "../src/types";
+import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
+import type { FetchPlan } from "../src/lib/remote/fetchPlan";
+import {
+  DEFAULT_RUN_OPTIONS,
+  type ActiveRunProgress,
+  type BaseSpaceRemoteFastq,
+  type EnaRemoteFastq,
+  type MatchedFastqPair,
+  type RunRecord,
+} from "../src/types";
 
 const outputs = new Map<string, string>();
 
@@ -85,11 +94,18 @@ function reply(msg: Msg): Record<string, unknown> {
   }
 }
 
+/** Optional async stand-in for demux replies (a reply, or a worker error payload). */
+let demuxOverride: ((msg: Msg) => Promise<Record<string, unknown>>) | null = null;
+
 class FakeWorker {
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   onerror: ((ev: { message: string }) => void) | null = null;
   postMessage(msg: Msg) {
     if (msg.type === "cancel" || msg.type === "plan_reply") return;
+    if (msg.type === "demux" && demuxOverride) {
+      void demuxOverride(msg).then((data) => this.onmessage?.({ data: { id: msg.id, ...data } }));
+      return;
+    }
     queueMicrotask(() => {
       try {
         this.onmessage?.({ data: { id: msg.id, ok: true, ...reply(msg) } });
@@ -165,6 +181,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   vi.stubGlobal("Worker", FakeWorker);
+  demuxOverride = null;
   provenanceMessages = [];
   outputs.clear();
 });
@@ -226,5 +243,79 @@ describe("input-source provenance through the runner", () => {
     const entry = recalled.outputs.find((o) => o.fileName === "provenance.json")!;
     const prov = JSON.parse(outputs.get(entry.opfsKey)!) as { input_sources: Array<{ sample: string }> };
     expect(prov.input_sources.map((s) => s.sample)).toEqual(["S1"]);
+  });
+});
+
+describe("ENA downloads through the runner", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const enaMate = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 500,
+    expectedMd5: "052bbcdb980600ff9d7a8d42c72cc942",
+  });
+  const accs = Array.from({ length: 8 }, (_, i) => `SRR10000${i}`);
+  const enaPairs = accs.map((acc) => pair(acc, enaMate(acc, 1), enaMate(acc, 2)));
+  const verifiedMates = [1, 2].map((mate) => ({
+    mate,
+    remote: true,
+    bytes: 500,
+    md5: "052bbcdb980600ff9d7a8d42c72cc942",
+    bytesVerified: true,
+    md5Verified: true,
+  }));
+
+  function enaRun(pairs: MatchedFastqPair[], workers: number, onProgress: (p: ActiveRunProgress) => void = () => {}) {
+    return executeNewRun({
+      runName: "R",
+      pairs,
+      panel,
+      prior: null,
+      sampleMeta: {},
+      options: { ...options, workers },
+      onProgress,
+      resolvers: buildResolverRegistry([createEnaResolver()]),
+    });
+  }
+
+  it("keeps at most 3 samples downloading from ftp.sra.ebi.ac.uk, and reports 3 active workers", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    demuxOverride = async (msg) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 2));
+      inFlight -= 1;
+      expect((msg.r1 as FetchPlan).expected).toEqual({ bytes: 500, md5: "052bbcdb980600ff9d7a8d42c72cc942" });
+      return { ok: true, summaryJson: JSON.stringify(SUMMARY), mates: verifiedMates };
+    };
+    const active = { demux: new Set<number>(), later: new Set<number>() };
+    const record = await enaRun(enaPairs, 8, (p) => active[p.phase === "demux" ? "demux" : "later"].add(p.activeWorkers));
+    expect(peak).toBe(3);
+    expect([...active.demux]).toEqual([3]);
+    // Calling isn't network-bound, so it still uses the whole pool.
+    expect([...active.later]).toEqual([8]);
+    expect(record.sampleNames).toEqual(accs);
+    expect(record.inputSources?.[0]?.mates.every((m) => m.md5Verified)).toBe(true);
+  });
+
+  it("fails only the sample whose download failed, naming accession, URL and reason", async () => {
+    const badUrl = `${ENA}/vol1/fastq/SRR100/SRR100002/SRR100002_2.fastq.gz`;
+    demuxOverride = async (msg) => {
+      if (msg.sample !== "SRR100002") return { ok: true, summaryJson: JSON.stringify(SUMMARY), mates: verifiedMates };
+      const message = `SRR100002_2.fastq.gz: MD5 mismatch (got 00, expected 05); gave up after 3 attempts (${badUrl})`;
+      return { ok: false, error: message, errorInfo: { message, errorName: "RemoteFetchError" } };
+    };
+    const record = await enaRun(enaPairs.slice(0, 4), 4);
+    expect(record.sampleNames).toEqual(["SRR100000", "SRR100001", "SRR100003"]);
+    expect(record.failedSamples).toHaveLength(1);
+    const failed = record.failedSamples![0]!;
+    expect(failed.sample).toBe("SRR100002");
+    expect(failed.error).toContain("SRR100002_2.fastq.gz");
+    expect(failed.error).toContain(badUrl);
+    expect(failed.error).toMatch(/MD5 mismatch/);
   });
 });

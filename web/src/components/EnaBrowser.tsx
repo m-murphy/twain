@@ -13,9 +13,9 @@ import {
   selectionWarnings,
   summariseSelection,
   viewCatalog,
-  type CatalogRow,
   type CatalogSortKey,
 } from "../lib/ena/catalogView";
+import { CHEMISTRY_HINT_LABELS } from "../lib/ena/chemistry";
 import { enaStagePayload } from "../lib/ena/staging";
 import { formatBytes } from "../lib/format";
 import type { StagePayload } from "../sources/staging";
@@ -71,7 +71,7 @@ function useStorageEstimate(): { quota: number; usage: number } | undefined {
   return estimate;
 }
 
-function RunRowCells({ run, checked, onToggle }: { run: CatalogRow; checked: boolean; onToggle(): void }) {
+function RunRowCells({ run, checked, onToggle }: { run: EnaRun; checked: boolean; onToggle(): void }) {
   const selectable = isSelectable(run);
   const reason = selectable ? undefined : run.reason;
   return (
@@ -92,9 +92,9 @@ function RunRowCells({ run, checked, onToggle }: { run: CatalogRow; checked: boo
       </td>
       <td>
         {run.instrumentModel}
-        {run.chemistryHint && (
-          <span className="bs-list-sub"> · {run.chemistryHint === "2colour" ? "2-colour" : "4-colour"}</span>
-        )}
+        <div className="bs-list-sub">
+          {run.chemistryHint ? CHEMISTRY_HINT_LABELS[run.chemistryHint] : "chemistry auto"}
+        </div>
       </td>
       <td>
         {isNonAmplicon(run) ? (
@@ -134,7 +134,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
   const storage = useStorageEstimate();
 
   const typed = useMemo(() => classifyAccessions(text), [text]);
-  const runs: readonly CatalogRow[] = useMemo(() => catalog?.runs ?? [], [catalog]);
+  const runs: readonly EnaRun[] = useMemo(() => catalog?.runs ?? [], [catalog]);
   const facets = useMemo(() => catalogFacets(runs), [runs]);
   const studies = useMemo(() => catalogStudies(runs), [runs]);
   const visible = useMemo(() => viewCatalog(runs, filter, sort), [runs, filter, sort]);

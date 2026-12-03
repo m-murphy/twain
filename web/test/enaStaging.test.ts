@@ -12,6 +12,8 @@ import srr11867614 from "./fixtures/ena/filereport-SRR11867614.tsv?raw";
 import srr11867613 from "./fixtures/ena/filereport-SRR11867613.tsv?raw";
 import err499391SingleEnd from "./fixtures/ena/filereport-ERR499391.tsv?raw";
 
+const QUERY_TIME = "2026-12-03T10:15:00.000Z";
+
 const fixtures: Record<string, string> = {
   SRR11867614: srr11867614,
   SRR11867613: srr11867613,
@@ -21,7 +23,7 @@ const fixtures: Record<string, string> = {
 async function catalog(text: string): Promise<EnaRun[]> {
   const fn: typeof fetch = async (input) =>
     new Response(fixtures[new URL(String(input)).searchParams.get("accession") ?? ""] ?? "");
-  return (await resolveEnaAccessions(text, { fetch: fn })).runs;
+  return (await resolveEnaAccessions(text, { fetch: fn, now: () => new Date(QUERY_TIME) })).runs;
 }
 
 async function stageable(): Promise<EnaStageableRun> {
@@ -59,6 +61,7 @@ describe("enaStagePayload", () => {
       mate: 1,
       size: 15812449,
       expectedMd5: "052bbcdb980600ff9d7a8d42c72cc942",
+      chemistryHint: "4colour",
       sourceAttributes: {
         study_accession: "PRJNA428490",
         secondary_study_accession: "SRP128900",
@@ -67,6 +70,7 @@ describe("enaStagePayload", () => {
         secondary_sample_accession: "SRS6729676",
         experiment_accession: "SRX8418045",
         instrument_model: "Illumina MiSeq",
+        ena_query_time: QUERY_TIME,
       },
     });
     expect(r2).toMatchObject({ name: "SRR11867614_2.fastq.gz", mate: 2, size: 18074777 });
@@ -117,6 +121,25 @@ describe("enaStagePayload", () => {
     const base = await stageable();
     const other = variant(base, { runAccession: "ERR4000001", studyAccession: "PRJEB6285" });
     expect(enaStagePayload([base, other]).suggestedRunName).toBe("PRJNA428490+1");
+  });
+
+  it("carries the instrument model's chemistry hint on the catalog row, descriptors and staged pair", async () => {
+    const [miseq, gs] = await catalog("SRR11867614 ERR499391");
+    expect(miseq!.chemistryHint).toBe("4colour");
+    expect(gs!.chemistryHint).toBeUndefined();
+
+    const base = await stageable();
+    const res = matchStagePayload(
+      enaStagePayload([
+        variant(base, { runAccession: "SRR5000001", sampleAlias: "a", instrumentModel: "NextSeq 500", chemistryHint: "2colour" }),
+        variant(base, { runAccession: "SRR5000002", sampleAlias: "b", instrumentModel: "Illumina MiSeq", chemistryHint: "4colour" }),
+        variant(base, { runAccession: "SRR5000003", sampleAlias: "c", instrumentModel: "Ion Torrent PGM", chemistryHint: undefined }),
+      ])
+    );
+    expect(res.pairs.map((p) => p.chemistryHint)).toEqual(["2colour", "4colour", undefined]);
+    expect(enaInput(res.pairs[0]!.r1).chemistryHint).toBe("2colour");
+    expect(enaInput(res.pairs[0]!.r2).chemistryHint).toBe("2colour");
+    expect(enaInput(res.pairs[2]!.r1)).not.toHaveProperty("chemistryHint");
   });
 
   it("puts no credentials in descriptors", async () => {

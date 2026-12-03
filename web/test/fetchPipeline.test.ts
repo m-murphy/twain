@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { md5Hex } from "../src/lib/remote/md5";
+import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
+import type { EnaRemoteFastq } from "../src/types";
 import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
 import {
   PROBE_BYTES,
@@ -189,8 +191,8 @@ describe("downloadRemoteFastq", () => {
     expect(err.message).toMatch(/3 attempts/);
     expect(f.calls).toHaveLength(3);
     expect(w.exists()).toBe(false);
-    // the open file is released before each retry and before deletion
-    expect(w.events).toEqual(["open", "abort", "open", "abort", "open", "abort", "delete"]);
+    // each failed attempt's file is released and deleted before the retry
+    expect(w.events).toEqual(["open", "abort", "delete", "open", "abort", "delete", "open", "abort", "delete", "delete"]);
   });
 
   for (const status of [401, 403, 404]) {
@@ -351,6 +353,112 @@ describe("withRemoteTempFastqs", () => {
     await expect(withRemoteTempFastqs(mates(a.writer, b.writer), deps(f), async () => 1)).rejects.toBeInstanceOf(
       RemoteFetchError
     );
+    expect(a.exists() || b.exists()).toBe(false);
+  });
+});
+
+describe("ENA-shaped download (resolver plan → pipeline)", () => {
+  const R1 = enc.encode("@SRR11867614.1 1/1\nACGT\n+\nIIII\n".repeat(300));
+  const R2 = enc.encode("@SRR11867614.1 2/1\nTGCA\n+\nIIII\n".repeat(300));
+  const base = "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR118/014/SRR11867614/SRR11867614";
+  const ena = (mate: 1 | 2, body: Uint8Array): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `SRR11867614_${mate}.fastq.gz`,
+    url: `${base}_${mate}.fastq.gz`,
+    runAccession: "SRR11867614",
+    mate,
+    size: body.byteLength,
+    expectedMd5: md5Hex(body),
+  });
+  const resolver = createEnaResolver();
+
+  /** Serves each mate by URL; the first `corrupt[url]` responses for a URL have one flipped byte. */
+  function enaFetch(corrupt: Record<string, number>) {
+    const calls: string[] = [];
+    const fn = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      const body = (url.endsWith("_1.fastq.gz") ? R1 : R2).slice();
+      const left = corrupt[url] ?? 0;
+      if (left > 0) {
+        corrupt[url] = left - 1;
+        body[5] = body[5]! ^ 0xff;
+      }
+      return new Response(body, { status: 200 });
+    }) as typeof fetch;
+    return { fn, calls };
+  }
+
+  async function enaMates(a: TempFastqWriter, b: TempFastqWriter) {
+    const d1 = ena(1, R1);
+    const d2 = ena(2, R2);
+    const ctx = { purpose: "download" as const };
+    return [
+      { plan: await resolver.resolve(d1, ctx), writer: a, requestFreshPlan: () => resolver.resolve(d1, ctx) },
+      { plan: await resolver.resolve(d2, ctx), writer: b, requestFreshPlan: () => resolver.resolve(d2, ctx) },
+    ];
+  }
+
+  it("retries an R1 MD5 mismatch, then verifies both mates and deletes the temp files", async () => {
+    const f = enaFetch({ [`${base}_1.fastq.gz`]: 1 });
+    const a = fakeWriter();
+    const b = fakeWriter();
+    const verifications = await withRemoteTempFastqs(
+      await enaMates(a.writer, b.writer),
+      { fetch: f.fn, sleep: async () => {} },
+      async (files, v) => {
+        expect(await blobBytes(files[0]!)).toEqual(R1);
+        return v;
+      }
+    );
+    expect(f.calls.filter((u) => u.endsWith("_1.fastq.gz"))).toHaveLength(2);
+    expect(verifications).toEqual([
+      { bytes: R1.byteLength, md5: md5Hex(R1), bytesVerified: true, md5Verified: true },
+      { bytes: R2.byteLength, md5: md5Hex(R2), bytesVerified: true, md5Verified: true },
+    ]);
+    // The corrupt attempt's temp file is deleted before the retry, and both are gone afterwards.
+    expect(a.events.filter((e) => e === "delete").length).toBeGreaterThanOrEqual(2);
+    expect(a.exists() || b.exists()).toBe(false);
+  });
+
+  it("gives up after 3 corrupt attempts naming the accession, URL and reason, and deletes the temp files", async () => {
+    const f = enaFetch({ [`${base}_2.fastq.gz`]: 3 });
+    const a = fakeWriter();
+    const b = fakeWriter();
+    const err = await withRemoteTempFastqs(
+      await enaMates(a.writer, b.writer),
+      { fetch: f.fn, sleep: async () => {} },
+      async () => "unreachable"
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RemoteFetchError);
+    const message = (err as RemoteFetchError).message;
+    expect(message).toContain("SRR11867614_2.fastq.gz");
+    expect(message).toContain(`${base}_2.fastq.gz`);
+    expect(message).toMatch(/MD5/);
+    expect(message).toContain("gave up after 3 attempts");
+    expect(a.exists() || b.exists()).toBe(false);
+  });
+
+  it("deletes the temp files when the run is aborted mid-download", async () => {
+    const ac = new AbortController();
+    const fn = (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (init.signal?.aborted) return controller.error(new DOMException("aborted", "AbortError"));
+          controller.enqueue(new Uint8Array(512));
+          ac.abort();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as typeof fetch;
+    const a = fakeWriter();
+    const b = fakeWriter();
+    const err = await withRemoteTempFastqs(
+      await enaMates(a.writer, b.writer),
+      { fetch: fn, sleep: async () => {}, signal: ac.signal },
+      async () => "unreachable"
+    ).catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: "AbortError" });
     expect(a.exists() || b.exists()).toBe(false);
   });
 });

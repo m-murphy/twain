@@ -15,6 +15,7 @@ import {
 import { listSampleSheetProducers } from "../sampleSheet/registry";
 import { SampleSheetPanel } from "./SampleSheetPanel";
 import { detectWorkerHardware } from "../lib/workers";
+import { groupPairsByRun, splitRunName } from "../lib/runGroups";
 import {
   buildCustomPanelPayload,
   normalizeCustomAmpliconInfo,
@@ -116,46 +117,13 @@ export function NewRunView({
   const hwInfo = useMemo(() => detectWorkerHardware({ hasLargePrior }), [hasLargePrior]);
   const effectiveWorkers = workersManual ? options.workers : hwInfo.recommended;
 
-  // Group matched pairs by detected canonical `<instrument>:<run>:<flowcell>` sequencing run
-  const runGroups = useMemo(() => {
-    if (!match || !probedMeta) return [];
-    const byKey = new Map<
-      string,
-      {
-        key: string;
-        label: string;
-        flowcell: string | null;
-        pairs: MatchedFastqPair[];
-        platforms: Set<string>;
-        twoColourCount: number;
-        fourColourCount: number;
-      }
-    >();
-    for (const pair of match.pairs) {
-      const m = probedMeta[pair.sample];
-      const key = m?.sequencing_run ?? "__unknown__";
-      let g = byKey.get(key);
-      if (!g) {
-        g = {
-          key,
-          label: m?.sequencing_run ?? "Unidentified run",
-          flowcell: m?.flowcell_id ?? null,
-          pairs: [],
-          platforms: new Set(),
-          twoColourCount: 0,
-          fourColourCount: 0,
-        };
-        byKey.set(key, g);
-      }
-      g.pairs.push(pair);
-      if (m?.platform) g.platforms.add(m.platform);
-      if (m?.nextseq_used) g.twoColourCount += 1;
-      else g.fourColourCount += 1;
-    }
-    return [...byKey.values()].sort((a, b) => b.pairs.length - a.pairs.length);
-  }, [match, probedMeta]);
+  // Group matched pairs by detected sequencing run, or by archive instrument model when headers have none
+  const runGroups = useMemo(
+    () => (match && probedMeta ? groupPairsByRun(match.pairs, probedMeta) : []),
+    [match, probedMeta]
+  );
 
-  const distinctDetectedRuns = runGroups.filter((g) => g.key !== "__unknown__");
+  const distinctDetectedRuns = runGroups.filter((g) => g.kind !== "unknown");
   const hasMultipleRuns = runGroups.length > 1 && distinctDetectedRuns.length >= 1;
   const willSplit = hasMultipleRuns && splitByRun;
 
@@ -311,10 +279,7 @@ export function NewRunView({
             sheetLayers,
             g.pairs.map((p) => p.sample)
           );
-          const suggestedName =
-            g.key === "__unknown__"
-              ? `${runName.trim() || "RUN"}_other_${i + 1}`
-              : g.key.replace(/:/g, "_");
+          const suggestedName = splitRunName(g, i, runName);
           return {
             runName: suggestedName,
             pairs: g.pairs,
@@ -427,7 +392,7 @@ export function NewRunView({
                 : runGroups[0].twoColourCount > 0
                   ? "2-colour (poly-G trim)"
                   : "4-colour"}
-              {runGroups[0].key !== "__unknown__" ? ` · ${runGroups[0].label}` : ""}
+              {runGroups[0].kind !== "unknown" ? ` · ${runGroups[0].label}` : ""}
             </span>
           )}
           {match.orphans.length > 0 && (

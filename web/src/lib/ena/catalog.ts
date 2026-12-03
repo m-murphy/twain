@@ -7,7 +7,9 @@
  * them without a CORS preflight.
  */
 import { abortError, isAbortError, throwIfAborted } from "../abort";
+import type { ChemistryHint } from "../../types";
 import { classifyAccessions, type EnaAccession } from "./accessions";
+import { chemistryHintForInstrument } from "./chemistry";
 
 export const ENA_FILEREPORT_URL = "https://www.ebi.ac.uk/ena/portal/api/filereport";
 export const ENA_FASTQ_HOST = "ftp.sra.ebi.ac.uk";
@@ -68,6 +70,10 @@ interface EnaRunFields {
   firstPublic: string;
   /** Sum of every listed FASTQ file's size, including files that can't be staged. */
   totalBytes: number;
+  /** When ENA answered the `filereport` query that listed this run, as an ISO 8601 UTC timestamp. */
+  queriedAt: string;
+  /** Inferred from `instrumentModel`; absent when the instrument isn't in the chemistry table. */
+  chemistryHint?: ChemistryHint;
 }
 
 /** A run that can be staged: exactly one `_1` and one `_2` mate on the ENA FASTQ host. */
@@ -117,6 +123,8 @@ export interface ResolveEnaOptions {
   timeoutMs?: number;
   /** Back-off delay; tests inject one that returns at once. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Clock for each run's `queriedAt`. Defaults to the current time. */
+  now?: () => Date;
 }
 
 /** `filereport` requests kept in flight at once, to stay well inside EBI's fair-use limits. */
@@ -222,7 +230,7 @@ function availabilityOf(row: FilereportRow): Availability {
   };
 }
 
-function normaliseRow(row: FilereportRow): EnaRun {
+function normaliseRow(row: FilereportRow, queriedAt: string): EnaRun {
   const fields: EnaRunFields = {
     runAccession: row("run_accession"),
     studyAccession: row("study_accession"),
@@ -242,7 +250,10 @@ function normaliseRow(row: FilereportRow): EnaRun {
     baseCount: toCount(row("base_count")),
     firstPublic: row("first_public"),
     totalBytes: splitList(row("fastq_bytes")).reduce((acc, b) => acc + (toCount(b) ?? 0), 0),
+    queriedAt,
   };
+  const hint = chemistryHintForInstrument(fields.instrumentModel);
+  if (hint) fields.chemistryHint = hint;
   const avail = availabilityOf(row);
   return avail.availability === "ok"
     ? { ...fields, availability: "ok", mates: avail.mates }
@@ -263,6 +274,7 @@ interface FilereportDeps {
   signal: AbortSignal | undefined;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   timeoutMs: number;
+  now: () => Date;
 }
 
 type Attempt = { kind: "response"; res: Response; body: string } | { kind: "timeout" } | { kind: "network" };
@@ -334,7 +346,8 @@ async function fetchFilereport({ accession }: EnaAccession, deps: FilereportDeps
   if (rows.length === 0) {
     return fail("no-public-reads", `${accession}: ENA has no public reads for this accession.`);
   }
-  return { ok: true, runs: rows.map(normaliseRow) };
+  const queriedAt = deps.now().toISOString();
+  return { ok: true, runs: rows.map((row) => normaliseRow(row, queriedAt)) };
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -372,6 +385,7 @@ export async function resolveEnaAccessions(text: string, opts: ResolveEnaOptions
     signal: opts.signal,
     sleep: opts.sleep ?? defaultSleep,
     timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    now: opts.now ?? (() => new Date()),
   };
   const { accessions, invalid } = classifyAccessions(text);
   let done = 0;

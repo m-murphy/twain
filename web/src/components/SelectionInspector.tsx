@@ -53,12 +53,15 @@ interface SampleInspectorProps {
   inputSource?: InputSourceRecord;
   /** Provider links for `inputSource` from its resolver plug-in. */
   inputSourceLinks?: InputSourceLink[];
+  /** Where this sample's chemistry came from, e.g. "ENA instrument_model: Illumina NextSeq 500". */
+  chemistrySource?: string;
 }
 
 export function SampleInspector({
   sample,
   inputSource,
   inputSourceLinks = [],
+  chemistrySource,
   calls,
   loadingCalls,
   contamSources = [],
@@ -313,6 +316,13 @@ export function SampleInspector({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+
+        {sample.chemistry && (
+          <div className="inspector-note" aria-label="Chemistry">
+            Chemistry: <strong>{sample.chemistry}</strong>
+            {chemistrySource ? ` · ${chemistrySource}` : ""}
           </div>
         )}
 
