@@ -1,3 +1,4 @@
+import type { ComponentType } from "react";
 import { discoverPlugins } from "../discoverPlugins";
 import type { ExportReceipt, RunRecord } from "../../types";
 import {
@@ -14,6 +15,29 @@ export interface ExportProgress {
   total: number;
   /** Entry being written. */
   path: string;
+  /** Bytes written across all entries, when the destination tracks bytes. */
+  bytesDone?: number;
+  /** Total bytes expected; grows as entries of unknown size are read. */
+  bytesTotal?: number;
+  /** Per-entry progress, in bundle order. */
+  files?: ExportFileProgress[];
+}
+
+export type ExportFileState = "pending" | "active" | "done" | "failed";
+
+export interface ExportFileProgress {
+  path: string;
+  bytesDone: number;
+  /** `null` until the entry has been read when the builder doesn't know its size. */
+  bytesTotal: number | null;
+  state: ExportFileState;
+}
+
+/** Props for a destination's own options dialog. */
+export interface ExportDialogProps<D> {
+  run: RunRecord;
+  /** The chosen destination, or `null` when cancelled. */
+  onDone(choice: D | null): void;
 }
 
 export interface ExportContext {
@@ -37,6 +61,11 @@ export interface ExportDestinationPlugin<D = unknown> {
   /** One-line description shown when the menu item is hovered. */
   description: string;
   available(run: RunRecord): boolean;
+  /**
+   * Options dialog Run Detail mounts instead of calling `choose()` (folder picker plus toggles).
+   * Lives outside `./destinations/` because plug-in files are `.ts`.
+   */
+  dialog?: ComponentType<ExportDialogProps<D>>;
   /** Asks the user where to export (folder picker, prefix, …). `null` means cancelled. */
   choose(run: RunRecord): Promise<D | null> | D | null;
   /** Which files the bundle holds for this destination. */
@@ -57,13 +86,15 @@ export function listExportDestinations(): ExportDestinationPlugin<unknown>[] {
   return DESTINATIONS;
 }
 
-export interface RunExportRequest {
+export interface RunExportRequest<D = unknown> {
   source: RunExportSource;
   reader: RunBundleReader;
   notify: (msg: string) => void;
   download: (blob: Blob, fileName: string) => void;
   onProgress?: (p: ExportProgress) => void;
   signal?: AbortSignal;
+  /** Already chosen (by the plug-in's `dialog`): skips `choose()`. */
+  destination?: D;
 }
 
 /**
@@ -72,11 +103,11 @@ export interface RunExportRequest {
  */
 export async function runExportDestination<D>(
   plugin: ExportDestinationPlugin<D>,
-  request: RunExportRequest
+  request: RunExportRequest<D>
 ): Promise<ExportReceipt | null> {
   const { run } = request.source;
   try {
-    const destination = await plugin.choose(run);
+    const destination = request.destination !== undefined ? request.destination : await plugin.choose(run);
     if (destination === null) return null;
     const bundle = buildRunExportBundle(
       request.source,

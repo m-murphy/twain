@@ -30,7 +30,6 @@ import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState
 import {
   latestReceiptsByProvider,
   listExportDestinations,
-  runExportDestination,
   type ExportDestinationPlugin,
 } from "../lib/export/destinationRegistry";
 import { opfsRunBundleReader, readRunOutputBytes, readRunOutputText } from "../storage/opfs";
@@ -46,6 +45,7 @@ import type {
   SampleQcRow,
   SampleRole,
 } from "../types";
+import { useDestinationExport } from "./ExportProgressPanel";
 import { FunnelCard } from "./FunnelCard";
 import { SourcesCard } from "./SourcesCard";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
@@ -500,20 +500,19 @@ export function RunDetailView({
     }
   };
 
-  const handleExportTo = async (destination: ExportDestinationPlugin<unknown>) => {
+  const destinationExport = useDestinationExport({
+    request: {
+      source: { run, qc, profile: activeQcProfile },
+      reader: opfsRunBundleReader(run.id),
+      notify: onNotify,
+      download: triggerDownload,
+    },
+    onReceipt: (receipt) => onRecordExport(run.id, receipt),
+  });
+
+  const handleExportTo = (destination: ExportDestinationPlugin<unknown>) => {
     setOpenPop(null);
-    setExporting(true);
-    try {
-      const receipt = await runExportDestination(destination, {
-        source: { run, qc, profile: activeQcProfile },
-        reader: opfsRunBundleReader(run.id),
-        notify: onNotify,
-        download: triggerDownload,
-      });
-      if (receipt) onRecordExport(run.id, receipt);
-    } finally {
-      setExporting(false);
-    }
+    destinationExport.start(destination);
   };
 
   const handleApplyRecall = async () => {
@@ -764,7 +763,7 @@ export function RunDetailView({
             <button
               type="button"
               className="btn primary"
-              disabled={exporting}
+              disabled={exporting || destinationExport.busy}
               onClick={() => setOpenPop((p) => (p === "export" ? null : "export"))}
             >
               <Download size={13} /> Export <ChevronDown size={13} />
@@ -934,7 +933,7 @@ export function RunDetailView({
                     className="pop-item"
                     onMouseEnter={() => setHoveredExport(`__dest__:${d.id}`)}
                     onFocus={() => setHoveredExport(`__dest__:${d.id}`)}
-                    onClick={() => void handleExportTo(d)}
+                    onClick={() => handleExportTo(d)}
                   >
                     <span>{d.label}</span>
                     {d.id === "zip" && <small>{formatBytes(totalRawBytes)}</small>}
@@ -977,6 +976,8 @@ export function RunDetailView({
           </div>
         </div>
       </div>
+
+      {destinationExport.ui}
 
       {/* Latest export per destination provider (ZIP downloads aren't shown) and import origin */}
       {(latestExports.length > 0 || run.importedFrom) && (

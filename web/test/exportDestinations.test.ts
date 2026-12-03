@@ -4,6 +4,7 @@ import {
   latestReceiptsByProvider,
   listExportDestinations,
   runExportDestination,
+  type ExportDestinationPlugin,
 } from "../src/lib/export/destinationRegistry";
 import type { QcProfile } from "../src/lib/qcThresholds";
 import type { ExportReceipt } from "../src/types";
@@ -127,6 +128,50 @@ describe("ZIP download destination", () => {
     }
   });
 });
+
+describe("destinations with their own dialog", () => {
+  it("exports to the destination the dialog chose without calling choose()", async () => {
+    const run = fixtureRun();
+    const seen: Array<{ folder: string; paths: string[] }> = [];
+    const plugin: ExportDestinationPlugin<{ folder: string }> = {
+      id: "fake",
+      label: "Fake",
+      order: 99,
+      description: "",
+      available: () => true,
+      choose: () => {
+        throw new Error("choose() must not run when the dialog already chose");
+      },
+      bundleOptions: () => ({ files: "compact", includeEvidence: false, includeManifest: true }),
+      async export(bundle, d) {
+        seen.push({ folder: d.folder, paths: bundle.map((e) => e.relativePath) });
+        return { ...receiptFor("gdrive"), destinationLabel: d.folder };
+      },
+    };
+    const receipt = await runExportDestination(plugin, {
+      source: { run, qc: fixtureQc(), profile },
+      reader: memoryReader(run).reader,
+      notify: () => {},
+      download: () => {},
+      destination: { folder: "Team/Plate7" },
+    });
+    expect(receipt?.destinationLabel).toBe("Team/Plate7");
+    expect(seen[0]!.folder).toBe("Team/Plate7");
+    expect(seen[0]!.paths.at(-1)).toBe("twain_run.json");
+  });
+});
+
+function receiptFor(provider: ExportReceipt["provider"]): ExportReceipt {
+  return {
+    provider,
+    destinationId: provider,
+    destinationLabel: provider,
+    exportedAt: "2026-01-01T00:00:00.000Z",
+    includedEvidence: false,
+    files: [],
+    partial: false,
+  };
+}
 
 describe("latest receipt per provider", () => {
   const receipt = (provider: ExportReceipt["provider"], exportedAt: string): ExportReceipt => ({
