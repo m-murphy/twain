@@ -1,6 +1,7 @@
 /** IndexedDB adapter for the checkpoint store (DB v2 `checkpoints` + `localDirHandles`). Kept thin. */
 import { applyPatch, patches, sortEntries, toCheckpointEntry, type CheckpointPatch, type CheckpointStore } from "./checkpointStore";
-import { CHECKPOINTS_STORE, DIR_HANDLES_STORE, normalizeRunCheckpoint, openDb, txDone } from "./db";
+import { normalizeRunCheckpoint } from "./checkpointFormat";
+import { CHECKPOINTS_STORE, DIR_HANDLES_STORE, openDb, txDone } from "./db";
 
 /**
  * Runs `patch` on one stored checkpoint inside a single readwrite transaction (read, normalise,

@@ -1,8 +1,9 @@
 /**
  * Checkpoint store: where run checkpoints and stored local-folder handles live. The runner, the run
  * controller and tests depend on this interface; `createMemoryCheckpointStore` backs tests and the
- * IndexedDB adapter (`idbCheckpointStore` in `db.ts`) backs the app. Both normalise on write and on
- * read, and each patch is one read-modify-write, so a sample's completion is atomic.
+ * IndexedDB adapter (`idbCheckpointStore` in `idbCheckpointStore.ts`) backs the app. Both normalise
+ * with `normalizeRunCheckpoint` (`checkpointFormat.ts`) on write and on read, and each patch is one
+ * read-modify-write, so a sample's completion is atomic.
  */
 import {
   withCompleted,
@@ -15,7 +16,7 @@ import {
   type CompletedSample,
   type RunCheckpoint,
 } from "../lib/runCheckpoint";
-import { normalizeRunCheckpoint } from "./db";
+import { normalizeRunCheckpoint } from "./checkpointFormat";
 
 export interface CheckpointStore {
   put(checkpoint: RunCheckpoint): Promise<void>;

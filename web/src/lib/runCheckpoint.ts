@@ -1,7 +1,7 @@
 /**
  * Run checkpoint: the secret-free IndexedDB record for a run that has been queued or started but
  * whose run record isn't saved yet. Shapes and pure helpers live here; the normaliser that guards
- * reads and writes is `normalizeRunCheckpoint` in `storage/db.ts`, next to the other normalisers.
+ * reads and writes is `normalizeRunCheckpoint` in `storage/checkpointFormat.ts`.
  */
 import type { DemuxMateResult } from "../engine/worker";
 import {
@@ -19,6 +19,7 @@ import {
   type SampleSheetSourceRef,
 } from "../types";
 import { redactUrlForDisplay } from "./remote/presignedLinkStore";
+import { containsSecret } from "./secrets";
 
 export const CHECKPOINT_VERSION = 1;
 
@@ -114,6 +115,11 @@ export interface NewRunCheckpoint extends CheckpointBase {
   /** Summed across sessions. */
   demuxElapsedMs: number;
   localSource?: "directory-handle" | "files";
+  /**
+   * Why the run last failed in a tab (secret-free, one line; see `checkpointErrorMessage`). A failed
+   * run is `paused`, so it never auto-resumes; the card offers Resume (retry) and Discard.
+   */
+  lastError?: string;
 }
 
 export interface RecallCheckpoint extends CheckpointBase {
@@ -305,4 +311,22 @@ export function checkpointProgress(cp: RunCheckpoint): { completed: number; fail
     failed: cp.failedSamples.filter((f) => samples.has(f.sample)).length,
     total: cp.pairs.length,
   };
+}
+
+const MAX_ERROR_LENGTH = 300;
+const FALLBACK_ERROR = "The run failed.";
+
+/**
+ * A run failure as stored on its checkpoint: one line, URLs without their query string or
+ * fragment, nothing secret-looking, at most 300 characters. Idempotent.
+ */
+export function checkpointErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const line = raw
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, (url) => redactUrlForDisplay(url));
+  if (!line) return FALLBACK_ERROR;
+  if (containsSecret(line)) return "The run failed (the details were hidden because they contained a credential).";
+  return line.length > MAX_ERROR_LENGTH ? `${line.slice(0, MAX_ERROR_LENGTH - 1)}…` : line;
 }
