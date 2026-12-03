@@ -1,6 +1,7 @@
 import type { ComponentType } from "react";
 import type { SampleSheetRow } from "../lib/sampleSheet";
 import type { SampleSheetLayer, SampleSheetLayerKind } from "../lib/sampleSheetMerge";
+import type { MatchedFastqPair } from "../types";
 
 /** Props every producer's "Add from …" control receives from the sample-sheet panel. */
 export interface SampleSheetAddActionProps {
@@ -12,6 +13,8 @@ export interface SampleSheetAddActionProps {
 /** Context for automatic producers when FASTQs are staged. */
 export interface SampleSheetStagingContext {
   stagedSampleIds: string[];
+  /** The staged pairs, so producers can read source-specific details (e.g. BaseSpace dataset and app session IDs). */
+  pairs: readonly MatchedFastqPair[];
   /** Plug-in ID of the FASTQ source that staged the files (e.g. "local", "basespace"). */
   matchSource: string | null;
   /** Shows a layer as proposed (Accept / Drop); it doesn't affect the merge until accepted. */

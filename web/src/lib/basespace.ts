@@ -321,12 +321,36 @@ export function authorizeBaseSpace(params: {
   });
 }
 
-async function bsApiGet<T>(apiBase: string, token: string, path: string): Promise<T> {
-  const res = await fetch(`${apiBase.replace(/\/+$/, "")}${path}`, {
+/** A non-2xx BaseSpace API response. `message` is the user-facing text (401/403 ask to reconnect / re-authorize). */
+export class BaseSpaceApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+    this.name = "BaseSpaceApiError";
+  }
+}
+
+export interface BaseSpaceApiGetOptions {
+  fetch?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+/** GET a BaseSpace v2 API path with an access token; throws `BaseSpaceApiError` on non-2xx. */
+export async function bsApiGet<T>(
+  apiBase: string,
+  token: string,
+  path: string,
+  opts: BaseSpaceApiGetOptions = {}
+): Promise<T> {
+  const doFetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  const res = await doFetch(`${apiBase.replace(/\/+$/, "")}${path}`, {
     method: "GET",
     headers: {
       "x-access-token": token,
     },
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   if (!res.ok) {
     let detail = "";
@@ -342,12 +366,12 @@ async function bsApiGet<T>(apiBase: string, token: string, path: string): Promis
       // ignore
     }
     if (res.status === 401) {
-      throw new Error(detail || "BaseSpace session expired or unauthorized. Please reconnect.");
+      throw new BaseSpaceApiError(401, detail || "BaseSpace session expired or unauthorized. Please reconnect.");
     }
     if (res.status === 403) {
-      throw new Error(detail || "BaseSpace denied access to this resource. Re-authorize project access.");
+      throw new BaseSpaceApiError(403, detail || "BaseSpace denied access to this resource. Re-authorize project access.");
     }
-    throw new Error(detail || `BaseSpace API error (HTTP ${res.status}).`);
+    throw new BaseSpaceApiError(res.status, detail || `BaseSpace API error (HTTP ${res.status}).`);
   }
   return (await res.json()) as T;
 }
