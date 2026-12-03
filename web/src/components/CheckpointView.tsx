@@ -13,6 +13,7 @@ import {
   type ReconnectRequirement,
   type ResumePlan,
 } from "../lib/runRecovery";
+import { CancelChoice } from "./CancelChoice";
 import { LocalResumeStep } from "./LocalResumeStep";
 
 type Provider = ReconnectRequirement["provider"];
@@ -30,6 +31,8 @@ interface CheckpointViewProps {
    * bindings every action on the card contributed.
    */
   onResume?: (runId: string, bindings?: ResumeBindings) => void;
+  /** Cancel -> Call completed samples now: Pass 2 over the finished samples, saved as a run record. */
+  onCallCompleted?: (runId: string) => void;
 }
 
 function explanation(c: ClassifiedCheckpoint): string {
@@ -50,7 +53,14 @@ function explanation(c: ClassifiedCheckpoint): string {
 }
 
 /** The resume card for a paused, interrupted or unreadable run checkpoint. */
-export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHandle, onResume }: CheckpointViewProps) {
+export function CheckpointView({
+  checkpoint: c,
+  onDiscard,
+  loadPlan,
+  loadDirHandle,
+  onResume,
+  onCallCompleted,
+}: CheckpointViewProps) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -103,6 +113,9 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHand
         r.kind === "local-permission" || r.kind === "local-reselect"
       )
     : undefined;
+  // Cancel offers the choice when there are finished samples to call (and their panel and prior exist).
+  const canCallCompleted =
+    Boolean(onCallCompleted) && resumable && cp?.job === "new-run" && plan !== null && !blocked && (progress?.completed ?? 0) > 0;
   const reconnectKey = reconnects.map((r) => r.provider).join(",");
 
   /**
@@ -239,7 +252,15 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHand
                 Resume
               </button>
             )}
-            {confirm ? (
+            {confirm && canCallCompleted ? (
+              <CancelChoice
+                completed={progress!.completed}
+                keepLabel="Keep"
+                busy={busy}
+                onChoose={(choice) => (choice === "discard" ? void discard() : onCallCompleted?.(c.runId))}
+                onKeep={() => setConfirm(false)}
+              />
+            ) : confirm ? (
               <>
                 <span style={{ fontSize: 12, color: "var(--err)" }}>
                   Delete this run's finished samples and downloads?
@@ -259,7 +280,7 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHand
               </>
             ) : (
               <button type="button" className="btn danger sm" onClick={() => setConfirm(true)}>
-                Discard
+                {canCallCompleted ? "Cancel run" : "Discard"}
               </button>
             )}
           </div>

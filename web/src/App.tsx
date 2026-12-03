@@ -9,11 +9,13 @@ import { RunDetailView } from "./components/RunDetailView";
 import { RunPauseBanner } from "./components/RunPauseBanner";
 import { RunProgressView } from "./components/RunProgressView";
 import { CheckpointView } from "./components/CheckpointView";
+import { CancelChoice } from "./components/CancelChoice";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type PausedState } from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
+import { calledCompletedMessage, cancelledMessage, type CancelChoice as CancelChoiceKind } from "./lib/runCancel";
 import { createRunController, RunInputsMissingError, type ResumeBindings } from "./lib/runController";
 import type { LocalFolderSelection } from "./lib/localFolder";
 import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
@@ -137,6 +139,8 @@ type QueuedJob =
       priorLabel: string;
       /** What the user supplied on the resume card (reconnected providers, live inputs). */
       bindings?: ResumeBindings;
+      /** Cancel -> Call completed samples now: Pass 2 over the finished samples only. */
+      callCompleted?: true;
     };
 
 function getInitialTheme(): "light" | "dark" {
@@ -320,6 +324,12 @@ export function App() {
   const stopRef = useRef<AbortController | null>(null);
   const [pausable, setPausable] = useState(false);
   const [pausing, setPausing] = useState(false);
+  /** The checkpointed job executing here (Cancel asks the controller how many samples finished). */
+  const currentJobRef = useRef<{ runId: string; runName: string } | null>(null);
+  /** What the user chose in the cancel dialog, by run ID, read once the aborted job settles. */
+  const cancelChoicesRef = useRef(new Map<string, CancelChoiceKind>());
+  /** The cancel dialog for the job executing here, while it's open. */
+  const [cancelPrompt, setCancelPrompt] = useState<{ runId: string; completed: number } | null>(null);
   const runsRef = useRef<RunRecord[]>(runs);
   const priorsRef = useRef<PriorDbRecord[]>(priors);
   const routeRef = useRef<AppRoute>(route);
@@ -720,7 +730,8 @@ export function App() {
     const ac = new AbortController();
     abortRef.current = ac;
     const stop = new AbortController();
-    if (job.kind !== "recall") {
+    if (job.kind !== "recall") currentJobRef.current = { runId: job.runId, runName: job.runName };
+    if (job.kind === "new-run" || (job.kind === "resume" && !job.callCompleted)) {
       stopRef.current = stop;
       setPausable(true);
     }
@@ -737,15 +748,15 @@ export function App() {
       setPausedRun(p);
     };
 
-    const finishNewRun = async (record: RunRecord) => {
+    const finishNewRun = async (record: RunRecord, message?: string) => {
       const nextRuns = [record, ...runsRef.current.filter((r) => r.id !== record.id)];
       setRuns(nextRuns);
       await refreshStorage(nextRuns);
       const failed = record.failedSamples?.length ?? 0;
       notify(
-        failed > 0
+        message ?? (failed > 0
           ? `${record.name} complete (${record.sampleNames.length} samples; ${failed} failed to download: ${record.failedSamples![0]!.error})`
-          : `${record.name} complete (${record.sampleNames.length} samples)`
+          : `${record.name} complete (${record.sampleNames.length} samples)`)
       );
       if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
         commitNav(
@@ -757,7 +768,14 @@ export function App() {
 
     void (async () => {
       try {
-        if (job.kind === "resume") {
+        if (job.kind === "resume" && job.callCompleted) {
+          const outcome = await controller.callCompleted(job.runId, {
+            signal: ac.signal,
+            onProgress: (p) => setActiveRun(p),
+          });
+          if (outcome.status === "completed") await finishNewRun(outcome.record, calledCompletedMessage(outcome.record));
+          else notify(`Discarded ${job.runName}: none of its finished samples' evidence was left on this device.`);
+        } else if (job.kind === "resume") {
           const outcome = await controller.resume(
             job.runId,
             {
@@ -829,12 +847,42 @@ export function App() {
           }
         }
       } catch (err) {
-        if (isAbortError(err)) {
-          notify(pausedNow ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow }) : `Cancelled ${job.runName}`);
+        if (isAbortError(err) && job.kind === "recall") {
+          notify(`Cancelled ${job.runName}`);
+        } else if (isAbortError(err)) {
+          // Finished samples wait in a paused checkpoint for the choice; with none, nothing is asked.
+          const choice = cancelChoicesRef.current.get(job.runId) ?? "discard";
+          const completed = await controller.completedCount(job.runId).catch(() => 0);
+          if (choice === "call-completed" && completed > 0) {
+            setQueue((prev) => [
+              {
+                queueId: `call_${Date.now()}`,
+                kind: "resume",
+                runId: job.runId,
+                runName: job.runName,
+                sampleCount: completed,
+                panelLabel: job.kind === "new-run" ? job.panel.selection.label : job.panelLabel,
+                priorLabel: job.kind === "new-run" ? (job.prior ? job.prior.name : "No prior") : job.priorLabel,
+                callCompleted: true,
+              },
+              ...prev,
+            ]);
+          } else {
+            await controller.discard(job.runId).catch(() => {});
+            await refreshStorage();
+          }
+          notify(
+            pausedNow
+              ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow, choice, completed })
+              : cancelledMessage({ runName: job.runName, choice, completed })
+          );
         } else {
           notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
         }
       } finally {
+        if (job.kind !== "recall") cancelChoicesRef.current.delete(job.runId);
+        currentJobRef.current = null;
+        setCancelPrompt(null);
         abortRef.current = null;
         stopRef.current = null;
         setPausable(false);
@@ -849,6 +897,24 @@ export function App() {
       }
     })();
   }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, refreshCheckpoints, notify, commitNav, navigateRoute, controller]);
+
+  /** Cancel: asks first when the executing run has finished samples, otherwise cancels at once. */
+  const handleCancelRun = useCallback(async () => {
+    const current = currentJobRef.current;
+    const completed = current ? await controller.completedCount(current.runId).catch(() => 0) : 0;
+    if (current && completed > 0 && currentJobRef.current === current) setCancelPrompt({ runId: current.runId, completed });
+    else abortRef.current?.abort();
+  }, [controller]);
+
+  const handleCancelChoice = useCallback(
+    (choice: CancelChoiceKind) => {
+      setCancelPrompt(null);
+      if (!cancelPrompt || currentJobRef.current?.runId !== cancelPrompt.runId) return;
+      cancelChoicesRef.current.set(cancelPrompt.runId, choice);
+      abortRef.current?.abort();
+    },
+    [cancelPrompt]
+  );
 
   const handlePauseRun = useCallback(() => {
     if (!stopRef.current || stopRef.current.signal.aborted) return;
@@ -883,7 +949,7 @@ export function App() {
           ? {
               queueId: j.queueId,
               kind: "new-run",
-              runName: `${j.runName} (resume)`,
+              runName: `${j.runName} (${j.callCompleted ? "call completed samples" : "resume"})`,
               sampleCount: j.sampleCount,
               panelLabel: j.panelLabel,
               priorLabel: j.priorLabel,
@@ -1303,6 +1369,33 @@ export function App() {
     [checkpoints, navigateRoute]
   );
 
+  /** Cancel on a paused or interrupted card -> Call completed samples now: queued like a resume. */
+  const handleCallCompletedCheckpoint = useCallback(
+    (runId: string) => {
+      const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
+      if (cp?.job !== "new-run") return;
+      setQueue((prev) =>
+        prev.some((j) => j.kind === "resume" && j.runId === runId)
+          ? prev
+          : [
+              ...prev,
+              {
+                queueId: `call_${Date.now()}`,
+                kind: "resume",
+                runId,
+                runName: cp.runName,
+                sampleCount: Object.keys(cp.completed).length,
+                panelLabel: cp.panel.label,
+                priorLabel: cp.prior ? cp.prior.name : "No prior",
+                callCompleted: true,
+              },
+            ]
+      );
+      navigateRoute({ kind: "running" });
+    },
+    [checkpoints, navigateRoute]
+  );
+
   const handleRunImported = useCallback(
     async (run: RunRecord) => {
       setDriveImportOpen(false);
@@ -1551,7 +1644,7 @@ export function App() {
                 This run downloads from ENA. It continues on its own once your browser is back online.
               </div>
               <div>
-                <button type="button" className="btn danger sm" onClick={() => abortRef.current?.abort()}>
+                <button type="button" className="btn danger sm" onClick={() => void handleCancelRun()}>
                   Cancel
                 </button>
               </div>
@@ -1560,12 +1653,21 @@ export function App() {
 
           {route.kind === "running" && activeRun && pausedRun && <RunPauseBanner paused={pausedRun} />}
 
+          {route.kind === "running" && cancelPrompt && (
+            <CancelChoice
+              completed={cancelPrompt.completed}
+              keepLabel="Keep running"
+              onChoose={handleCancelChoice}
+              onKeep={() => setCancelPrompt(null)}
+            />
+          )}
+
           {route.kind === "running" && activeRun && (
             <RunProgressView
               progress={activeRun}
               queuedRuns={queuedSummaries}
               thresholds={qcThresholds}
-              onCancel={() => abortRef.current?.abort()}
+              onCancel={() => void handleCancelRun()}
               onPause={pausable ? handlePauseRun : undefined}
               pausing={pausing}
               onRemoveQueued={handleRemoveQueued}
@@ -1581,6 +1683,7 @@ export function App() {
               loadPlan={controller.plan}
               loadDirHandle={controller.dirHandle}
               onResume={handleResumeCheckpoint}
+              onCallCompleted={handleCallCompletedCheckpoint}
             />
           )}
 

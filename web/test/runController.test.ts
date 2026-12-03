@@ -861,3 +861,115 @@ describe("re-selecting local files to resume", () => {
     expect(runner.calls[0]!.args.resume!.failedSamples.map((f) => f.sample)).toEqual(["S3", "S4"]);
   });
 });
+
+describe("cancelling runs", () => {
+  /** Starts a run with S1 finished (evidence on disk) and cancels it. */
+  async function cancelAfterS1(store: MemoryCheckpointStore, registry: ReturnType<typeof memoryLockRegistry>, runId: string) {
+    const tab = tabOver(store, registry.tab());
+    const done = tab.controller.startNewRun(job(runId), { onProgress: () => {} });
+    await tick();
+    const call = tab.runner.calls[0]!;
+    fs.put(`twain-pwa/runs/${runId}/evidence/S1.tpe1`, new Uint8Array(9));
+    await call.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    call.fail(abortError());
+    await expect(done).rejects.toThrow();
+    return tab;
+  }
+
+  it("a cancel with completed samples keeps them for the user's choice: paused, lease freed, never auto-resumed", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const { controller } = await cancelAfterS1(store, registry, "run_cx");
+    expect(await controller.completedCount("run_cx")).toBe(1);
+    expect(await stored(store, "run_cx")).toMatchObject({ status: "paused" });
+    expect(registry.heldNames()).toEqual([]);
+    expect(await controller.autoResumable()).toEqual([]);
+    expect(fs.list("twain-pwa/runs/run_cx/evidence")).toEqual(["S1.tpe1"]);
+  });
+
+  it("Call completed samples now runs Pass 2 on the finished subset under the same run ID and removes the checkpoint", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const { controller, runner } = await cancelAfterS1(store, registry, "run_call");
+    const done = controller.callCompleted("run_call", { onProgress: () => {} });
+    await tick();
+    await tick();
+    const args = runner.calls[1]!.args;
+    expect(args.runId).toBe("run_call");
+    expect(args.subset).toBe("completed-only");
+    expect(Object.keys(args.resume!.completed)).toEqual(["S1"]);
+    expect(args.pairs.map((p) => p.sample)).toEqual(["S1", "S2"]);
+    expect(registry.heldNames()).toEqual(["twain-run:run_call"]);
+    await runner.calls[1]!.finish();
+    expect(await done).toEqual({ status: "completed", record: record("run_call") });
+    expect(await store.get("run_call")).toBeUndefined();
+    expect(registry.heldNames()).toEqual([]);
+  });
+
+  it("Call completed samples now works from an interrupted run's card in another tab", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const tab1 = tabOver(store, locks);
+    void tab1.controller.startNewRun(job("run_int"), { onProgress: () => {} });
+    await tick();
+    fs.put("twain-pwa/runs/run_int/evidence/S2.tpe1", new Uint8Array(9));
+    await tab1.runner.calls[0]!.args.checkpoint!.patchCompleted("S2", { demux: demux("S2"), evidenceByteLength: 9 });
+    locks.kill();
+
+    const tab2 = tabOver(store, registry.tab());
+    await tab2.controller.recover();
+    const done = tab2.controller.callCompleted("run_int", { onProgress: () => {} });
+    await tick();
+    await tick();
+    expect(tab2.runner.calls[0]!.args).toMatchObject({ runId: "run_int", subset: "completed-only" });
+    await tab2.runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+  });
+
+  it("Call completed samples now refuses a run still executing in another tab", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab1 = tabOver(store, registry.tab());
+    void tab1.controller.startNewRun(job("run_busy"), { onProgress: () => {} });
+    await tick();
+    await tab1.runner.calls[0]!.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    const tab2 = tabOver(store, registry.tab());
+    await expect(tab2.controller.callCompleted("run_busy", { onProgress: () => {} })).rejects.toThrow();
+    expect(tab2.runner.calls).toEqual([]);
+  });
+
+  it("Discard after a cancel leaves no OPFS files, checkpoint or directory handle", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const { controller } = await cancelAfterS1(store, registry, "run_dx");
+    await store.putDirHandle("run_dx", memoryFolder("plate", {}).handle);
+    await controller.discard("run_dx");
+    expect(await store.get("run_dx")).toBeUndefined();
+    expect(await store.getDirHandle("run_dx")).toBeUndefined();
+    expect(fs.list("twain-pwa/runs")).toEqual([]);
+  });
+
+  it("a cancel with no completed samples frees storage straight away", async () => {
+    const store = createMemoryCheckpointStore();
+    const { controller, runner } = tabOver(store, memoryLockRegistry().tab());
+    const done = controller.startNewRun(job("run_zero"), { onProgress: () => {} });
+    await tick();
+    fs.put("twain-pwa/runs/run_zero/temp-fastq/S1_R1.fastq.gz", new Uint8Array(3));
+    runner.calls[0]!.fail(abortError());
+    await expect(done).rejects.toThrow();
+    expect(await controller.completedCount("run_zero")).toBe(0);
+    expect(await store.get("run_zero")).toBeUndefined();
+    expect(fs.list("twain-pwa/runs")).toEqual([]);
+  });
+
+  it("samples whose evidence is gone drop out before the call; with none left the run is discarded", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const { controller, runner } = await cancelAfterS1(store, registry, "run_gone");
+    await opfs.deleteRunEvidence("run_gone");
+    expect(await controller.callCompleted("run_gone", { onProgress: () => {} })).toEqual({ status: "discarded" });
+    expect(runner.calls).toHaveLength(1);
+    expect(await store.get("run_gone")).toBeUndefined();
+  });
+});
