@@ -4,7 +4,7 @@ import { isOriginAllowed } from "../../lib/csp/allowed";
 import { formatBytes } from "../../lib/format";
 import { isAbortError } from "../../lib/abort";
 import { checkLinks, type LinkCheckResult } from "../../lib/cloud/linkCheck";
-import { pairParsedLinks, buildPresignedStage, type LinkCheckResults, type PresignedLinkPlan } from "../../lib/cloud/presignedStaging";
+import { buildPresignedStage, pairParsedLinks, type PresignedLinkPlan } from "../../lib/cloud/presignedStaging";
 import { parseUrlList, type UrlListParseResult } from "../../lib/cloud/urlList";
 import { presignedLinkStore } from "../../lib/remote/presignedLinkStore";
 import type { FastqSourceTabProps } from "../sourceTab";
@@ -120,35 +120,34 @@ export function PresignedLinksPanel({ onStage, onError, stagedCount }: FastqSour
     }
   };
 
-  const allResults: LinkCheckResults = results;
   const summary = useMemo(() => {
     if (!parsed) return null;
     const pairs = parsed.plan.pairs;
     const ready = pairs.filter((p) => {
-      const a = allResults.get(p.r1.url);
-      const b = allResults.get(p.r2.url);
+      const a = results.get(p.r1.url);
+      const b = results.get(p.r2.url);
       return a && b && !a.diagnosis && !b.diagnosis;
     });
     const knownBytes = ready.reduce(
-      (acc, p) => acc + (allResults.get(p.r1.url)?.size ?? 0) + (allResults.get(p.r2.url)?.size ?? 0),
+      (acc, p) => acc + (results.get(p.r1.url)?.size ?? 0) + (results.get(p.r2.url)?.size ?? 0),
       0
     );
-    const unknownSizes = ready.some((p) => allResults.get(p.r1.url)?.size == null || allResults.get(p.r2.url)?.size == null);
+    const unknownSizes = ready.some((p) => results.get(p.r1.url)?.size == null || results.get(p.r2.url)?.size == null);
     const failures: DiagnosedItem[] = pairs
       .flatMap((p) => [p.r1, p.r2])
       .flatMap((l) => {
-        const d = allResults.get(l.url)?.diagnosis;
+        const d = results.get(l.url)?.diagnosis;
         return d ? [{ name: l.fileName, diagnosis: d }] : [];
       });
     const soon = pairs
       .flatMap((p) => [p.r1, p.r2])
       .filter((l) => {
-        const r = allResults.get(l.url);
+        const r = results.get(l.url);
         return r && !r.diagnosis && r.expiryStatus === "soon";
       })
       .map((l) => l.fileName);
     return { ready, knownBytes, unknownSizes, failures, soon };
-  }, [parsed, allResults]);
+  }, [parsed, results]);
 
   const stage = () => {
     if (!parsed) return;
