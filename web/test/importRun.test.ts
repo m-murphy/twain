@@ -52,7 +52,7 @@ function memorySource(files: Map<string, Uint8Array>) {
 }
 
 /** In-memory OPFS + IndexedDB: `files` is `runId → (key → bytes)`. */
-function memoryStore(opts: { failSave?: boolean } = {}) {
+function memoryStore(opts: { failSave?: boolean; failDelete?: boolean } = {}) {
   const files = new Map<string, Map<string, Uint8Array>>();
   const saved: RunRecord[] = [];
   const put = (runId: string, key: string, bytes: Uint8Array) => {
@@ -68,6 +68,7 @@ function memoryStore(opts: { failSave?: boolean } = {}) {
       put(runId, `evidence/${sample}`, bytes);
     },
     async deleteRunFiles(runId) {
+      if (opts.failDelete) throw new Error("OPFS cleanup failed");
       files.delete(runId);
     },
     async saveRun(run) {
@@ -209,6 +210,11 @@ describe("rejected imports leave nothing behind", () => {
     await expect(importRun(memorySource(await exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
     expect(mem.files.size).toBe(0);
   });
+
+  it("surfaces the original failure when cleaning up also fails", async () => {
+    const mem = memoryStore({ failSave: true, failDelete: true });
+    await expect(importRun(memorySource(await exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
+  });
 });
 
 describe("re-call availability", () => {
@@ -242,11 +248,21 @@ describe("duplicate imports", () => {
   it("matches on source run ID and export time, not on the folder", () => {
     const manifest = { sourceRunId: SOURCE_RUN_ID, exportedAt: EXPORTED_AT };
     const dup = imported();
-    expect(findDuplicateImport([fixtureRun(), dup], manifest)).toBe(dup);
+    expect(findDuplicateImport([fixtureRun({ id: "run_unrelated" }), dup], manifest)).toBe(dup);
     expect(findDuplicateImport([dup], { ...manifest, exportedAt: "2026-12-01T00:00:00.000Z" })).toBeUndefined();
     expect(findDuplicateImport([dup], { ...manifest, sourceRunId: "run_other" })).toBeUndefined();
-    // The original run on the exporting device isn't an import.
-    expect(findDuplicateImport([fixtureRun()], manifest)).toBeUndefined();
+  });
+
+  it("treats the original run on the exporting device as a duplicate", async () => {
+    const original = fixtureRun({ id: SOURCE_RUN_ID });
+    expect(findDuplicateImport([original], { sourceRunId: SOURCE_RUN_ID, exportedAt: EXPORTED_AT })).toBe(original);
+    const asked: RunRecord[] = [];
+    const res = await importRun(
+      memorySource(await exportFiles(true)).source,
+      options(memoryStore().store, { existingRuns: [original], onDuplicate: async (r) => (asked.push(r), "open") })
+    );
+    expect(asked).toEqual([original]);
+    expect(res).toEqual({ kind: "opened", run: original });
   });
 
   it("opens the existing run without downloading the export", async () => {

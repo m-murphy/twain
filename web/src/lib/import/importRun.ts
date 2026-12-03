@@ -67,13 +67,18 @@ export class RunImportError extends Error {
   }
 }
 
-/** A run already imported from the same export (same source run and export time). */
+/**
+ * A local run this export would duplicate: an earlier import of the same export (same source run
+ * and export time), or the exported run itself, on the device that exported it.
+ */
 export function findDuplicateImport(
   runs: readonly RunRecord[],
   manifest: Pick<RunManifest, "sourceRunId" | "exportedAt">
 ): RunRecord | undefined {
   return runs.find(
-    (r) => r.importedFrom?.sourceRunId === manifest.sourceRunId && r.importedFrom.exportedAt === manifest.exportedAt
+    (r) =>
+      r.id === manifest.sourceRunId ||
+      (r.importedFrom?.sourceRunId === manifest.sourceRunId && r.importedFrom.exportedAt === manifest.exportedAt)
   );
 }
 
@@ -163,7 +168,7 @@ async function copyFiles(
 }
 
 /**
- * Imports one export. A duplicate of an earlier import asks `onDuplicate` first: "open" returns
+ * Imports one export. A duplicate (see `findDuplicateImport`) asks `onDuplicate` first: "open" returns
  * the existing run, "copy" imports a distinct run named "<name> (copy)". Throws `RunImportError`
  * for an export twain won't accept, and rethrows download or storage failures, in both cases
  * after deleting anything written.
@@ -195,7 +200,10 @@ export async function importRun(source: RunImportSource, opts: ImportRunOptions)
     await opts.store.saveRun(run);
     return { kind: "imported", run };
   } catch (err) {
-    await opts.store.deleteRunFiles(run.id);
+    // A failed cleanup must not mask the failure the user needs to see.
+    await opts.store.deleteRunFiles(run.id).catch((cleanupErr: unknown) => {
+      console.warn(`Couldn't delete the files of failed import ${run.id}`, cleanupErr);
+    });
     throw err;
   }
 }

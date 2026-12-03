@@ -116,7 +116,8 @@ export function DriveImportDialog({ existingRuns, onImported, onOpenExisting, on
               {duplicate ? (
                 <div className="alert-banner" role="alert" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <span>
-                    Already imported as <strong>{duplicate.existing.name}</strong>. Open it, or import this export again as a
+                    {duplicate.existing.importedFrom ? "Already imported as" : "This run is already in your library as"}{" "}
+                    <strong>{duplicate.existing.name}</strong>. Open it, or import this export again as a
                     separate copy?
                   </span>
                   <div style={{ display: "flex", gap: 8 }}>
