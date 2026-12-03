@@ -19,16 +19,21 @@ describe("ENA resolver", () => {
     expect(resolverRegistry.kinds()).toContain("ena");
   });
 
-  it("plans a plain public GET with the expected byte count", async () => {
+  it("plans a plain public GET with the catalog's byte count and MD5", async () => {
     for (const purpose of ["probe", "download"] as const) {
       expect(await resolverRegistry.resolve(desc, { purpose })).toEqual({
         url: desc.url,
-        expected: { bytes: 15812449 },
+        expected: { bytes: 15812449, md5: "052bbcdb980600ff9d7a8d42c72cc942" },
         displayName: "SRR11867614_1.fastq.gz",
       });
     }
     const unknownSize = await resolverRegistry.resolve({ ...desc, size: null }, { purpose: "download" });
-    expect(unknownSize.expected).toBeUndefined();
+    expect(unknownSize.expected).toEqual({ md5: "052bbcdb980600ff9d7a8d42c72cc942" });
+    const noChecks = await resolverRegistry.resolve(
+      { ...desc, size: null, expectedMd5: undefined },
+      { purpose: "download" }
+    );
+    expect(noChecks.expected).toBeUndefined();
   });
 
   it("refuses a URL off the ENA FASTQ host without retrying", async () => {

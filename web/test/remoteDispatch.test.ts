@@ -4,7 +4,8 @@ import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
 import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { defineResolver } from "../src/lib/remote/resolver";
-import type { FastqInput, GDriveRemoteFastq } from "../src/types";
+import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
+import type { EnaRemoteFastq, FastqInput, GDriveRemoteFastq } from "../src/types";
 
 const d = (name: string): GDriveRemoteFastq => ({ kind: "gdrive", fileId: name, name, size: 1 });
 type Item = { sample: string; inputs: FastqInput[] };
@@ -371,6 +372,92 @@ describe("dispatchWithResolvers: resolver failures", () => {
     });
     expect(results).toEqual([{ ok: true, value: "A_R2.fq.gz" }]);
     expect(calls.filter((c) => c === "A_R2.fq.gz")).toHaveLength(3);
+  });
+});
+
+describe("dispatchWithResolvers: per-origin concurrency cap", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const enaMate = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 10,
+  });
+  const enaItem = (acc: string): Item => ({ sample: acc, inputs: [enaMate(acc, 1), enaMate(acc, 2)] });
+  const local = (s: string): Item => ({
+    sample: s,
+    inputs: [new File(["x"], `${s}_R1.fq.gz`), new File(["x"], `${s}_R2.fq.gz`)],
+  });
+  const registry = buildResolverRegistry([createEnaResolver()]);
+  const accs = Array.from({ length: 8 }, (_, i) => `SRR10000${i}`);
+
+  /** Runs every item through a worker that holds each sample for a few ticks, tracking peaks. */
+  async function peaks(items: Item[], extra: { concurrency: number; originLimits?: Record<string, number> }) {
+    let ena = 0;
+    let all = 0;
+    const peak = { ena: 0, all: 0 };
+    const results = await dispatchWithResolvers({
+      items,
+      registry,
+      purpose: "download",
+      ...extra,
+      inputsOf: (it) => it.inputs,
+      run: async (it, ctx) => {
+        const isEna = ctx.inputs.some((x) => !(x instanceof File) && x.url.startsWith(ENA));
+        all += 1;
+        if (isEna) ena += 1;
+        peak.all = Math.max(peak.all, all);
+        peak.ena = Math.max(peak.ena, ena);
+        for (let i = 0; i < 3; i++) await tick();
+        all -= 1;
+        if (isEna) ena -= 1;
+        return it.sample;
+      },
+    });
+    return { results, peak };
+  }
+
+  it("keeps at most `limit` samples from a capped origin in flight, and completes them all", async () => {
+    const { results, peak } = await peaks(accs.map(enaItem), { concurrency: 6, originLimits: { [ENA]: 3 } });
+    expect(results.map((r) => (r.ok ? r.value : null))).toEqual(accs);
+    expect(peak.ena).toBe(3);
+  });
+
+  it("is unlimited by default", async () => {
+    const { peak } = await peaks(accs.map(enaItem), { concurrency: 6 });
+    expect(peak.ena).toBe(6);
+  });
+
+  it("doesn't cap local inputs or other origins", async () => {
+    const items = [...accs.slice(0, 4).map(enaItem), local("L1"), local("L2"), local("L3")];
+    const { results, peak } = await peaks(items, { concurrency: 6, originLimits: { [ENA]: 2 } });
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(peak.ena).toBe(2);
+    expect(peak.all).toBeGreaterThan(2);
+  });
+
+  it("rejects with AbortError when cancelled while a slot waits for its origin", async () => {
+    const ac = new AbortController();
+    const gate = deferred();
+    const run = dispatchWithResolvers({
+      items: accs.slice(0, 3).map(enaItem),
+      concurrency: 3,
+      registry,
+      purpose: "download",
+      originLimits: { [ENA]: 1 },
+      signal: ac.signal,
+      inputsOf: (it) => it.inputs,
+      run: async () => {
+        await gate.promise;
+        return 1;
+      },
+    });
+    await tick();
+    ac.abort();
+    gate.resolve();
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 

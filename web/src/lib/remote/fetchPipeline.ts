@@ -185,11 +185,15 @@ async function freshPlanFor(previous: FetchPlan, deps: PipelineDeps): Promise<Fe
   }
 }
 
-/** Runs `attempt` under `retryTransient`, fetching a fresh plan before each retry. */
+/**
+ * Runs `attempt` under `retryTransient`, fetching a fresh plan before each retry. `afterFailedAttempt`
+ * runs after every attempt that throws, before any backoff or retry.
+ */
 async function withRetries<T>(
   first: FetchPlan,
   deps: PipelineDeps,
-  attempt: (plan: FetchPlan) => Promise<T>
+  attempt: (plan: FetchPlan) => Promise<T>,
+  afterFailedAttempt?: () => Promise<void>
 ): Promise<T> {
   let plan = first;
   return retryTransient(async (n) => {
@@ -197,7 +201,12 @@ async function withRetries<T>(
       const fresh = await freshPlanFor(plan, deps);
       plan = { ...fresh, expected: fresh.expected ?? first.expected };
     }
-    return attempt(plan);
+    try {
+      return await attempt(plan);
+    } catch (err) {
+      await afterFailedAttempt?.();
+      throw err;
+    }
   }, deps);
 }
 
@@ -241,6 +250,9 @@ export async function downloadRemoteFastq(
   writer: TempFastqWriter,
   deps: PipelineDeps
 ): Promise<{ file: Blob; verification: MateVerification }> {
+  // A failed attempt's file is deleted before any retry, so a corrupt or partial download never
+  // sits in OPFS through the backoff.
+  const deleteFailedAttempt = () => writer.delete().catch(() => {});
   try {
     return await withRetries(plan, deps, async (p) => {
       const expectedMd5 = p.expected?.md5?.toLowerCase();
@@ -307,7 +319,7 @@ export async function downloadRemoteFastq(
       };
       if (digest) verification.md5 = digest;
       return { file, verification };
-    });
+    }, deleteFailedAttempt);
   } catch (err) {
     await writer.delete().catch(() => {});
     throw err;

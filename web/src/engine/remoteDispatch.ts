@@ -11,6 +11,7 @@
  *   policy as downloads (`retryTransient`). Anything else a resolver or refresh hook throws (404,
  *   a missing resolver, a plain `Error`) fails only that item; it never ends the run.
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
+ * - `originLimits` caps items in flight per fetch-plan origin (see `originLimiter.ts`).
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { isRemoteFastq, type FastqInput, type RemoteFastqFile, type RemoteFastqKind } from "../types";
@@ -23,6 +24,7 @@ import {
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
 import type { ResolvePurpose } from "../lib/remote/resolver";
 import { retryTransient, type RetryDeps } from "../lib/remote/fetchPipeline";
+import { createOriginLimiter, type OriginLimits } from "./originLimiter";
 
 export interface PausedState {
   providerKind: RemoteFastqKind;
@@ -59,6 +61,11 @@ export interface DispatchOptions<T, R> {
   isSampleFailure?(err: unknown): boolean;
   /** Backoff hooks for presign retries (tests inject a no-op sleep). */
   retry?: Omit<RetryDeps, "signal">;
+  /**
+   * Maximum items in flight per fetch-plan origin. A slot whose plans hit a full origin waits
+   * (holding its worker) until one frees up. Origins not listed are unlimited; the default is {}.
+   */
+  originLimits?: OriginLimits;
 }
 
 function needsGesture(err: unknown): err is CredentialError {
@@ -75,6 +82,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   const signal = controller.signal;
 
   const results = new Array<DispatchResult<R>>(items.length);
+  const limiter = createOriginLimiter(opts.originLimits);
   const queue = items.map((_, i) => i);
   let pause: { state: PausedState; released: Promise<void> } | null = null;
 
@@ -141,17 +149,25 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
         const inputs = await prepare(item);
         resolving = false;
         const all = opts.inputsOf(item);
-        const value = await opts.run(item, {
-          slot,
-          inputs,
-          signal,
-          freshPlan: (i) => {
-            const d = all[i];
-            if (!d || !isRemoteFastq(d)) return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
-            return resolveOne(d);
-          },
-        });
-        results[idx] = { ok: true, value };
+        const release = await limiter.acquire(
+          inputs.flatMap((x) => (x instanceof Blob ? [] : [x.url])),
+          signal
+        );
+        try {
+          const value = await opts.run(item, {
+            slot,
+            inputs,
+            signal,
+            freshPlan: (i) => {
+              const d = all[i];
+              if (!d || !isRemoteFastq(d)) return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
+              return resolveOne(d);
+            },
+          });
+          results[idx] = { ok: true, value };
+        } finally {
+          release();
+        }
       } catch (err) {
         if (signal.aborted || isAbortError(err)) throw abortError();
         if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
