@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { newRunCheckpoint, type CheckpointEntry, type CheckpointStatus } from "../src/lib/runCheckpoint";
-import { checkpointStatusLabel, classifyCheckpoints } from "../src/lib/runRecovery";
+import { checkpointStatusLabel, classifyCheckpoints, planResume, resumedChip } from "../src/lib/runRecovery";
+import type { NewRunCheckpoint } from "../src/lib/runCheckpoint";
+import type { RemoteFastqFile } from "../src/types";
 import { DEFAULT_RUN_OPTIONS } from "../src/types";
 
 const NOW = 1_000_000;
@@ -83,3 +85,62 @@ describe("checkpointStatusLabel", () => {
 });
 
 const local = { kind: "local" as const, name: "x", size: 1, lastModified: 1 };
+
+describe("planResume", () => {
+  const remote = (kind: RemoteFastqFile["kind"], name: string): RemoteFastqFile =>
+    ({
+      basespace: { kind: "basespace", fileId: name, apiBase: "https://api.basespace.illumina.com", projectId: "P" },
+      gdrive: { kind: "gdrive", fileId: name },
+      s3: { kind: "s3", connectionId: "c", endpointHost: "h", bucket: "b", key: name, region: "r", addressing: "path" },
+      presigned: { kind: "presigned", linkId: "link_x", displayUrl: `https://x.example/${name}` },
+      ena: { kind: "ena", url: `https://ftp.sra.ebi.ac.uk/${name}`, runAccession: "SRR1", mate: 1 },
+    })[kind] as RemoteFastqFile & { name: string; size: number };
+
+  /** A checkpoint with one sample per source; `done` samples completed, `failed` ones failed. */
+  function cp(stage: "demux" | "pass2", done: string[], failed: string[] = []): NewRunCheckpoint {
+    const e = entry("r");
+    if (!e.ok || e.checkpoint.job !== "new-run") throw new Error("fixture");
+    const kinds = ["local", "basespace", "gdrive", "s3", "presigned"] as const;
+    return {
+      ...e.checkpoint,
+      stage,
+      pairs: kinds.map((k) => {
+        const mate = (m: number) =>
+          k === "local" ? { ...local, name: `${k}_${m}` } : { ...remote(k, `${k}_${m}`), name: `${k}_${m}`, size: 1 };
+        return { sample: k, r1: mate(1), r2: mate(2), totalBytes: 2, detectedRole: "sample" as const };
+      }),
+      completed: Object.fromEntries(done.map((s) => [s, { demux: {} as never, evidenceByteLength: 1 }])),
+      failedSamples: failed.map((sample) => ({ sample, error: "x" })),
+    };
+  }
+
+  it("an interrupted Pass 2 checkpoint needs nothing, whatever its sources, and resumes on its own", () => {
+    const c = cp("pass2", ["local", "basespace", "gdrive", "s3"], ["presigned"]);
+    for (const online of [true, false]) {
+      expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online })).toEqual({
+        completedCount: 4,
+        totalCount: 5,
+        remaining: [],
+        requirements: [],
+        auto: true,
+      });
+    }
+  });
+
+  it("never resumes a paused Pass 2 checkpoint on its own", () => {
+    const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "presigned"]);
+    expect(planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true }).auto).toBe(false);
+  });
+
+  it("a Pass 1 checkpoint lists its remaining samples in staging order and isn't resumed automatically", () => {
+    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: cp("demux", ["gdrive"], ["s3"]) }, { online: true });
+    expect(plan).toMatchObject({ completedCount: 1, totalCount: 5, remaining: ["local", "basespace", "presigned"], auto: false });
+  });
+});
+
+describe("resumedChip", () => {
+  it("labels a resumed run's progress with what was already done", () => {
+    expect(resumedChip({ completed: 3, total: 4 })).toBe("Resumed (3/4 done)");
+    expect(resumedChip(undefined)).toBeNull();
+  });
+});

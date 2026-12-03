@@ -14,8 +14,8 @@ import {
   type InputProvider,
   type InputSourceMate,
   type InputSourceRecord,
-  type MatchedFastqPair,
 } from "../types";
+import type { LocalFileFingerprint, ResumablePair } from "./runCheckpoint";
 
 /** A worker's per-mate demux verification result. */
 export type MateResult = MateVerification & { mate: 1 | 2 };
@@ -39,7 +39,7 @@ export function assertInputSourceSecretFree(record: InputSourceRecord): void {
   }
 }
 
-function providerOf(input: FastqInput): InputProvider {
+function providerOf(input: FastqInput | LocalFileFingerprint): InputProvider {
   return isRemoteFastq(input) ? input.kind : "local";
 }
 
@@ -50,7 +50,7 @@ function providerOf(input: FastqInput): InputProvider {
  * Byte counts and MD5 come from the worker's verification results when present.
  */
 export function buildInputSources(
-  pairs: readonly MatchedFastqPair[],
+  pairs: readonly ResumablePair[],
   verification: Readonly<Record<string, readonly MateResult[]>>,
   registry: Pick<ResolverRegistry, "toInputSource">
 ): InputSourceRecord[] {

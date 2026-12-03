@@ -499,6 +499,8 @@ export interface ActiveRunProgress {
   activeWorkers: number;
   peakWasmBytes: number;
   telemetry?: LiveRunTelemetry;
+  /** Set on a run resumed from a checkpoint: samples already done when it resumed, of all samples. */
+  resumed?: { completed: number; total: number };
 }
 
 /** Provider kinds a remote FASTQ descriptor can name. Every kind is declared up front so provider
@@ -576,7 +578,8 @@ export type FastqInput = File | RemoteFastqFile;
 
 const REMOTE_KIND_SET: ReadonlySet<string> = new Set(REMOTE_FASTQ_KINDS);
 
-export function isRemoteFastq(input: FastqInput): input is RemoteFastqFile {
+/** True for a remote descriptor; false for a local `File` (or a stored local fingerprint). */
+export function isRemoteFastq(input: unknown): input is RemoteFastqFile {
   if (typeof File !== "undefined" && input instanceof File) return false;
   return (
     typeof input === "object" &&

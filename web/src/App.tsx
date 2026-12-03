@@ -76,6 +76,7 @@ import {
   deleteRunTempFastqs,
   inspectTwainStorage,
   listRunDirIds,
+  verifyRunEvidence,
   readRunOutputText,
   requestPersistentStorage,
   sweepOrphanedTwainStorage,
@@ -120,6 +121,16 @@ type QueuedJob =
       priorId: string | null;
       priorLabel: string;
       options: RunOptions;
+    }
+  | {
+      queueId: string;
+      /** An interrupted checkpoint that continues on its own (startup recovery). */
+      kind: "resume";
+      runId: string;
+      runName: string;
+      sampleCount: number;
+      panelLabel: string;
+      priorLabel: string;
     };
 
 function getInitialTheme(): "light" | "dark" {
@@ -253,6 +264,8 @@ export function App() {
     standalone: isStandalonePwa(),
   }));
 
+  const customPanelsRef = useRef<CustomPanelRecord[]>(customPanels);
+  customPanelsRef.current = customPanels;
   /** Owns this tab's run lifecycle: checkpoints, run leases and startup recovery. */
   const controller = useMemo(
     () =>
@@ -260,8 +273,25 @@ export function App() {
         store: idbCheckpointStore,
         leases: createRunLeases({ locks: browserLockManager(), heartbeat: (id) => idbCheckpointStore.touch(id) }),
         runNewRun: executeNewRun,
-        files: { deleteRunFiles, deleteRunEvidence, deleteRunTempFastqs, listRunDirIds },
+        files: { deleteRunFiles, deleteRunEvidence, deleteRunTempFastqs, listRunDirIds, verifyRunEvidence },
         savedRunIds: async () => new Set(await listRunIds()),
+        resolveRun: async (cp) => {
+          let panel: MergedPanelPayload;
+          if (cp.panel.isCustom) {
+            const found = customPanelsRef.current.find((c) => c.id === cp.panel.id);
+            if (!found) throw new Error(`Custom panel '${cp.panel.label}' is no longer in local storage.`);
+            panel = buildCustomPanelPayload(found);
+          } else {
+            panel = resolvePresetPanel(cp.panel.id);
+          }
+          if (!cp.prior) return { panel, prior: null };
+          const ref = cp.prior;
+          const prior =
+            priorsRef.current.find((p) => p.id === ref.id) ??
+            priorsRef.current.find((p) => p.contentHash === ref.contentHash);
+          if (!prior) throw new Error(`Prior '${ref.name}' is no longer in local storage.`);
+          return { panel, prior };
+        },
       }),
     []
   );
@@ -497,9 +527,37 @@ export function App() {
         const recovered = await controller.recover().catch(() => [] as ClassifiedCheckpoint[]);
         setCheckpoints(recovered);
         setCheckpointsReady(true);
+        // Interrupted runs that need nothing from the user continue one at a time, oldest first,
+        // ahead of anything queued since.
+        const autoIds = await controller.autoResumable().catch(() => [] as string[]);
+        const resumeJobs = autoIds.flatMap((runId, idx): QueuedJob[] => {
+          const cp = recovered.find((c) => c.runId === runId)?.checkpoint;
+          if (cp?.job !== "new-run") return [];
+          return [
+            {
+              queueId: `resume_${Date.now()}_${idx}`,
+              kind: "resume",
+              runId,
+              runName: cp.runName,
+              sampleCount: cp.pairs.length,
+              panelLabel: cp.panel.label,
+              priorLabel: cp.prior ? cp.prior.name : "No prior",
+            },
+          ];
+        });
+        if (resumeJobs.length > 0) {
+          setQueue((prev) => [...resumeJobs, ...prev]);
+          notify(
+            resumeJobs.length === 1
+              ? `Resuming ${resumeJobs[0]!.runName}, which was interrupted while calling`
+              : `Resuming ${resumeJobs.length} interrupted runs, one at a time`
+          );
+        }
         const current = parseAppLocation(window.location.hash, window.history.state);
         const latest: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
-        if (!current.hasExplicitHash) {
+        if (resumeJobs.length > 0 && (!current.hasExplicitHash || current.state.route.kind === "running")) {
+          navigateRoute({ kind: "running" }, "replace");
+        } else if (!current.hasExplicitHash) {
           const defaultRoute: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
           navigateRoute(defaultRoute, "replace");
         } else if (
@@ -651,9 +709,40 @@ export function App() {
       setPausedRun(p);
     };
 
+    const finishNewRun = async (record: RunRecord) => {
+      const nextRuns = [record, ...runsRef.current.filter((r) => r.id !== record.id)];
+      setRuns(nextRuns);
+      await refreshStorage(nextRuns);
+      const failed = record.failedSamples?.length ?? 0;
+      notify(
+        failed > 0
+          ? `${record.name} complete (${record.sampleNames.length} samples; ${failed} failed to download: ${record.failedSamples![0]!.error})`
+          : `${record.name} complete (${record.sampleNames.length} samples)`
+      );
+      if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+        commitNav(
+          { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
+          "replace"
+        );
+      }
+    };
+
     void (async () => {
       try {
-        if (job.kind === "new-run") {
+        if (job.kind === "resume") {
+          const outcome = await controller.resume(job.runId, {
+            signal: ac.signal,
+            onProgress: (p) => setActiveRun(p),
+            onPause,
+          });
+          if (outcome.status === "completed") {
+            await finishNewRun(outcome.record);
+          } else {
+            notify(
+              `${job.runName} can't continue straight into calling: ${outcome.plan.remaining.length} finished sample(s) need processing again`
+            );
+          }
+        } else if (job.kind === "new-run") {
           const record = await controller.startNewRun(
             {
               runId: job.runId,
@@ -667,21 +756,7 @@ export function App() {
             },
             { signal: ac.signal, onProgress: (p) => setActiveRun(p), onPause }
           );
-          const nextRuns = [record, ...runsRef.current];
-          setRuns(nextRuns);
-          await refreshStorage(nextRuns);
-          const failed = record.failedSamples?.length ?? 0;
-          notify(
-            failed > 0
-              ? `${record.name} complete (${record.sampleNames.length} samples; ${failed} failed to download: ${record.failedSamples![0]!.error})`
-              : `${record.name} complete (${record.sampleNames.length} samples)`
-          );
-          if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
-            commitNav(
-              { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
-              "replace"
-            );
-          }
+          await finishNewRun(record);
         } else {
           const targetRun = runsRef.current.find((r) => r.id === job.runId);
           if (!targetRun) {
@@ -744,6 +819,15 @@ export function App() {
               sampleCount: j.pairs.length,
               panelLabel: j.panel.selection.label,
               priorLabel: j.prior ? j.prior.name : "No prior",
+            }
+          : j.kind === "resume"
+          ? {
+              queueId: j.queueId,
+              kind: "new-run",
+              runName: `${j.runName} (resume)`,
+              sampleCount: j.sampleCount,
+              panelLabel: j.panelLabel,
+              priorLabel: j.priorLabel,
             }
           : {
               queueId: j.queueId,
@@ -1132,6 +1216,32 @@ export function App() {
     [checkpoints, controller, refreshCheckpoints, refreshStorage, notify]
   );
 
+  /** Queues a checkpoint to continue in this tab (the controller verifies and plans it first). */
+  const handleResumeCheckpoint = useCallback(
+    (runId: string) => {
+      const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
+      if (cp?.job !== "new-run") return;
+      setQueue((prev) =>
+        prev.some((j) => j.kind === "resume" && j.runId === runId)
+          ? prev
+          : [
+              ...prev,
+              {
+                queueId: `resume_${Date.now()}`,
+                kind: "resume",
+                runId,
+                runName: cp.runName,
+                sampleCount: cp.pairs.length,
+                panelLabel: cp.panel.label,
+                priorLabel: cp.prior ? cp.prior.name : "No prior",
+              },
+            ]
+      );
+      navigateRoute({ kind: "running" });
+    },
+    [checkpoints, navigateRoute]
+  );
+
   const handleRunImported = useCallback(
     async (run: RunRecord) => {
       setDriveImportOpen(false);
@@ -1252,6 +1362,11 @@ export function App() {
   }, [activeQcProfile.name, notify]);
 
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
+  // A checkpoint waiting to auto-resume is listed with the queue, not as interrupted.
+  const sidebarCheckpoints = useMemo(() => {
+    const resuming = new Set(queue.flatMap((j) => (j.kind === "resume" ? [j.runId] : [])));
+    return resuming.size === 0 ? checkpoints : checkpoints.filter((c) => !resuming.has(c.runId));
+  }, [checkpoints, queue]);
   const selectedCheckpoint =
     route.kind === "checkpoint" ? checkpoints.find((c) => c.runId === route.runId) ?? null : null;
   const pageWidth =
@@ -1289,7 +1404,7 @@ export function App() {
         runs={evaluatedRuns}
         activeRun={activeRun}
         queuedRuns={queuedSummaries}
-        checkpoints={checkpoints}
+        checkpoints={sidebarCheckpoints}
         storageUsageBytes={storageInfo.twainTotalBytes}
         theme={theme}
         updateAvailable={updateState.updateAvailable}
@@ -1387,6 +1502,7 @@ export function App() {
               key={selectedCheckpoint.runId}
               checkpoint={selectedCheckpoint}
               onDiscard={handleDiscardCheckpoint}
+              onResume={handleResumeCheckpoint}
             />
           )}
 

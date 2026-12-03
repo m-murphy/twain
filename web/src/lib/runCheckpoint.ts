@@ -47,6 +47,12 @@ export interface CheckpointPair {
   inputSourceHints?: Record<string, string>;
 }
 
+/**
+ * A pair as the runner takes it: staged with live inputs, or as stored in a checkpoint (local mates
+ * fingerprinted). Stored pairs are allowed only for samples a resume already completed or failed.
+ */
+export type ResumablePair = MatchedFastqPair | CheckpointPair;
+
 export interface CompletedSample {
   demux: DemuxSummary;
   /** Byte length of the `.tpe1` as written; resume checks the file against this. */
@@ -64,6 +70,14 @@ export interface CheckpointPriorRef {
 export interface FailedSample {
   sample: string;
   error: string;
+}
+
+/** What a resumed run carries over from earlier sessions (the runner's `resume` option). */
+export interface RunResume {
+  completed: Record<string, CompletedSample>;
+  failedSamples: FailedSample[];
+  /** Demux time already spent in earlier sessions. */
+  demuxElapsedMs: number;
 }
 
 interface CheckpointBase {
@@ -201,8 +215,30 @@ export function withFailed(cp: RunCheckpoint, sample: string, error: string, now
   };
 }
 
-export function withStage(cp: RunCheckpoint, stage: CheckpointStage, now: number): RunCheckpoint {
-  return { ...requireNewRun(cp), stage, updatedAt: now };
+/** Moves to `stage`; entering Pass 2 also records the demux time summed across sessions. */
+export function withStage(cp: RunCheckpoint, stage: CheckpointStage, now: number, demuxElapsedMs?: number): RunCheckpoint {
+  return { ...requireNewRun(cp), stage, ...(demuxElapsedMs !== undefined ? { demuxElapsedMs } : {}), updatedAt: now };
+}
+
+/**
+ * Samples whose `.tpe1` turned out missing or damaged go back to remaining, and the run drops back
+ * to Pass 1 so they are processed again.
+ */
+export function withEvidenceMissing(cp: RunCheckpoint, samples: readonly string[], now: number): RunCheckpoint {
+  const c = requireNewRun(cp);
+  if (samples.length === 0) return c;
+  const drop = new Set(samples);
+  return {
+    ...c,
+    stage: "demux",
+    completed: Object.fromEntries(Object.entries(c.completed).filter(([s]) => !drop.has(s))),
+    updatedAt: now,
+  };
+}
+
+/** The runner's `resume` option for a checkpoint. */
+export function resumeOf(cp: NewRunCheckpoint): RunResume {
+  return { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs };
 }
 
 export function withStatus(cp: RunCheckpoint, status: CheckpointStatus, now: number): RunCheckpoint {

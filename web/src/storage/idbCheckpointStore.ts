@@ -52,7 +52,7 @@ export const idbCheckpointStore: CheckpointStore = {
   },
   patchCompleted: (runId, sample, done) => patchCheckpointTx(runId, patches.completed(sample, done)),
   patchFailed: (runId, sample, error) => patchCheckpointTx(runId, patches.failed(sample, error)),
-  setStage: (runId, stage) => patchCheckpointTx(runId, patches.stage(stage)),
+  setStage: (runId, stage, demuxElapsedMs) => patchCheckpointTx(runId, patches.stage(stage, demuxElapsedMs)),
   setStatus: (runId, status) => patchCheckpointTx(runId, patches.status(status)),
   touch: (runId) => patchCheckpointTx(runId, patches.touch()),
   async putDirHandle(runId, handle) {
