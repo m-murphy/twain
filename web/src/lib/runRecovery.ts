@@ -3,7 +3,13 @@
  * what each one is right now; `planResume`, `rebindLocal` and `rebindPresigned` (tickets 03–10)
  * say what resuming one needs.
  */
-import { checkpointProgress, type CheckpointEntry, type RunCheckpoint } from "./runCheckpoint";
+import {
+  checkpointProgress,
+  type CheckpointEntry,
+  type CheckpointInput,
+  type NewRunCheckpoint,
+  type RunCheckpoint,
+} from "./runCheckpoint";
 import { HEARTBEAT_STALE_MS } from "./runLease";
 
 export type CheckpointState =
@@ -86,6 +92,13 @@ export interface ResumeEnv {
   online: boolean;
 }
 
+export type BlockedReason = Extract<ResumeRequirement, { kind: "blocked" }>["reason"];
+
+/** What the caller found out about one checkpoint outside the planner (its panel and prior still exist). */
+export interface CheckpointFacts {
+  blocked?: BlockedReason | null;
+}
+
 export interface ResumePlan {
   completedCount: number;
   totalCount: number;
@@ -93,37 +106,126 @@ export interface ResumePlan {
   remaining: string[];
   /** Unmet requirements; they only ever cover remaining samples. */
   requirements: ResumeRequirement[];
-  /** Resume without a click (interrupted, and nothing needed but possibly the network). */
+  /**
+   * Resume without a click: interrupted, and nothing needed but possibly the network (it then
+   * waits for the browser to come online).
+   */
   auto: boolean;
 }
 
 /** A readable checkpoint with its classified state. */
 export type PlannableCheckpoint = Extract<ClassifiedCheckpoint, { checkpoint: RunCheckpoint }>;
 
+type SourceRequirement = Exclude<ResumeRequirement, { kind: "online" } | { kind: "blocked" }>;
+type SourceNeed = SourceRequirement extends infer R ? (R extends { samples: string[] } ? Omit<R, "samples"> : never) : never;
+
+/** The requirement a remaining sample's source adds, or `null` when the checkpoint holds all it needs. */
+function sourceRequirement(input: CheckpointInput, cp: NewRunCheckpoint): SourceNeed | "online" | null {
+  switch (input.kind) {
+    case "local":
+      return { kind: cp.localSource === "directory-handle" ? "local-permission" : "local-reselect" };
+    case "basespace":
+    case "gdrive":
+    case "s3":
+      return { kind: "reconnect", provider: input.kind };
+    case "presigned":
+      return { kind: "presigned-repaste" };
+    case "ena":
+      return "online";
+    default:
+      return null;
+  }
+}
+
+const requirementKey = (r: SourceNeed) => (r.kind === "reconnect" ? `reconnect:${r.provider}` : r.kind);
+
 /**
- * What resuming a checkpoint needs. A Pass 2 checkpoint has every sample's evidence on disk, so it
- * needs nothing whatever its sources. Pass 1 requirements (and Pass 1 auto-resume) arrive in 04.
+ * What resuming a checkpoint needs. Requirements cover only remaining samples: completed samples
+ * have their evidence on disk, so a Pass 2 checkpoint needs nothing whatever its sources. ENA URLs
+ * are public, so an ENA sample only needs the network; every other source needs the user (local
+ * files are gone, credentials and signed URLs died with the tab). One requirement per unmet source,
+ * in order of first appearance.
  */
-export function planResume(c: PlannableCheckpoint, _env: ResumeEnv): ResumePlan {
+export function planResume(c: PlannableCheckpoint, env: ResumeEnv, facts: CheckpointFacts = {}): ResumePlan {
   const cp = c.checkpoint;
   if (cp.job !== "new-run") {
     return { completedCount: 0, totalCount: 0, remaining: [], requirements: [], auto: false };
   }
   const { completed, total } = checkpointProgress(cp);
   const failed = new Set(cp.failedSamples.map((f) => f.sample));
-  const remaining = cp.pairs.map((p) => p.sample).filter((s) => !cp.completed[s] && !failed.has(s));
+  const remainingPairs = cp.pairs.filter((p) => !cp.completed[p.sample] && !failed.has(p.sample));
   const requirements: ResumeRequirement[] = [];
-  const pass2 = cp.stage === "pass2";
+  if (facts.blocked) requirements.push({ kind: "blocked", reason: facts.blocked });
+  const bySource = new Map<string, SourceRequirement>();
+  let needsNetwork = false;
+  for (const pair of remainingPairs) {
+    for (const input of [pair.r1, pair.r2]) {
+      const need = sourceRequirement(input, cp);
+      if (need === "online") {
+        needsNetwork = true;
+        continue;
+      }
+      if (!need) continue;
+      const key = requirementKey(need);
+      const existing = bySource.get(key);
+      if (!existing) {
+        const req = { ...need, samples: [pair.sample] } as SourceRequirement;
+        bySource.set(key, req);
+        requirements.push(req);
+      } else if (!existing.samples.includes(pair.sample)) {
+        existing.samples.push(pair.sample);
+      }
+    }
+  }
+  if (needsNetwork && !env.online) requirements.push({ kind: "online" });
   return {
     completedCount: completed,
     totalCount: total,
-    remaining,
+    remaining: remainingPairs.map((p) => p.sample),
     requirements,
-    auto: c.state === "interrupted" && pass2 && remaining.length === 0 && requirements.every((r) => r.kind === "online"),
+    auto: c.state === "interrupted" && requirements.every((r) => r.kind === "online"),
   };
 }
 
 /** The run progress chip for a run resumed from a checkpoint ("Resumed (N/M done)"), else `null`. */
 export function resumedChip(resumed: { completed: number; total: number } | undefined): string | null {
   return resumed ? `Resumed (${resumed.completed}/${resumed.total} done)` : null;
+}
+
+const PROVIDER_LABELS: Record<Extract<ResumeRequirement, { kind: "reconnect" }>["provider"], string> = {
+  basespace: "BaseSpace",
+  gdrive: "Google Drive",
+  s3: "S3",
+};
+
+const samplesPhrase = (n: number) => `${n} remaining sample${n === 1 ? "" : "s"}`;
+
+/** What the resume card says a requirement needs from the user. */
+export function requirementMessage(r: ResumeRequirement): string {
+  switch (r.kind) {
+    case "online":
+      return "Waiting for network";
+    case "reconnect":
+      return `Reconnect ${PROVIDER_LABELS[r.provider]} to download the ${samplesPhrase(r.samples.length)}.`;
+    case "local-permission":
+      return `Allow access to the staged folder to read the ${samplesPhrase(r.samples.length)}.`;
+    case "local-reselect":
+      return `Re-select the folder to resume the ${samplesPhrase(r.samples.length)}.`;
+    case "presigned-repaste":
+      return `Re-paste links to resume the ${samplesPhrase(r.samples.length)}.`;
+    case "blocked":
+      return "Can't resume.";
+  }
+}
+
+/** Why a blocked checkpoint can't resume ("Can't resume: …"). */
+export function blockedMessage(reason: BlockedReason, cp: RunCheckpoint): string {
+  switch (reason) {
+    case "panel-missing":
+      return cp.job === "new-run" ? `the custom panel '${cp.panel.label}' was deleted` : "its custom panel was deleted";
+    case "prior-missing":
+      return cp.job === "new-run" && cp.prior ? `the prior '${cp.prior.name}' was deleted` : "its prior was deleted";
+    case "target-run-missing":
+      return "the run it re-calls was deleted";
+  }
 }

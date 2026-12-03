@@ -573,9 +573,14 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     DOWNLOAD_ORIGIN_LIMITS
   );
 
-  const totalDemuxBytes = Math.max(1, pending.reduce((acc, p) => acc + p.totalBytes, 0));
+  // A resume counts the carried samples' bytes as done, so the bar and ETA pick up where they were.
+  const carriedPairs = candidatePairs.filter((p) => carriedDone(p.sample));
+  const carriedBytes = carriedPairs.reduce((acc, p) => acc + p.totalBytes, 0);
+  const carriedEvidenceBytes = carriedPairs.reduce((acc, p) => acc + resume!.completed[p.sample]!.demux.evidence_bytes, 0);
+  const totalDemuxBytes = Math.max(1, carriedBytes + pending.reduce((acc, p) => acc + p.totalBytes, 0));
   const eta = new BatchEtaTracker({
     totalDemuxBytes,
+    alreadyDone: { bytes: carriedBytes, samples: carriedPairs.length, evidenceBytes: carriedEvidenceBytes },
     sampleCount: candidatePairs.length,
     workerCount,
     demuxWorkerCount: demuxWorkers,
@@ -648,8 +653,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     const tDemux0 = performance.now();
     const pairs = candidatePairs;
     let demuxDone = candidatePairs.length - pending.length;
-    let completedBytes = 0;
-    let evidenceBytesSoFar = 0;
+    let completedBytes = carriedBytes;
+    let evidenceBytesSoFar = carriedEvidenceBytes;
     const inFlightBytes = new Float64Array(workerCount);
     const sumInFlight = () => {
       let s = 0;
@@ -674,11 +679,12 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     });
 
     if (indexedScheduled.length > 0) {
+      const startSnap = eta.updateDemux({ bytesReadTotal: completedBytes, samplesDone: demuxDone, evidenceBytesSoFar });
       emit(
         "demux",
         demuxDone,
         pairs.length,
-        1,
+        startSnap.percent,
         resumedFrom
           ? `Resuming ${indexedScheduled.length} remaining samples across ${demuxWorkers} workers…`
           : `Starting ${pairs.length} samples across ${demuxWorkers} workers…`,

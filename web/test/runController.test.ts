@@ -5,13 +5,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecuteNewRunArgs } from "../src/engine/runner";
 import { abortError } from "../src/lib/abort";
-import { createRunController, type NewRunJob, type RunControllerDeps } from "../src/lib/runController";
+import { createRunController, RunInputsMissingError, type NewRunJob, type RunControllerDeps } from "../src/lib/runController";
 import { checkpointProgress, type RunCheckpoint } from "../src/lib/runCheckpoint";
 import { createRunLeases } from "../src/lib/runLease";
 import type { MergedPanelPayload } from "../src/panels/catalog";
 import { createMemoryCheckpointStore, type MemoryCheckpointStore } from "../src/storage/checkpointStore";
 import * as opfs from "../src/storage/opfs";
-import { DEFAULT_RUN_OPTIONS, type DemuxSummary, type MatchedFastqPair, type RunRecord } from "../src/types";
+import { DEFAULT_RUN_OPTIONS, type DemuxSummary, type EnaRemoteFastq, type MatchedFastqPair, type RunRecord } from "../src/types";
 import { memoryLockRegistry } from "./fixtures/memoryLocks";
 import { memoryOpfs, type MemoryOpfs } from "./fixtures/memoryOpfs";
 
@@ -80,7 +80,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function tabOver(store: MemoryCheckpointStore, locks: ReturnType<ReturnType<typeof memoryLockRegistry>["tab"]> | undefined, saved = new Set<string>()) {
+function tabOver(
+  store: MemoryCheckpointStore,
+  locks: ReturnType<ReturnType<typeof memoryLockRegistry>["tab"]> | undefined,
+  saved = new Set<string>(),
+  extra: Partial<RunControllerDeps> = {}
+) {
   const runner = fakeRunner();
   const deps: RunControllerDeps = {
     store,
@@ -89,6 +94,8 @@ function tabOver(store: MemoryCheckpointStore, locks: ReturnType<ReturnType<type
     files: opfs,
     savedRunIds: async () => new Set([...saved, ...runner.saved]),
     resolveRun: async () => ({ panel, prior: null }),
+    online: () => true,
+    ...extra,
   };
   return { controller: createRunController(deps), runner };
 }
@@ -383,5 +390,174 @@ describe("auto-resuming interrupted Pass 2 runs", () => {
     const tab2 = tabOver(store, registry.tab());
     expect(await tab2.controller.autoResumable()).toEqual([]);
     await expect(tab2.controller.resume("run_live", { onProgress: () => {} })).rejects.toThrow(/another tab/);
+  });
+});
+
+describe("resuming interrupted Pass 1 runs", () => {
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 5,
+  });
+  const enaPair = (sample: string): MatchedFastqPair => ({ sample, r1: ena(sample, 1), r2: ena(sample, 2), totalBytes: 10, detectedRole: "sample" });
+
+  /** Starts a run, finishes Pass 1 for `done` (evidence on disk), fails `failed`, then kills the tab mid-demux. */
+  async function interruptInPass1(
+    store: MemoryCheckpointStore,
+    registry: ReturnType<typeof memoryLockRegistry>,
+    runId: string,
+    pairs: MatchedFastqPair[],
+    done: string[],
+    failed: string[] = []
+  ) {
+    const locks = registry.tab();
+    const tab = tabOver(store, locks);
+    void tab.controller.startNewRun(job(runId, { pairs }), { onProgress: () => {} });
+    await tick();
+    const sink = tab.runner.calls[0]!.args.checkpoint!;
+    for (const s of done) {
+      fs.put(`twain-pwa/runs/${runId}/evidence/${s}.tpe1`, new Uint8Array(9));
+      await sink.patchCompleted(s, { demux: demux(s), evidenceByteLength: 9 });
+    }
+    for (const s of failed) await sink.patchFailed(s, "HTTP 404");
+    locks.kill();
+  }
+
+  it("an interrupted ENA run continues on its own with the remaining samples' stored descriptors", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const pairs = ["E1", "E2", "E3", "E4", "E5"].map(enaPair);
+    await interruptInPass1(store, registry, "run_ena", pairs, ["E1", "E2", "E3"], ["E4"]);
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    await controller.recover();
+    expect(await controller.autoResumable()).toEqual(["run_ena"]);
+    const done = controller.resume("run_ena", { onProgress: () => {} });
+    await tick();
+    await tick();
+
+    const args = runner.calls[0]!.args;
+    expect(args.pairs.map((p) => p.sample)).toEqual(["E1", "E2", "E3", "E4", "E5"]);
+    expect(args.pairs[4]!.r1).toMatchObject({ kind: "ena", url: expect.stringContaining("E5_1.fastq.gz") });
+    expect(Object.keys(args.resume!.completed)).toEqual(["E1", "E2", "E3"]);
+    expect(args.resume!.failedSamples).toEqual([{ sample: "E4", error: "HTTP 404" }]);
+    await runner.calls[0]!.finish();
+    expect(await done).toEqual({ status: "completed", record: record("run_ena") });
+  });
+
+  it("offline, an interrupted ENA run waits for the network under its lease and starts once online", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_off", ["E1", "E2"].map(enaPair), ["E1"]);
+
+    let online = false;
+    let comeOnline!: () => void;
+    const { controller, runner } = tabOver(store, registry.tab(), new Set(), {
+      online: () => online,
+      whenOnline: () => new Promise<void>((r) => (comeOnline = r)),
+    });
+    expect(await controller.autoResumable()).toEqual(["run_off"]);
+    expect(await controller.plan("run_off")).toMatchObject({ requirements: [{ kind: "online" }], auto: true });
+    const waiting: Array<string | null> = [];
+    const done = controller.resume("run_off", { onProgress: () => {}, onWaiting: (w) => waiting.push(w) });
+    for (let i = 0; i < 5; i++) await tick();
+
+    expect(waiting).toEqual(["network"]);
+    expect(runner.calls).toEqual([]);
+    expect(registry.heldNames()).toEqual(["twain-run:run_off"]);
+    expect(await stored(store, "run_off")).toMatchObject({ failedSamples: [] });
+
+    online = true;
+    comeOnline();
+    for (let i = 0; i < 5; i++) await tick();
+    expect(waiting).toEqual(["network", null]);
+    expect(runner.calls.map((c) => c.args.runId)).toEqual(["run_off"]);
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+  });
+
+  it("cancelling while waiting for the network keeps the checkpoint", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_wait", ["E1", "E2"].map(enaPair), ["E1"]);
+    const { controller } = tabOver(store, registry.tab(), new Set(), {
+      online: () => false,
+      whenOnline: (signal) => new Promise<void>((_, reject) => signal?.addEventListener("abort", () => reject(abortError()))),
+    });
+    const ac = new AbortController();
+    const done = controller.resume("run_wait", { onProgress: () => {}, signal: ac.signal });
+    await tick();
+    ac.abort();
+    await expect(done).rejects.toThrow(/cancelled/i);
+    expect(await stored(store, "run_wait")).toBeDefined();
+    expect(registry.heldNames()).toEqual([]);
+  });
+
+  it("a deleted custom panel or prior blocks the resume and leaves only Discard", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_gone", ["E1", "E2"].map(enaPair), ["E1"]);
+    const { controller, runner } = tabOver(store, registry.tab(), new Set(), {
+      resolveRun: async () => {
+        throw new RunInputsMissingError("prior-missing", "Prior 'Lab prior' is no longer in local storage.");
+      },
+    });
+    expect(await controller.autoResumable()).toEqual([]);
+    expect(await controller.plan("run_gone")).toMatchObject({ requirements: [{ kind: "blocked", reason: "prior-missing" }], auto: false });
+    expect(await controller.resume("run_gone", { onProgress: () => {} })).toMatchObject({
+      status: "needs-input",
+      unmet: [{ kind: "blocked", reason: "prior-missing" }],
+    });
+    expect(runner.calls).toEqual([]);
+    await controller.discard("run_gone");
+    expect(await store.get("run_gone")).toBeUndefined();
+  });
+
+  it("a run that needs the user isn't resumed without bindings, and runs with the live inputs it's given", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_local", [localPair("S1"), localPair("S2"), localPair("S3")], ["S1"]);
+    const { controller, runner } = tabOver(store, registry.tab());
+    expect(await controller.autoResumable()).toEqual([]);
+
+    const s2 = localPair("S2");
+    const partial = await controller.resume("run_local", { onProgress: () => {} }, { inputs: new Map([["S2", s2]]) });
+    expect(partial).toMatchObject({ status: "needs-input", unmet: [{ kind: "local-reselect", samples: ["S3"] }] });
+    expect(runner.calls).toEqual([]);
+
+    const s3 = localPair("S3");
+    const done = controller.resume("run_local", { onProgress: () => {} }, { inputs: new Map([["S2", s2], ["S3", s3]]) });
+    for (let i = 0; i < 5; i++) await tick();
+    const args = runner.calls[0]!.args;
+    expect(args.pairs[0]!.r1).toMatchObject({ kind: "local", name: "S1_R1.fastq.gz" });
+    expect(args.pairs[1]!.r1).toBe(s2.r1);
+    expect(args.pairs[2]!.r2).toBe(s3.r2);
+    expect(Object.keys(args.resume!.completed)).toEqual(["S1"]);
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+  });
+
+  it("a reconnected provider meets its requirement", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const gd = (sample: string): MatchedFastqPair => ({
+      sample, totalBytes: 2, detectedRole: "sample",
+      r1: { kind: "gdrive", fileId: `${sample}a`, name: `${sample}_R1.fastq.gz`, size: 1 },
+      r2: { kind: "gdrive", fileId: `${sample}b`, name: `${sample}_R2.fastq.gz`, size: 1 },
+    });
+    await interruptInPass1(store, registry, "run_gd", [gd("G1"), gd("G2")], ["G1"]);
+    const { controller, runner } = tabOver(store, registry.tab());
+    expect(await controller.resume("run_gd", { onProgress: () => {} })).toMatchObject({
+      status: "needs-input",
+      unmet: [{ kind: "reconnect", provider: "gdrive", samples: ["G2"] }],
+    });
+    const done = controller.resume("run_gd", { onProgress: () => {} }, { reconnected: ["gdrive"] });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(runner.calls[0]!.args.pairs[1]!.r1).toMatchObject({ kind: "gdrive", fileId: "G2a" });
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
   });
 });

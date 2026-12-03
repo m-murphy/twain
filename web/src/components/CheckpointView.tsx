@@ -1,11 +1,19 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { checkpointProgress } from "../lib/runCheckpoint";
-import { checkpointStatusLabel, type ClassifiedCheckpoint } from "../lib/runRecovery";
+import {
+  blockedMessage,
+  checkpointStatusLabel,
+  requirementMessage,
+  type ClassifiedCheckpoint,
+  type ResumePlan,
+} from "../lib/runRecovery";
 
 interface CheckpointViewProps {
   checkpoint: ClassifiedCheckpoint;
   onDiscard: (runId: string) => Promise<void>;
-  /** Continues the run in this tab. Offered for interrupted Pass 2 runs (Pass 1 arrives in 04). */
+  /** What resuming needs now (re-asked when the checkpoint changes or the network comes and goes). */
+  loadPlan?: (runId: string) => Promise<ResumePlan | null>;
+  /** Continues the run in this tab. Offered when nothing but the network is missing. */
   onResume?: (runId: string) => void;
 }
 
@@ -27,15 +35,44 @@ function explanation(c: ClassifiedCheckpoint): string {
 }
 
 /** The resume card for a paused, interrupted or unreadable run checkpoint. */
-export function CheckpointView({ checkpoint: c, onDiscard, onResume }: CheckpointViewProps) {
+export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }: CheckpointViewProps) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [plan, setPlan] = useState<ResumePlan | null>(null);
+  const [networkTick, setNetworkTick] = useState(0);
   const { chip } = checkpointStatusLabel(c);
   const cp = c.checkpoint;
   const progress = cp ? checkpointProgress(cp) : null;
   const canDiscard = c.state !== "running-elsewhere";
-  const canResume = Boolean(onResume) && c.state === "interrupted" && cp?.job === "new-run" && cp.stage === "pass2";
+  const resumable = c.state === "interrupted" || c.state === "paused";
+
+  useEffect(() => {
+    const bump = () => setNetworkTick((t) => t + 1);
+    window.addEventListener("online", bump);
+    window.addEventListener("offline", bump);
+    return () => {
+      window.removeEventListener("online", bump);
+      window.removeEventListener("offline", bump);
+    };
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    setPlan(null);
+    if (!loadPlan || !resumable) return;
+    loadPlan(c.runId)
+      .then((p) => live && setPlan(p))
+      .catch(() => live && setPlan(null));
+    return () => {
+      live = false;
+    };
+  }, [loadPlan, c.runId, cp?.updatedAt, resumable, networkTick]);
+
+  const blocked = plan?.requirements.find((r) => r.kind === "blocked");
+  const waitingForNetwork = Boolean(plan?.requirements.some((r) => r.kind === "online"));
+  const userSteps = plan?.requirements.filter((r) => r.kind !== "online" && r.kind !== "blocked") ?? [];
+  const canResume = Boolean(onResume) && resumable && plan !== null && !blocked && userSteps.length === 0;
 
   const discard = async () => {
     setBusy(true);
@@ -75,6 +112,19 @@ export function CheckpointView({ checkpoint: c, onDiscard, onResume }: Checkpoin
         )}
         {cp?.job === "recall" && <div style={{ fontSize: 13 }}>Re-call of a saved run.</div>}
         <div style={{ fontSize: 13, color: "var(--fg-2)" }}>{explanation(c)}</div>
+        {blocked && blocked.kind === "blocked" && cp && (
+          <div className="alert-banner err">Can't resume: {blockedMessage(blocked.reason, cp)}. You can only discard it.</div>
+        )}
+        {!blocked && userSteps.length > 0 && (
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
+            {userSteps.map((r) => (
+              <li key={r.kind === "reconnect" ? `${r.kind}:${r.provider}` : r.kind}>{requirementMessage(r)}</li>
+            ))}
+          </ul>
+        )}
+        {!blocked && waitingForNetwork && (
+          <div style={{ fontSize: 13 }}>Waiting for network: the remaining ENA downloads continue once you're online.</div>
+        )}
 
         {canDiscard && (
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>

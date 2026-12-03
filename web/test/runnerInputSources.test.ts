@@ -698,3 +698,96 @@ describe("resuming a checkpoint in Pass 2", () => {
     ).rejects.toThrow(/No FASTQ inputs for remaining sample L1/);
   });
 });
+
+describe("resuming a checkpoint in Pass 1", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const MB = 1024 * 1024;
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 50 * MB,
+  });
+  const accs = ["SRR1", "SRR2", "SRR3", "SRR4", "SRR5", "SRR6"];
+  const pairs = accs.map((a) => pair(a, ena(a, 1), ena(a, 2)));
+  const mates = [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false }));
+  const enaRegistry = buildResolverRegistry([createEnaResolver()]);
+  const answer = async (msg: Msg) => {
+    if (msg.sample === "SRR4") {
+      const message = "SRR4_1.fastq.gz: HTTP 404";
+      return { ok: false, error: message, errorInfo: { message, errorName: "RemoteFetchError" } };
+    }
+    return { ok: true, summaryJson: JSON.stringify({ ...SUMMARY, input_pairs: Number(String(msg.sample).slice(3)) }), evidenceByteLength: 100, mates };
+  };
+
+  function runWith(extra: Partial<Parameters<typeof executeNewRun>[0]> = {}) {
+    return executeNewRun({
+      runId: "run_p1", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
+      ...extra,
+    });
+  }
+
+  /** The checkpoint a crash would leave after SRR1–SRR3 finished and SRR4 failed (2 samples remaining). */
+  async function interruptedCheckpoint(): Promise<NewRunCheckpoint> {
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_p1", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    const sink = checkpointSink(store, "run_p1");
+    demuxOverride = async (msg) => {
+      const r = await answer(msg);
+      // SRR5 and SRR6 were in flight when the tab died: nothing recorded for them.
+      if (msg.sample === "SRR5" || msg.sample === "SRR6") return new Promise(() => {});
+      return r;
+    };
+    const crashed = runWith({ checkpoint: sink });
+    void crashed.catch(() => {});
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    const e = await store.get("run_p1");
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    return e.checkpoint;
+  }
+
+  it("dispatches only the remaining samples and saves a record shaped like an uninterrupted run", async () => {
+    demuxOverride = answer;
+    const uninterrupted = await runWith();
+
+    const cp = await interruptedCheckpoint();
+    expect(cp.stage).toBe("demux");
+    expect(Object.keys(cp.completed).sort()).toEqual(["SRR1", "SRR2", "SRR3"]);
+    expect(cp.failedSamples.map((f) => f.sample)).toEqual(["SRR4"]);
+
+    workerMessages = [];
+    demuxOverride = answer;
+    const resumed = await runWith({ resume: { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: 0 } });
+
+    expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample).sort()).toEqual(["SRR5", "SRR6"]);
+    expect(resumed.sampleNames).toEqual(["SRR1", "SRR2", "SRR3", "SRR5", "SRR6"]);
+    expect(resumed.demuxSummaries).toEqual(uninterrupted.demuxSummaries);
+    expect(resumed.inputSources).toEqual(uninterrupted.inputSources);
+    expect(resumed.inputSources?.map((s) => s.sample)).toEqual(["SRR1", "SRR2", "SRR3", "SRR5", "SRR6"]);
+    expect(resumed.failedSamples).toEqual([{ sample: "SRR4", error: expect.stringContaining("HTTP 404") }]);
+  });
+
+  it("seeds live telemetry and the progress bar with the samples already done", async () => {
+    const cp = await interruptedCheckpoint();
+    demuxOverride = answer;
+    const seen: ActiveRunProgress[] = [];
+    await runWith({
+      resume: { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: 0 },
+      onProgress: (p) => seen.push(p),
+    });
+    const first = seen.find((p) => p.phase === "demux")!;
+    expect(first.resumed).toEqual({ completed: 3, total: 6 });
+    expect(first.completed).toBe(3);
+    // 3 of the 5 samples still in the run (300 of 500 MB) were done before the interruption.
+    expect(first.percent).toBeGreaterThanOrEqual(50);
+    expect(first.telemetry!.demuxDone).toBe(3);
+  });
+});
