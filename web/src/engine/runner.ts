@@ -36,6 +36,7 @@ import type {
 } from "../types";
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
+import { chemistrySourceLabel } from "../lib/ena/chemistry";
 import { CredentialError } from "../lib/remote/fetchPlan";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
 import type {
@@ -403,9 +404,17 @@ export async function compilePriorFromRuns(runs: RunRecord[]): Promise<string> {
   }
 }
 
-/** Demux options for the WASM (§C9). The WASM rejects unknown keys, so send only `chemistry`. */
-export function buildDemuxOptionsJson(opts: RunOptions): string {
-  return JSON.stringify({ chemistry: opts.chemistry ?? "auto" });
+/**
+ * Demux options for the WASM (§C9). The WASM rejects unknown keys, so send only `chemistry`.
+ * Under a run-level `auto`, a sample's chemistry hint (e.g. from the archive instrument model) is
+ * sent as that sample's explicit chemistry; an explicit run-level choice always wins.
+ */
+export function buildDemuxOptionsJson(
+  opts: RunOptions,
+  sample: Pick<MatchedFastqPair, "chemistryHint"> = {}
+): string {
+  const runLevel = opts.chemistry ?? "auto";
+  return JSON.stringify({ chemistry: runLevel === "auto" ? sample.chemistryHint ?? "auto" : runLevel });
 }
 
 /**
@@ -516,7 +525,14 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
   const priorLabel = prior ? prior.name : "No prior";
   const telemetry = new LiveTelemetryCollector({
-    samples: pairs.map((p) => ({ sample: p.sample, totalBytes: p.totalBytes })),
+    samples: pairs.map((p) => ({
+      sample: p.sample,
+      totalBytes: p.totalBytes,
+      chemistrySource: chemistrySourceLabel({
+        runChemistry: options.chemistry,
+        inputSource: isRemoteFastq(p.r1) ? { provider: p.r1.kind, attributes: p.r1.sourceAttributes ?? {} } : undefined,
+      }),
+    })),
     sampleMeta,
     negativePatterns: options.negativePatterns,
     targetCount: panel.targetCount,
@@ -609,7 +625,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
               r2: ctx.inputs[1]!,
               ampliconInfo: panel.ampliconInfo,
               referenceFasta: panel.referenceFasta,
-              optionsJson: demuxOptsJson,
+              optionsJson: buildDemuxOptionsJson(options, pair),
             },
             true, // recycle worker if WASM linear memory exceeded 160 MB
             (bytesRead, memBytes) => {
@@ -861,7 +877,14 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
 
   const priorLabel = prior ? prior.name : "No prior";
   const telemetry = new LiveTelemetryCollector({
-    samples: run.sampleNames.map((sample) => ({ sample, totalBytes: 0 })),
+    samples: run.sampleNames.map((sample) => ({
+      sample,
+      totalBytes: 0,
+      chemistrySource: chemistrySourceLabel({
+        runChemistry: run.options.chemistry,
+        inputSource: run.inputSources?.find((src) => src.sample === sample),
+      }),
+    })),
     sampleMeta,
     negativePatterns: options.negativePatterns,
     targetCount: panel.targetCount,

@@ -7,7 +7,9 @@
  * them without a CORS preflight.
  */
 import { abortError, isAbortError, throwIfAborted } from "../abort";
+import type { ChemistryHint } from "../../types";
 import { classifyAccessions, type EnaAccession, type EnaAccessionKind } from "./accessions";
+import { chemistryHintForInstrument } from "./chemistry";
 
 export const ENA_FILEREPORT_URL = "https://www.ebi.ac.uk/ena/portal/api/filereport";
 export const ENA_FASTQ_HOST = "ftp.sra.ebi.ac.uk";
@@ -68,6 +70,8 @@ interface EnaRunFields {
   firstPublic: string;
   /** Sum of every listed FASTQ file's size, including files that can't be staged. */
   totalBytes: number;
+  /** Inferred from `instrumentModel`; absent when the instrument isn't in the chemistry table. */
+  chemistryHint?: ChemistryHint;
 }
 
 /** A run that can be staged: exactly one `_1` and one `_2` mate on the ENA FASTQ host. */
@@ -224,6 +228,8 @@ function normaliseRow(row: FilereportRow): EnaRun {
     firstPublic: row("first_public"),
     totalBytes: splitList(row("fastq_bytes")).reduce((acc, b) => acc + (toCount(b) ?? 0), 0),
   };
+  const hint = chemistryHintForInstrument(fields.instrumentModel);
+  if (hint) fields.chemistryHint = hint;
   const avail = availabilityOf(row);
   return avail.availability === "ok"
     ? { ...fields, availability: "ok", mates: avail.mates }

@@ -64,6 +64,7 @@ function descriptor(run: EnaRun, file: EnaFastqFile, mate: 1 | 2): EnaRemoteFast
     sourceAttributes: sourceAttributes(run),
   };
   if (file.md5) d.expectedMd5 = file.md5;
+  if (run.chemistryHint) d.chemistryHint = run.chemistryHint;
   return d;
 }
 
@@ -77,11 +78,15 @@ function suggestedRunName(runs: readonly EnaRun[]): string | undefined {
 export function enaStagePayload(runs: readonly EnaRun[]): StagePayload {
   const ok = runs.filter((r): r is EnaStageableRun => r.availability === "ok");
   const names = sampleNames(ok);
-  const pairs: ExplicitFastqPair[] = ok.map((run, i) => ({
-    sample: names[i]!,
-    r1: descriptor(run, run.mates[0], 1),
-    r2: descriptor(run, run.mates[1], 2),
-  }));
+  const pairs: ExplicitFastqPair[] = ok.map((run, i) => {
+    const pair: ExplicitFastqPair = {
+      sample: names[i]!,
+      r1: descriptor(run, run.mates[0], 1),
+      r2: descriptor(run, run.mates[1], 2),
+    };
+    if (run.chemistryHint) pair.chemistryHint = run.chemistryHint;
+    return pair;
+  });
   const payload: StagePayload = { pairs, sourceLabel: ENA_SOURCE_LABEL };
   const runName = suggestedRunName(ok);
   if (runName) payload.suggestedRunName = runName;

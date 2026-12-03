@@ -31,6 +31,7 @@ import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
 import { SampleInspector } from "./SelectionInspector";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
+import { chemistrySourceLabel } from "../lib/ena/chemistry";
 
 // Cache parsed calls.tsv per run so inspecting rows is instant at 192+ samples
 const callsCache = new Map<string, Map<string, ParsedCallEntry[]>>();
@@ -1142,6 +1143,10 @@ export function SamplesTable({
               sample={selectedSampleObj}
               inputSource={selectedInputSource}
               inputSourceLinks={selectedInputSource ? resolverRegistry.presentInputSource(selectedInputSource) : []}
+              chemistrySource={chemistrySourceLabel({
+                runChemistry: run.options.chemistry,
+                inputSource: selectedInputSource,
+              })}
               calls={sampleCalls}
               loadingCalls={loadingCalls}
               contamSources={contamSources}

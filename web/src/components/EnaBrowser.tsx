@@ -3,6 +3,7 @@ import { CheckCircle2, Globe, Loader2, Search } from "lucide-react";
 import { classifyAccessions } from "../lib/ena/accessions";
 import { resolveEnaAccessions, type EnaCatalog, type EnaRun } from "../lib/ena/catalog";
 import { enaStagePayload } from "../lib/ena/staging";
+import { CHEMISTRY_HINT_LABELS } from "../lib/ena/chemistry";
 import { isAbortError } from "../lib/abort";
 import { formatBytes } from "../lib/format";
 import type { StagePayload } from "../sources/staging";
@@ -16,7 +17,8 @@ const pillStyle = { fontSize: 10.5, padding: "1px 6px" } as const;
 
 function RunRow({ run }: { run: EnaRun }) {
   const ok = run.availability === "ok";
-  const details = [run.sampleAlias || run.sampleTitle, run.instrumentModel, run.libraryLayout, formatBytes(run.totalBytes)]
+  const chemistry = run.chemistryHint ? CHEMISTRY_HINT_LABELS[run.chemistryHint] : "chemistry auto";
+  const details = [run.sampleAlias || run.sampleTitle, run.instrumentModel, chemistry, run.libraryLayout, formatBytes(run.totalBytes)]
     .filter(Boolean)
     .join(" · ");
   return (

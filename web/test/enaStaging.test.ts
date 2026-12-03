@@ -59,6 +59,7 @@ describe("enaStagePayload", () => {
       mate: 1,
       size: 15812449,
       expectedMd5: "052bbcdb980600ff9d7a8d42c72cc942",
+      chemistryHint: "4colour",
       sourceAttributes: {
         study_accession: "PRJNA428490",
         secondary_study_accession: "SRP128900",
@@ -117,6 +118,25 @@ describe("enaStagePayload", () => {
     const base = await stageable();
     const other = variant(base, { runAccession: "ERR4000001", studyAccession: "PRJEB6285" });
     expect(enaStagePayload([base, other]).suggestedRunName).toBe("PRJNA428490+1");
+  });
+
+  it("carries the instrument model's chemistry hint on the catalog row, descriptors and staged pair", async () => {
+    const [miseq, gs] = await catalog("SRR11867614 ERR499391");
+    expect(miseq!.chemistryHint).toBe("4colour");
+    expect(gs!.chemistryHint).toBeUndefined();
+
+    const base = await stageable();
+    const res = matchStagePayload(
+      enaStagePayload([
+        variant(base, { runAccession: "SRR5000001", sampleAlias: "a", instrumentModel: "NextSeq 500", chemistryHint: "2colour" }),
+        variant(base, { runAccession: "SRR5000002", sampleAlias: "b", instrumentModel: "Illumina MiSeq", chemistryHint: "4colour" }),
+        variant(base, { runAccession: "SRR5000003", sampleAlias: "c", instrumentModel: "Ion Torrent PGM", chemistryHint: undefined }),
+      ])
+    );
+    expect(res.pairs.map((p) => p.chemistryHint)).toEqual(["2colour", "4colour", undefined]);
+    expect(enaInput(res.pairs[0]!.r1).chemistryHint).toBe("2colour");
+    expect(enaInput(res.pairs[0]!.r2).chemistryHint).toBe("2colour");
+    expect(enaInput(res.pairs[2]!.r1)).not.toHaveProperty("chemistryHint");
   });
 
   it("puts no credentials in descriptors", async () => {
