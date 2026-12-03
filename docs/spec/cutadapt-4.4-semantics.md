@@ -5,7 +5,7 @@
 > [`docs/design/native-demux-pass1v5.md`](../design/native-demux-pass1v5.md).
 
 Behavioral spec for a read-for-read, base-for-base reimplementation of the three cutadapt
-invocations in `/Users/mmurphy/Workspace/mad4hatter/bin/cutadapt_process.sh`.
+invocations in `mad4hatter`'s `bin/cutadapt_process.sh`.
 
 Source: `~/data/mad4hatter_bench/ref_src/cutadapt-4.4/src/cutadapt/`. All `file:line`
 citations are relative to that directory. Tags used throughout:

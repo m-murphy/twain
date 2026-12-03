@@ -1087,7 +1087,7 @@ mod tests {
     #[test]
     fn sample_id_matches_script_sed() {
         assert_eq!(sample_id(Path::new("x/S1_L001_R1_001.fastq.gz")), "S1_L001");
-        assert_eq!(sample_id(Path::new("Zanz_MH_07_1A_R1.fastq.gz")), "Zanz_MH_07_1A");
+        assert_eq!(sample_id(Path::new("RunA_Plate07_1A_R1.fastq.gz")), "RunA_Plate07_1A");
         assert_eq!(sample_id(Path::new("AB_R2.fq")), "AB");
     }
 

@@ -37,13 +37,32 @@ const NATIVE_BIN = resolveNativeBin();
 const AMPLICON_INFO_SRC = path.join(REPO, 'panel/D1.1/D1.1_amplicon_info.tsv');
 const REFERENCE_FASTA = path.join(REPO, 'panel/D1.1/D1.1_reference.fasta');
 
-const DEFAULT_DATA_DIR = path.join(os.homedir(), 'data/mad4hatter_bench/pipeline_test_dataset');
-const DEFAULT_SAMPLES = [
-  'Zanz_MH_07_AE_2024-08-16_1016151583_1A',
-  'Zanz_MH_07_AE_2024-08-16_1016155563_1A',
-  'Zanz_MH_07_AE_2024-08-16_1016155592_1A',
-  'Zanz_MH_07_AE_2024-08-16_1016155623_1A',
-];
+const DEFAULT_DATA_DIR =
+  process.env.TWAIN_BENCH_DIR || path.join(os.homedir(), 'data/mad4hatter_bench/pipeline_test_dataset');
+
+function discoverPairedSamples(dir, maxSamples = 4) {
+  if (!fs.existsSync(dir)) return [];
+  const entries = fs.readdirSync(dir).sort();
+  const candidates = [];
+  for (const name of entries) {
+    if (!name.endsWith('_R1.fastq.gz')) continue;
+    const sample = name.slice(0, -'_R1.fastq.gz'.length);
+    if (/neg|blank|water|ntc|undetermined/i.test(sample)) continue;
+    if (fs.existsSync(path.join(dir, `${sample}_R2.fastq.gz`))) {
+      const size = fs.statSync(path.join(dir, name)).size;
+      candidates.push({ sample, size });
+    }
+  }
+  const d1 = candidates.filter((c) => c.sample.endsWith('_1A'));
+  const byPool = d1.length >= maxSamples ? d1 : candidates;
+  const sized = byPool.filter((c) => c.size >= 500_000);
+  const pool = sized.length >= maxSamples ? sized : byPool;
+  return pool
+    .sort((a, b) => a.size - b.size || a.sample.localeCompare(b.sample))
+    .slice(0, maxSamples)
+    .map((c) => c.sample)
+    .sort();
+}
 
 function makeFileChunkReader(filePath, stats) {
   const fd = fs.openSync(filePath, 'r');
@@ -113,15 +132,11 @@ function assertSummary(sample, sum) {
 }
 
 const dataDir = process.argv[2] || DEFAULT_DATA_DIR;
-const samples = DEFAULT_SAMPLES.filter((s) =>
-  fs.existsSync(path.join(dataDir, `${s}_R1.fastq.gz`)) &&
-  fs.existsSync(path.join(dataDir, `${s}_R2.fastq.gz`))
-);
+const samples = discoverPairedSamples(dataDir, 4);
 if (samples.length === 0) {
   console.error(`No paired FASTQs found in ${dataDir}`);
   process.exit(1);
 }
-samples.sort();
 
 const rawAmpliconInfo = fs.readFileSync(AMPLICON_INFO_SRC, 'utf8').trimEnd().split('\n');
 const ampliconInfoText =

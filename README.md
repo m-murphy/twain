@@ -104,13 +104,11 @@ When demux and Pass 1 run fused, `filtered_pairs == pairs_in` for each sample.
 ## Layout
 
 - `src/`: the `twain` binary (`demux`, `call`, `calibrate-run`, `db-build`, `annotate`)
+- `wasm/`: WebAssembly bindings (`twain-wasm`)
+- `ts/`: TypeScript streaming SDK (`twain-ts`)
+- `web/`: local-first browser PWA (`twain-web`, deployed to `twain.eppi.center`)
 - `R/dada_overlaps.R`: DADA2 1.28 reference runner retained for benchmarking
 - `panel/`: panel amplicon info, references, and resistance-marker tables (from mad4hatter v1.0)
-- `docs/spec/`: specifications for Biostrings, DADA2 1.28 and v1.0 postprocessing, plus the historical cutadapt 4.4 and `filterAndTrim` semantics twain used to emulate
 - `docs/design/`: caller design ([caller.md](docs/design/caller.md)), native preprocessing ([native-demux-pass1v5.md](docs/design/native-demux-pass1v5.md)) and evaluation protocol ([evaluation.md](docs/design/evaluation.md))
-- `docs/RESEARCH.md`: full benchmark results and ablations
-- `docs/twain-reveal.html`, `docs/presentation.html`: interactive web & Reveal.js method decks
-- `bench/`: benchmark harness and scorers (`envmix/`, `isglobal/`, `nicd/`, `aad/`, `check_batch_invariance.sh`)
-
-Most `bench/` scripts reference local benchmark data (`~/data/mad4hatter_bench`), which is not
-committed to this repository.
+- `docs/spec/`: specifications for Biostrings, DADA2 1.28 and v1.0 postprocessing, plus the historical cutadapt 4.4 and `filterAndTrim` semantics twain used to emulate
+- `docs/twain-how-it-works.html`: interactive Reveal.js technical walkthrough

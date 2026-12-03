@@ -1,6 +1,6 @@
 /**
  * Computes compact, collision-free display names for a run's samples by stripping
- * shared leading batch/date/project metadata tokens (e.g. `Zanz_MH_07_AE_2024-08-16_`)
+ * shared leading batch/date/project metadata tokens (e.g. `SiteA_MH_07_Run1_2025-01-15_`)
  * while preserving the distinguishing sample identifier and pool/control suffix.
  */
 export interface SampleDisplayMap {

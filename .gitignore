@@ -2,5 +2,12 @@ target/
 __pycache__/
 *.pyc
 .DS_Store
-docs/references/
+.claude/
 .scratch/
+bench/
+docs/paper/
+docs/references/
+docs/RESEARCH.md
+docs/presentation.html
+docs/twain-reveal.html
+

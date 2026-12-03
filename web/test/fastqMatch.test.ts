@@ -7,8 +7,8 @@ function fakeFile(name: string, size = 1024): File {
 
 describe("FASTQ pairing and control detection", () => {
   it("parses Illumina and MADHatTeR R1/R2 names", () => {
-    expect(parseFastqName("Zanz_MH_07_1016151583_1A_R1.fastq.gz")).toEqual({
-      sample: "Zanz_MH_07_1016151583_1A",
+    expect(parseFastqName("SiteA_MH_07_SMP0001_1A_R1.fastq.gz")).toEqual({
+      sample: "SiteA_MH_07_SMP0001_1A",
       mate: 1,
     });
     expect(parseFastqName("SampleA_S12_L001_R2_001.fastq.gz")).toEqual({
@@ -34,11 +34,11 @@ describe("FASTQ pairing and control detection", () => {
     expect(res.posCount).toBe(1);
     expect(res.totalBytes).toBe(2100);
     expect(detectRoleFromName("Dd2_control")).toEqual({ role: "pos", strain: "Dd2" });
-    expect(detectRoleFromName("Zanz_MH_07_AE_2024-08-16_8068183650_1Kpos")).toEqual({
+    expect(detectRoleFromName("SiteA_MH_07_Run1_2025-01-15_CTRL001_1Kpos")).toEqual({
       role: "pos",
       strain: "Positive",
     });
-    expect(detectRoleFromName("Zanz_MH_07_AE_2024-08-16_NeagtiveControlG8_1A")).toEqual({
+    expect(detectRoleFromName("SiteA_MH_07_Run1_2025-01-15_NeagtiveControlG8_1A")).toEqual({
       role: "neg",
     });
   });

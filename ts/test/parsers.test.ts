@@ -58,7 +58,7 @@ const FULL_SUMMARY: DemuxSummary = {
 describe("parsers and helpers", () => {
   it("extracts sample IDs like cutadapt_process.sh", () => {
     expect(sampleIdFromFilename("S1_L001_R1_001.fastq.gz")).toBe("S1_L001");
-    expect(sampleIdFromFilename("/path/to/Zanz_MH_07_1A_R2.fastq.gz")).toBe("Zanz_MH_07_1A");
+    expect(sampleIdFromFilename("/path/to/RunA_Plate07_1A_R2.fastq.gz")).toBe("RunA_Plate07_1A");
     expect(sampleIdFromFilename("AB_R1.fq")).toBe("AB");
     expect(sampleIdFromFilename("unpaired.fastq.gz")).toBeNull();
   });

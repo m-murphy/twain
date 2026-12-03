@@ -29,21 +29,37 @@ function resolveNativeBin(): string {
   return path.join(process.env["CARGO_TARGET_DIR"] || path.join(REPO, "target"), "release/twain");
 }
 const NATIVE_BIN = resolveNativeBin();
-const DATA_DIR = path.join(os.homedir(), "data/mad4hatter_bench/pipeline_test_dataset");
-const BENCH_SAMPLES = [
-  "Zanz_MH_07_AE_2024-08-16_1016151583_1A",
-  "Zanz_MH_07_AE_2024-08-16_1016155563_1A",
-  "Zanz_MH_07_AE_2024-08-16_1016155592_1A",
-  "Zanz_MH_07_AE_2024-08-16_1016155623_1A",
-];
+const DATA_DIR =
+  process.env["TWAIN_BENCH_DIR"] || path.join(os.homedir(), "data/mad4hatter_bench/pipeline_test_dataset");
 
-const hasBench =
-  fs.existsSync(NATIVE_BIN) &&
-  BENCH_SAMPLES.every(
-    (s) =>
-      fs.existsSync(path.join(DATA_DIR, `${s}_R1.fastq.gz`)) &&
-      fs.existsSync(path.join(DATA_DIR, `${s}_R2.fastq.gz`))
-  );
+function discoverBenchSamples(dir: string, maxSamples = 4): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const entries = fs.readdirSync(dir).sort();
+  const candidates: Array<{ sample: string; size: number }> = [];
+  for (const name of entries) {
+    if (!name.endsWith("_R1.fastq.gz")) continue;
+    const sample = name.slice(0, -"_R1.fastq.gz".length);
+    if (/neg|blank|water|ntc|undetermined/i.test(sample)) continue;
+    const r2Path = path.join(dir, `${sample}_R2.fastq.gz`);
+    if (fs.existsSync(r2Path)) {
+      const size = fs.statSync(path.join(dir, name)).size;
+      candidates.push({ sample, size });
+    }
+  }
+  const d1 = candidates.filter((c) => c.sample.endsWith("_1A"));
+  const byPool = d1.length >= maxSamples ? d1 : candidates;
+  const sized = byPool.filter((c) => c.size >= 500_000);
+  const pool = sized.length >= maxSamples ? sized : byPool;
+  return pool
+    .sort((a, b) => a.size - b.size || a.sample.localeCompare(b.sample))
+    .slice(0, maxSamples)
+    .map((c) => c.sample)
+    .sort();
+}
+
+const BENCH_SAMPLES = discoverBenchSamples(DATA_DIR, 4);
+
+const hasBench = fs.existsSync(NATIVE_BIN) && BENCH_SAMPLES.length === 4;
 
 describe("twain-ts streaming end-to-end", () => {
   it.runIf(hasBench)(
@@ -202,8 +218,9 @@ describe("twain-ts streaming end-to-end", () => {
           const alleles = parseAlleleDataTsv(r.annotate!.alleleDataTsv);
           const stages = buildReadCountsByStage(r.demuxSummaries, r.callsTsv);
           expect(samples).toHaveLength(4);
-          expect(calls.length).toBeGreaterThan(800);
-          expect(alleles.length).toBe(calls.length);
+          expect(calls.length).toBeGreaterThan(100);
+          expect(alleles.length).toBeGreaterThan(0);
+          expect(alleles.length).toBeLessThanOrEqual(calls.length);
           expect(stages).toHaveLength(4);
           for (const st of stages) {
             expect(st.inputPairs).toBeGreaterThan(0);

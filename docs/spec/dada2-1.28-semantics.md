@@ -20,7 +20,7 @@ current outputs bit-for-bit.
   to `~/data/mad4hatter_bench/ref_src/shortread_dl/ShortRead/`. Several key behaviors live in
   ShortRead, not dada2: `trimTails`, quality-encoding auto-detection, `srsort`/`srrank`, and
   `as(quality,"matrix")`.
-- `script:N` is `/Users/mmurphy/Workspace/mad4hatter/bin/dada_overlaps.R` line N.
+- `script:N` is `mad4hatter`'s `bin/dada_overlaps.R` line N.
 
 ## 0. The script's data flow
 

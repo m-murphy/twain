@@ -6,7 +6,7 @@ marker module. The `pairwiseAlignment` call is a black box here. It returns `(al
 and is specified in `biostrings-2.68-pairwiseAlignment.md`. TRF also stays external; this spec covers only how its
 `.mask` output is consumed.
 
-Repository: `/Users/mmurphy/Workspace/mad4hatter` at `bbd31cc`. Paths such as `bin/x.R:12` are relative to it.
+Repository: `EPPIcenter/mad4hatter` at `bbd31cc`. Paths such as `bin/x.R:12` are relative to it.
 
 Provenance tags:
 - **[src file:line]**: read from source.

@@ -1,4 +1,4 @@
-import sys; sys.path.insert(0,'/Users/mmurphy/data/mad4hatter_bench/spec/experiments/postprocessing'); import postprocessing_oracle as P
+import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import postprocessing_oracle as P
 bad=0
 for i,l in enumerate(open('pc_R.tsv')):
     if i==0: continue
