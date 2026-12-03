@@ -3,21 +3,11 @@
  * cloud-storage path. Diagnoses never carry S3's own `Message`, `StringToSign`, `AWSAccessKeyId`
  * or request URLs, so they are safe to show and to log.
  */
+import type { FetchDiagnosisCode } from "../cloud/fetchDiagnosis";
 import type { S3ErrorDocument } from "./xml";
 
-/**
- * The spec's fetch-diagnosis vocabulary. Kept as a local union until the shared fetch-diagnosis
- * module (ticket 04) lands; unify on merge.
- */
-export type FetchDiagnosisKind =
-  | "csp-blocked"
-  | "cors-blocked"
-  | "expired"
-  | "forbidden"
-  | "not-found"
-  | "wrong-region"
-  | "clock-skew"
-  | "network";
+/** The shared fetch-diagnosis vocabulary (see `lib/cloud/fetchDiagnosis`). */
+export type FetchDiagnosisKind = FetchDiagnosisCode;
 
 export interface S3Diagnosis {
   kind: FetchDiagnosisKind;
