@@ -12,6 +12,8 @@ import srr11867614 from "./fixtures/ena/filereport-SRR11867614.tsv?raw";
 import srr11867613 from "./fixtures/ena/filereport-SRR11867613.tsv?raw";
 import err499391SingleEnd from "./fixtures/ena/filereport-ERR499391.tsv?raw";
 
+const QUERY_TIME = "2026-12-03T10:15:00.000Z";
+
 const fixtures: Record<string, string> = {
   SRR11867614: srr11867614,
   SRR11867613: srr11867613,
@@ -21,7 +23,7 @@ const fixtures: Record<string, string> = {
 async function catalog(text: string): Promise<EnaRun[]> {
   const fn: typeof fetch = async (input) =>
     new Response(fixtures[new URL(String(input)).searchParams.get("accession") ?? ""] ?? "");
-  return (await resolveEnaAccessions(text, { fetch: fn })).runs;
+  return (await resolveEnaAccessions(text, { fetch: fn, now: () => new Date(QUERY_TIME) })).runs;
 }
 
 async function stageable(): Promise<EnaStageableRun> {
@@ -68,6 +70,7 @@ describe("enaStagePayload", () => {
         secondary_sample_accession: "SRS6729676",
         experiment_accession: "SRX8418045",
         instrument_model: "Illumina MiSeq",
+        ena_query_time: QUERY_TIME,
       },
     });
     expect(r2).toMatchObject({ name: "SRR11867614_2.fastq.gz", mate: 2, size: 18074777 });

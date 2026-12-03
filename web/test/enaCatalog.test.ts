@@ -166,6 +166,17 @@ describe("resolveEnaAccessions", () => {
     const res = await resolveEnaAccessions("SRR11867614 SRR11867613", { fetch: f.fn });
     expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867614", "SRR11867613"]);
   });
+
+  it("stamps each run with the UTC time its filereport answered", async () => {
+    const f = fixtureFetch({ SRR11867614: srr11867614, SRR11867613: srr11867613 });
+    const times = ["2026-12-03T10:00:00.000Z", "2026-12-03T10:00:02.500Z"];
+    let call = 0;
+    const res = await resolveEnaAccessions("SRR11867614 SRR11867613", {
+      fetch: f.fn,
+      now: () => new Date(times[call++]!),
+    });
+    expect(res.runs.map((r) => r.queriedAt)).toEqual(times);
+  });
 });
 
 describe("classifyAccessions", () => {
