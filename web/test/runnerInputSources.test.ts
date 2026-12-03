@@ -129,6 +129,7 @@ const bsRegistry = buildResolverRegistry([
       browseToken: "browse",
       user: { id: "u", name: "U", email: "", isWorkgroup: false },
       projectTokens: { P1: "secret-project-token" },
+      runTokens: {},
     }),
     fetch: (async () =>
       new Response(JSON.stringify({ HrefContent: "https://s3.example/k?X-Amz-Signature=SIG" }))) as typeof fetch,

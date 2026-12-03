@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from "react";
-import { AlertTriangle, Cloud, Loader2, RefreshCw } from "lucide-react";
-import { loadBaseSpaceSession, type BaseSpaceSession } from "../../lib/basespace";
+import { AlertTriangle, Cloud, KeyRound, Loader2, RefreshCw } from "lucide-react";
+import { authorizeBaseSpaceRun, loadBaseSpaceSession } from "../../lib/basespace";
 import {
   discoverBaseSpaceSampleSheets,
+  type BaseSpaceDiscoverySession,
   type BaseSpaceSheetGroup,
   type BaseSpaceSheetOutcome,
   type StagedBaseSpaceDataset,
@@ -23,8 +24,13 @@ export type BaseSpaceSheetStatus =
   | { state: "done"; groups: BaseSpaceSheetGroupStatus[] }
   | { state: "error"; message: string };
 
+/** Where a `read run <id>` consent request stands (absent: not asked, or granted and re-fetched). */
+export type RunConsentState = { state: "pending" } | { state: "declined"; message: string };
+
 export interface BaseSpaceSheetProducerDeps {
-  getSession: () => Pick<BaseSpaceSession, "apiBase" | "projectTokens"> | null;
+  getSession: () => BaseSpaceDiscoverySession | null;
+  /** Asks for `read run <id>` and stores the token in the session; rejects when declined. Defaults to the consent popup. */
+  authorizeRun?: (runId: string) => Promise<void>;
   fetch?: typeof fetch;
   now?: () => number;
 }
@@ -113,6 +119,9 @@ export type BaseSpaceSheetProducer = SampleSheetProducer &
     getStatus: () => BaseSpaceSheetStatus;
     /** Re-runs discovery for the current staging (Retry / "Re-fetch from BaseSpace"). */
     refetch: () => Promise<void>;
+    /** Asks for read-only access to one run, then re-fetches. Declining leaves staging as it is. */
+    requestRunAccess: (runId: string) => Promise<void>;
+    getRunConsent: () => Readonly<Record<string, RunConsentState>>;
   };
 
 /**
@@ -122,13 +131,25 @@ export type BaseSpaceSheetProducer = SampleSheetProducer &
  */
 export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): BaseSpaceSheetProducer {
   let status: BaseSpaceSheetStatus = { state: "idle" };
+  let runConsent: Readonly<Record<string, RunConsentState>> = {};
+  let view: { status: BaseSpaceSheetStatus; runConsent: Readonly<Record<string, RunConsentState>> } = { status, runConsent };
   let lastCtx: SampleSheetStagingContext | null = null;
   let generation = 0;
   const listeners = new Set<() => void>();
-  const setStatus = (next: BaseSpaceSheetStatus) => {
-    status = next;
+  const notify = () => {
+    view = { status, runConsent };
     for (const l of listeners) l();
   };
+  const setStatus = (next: BaseSpaceSheetStatus) => {
+    status = next;
+    notify();
+  };
+  const setRunConsent = (runId: string, next: RunConsentState | null) => {
+    const { [runId]: _prev, ...rest } = runConsent;
+    runConsent = next ? { ...rest, [runId]: next } : rest;
+    notify();
+  };
+  const authorizeRun = deps.authorizeRun ?? authorizeBaseSpaceRun;
 
   const run = async (ctx: SampleSheetStagingContext) => {
     const gen = ++generation;
@@ -190,8 +211,26 @@ export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): 
     async refetch() {
       if (lastCtx && !lastCtx.signal.aborted) await run(lastCtx);
     },
+    getRunConsent: () => runConsent,
+    async requestRunAccess(runId: string) {
+      if (runConsent[runId]?.state === "pending") return;
+      setRunConsent(runId, { state: "pending" });
+      try {
+        await authorizeRun(runId);
+      } catch (err) {
+        const why = err instanceof Error ? err.message : "Run access was not granted.";
+        setRunConsent(runId, {
+          state: "declined",
+          message: `Run access wasn't granted: ${why} Staging carries on without this run's sheet; you can upload one with Upload TSV / CSV.`,
+        });
+        return;
+      }
+      setRunConsent(runId, null);
+      await producer.refetch();
+    },
     onStaged(ctx: SampleSheetStagingContext) {
       lastCtx = ctx;
+      runConsent = {};
       ctx.signal.addEventListener("abort", () => {
         if (lastCtx === ctx) {
           lastCtx = null;
@@ -202,14 +241,21 @@ export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): 
       return run(ctx);
     },
     addAction: function BaseSpaceSheetStatusView() {
-      const s = useSyncExternalStore(
+      const v = useSyncExternalStore(
         (cb) => {
           listeners.add(cb);
           return () => listeners.delete(cb);
         },
-        () => status
+        () => view
       );
-      return <BaseSpaceSheetStatusPanel status={s} onRefetch={() => void producer.refetch()} />;
+      return (
+        <BaseSpaceSheetStatusPanel
+          status={v.status}
+          runConsent={v.runConsent}
+          onRefetch={() => void producer.refetch()}
+          onRequestRunAccess={(runId) => void producer.requestRunAccess(runId)}
+        />
+      );
     },
   } satisfies BaseSpaceSheetProducer;
   return producer;
@@ -223,14 +269,49 @@ function groupMessage(g: BaseSpaceSheetGroupStatus): string {
     case "found":
       return `Found the run's sample sheet for ${g.sampleCount} staged sample${g.sampleCount === 1 ? "" : "s"}. Review the proposed layer below.`;
     case "needs-run-consent":
-      return `Run ${g.runId}${g.runName ? ` (${g.runName})` : ""} found, but its SampleSheet.csv isn't reachable with project access. Reading it needs read-only access to that run. You can carry on or upload a sheet.`;
+      return (
+        g.message ??
+        `Run ${g.runId}${g.runName ? ` (${g.runName})` : ""} found, but its SampleSheet.csv isn't reachable with project access. Reading it needs read-only access to that run. You can carry on or upload a sheet.`
+      );
     case "not-found":
     case "error":
       return g.message;
   }
 }
 
-function BaseSpaceSheetStatusPanel({ status, onRefetch }: { status: BaseSpaceSheetStatus; onRefetch: () => void }) {
+/** The consent button for a run whose sheet needs `read run <id>`, or what happened when it was asked for. */
+function RunConsentAction({
+  runId,
+  consent,
+  onRequest,
+}: {
+  runId: string;
+  consent: RunConsentState | undefined;
+  onRequest: (runId: string) => void;
+}) {
+  const pending = consent?.state === "pending";
+  return (
+    <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+      <button type="button" className="btn sm" disabled={pending} onClick={() => onRequest(runId)}>
+        {pending ? <Loader2 size={12} className="spin" /> : <KeyRound size={12} />} Allow twain to read run {runId} to
+        fetch its SampleSheet.csv
+      </button>
+      {consent?.state === "declined" && <span>{consent.message}</span>}
+    </span>
+  );
+}
+
+function BaseSpaceSheetStatusPanel({
+  status,
+  runConsent,
+  onRefetch,
+  onRequestRunAccess,
+}: {
+  status: BaseSpaceSheetStatus;
+  runConsent: Readonly<Record<string, RunConsentState>>;
+  onRefetch: () => void;
+  onRequestRunAccess: (runId: string) => void;
+}) {
   if (status.state === "idle") return null;
   const box = { flexBasis: "100%", order: 1, flexDirection: "column" as const, gap: 4 };
   if (status.state === "searching") {
@@ -256,6 +337,9 @@ function BaseSpaceSheetStatusPanel({ status, onRefetch }: { status: BaseSpaceShe
             {g.status === "found" ? <Cloud size={13} /> : <AlertTriangle size={13} />}{" "}
             {status.groups.length > 1 && <strong>{groupName(g)}: </strong>}
             {groupMessage(g)}
+            {g.status === "needs-run-consent" && (
+              <RunConsentAction runId={g.runId} consent={runConsent[g.runId]} onRequest={onRequestRunAccess} />
+            )}
           </span>
         ))
       )}

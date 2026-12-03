@@ -12,6 +12,7 @@ import {
   Unlock,
 } from "lucide-react";
 import {
+  applyBaseSpaceGrant,
   authorizeBaseSpace,
   BASESPACE_REGIONS,
   clearBaseSpaceSession,
@@ -79,15 +80,11 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
     const { accessToken, apiBase, scope } = redirectPayload.result;
     const matchedRegion = BASESPACE_REGIONS.find((r) => r.apiBase === apiBase);
     const webBase = matchedRegion?.webBase ?? apiBase.replace("://api.", "://");
-    const projectMatch = scope.match(/^read project (\d+)$/i);
-    if (projectMatch) {
-      const pid = projectMatch[1]!;
+    if (/^read (project|run) \d+$/i.test(scope.trim())) {
+      // Incremental per-project or per-run grant: add it to the existing sign-in.
       const existing = loadBaseSpaceSession();
-      if (existing) {
-        const updated: BaseSpaceSession = {
-          ...existing,
-          projectTokens: { ...existing.projectTokens, [pid]: accessToken },
-        };
+      const updated = existing && applyBaseSpaceGrant(existing, scope, accessToken);
+      if (updated) {
         saveBaseSpaceSession(updated);
         setSession(updated);
       }
@@ -103,6 +100,7 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
           browseToken: accessToken,
           user,
           projectTokens: {},
+          runTokens: {},
         };
         saveBaseSpaceSession(next);
         setSession(next);
@@ -169,6 +167,7 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
         browseToken: auth.accessToken,
         user,
         projectTokens: {},
+        runTokens: {},
       };
       saveBaseSpaceSession(next);
       setSession(next);
