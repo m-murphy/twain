@@ -23,6 +23,7 @@ function session(tokens: Record<string, string>): BaseSpaceSession {
     browseToken: "browse",
     user: { id: "u", name: "U", email: "", isWorkgroup: false },
     projectTokens: tokens,
+    runTokens: {},
   };
 }
 

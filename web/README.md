@@ -33,6 +33,18 @@ twain runs entirely in the browser. There is no twain backend that receives your
 - **Data flows in only from sources you choose:** local files you pick, or a remote source you sign in to or paste a link for (BaseSpace, S3-compatible presigned URLs, Google Drive, ENA).
 - **Data flows out only to destinations you pick:** a ZIP download, or an export destination you choose and authorise. Nothing is uploaded by default.
 
+### BaseSpace access
+
+twain asks BaseSpace for read-only access, one resource at a time:
+
+- `browse global` when you sign in, to list your projects.
+- `read project <id>` when you open a project, to list and stream its FASTQ datasets and look for the run's `SampleSheet.csv` in the same project.
+- `read run <id>` only if the sheet isn't reachable with project access. The prompt names the run, and twain uses the access only to read `SampleSheet.csv` from the run's root folder. You can decline it and upload a sheet yourself.
+
+twain never asks for `read global`, `write`, or `create` scopes, and the auth worker ([`basespace-auth-worker/`](basespace-auth-worker/)) rejects them. Tokens stay in the browser tab's session storage. The worker handles only the OAuth code exchange; no BaseSpace data passes through it.
+
+Maintainers: the BaseSpace app registration must have run scope enabled, or BaseSpace refuses `read run <id>` requests.
+
 The Content Security Policy (CSP) enforces this at the browser level. `connect-src` lists every remote origin the page may fetch from, and there is no `https:` wildcard. All remote origins are declared in one registry, [`src/lib/csp/registry.ts`](src/lib/csp/registry.ts), with the owning integration and a reason. The build generates both `dist/_headers` and the `<meta http-equiv="Content-Security-Policy">` tag from it (`frame-ancestors 'none'` is header-only, because `<meta>` can't carry it). The dev server doesn't get the `<meta>` CSP, because Vite HMR needs inline scripts and `ws:`. `isOriginAllowed` ([`src/lib/csp/allowed.ts`](src/lib/csp/allowed.ts)) checks a URL against the deployed `connect-src`. It's exposed for integrations, so they can check a host before requesting it.
 
 ### Allowed remote origins

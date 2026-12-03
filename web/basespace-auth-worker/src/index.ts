@@ -10,7 +10,8 @@
  * Security invariants:
  * - Strictly enforces an origin allowlist (`ALLOWED_ORIGINS`) HMAC-signed into OAuth `state`.
  * - Strictly enforces `https://*.basespace.illumina.com` for both `webBase` and `apiBase`.
- * - Strictly enforces read-only scopes (`browse global` and `read project <id>`).
+ * - Strictly enforces read-only scopes (`browse global`, `read project <id>`, `read run <id>`);
+ *   `read global`, `write *` and `create *` are always rejected.
  * - Never logs or persists user tokens.
  */
 
@@ -34,7 +35,7 @@ const DEFAULT_WEB_BASE = "https://basespace.illumina.com";
 const DEFAULT_API_BASE = "https://api.basespace.illumina.com";
 const STATE_TTL_SECONDS = 600;
 const HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*basespace\.illumina\.com$/i;
-const SCOPE_ITEM_RE = /^(?:browse global|read project [0-9]{1,20})$/i;
+const SCOPE_ITEM_RE = /^(?:browse global|read (?:project|run) [0-9]{1,20})$/i;
 const NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?$/;
@@ -269,7 +270,7 @@ export default {
 
       const scope = normalizeReadOnlyScope(url.searchParams.get("scope"));
       if (!scope) {
-        return plainError(400, "Invalid or disallowed OAuth scope (only read-only browse/read project scopes are permitted).");
+        return plainError(400, "Invalid or disallowed OAuth scope (only read-only browse/read project/read run scopes are permitted).");
       }
 
       const state = await signState(

@@ -113,6 +113,8 @@ export interface BaseSpaceSession {
   user: BaseSpaceUser;
   /** Per-project read tokens obtained via `read project <id>` consent. */
   projectTokens: Record<string, string>;
+  /** Per-run read tokens obtained via `read run <id>` consent (to fetch a run's SampleSheet.csv). */
+  runTokens: Record<string, string>;
 }
 
 const SESSION_KEY = "twain_basespace_session_v1";
@@ -131,15 +133,25 @@ export function loadBaseSpaceSession(): BaseSpaceSession | null {
       browseToken: parsed.browseToken,
       user: parsed.user,
       projectTokens: parsed.projectTokens && typeof parsed.projectTokens === "object" ? parsed.projectTokens : {},
+      runTokens: parsed.runTokens && typeof parsed.runTokens === "object" ? parsed.runTokens : {},
     };
   } catch {
     return null;
   }
 }
 
+/**
+ * Persists the session. Run tokens are granted outside the BaseSpace browser (sample-sheet consent),
+ * so a save from a copy that predates a run grant keeps the stored run tokens of the same sign-in.
+ */
 export function saveBaseSpaceSession(session: BaseSpaceSession): void {
   try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    const stored = loadBaseSpaceSession();
+    const runTokens =
+      stored && stored.browseToken === session.browseToken
+        ? { ...stored.runTokens, ...session.runTokens }
+        : session.runTokens;
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, runTokens }));
   } catch {
     // ignore private-mode quota issues
   }
@@ -151,6 +163,24 @@ export function clearBaseSpaceSession(): void {
   } catch {
     // ignore
   }
+}
+
+/**
+ * Applies an incremental per-resource grant (`read project <id>` or `read run <id>`) to the session,
+ * returning the updated session, or null when the scope isn't a per-resource grant (e.g. the
+ * `browse global` sign-in).
+ */
+export function applyBaseSpaceGrant(
+  session: BaseSpaceSession,
+  scope: string,
+  accessToken: string
+): BaseSpaceSession | null {
+  const m = scope.trim().match(/^read (project|run) (\d+)$/i);
+  if (!m) return null;
+  const id = m[2]!;
+  return m[1]!.toLowerCase() === "project"
+    ? { ...session, projectTokens: { ...session.projectTokens, [id]: accessToken } }
+    : { ...session, runTokens: { ...session.runTokens, [id]: accessToken } };
 }
 
 export interface BaseSpaceOAuthResult {
@@ -319,6 +349,24 @@ export function authorizeBaseSpace(params: {
       reject(new Error("BaseSpace authorization timed out. Please try again."));
     }, 5 * 60 * 1000);
   });
+}
+
+/**
+ * Asks for read-only access to one run (`read run <id>`) through the consent popup and stores the
+ * token in the session's `runTokens`. Rejects when BaseSpace is disconnected or the popup is
+ * declined, blocked or closed.
+ */
+export async function authorizeBaseSpaceRun(runId: string): Promise<void> {
+  if (!/^\d+$/.test(runId)) throw new Error(`"${runId}" is not a BaseSpace run ID.`);
+  const session = loadBaseSpaceSession();
+  if (!session) throw new Error("BaseSpace is disconnected. Reconnect in New Run → BaseSpace first.");
+  const auth = await authorizeBaseSpace({
+    scope: `read run ${runId}`,
+    webBase: session.webBase,
+    apiBase: session.apiBase,
+  });
+  const updated = applyBaseSpaceGrant(loadBaseSpaceSession() ?? session, `read run ${runId}`, auth.accessToken)!;
+  saveBaseSpaceSession(updated);
 }
 
 /** A non-2xx BaseSpace API response. `message` is the user-facing text (401/403 ask to reconnect / re-authorize). */

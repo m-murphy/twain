@@ -17,8 +17,9 @@ export interface StagedBaseSpaceDataset {
   appSessionId: string | null;
 }
 
-/** The parts of the BaseSpace session discovery reads. */
-export type BaseSpaceDiscoverySession = Pick<BaseSpaceSession, "apiBase" | "projectTokens">;
+/** The parts of the BaseSpace session discovery reads. `runTokens` holds `read run <id>` grants, if any. */
+export type BaseSpaceDiscoverySession = Pick<BaseSpaceSession, "apiBase" | "projectTokens"> &
+  Partial<Pick<BaseSpaceSession, "runTokens">>;
 
 export interface BaseSpaceSheetDiscoveryInput {
   session: BaseSpaceDiscoverySession;
@@ -57,7 +58,13 @@ export type BaseSpaceSheetOutcome =
       text: string;
       fetchedAt: number;
     })
-  | (BaseSpaceSheetGroup & { status: "needs-run-consent"; appSessionId: string; runId: string })
+  | (BaseSpaceSheetGroup & {
+      status: "needs-run-consent";
+      appSessionId: string;
+      runId: string;
+      /** Set when a stored run token was refused (expired or revoked), so consent is asked again. */
+      message?: string;
+    })
   | (BaseSpaceSheetGroup & { status: "not-found"; reason: BaseSpaceSheetNotFoundReason; message: string })
   | (BaseSpaceSheetGroup & { status: "error"; message: string; httpStatus?: number });
 
@@ -71,6 +78,7 @@ interface Paged<T> {
 interface RawFile {
   Id?: string | number;
   Name?: string;
+  Path?: string;
   DateCreated?: string;
 }
 
@@ -184,6 +192,21 @@ function pickSheet(files: readonly RawFile[]): RawFile | null {
   return [...sheets].sort((a, b) => (b.DateCreated ?? "").localeCompare(a.DateCreated ?? ""))[0]!;
 }
 
+/** True for a file at the run root (`SampleSheet.csv`, not `Analysis/1/Data/SampleSheet.csv`). */
+const isRunRootFile = (f: RawFile) => !(f.Path ?? f.Name ?? "").replace(/^\/+/, "").includes("/");
+
+/**
+ * The run's root `SampleSheet*.csv` (exact `SampleSheet.csv` first, else the newest), listed with a
+ * `read run <id>` token. Null when the run root has none.
+ */
+async function findRunRootSheet(runApi: Api, runId: string): Promise<RawFile | null> {
+  const files = await listAll<RawFile>(
+    runApi,
+    `/v2/runs/${encodeURIComponent(runId)}/files?extensions=.csv&directory=/&recursive=false`
+  );
+  return pickSheet(files.filter((f) => /\.csv$/i.test(f.Name ?? "") && isRunRootFile(f)));
+}
+
 const isFastqDataset = (d: RawDataset) => /fastq/i.test(d.DatasetType?.Id ?? "");
 
 function groupDatasets(datasets: readonly StagedBaseSpaceDataset[]): BaseSpaceSheetGroup[] {
@@ -228,6 +251,37 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
   const now = input.now ?? Date.now;
   const projectDatasets = new Map<string, Promise<RawDataset[]>>();
   const outcomes: BaseSpaceSheetOutcome[] = [];
+
+  /** Step 3: the run's root sheet, with the run's own `read run <id>` token. */
+  const fetchRunSheet = async (
+    group: BaseSpaceSheetGroup & { appSessionId: string; runId: string },
+    runToken: string
+  ): Promise<BaseSpaceSheetOutcome> => {
+    const runApi: Api = (path) => bsApiGet(session.apiBase, runToken, path, { fetch: doFetch, ...(signal ? { signal } : {}) });
+    const runLabel = group.runName ? `${group.runName} (run ${group.runId})` : `Run ${group.runId}`;
+    try {
+      const file = await findRunRootSheet(runApi, group.runId);
+      if (!file) {
+        return {
+          ...group,
+          status: "not-found",
+          reason: "no-sheet",
+          message: `${runLabel} has no SampleSheet.csv at its root. Upload a sheet instead.`,
+        };
+      }
+      const text = await downloadText(runApi, str(file.Id)!, doFetch, signal);
+      return { ...group, status: "found", sheet: { fileId: str(file.Id)!, fileName: file.Name!, viaScope: "run" }, text, fetchedAt: now() };
+    } catch (err) {
+      if (err instanceof BaseSpaceApiError && (err.status === 401 || err.status === 403)) {
+        return {
+          ...group,
+          status: "needs-run-consent",
+          message: `BaseSpace refused the stored access to ${runLabel} (HTTP ${err.status}). Allow run access again, or upload a sheet.`,
+        };
+      }
+      throw err;
+    }
+  };
 
   for (const group of groupDatasets(input.datasets)) {
     if (!group.appSessionId) {
@@ -291,6 +345,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
         candidates.push(...(await listAll<RawFile>(api, `/v2/datasets/${encodeURIComponent(str(d.Id)!)}/files`)));
       }
       const file = pickSheet(candidates);
+      const runToken = group.runId ? session.runTokens?.[group.runId] : undefined;
 
       if (file) {
         const text = await downloadText(api, str(file.Id)!, doFetch, signal);
@@ -301,6 +356,8 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
           text,
           fetchedAt: now(),
         });
+      } else if (group.runId && runToken) {
+        outcomes.push(await fetchRunSheet({ ...group, appSessionId, runId: group.runId }, runToken));
       } else if (group.runId) {
         outcomes.push({ ...group, appSessionId, runId: group.runId, status: "needs-run-consent" });
       } else {
