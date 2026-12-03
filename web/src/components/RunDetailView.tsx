@@ -32,6 +32,7 @@ import {
   listExportDestinations,
   type ExportDestinationPlugin,
 } from "../lib/export/destinationRegistry";
+import { listRunActions, type RunActionPlugin } from "../lib/export/runActionRegistry";
 import { opfsRunBundleReader, readRunOutputBytes, readRunOutputText } from "../storage/opfs";
 import type {
   ExportReceipt,
@@ -156,6 +157,8 @@ export function RunDetailView({
     [run]
   );
   const latestExports = useMemo(() => latestReceiptsByProvider(run.exports), [run.exports]);
+  const runActions = useMemo(() => listRunActions().filter((a) => a.available(run)), [run]);
+  const [activeRunAction, setActiveRunAction] = useState<RunActionPlugin | null>(null);
 
   const otherEligibleRuns = useMemo(
     () => allRuns.filter((r) => r.id !== run.id && canRunBeUsedAsPrior(r)),
@@ -939,6 +942,21 @@ export function RunDetailView({
                     {d.id === "zip" && <small>{formatBytes(totalRawBytes)}</small>}
                   </button>
                 ))}
+                {runActions.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className="pop-item"
+                    onMouseEnter={() => setHoveredExport(`__action__:${a.id}`)}
+                    onFocus={() => setHoveredExport(`__action__:${a.id}`)}
+                    onClick={() => {
+                      setOpenPop(null);
+                      setActiveRunAction(a);
+                    }}
+                  >
+                    <span>{a.label}</span>
+                  </button>
+                ))}
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
                 {run.outputs.map((o) => (
                   <button
@@ -968,7 +986,9 @@ export function RunDetailView({
                   {hoveredExport
                     ? hoveredExport.startsWith("__dest__:")
                       ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
-                      : describeOutputFile(hoveredExport)
+                      : hoveredExport.startsWith("__action__:")
+                        ? runActions.find((a) => `__action__:${a.id}` === hoveredExport)?.description
+                        : describeOutputFile(hoveredExport)
                     : "Hover any export to see what it contains."}
                 </div>
               </div>
@@ -978,6 +998,16 @@ export function RunDetailView({
       </div>
 
       {destinationExport.ui}
+
+      {activeRunAction && (
+        <activeRunAction.component
+          run={run}
+          qc={qc}
+          profile={activeQcProfile}
+          notify={onNotify}
+          onClose={() => setActiveRunAction(null)}
+        />
+      )}
 
       {/* Latest export per destination provider (ZIP downloads aren't shown) and import origin */}
       {(latestExports.length > 0 || run.importedFrom) && (
