@@ -297,8 +297,11 @@ export function rebindLocal(
   const unused = (f: File) => !used.has(f);
 
   const find = (fp: LocalFileFingerprint): File | { mismatch: number } | null => {
-    const byPath = fp.relativePath ? files.filter((f) => unused(f) && relativePathOf(f) === fp.relativePath) : [];
-    const byName = files.filter((f) => unused(f) && f.name === fp.name);
+    // Where both sides know a path, only the path counts; name + size is for files without one
+    // (or for every file when the checkpoint recorded no path).
+    const candidates = files.filter(unused);
+    const byPath = fp.relativePath ? candidates.filter((f) => relativePathOf(f) === fp.relativePath) : [];
+    const byName = candidates.filter((f) => f.name === fp.name && !(fp.relativePath && relativePathOf(f)));
     for (const candidates of [byPath, byName]) {
       const hit = candidates.find((f) => f.size === fp.size);
       if (hit) return hit;

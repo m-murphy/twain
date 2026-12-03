@@ -290,10 +290,43 @@ describe("rebindLocal", () => {
     });
     // No paths on the files: matched by name and size.
     expect([...rebindLocal(localCp(), files, () => undefined).bound.keys()]).toEqual(["A", "B"]);
-    // Paths on both sides that don't agree (the folder was renamed): still matched by name and size.
-    expect([...rebindLocal(localCp(), files, (f) => `renamed/${f.name}`).bound.keys()]).toEqual(["A", "B"]);
     // No paths in the checkpoint.
     expect([...rebindLocal(localCp({ paths: false }), files, (f) => `run1/${f.name}`).bound.keys()]).toEqual(["A", "B"]);
+  });
+
+  it("when both sides have paths, matches by path only: no other same-named file is bound", () => {
+    const a1 = file("A_R1.fastq.gz", 10);
+    const a2 = file("A_R2.fastq.gz", 11);
+    const b1 = file("B_R1.fastq.gz", 20);
+    const b2 = file("B_R2.fastq.gz", 21);
+    const paths = new Map<File, string>([
+      [a1, "renamed/A/A_R1.fastq.gz"],
+      [a2, "renamed/A/A_R2.fastq.gz"],
+      [b1, "run1/B/B_R1.fastq.gz"],
+      [b2, "run1/B/B_R2.fastq.gz"],
+    ]);
+    const result = rebindLocal(localCp(), [...paths.keys()], (f) => paths.get(f));
+    // A's files sit at other paths (same names and sizes): missing, never bound by name.
+    expect([...result.bound.keys()]).toEqual(["B"]);
+    expect(result.missing).toEqual([
+      { sample: "A", mate: "r1", name: "A_R1.fastq.gz", size: 10 },
+      { sample: "A", mate: "r2", name: "A_R2.fastq.gz", size: 11 },
+    ]);
+    expect(result.sizeMismatch).toEqual([]);
+  });
+
+  it("a file at the stored path with another size is a size mismatch, even when a same-named file elsewhere has the right size", () => {
+    const atPath = file("A_R1.fastq.gz", 99);
+    const elsewhere = file("A_R1.fastq.gz", 10);
+    const a2 = file("A_R2.fastq.gz", 11);
+    const paths = new Map<File, string>([
+      [atPath, "run1/A/A_R1.fastq.gz"],
+      [elsewhere, "run1/old/A_R1.fastq.gz"],
+      [a2, "run1/A/A_R2.fastq.gz"],
+    ]);
+    const result = rebindLocal(localCp(), [...paths.keys()], (f) => paths.get(f));
+    expect(result.bound.has("A")).toBe(false);
+    expect(result.sizeMismatch).toEqual([{ sample: "A", mate: "r1", name: "A_R1.fastq.gz", size: 10, actualSize: 99 }]);
   });
 
   it("never binds a file whose size differs, and reports it apart from missing files", () => {
