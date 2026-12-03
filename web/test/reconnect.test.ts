@@ -74,17 +74,39 @@ describe("reconnectAndResume", () => {
 });
 
 describe("cancelledWhilePausedMessage", () => {
-  it("names the provider the run was waiting on and says nothing was saved", () => {
-    const lookup = () => ({ label: "Google", reconnect: async () => {} });
-    expect(cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "gdrive" }, lookup })).toBe(
+  const lookup = () => ({ label: "Google", reconnect: async () => {} });
+  it("with no finished samples, names the provider the run was waiting on and says nothing was saved", () => {
+    expect(
+      cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "gdrive" }, choice: "discard", completed: 0, lookup })
+    ).toBe(
       "Cancelled Plate 7 while it was waiting for you to reconnect Google. The run wasn't saved, and its temporary downloads were removed."
     );
   });
 
-  it("falls back to the provider kind when no reconnect is registered", () => {
-    expect(cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "s3" }, lookup: () => undefined })).toMatch(
-      /^Cancelled Plate 7 while it was waiting for you to reconnect s3\./
+  it("reports Call completed samples now instead of saying the run wasn't saved", () => {
+    expect(
+      cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "gdrive" }, choice: "call-completed", completed: 4, lookup })
+    ).toBe("Cancelled Plate 7 while it was waiting for you to reconnect Google. Calling its 4 finished samples now.");
+  });
+
+  it("reports a discard of the finished samples", () => {
+    expect(
+      cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "gdrive" }, choice: "discard", completed: 1, lookup })
+    ).toBe(
+      "Cancelled Plate 7 while it was waiting for you to reconnect Google. Its 1 finished sample was discarded, and its temporary downloads were removed."
     );
+  });
+
+  it("falls back to the provider kind when no reconnect is registered", () => {
+    expect(
+      cancelledWhilePausedMessage({
+        runName: "Plate 7",
+        paused: { providerKind: "s3" },
+        choice: "discard",
+        completed: 0,
+        lookup: () => undefined,
+      })
+    ).toMatch(/^Cancelled Plate 7 while it was waiting for you to reconnect s3\./);
   });
 });
 

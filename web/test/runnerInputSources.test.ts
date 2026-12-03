@@ -16,7 +16,7 @@ import {
   type MatchedFastqPair,
   type RunRecord,
 } from "../src/types";
-import { newRunCheckpoint, type CheckpointEntry, type CheckpointPair, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
+import { newRunCheckpoint, resumeOf, type CheckpointEntry, type CheckpointPair, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import type { CheckpointStore } from "../src/storage/checkpointStore";
 
 const outputs = new Map<string, string>();
@@ -796,6 +796,46 @@ describe("resuming a checkpoint in Pass 1", () => {
     // 3 of the 5 samples still in the run (300 of 500 MB) were done before the interruption.
     expect(first.percent).toBeGreaterThanOrEqual(50);
     expect(first.telemetry!.demuxDone).toBe(3);
+  });
+  it("completed-only calls the 4 finished samples with no demux and lists the other 2 as not processed", async () => {
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_p1", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    // SRR1–SRR4 finish; SRR5 and SRR6 are in flight when the run is cancelled.
+    demuxOverride = async (msg) => {
+      if (msg.sample === "SRR5" || msg.sample === "SRR6") return new Promise(() => {});
+      const r = await answer({ ...msg, sample: msg.sample === "SRR4" ? "SRR7" : msg.sample });
+      return r;
+    };
+    void runWith({ checkpoint: checkpointSink(store, "run_p1") }).catch(() => {});
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    const e = await store.get("run_p1");
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    const cp = e.checkpoint;
+    expect(Object.keys(cp.completed).sort()).toEqual(["SRR1", "SRR2", "SRR3", "SRR4"]);
+
+    workerMessages = [];
+    demuxOverride = null;
+    const record = await runWith({
+      pairs: cp.pairs,
+      checkpoint: checkpointSink(store, "run_p1"),
+      resume: resumeOf(cp),
+      subset: "completed-only",
+    });
+
+    expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
+    expect(workerMessages.filter((m) => m.type === "call_sample").map((m) => m.sample)).toEqual(["SRR1", "SRR2", "SRR3", "SRR4"]);
+    expect(record.id).toBe("run_p1");
+    expect(record.sampleNames).toEqual(["SRR1", "SRR2", "SRR3", "SRR4"]);
+    expect(record.failedSamples).toEqual([
+      { sample: "SRR5", error: "Not processed (run cancelled before this sample finished)" },
+      { sample: "SRR6", error: "Not processed (run cancelled before this sample finished)" },
+    ]);
+    expect(await store.get("run_p1")).toBeUndefined();
   });
 });
 
