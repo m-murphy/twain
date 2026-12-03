@@ -30,7 +30,7 @@ const tab: FastqSourceTab = {
   id: "ena",
   label: "Public archive (ENA / SRA)",
   icon: Globe,
-  order: 30,
+  order: 50,
   available: () => true,
   autoSelect: () => deepLinkInLocation() !== null,
   component: EnaSourceTab,

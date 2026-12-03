@@ -127,7 +127,7 @@ function GoogleSheetsAction({ addLayers, onError }: SampleSheetAddActionProps) {
 const producer: SampleSheetProducer = {
   kind: "gsheets",
   label: "Google Sheets",
-  order: 10,
+  order: 20,
   // Pure env config: offline and sign-in are handled when the user clicks.
   available: isGoogleConfigured,
   addAction: GoogleSheetsAction,

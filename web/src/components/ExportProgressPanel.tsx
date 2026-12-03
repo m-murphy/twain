@@ -55,6 +55,8 @@ export interface DestinationExportOptions {
 
 interface ActiveExport {
   label: string;
+  /** False when the plug-in shows its own progress (`ownsProgressUi`). */
+  showPanel: boolean;
   progress: ExportProgress | null;
   controller: AbortController;
 }
@@ -72,7 +74,7 @@ export function useDestinationExport({ request, onReceipt }: DestinationExportOp
   const run = async (plugin: ExportDestinationPlugin<unknown>, chosen?: { destination: unknown }) => {
     const controller = new AbortController();
     setResult(null);
-    setActive({ label: plugin.label, progress: null, controller });
+    setActive({ label: plugin.label, showPanel: !plugin.ownsProgressUi, progress: null, controller });
     try {
       const receipt = await runExportDestination(plugin, {
         ...request,
@@ -109,7 +111,7 @@ export function useDestinationExport({ request, onReceipt }: DestinationExportOp
       <ExportProgressPanel
         label={active?.label ?? ""}
         progress={active?.progress ?? null}
-        running={active !== null}
+        running={active?.showPanel ?? false}
         onCancel={() => active?.controller.abort()}
         result={result}
         onDismiss={() => setResult(null)}

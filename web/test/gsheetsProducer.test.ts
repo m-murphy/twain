@@ -10,7 +10,7 @@ describe("Google Sheets sample-sheet producer", () => {
   it("is discovered after the local-file upload, with an add action and a refresh hook", () => {
     const kinds = listSampleSheetProducers().map((p) => p.kind);
     expect(kinds.indexOf("gsheets")).toBeGreaterThan(kinds.indexOf("manual-upload"));
-    expect(gsheets).toMatchObject({ kind: "gsheets", label: "Google Sheets", order: 10 });
+    expect(gsheets).toMatchObject({ kind: "gsheets", label: "Google Sheets", order: 20 });
     expect(gsheets.addAction).toBeDefined();
     expect(gsheets.refresh).toBeTypeOf("function");
   });

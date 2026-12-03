@@ -66,6 +66,11 @@ export interface ExportDestinationPlugin<D = unknown> {
    * Lives outside `./destinations/` because plug-in files are `.ts`.
    */
   dialog?: ComponentType<ExportDialogProps<D>>;
+  /**
+   * The destination shows its own transfer progress and stop control (e.g. a modal with per-file
+   * retry), so Run Detail doesn't add its progress panel on top.
+   */
+  ownsProgressUi?: boolean;
   /** Asks the user where to export (folder picker, prefix, …). `null` means cancelled. */
   choose(run: RunRecord): Promise<D | null> | D | null;
   /** Which files the bundle holds for this destination. */

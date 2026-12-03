@@ -131,7 +131,7 @@ describe("s3-companion producer", () => {
     });
     const proposed: SampleSheetLayer[] = [];
     const run = (stagedSampleIds: string[], matchSource: string | null = "cloud") =>
-      producer.onStaged!({ stagedSampleIds, matchSource, proposeLayer: (l) => proposed.push(l), signal: new AbortController().signal });
+      producer.onStaged!({ stagedSampleIds, pairs: [], matchSource, proposeLayer: (l) => proposed.push(l), signal: new AbortController().signal });
     return { store, producer, proposed, run };
   }
 

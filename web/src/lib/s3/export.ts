@@ -181,10 +181,12 @@ export function createS3ExportDestination(deps: S3ExportDestinationDeps): Export
   return {
     id: "s3",
     label: "S3-compatible bucket…",
-    order: 30,
+    order: 40,
     description:
       "Upload the run's files to a folder (prefix) in an Amazon S3, Cloudflare R2, Google Cloud Storage, MinIO or other S3-compatible bucket, with the keys you connect in this tab.",
     available: () => true,
+    // The transfer dialog shows per-file progress, Stop and Retry failed.
+    ownsProgressUi: true,
     choose: (run) => deps.ui.choose(run),
     bundleOptions: (run, choice) => ({
       files: "all",

@@ -86,6 +86,7 @@ describe("delivery-manifest producer", () => {
     const proposed: SampleSheetLayer[] = [];
     const c: SampleSheetStagingContext = {
       stagedSampleIds,
+      pairs: [],
       matchSource,
       proposeLayer: (l) => proposed.push(l),
       signal: new AbortController().signal,

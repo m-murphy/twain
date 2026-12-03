@@ -249,10 +249,12 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
   return {
     id: "presigned",
     label: "Presigned upload URL(s)…",
-    order: 20,
+    order: 30,
     description:
       "Upload to presigned PUT URLs from your sequencing core or bucket owner: one URL receives the full-run ZIP, or a manifest maps each file name to its own URL. No credentials needed.",
     available: () => true,
+    // The transfer dialog shows per-file progress, Stop and Retry failed.
+    ownsProgressUi: true,
     choose: (run) => deps.ui.choose(run),
     bundleOptions: (_run, choice) => ({
       files: "all",
