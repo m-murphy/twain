@@ -1,5 +1,6 @@
 import { sharedIndexBetween, type IndexContext, type SharedIndex } from "./indexContext";
 import type { ContamSourceMatch, ParsedCallEntry } from "./qc";
+import { DEFAULT_PLATE } from "./sampleSheetMerge";
 
 /**
  * Shared-index annotations on contamination results. These only add context for the analyst
@@ -34,13 +35,15 @@ const PLATE_MATCH_RE = /^matches_plate_sample\((.*),\s*(\d+(?:\.\d+)?)% of loci\
 
 /**
  * Best match among `sample`'s `matches_plate_sample(<other>, <pct>% of loci)` call flags: the
- * partner named on the most calls, ties broken by the higher loci share. Null when unflagged.
+ * partner named on the most calls, ties broken by the higher loci share. Null when unflagged, or when
+ * the run has no index metadata (the match is shown as index context only).
  */
 export function bestPlateMatch(
   ctx: IndexContext,
   sample: string,
   calls: readonly ParsedCallEntry[]
 ): PlateMatch | null {
+  if (!ctx.hasIndexes) return null;
   const byPartner = new Map<string, { flaggedCalls: number; pctOfLoci: number }>();
   for (const call of calls) {
     for (const flag of call.flags) {
@@ -98,7 +101,7 @@ export function plateIndexHighlight(
   if (!focus) return out;
   const focusWell = wells.find((w) => w.sample === focus);
   const focusPos = parseWellPos(focusWell?.well);
-  const focusPlate = focusWell?.plate || "Plate 1";
+  const focusPlate = focusWell?.plate || DEFAULT_PLATE;
   for (const w of wells) {
     if (w.sample === focus) continue;
     const sharedIndex = sharedIndexBetween(ctx, focus, w.sample);
@@ -106,7 +109,7 @@ export function plateIndexHighlight(
     const neighbour =
       !!focusPos &&
       !!pos &&
-      (w.plate || "Plate 1") === focusPlate &&
+      (w.plate || DEFAULT_PLATE) === focusPlate &&
       Math.abs(pos.row - focusPos.row) <= 1 &&
       Math.abs(pos.col - focusPos.col) <= 1;
     if (sharedIndex || neighbour) out.set(w.sample, { sharedIndex, neighbour });

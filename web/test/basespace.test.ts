@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { resolveCustomBaseSpaceDomain } from "../src/lib/basespace";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  loadBaseSpaceSession,
+  removeBaseSpaceRunToken,
+  resolveCustomBaseSpaceDomain,
+  saveBaseSpaceSession,
+  type BaseSpaceSession,
+} from "../src/lib/basespace";
 import { matchRemoteFastqFiles } from "../src/lib/fastqMatch";
 import { isRemoteFastq, type RemoteFastqFile } from "../src/types";
 
@@ -48,5 +54,51 @@ describe("Remote BaseSpace FASTQ pairing", () => {
     expect(res.totalBytes).toBe(3100);
     expect(isRemoteFastq(res.pairs[0]!.r1)).toBe(true);
     expect(isRemoteFastq(new File([], "x.fastq.gz"))).toBe(false);
+  });
+});
+
+describe("BaseSpace session run tokens", () => {
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const signedIn: BaseSpaceSession = {
+    regionId: "us",
+    webBase: "https://basespace.illumina.com",
+    apiBase: "https://api.basespace.illumina.com",
+    browseToken: "browse-1",
+    user: { id: "u1", name: "Analyst", email: "", isWorkgroup: false },
+    projectTokens: {},
+    runTokens: {},
+  };
+
+  it("keeps a run grant made elsewhere when a stale copy of the session is saved", () => {
+    saveBaseSpaceSession(signedIn);
+    const browserCopy = loadBaseSpaceSession()!;
+    saveBaseSpaceSession({ ...loadBaseSpaceSession()!, runTokens: { "777": "tok-run" } });
+    saveBaseSpaceSession({ ...browserCopy, projectTokens: { p1: "tok-p1" } });
+    expect(loadBaseSpaceSession()).toMatchObject({ projectTokens: { p1: "tok-p1" }, runTokens: { "777": "tok-run" } });
+  });
+
+  it("drops a removed run token, even when a copy loaded before the removal is saved later", () => {
+    saveBaseSpaceSession({ ...signedIn, runTokens: { "777": "tok-run", "888": "tok-other" } });
+    const browserCopy = loadBaseSpaceSession()!;
+    removeBaseSpaceRunToken("777");
+    expect(loadBaseSpaceSession()!.runTokens).toEqual({ "888": "tok-other" });
+    saveBaseSpaceSession({ ...browserCopy, projectTokens: { p1: "tok-p1" } });
+    expect(loadBaseSpaceSession()!.runTokens).toEqual({ "888": "tok-other" });
+  });
+
+  it("stores a fresh grant for a run whose earlier token was removed", () => {
+    saveBaseSpaceSession({ ...signedIn, runTokens: { "777": "tok-old" } });
+    removeBaseSpaceRunToken("777");
+    saveBaseSpaceSession({ ...loadBaseSpaceSession()!, runTokens: { "777": "tok-new" } });
+    expect(loadBaseSpaceSession()!.runTokens).toEqual({ "777": "tok-new" });
   });
 });

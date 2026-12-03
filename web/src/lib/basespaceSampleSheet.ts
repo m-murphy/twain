@@ -7,7 +7,7 @@
  * The app-session property names and dataset layout are unverified against a live account (see the
  * spec's "API assumptions"), so lookups are deliberately forgiving.
  */
-import { BaseSpaceApiError, bsApiGet, isBaseSpaceApiBase, type BaseSpaceSession } from "./basespace";
+import { BASESPACE_FORBIDDEN_MESSAGE, BaseSpaceApiError, bsApiGet, isBaseSpaceApiBase, type BaseSpaceSession } from "./basespace";
 import { isAbortError } from "./abort";
 
 /** A staged BaseSpace FASTQ dataset: where it lives and which app session wrote it (null when uploaded). */
@@ -224,10 +224,10 @@ function groupDatasets(datasets: readonly StagedBaseSpaceDataset[]): BaseSpaceSh
 }
 
 /** Reads a BaseSpace file's content into memory via the presigned-content call (no token on the presigned fetch). */
-async function downloadText(api: Api, fileId: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<string> {
+async function downloadText(api: Api, fileId: string, doFetch: typeof fetch, signalInit: { signal?: AbortSignal }): Promise<string> {
   const meta = await api<{ HrefContent?: string }>(`/v2/files/${encodeURIComponent(fileId)}/content?redirect=meta`);
   if (!meta.HrefContent) throw new Error("BaseSpace did not return a download URL for the sample sheet.");
-  const res = await doFetch(meta.HrefContent, { method: "GET", ...(signal ? { signal } : {}) });
+  const res = await doFetch(meta.HrefContent, { method: "GET", ...signalInit });
   if (!res.ok) throw new Error(`Downloading the sample sheet failed (HTTP ${res.status}).`);
   return res.text();
 }
@@ -249,6 +249,8 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
   const { session, signal } = input;
   const doFetch = input.fetch ?? globalThis.fetch.bind(globalThis);
   const now = input.now ?? Date.now;
+  const signalInit = signal ? { signal } : {};
+  const apiOpts = { fetch: doFetch, ...signalInit };
   const projectDatasets = new Map<string, Promise<RawDataset[]>>();
   const outcomes: BaseSpaceSheetOutcome[] = [];
 
@@ -257,7 +259,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
     group: BaseSpaceSheetGroup & { appSessionId: string; runId: string },
     runToken: string
   ): Promise<BaseSpaceSheetOutcome> => {
-    const runApi: Api = (path) => bsApiGet(session.apiBase, runToken, path, { fetch: doFetch, ...(signal ? { signal } : {}) });
+    const runApi: Api = (path) => bsApiGet(session.apiBase, runToken, path, apiOpts);
     const runLabel = group.runName ? `${group.runName} (run ${group.runId})` : `Run ${group.runId}`;
     try {
       const file = await findRunRootSheet(runApi, group.runId);
@@ -269,7 +271,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
           message: `${runLabel} has no SampleSheet.csv at its root. Upload a sheet instead.`,
         };
       }
-      const text = await downloadText(runApi, str(file.Id)!, doFetch, signal);
+      const text = await downloadText(runApi, str(file.Id)!, doFetch, signalInit);
       return { ...group, status: "found", sheet: { fileId: str(file.Id)!, fileName: file.Name!, viaScope: "run" }, text, fetchedAt: now() };
     } catch (err) {
       if (err instanceof BaseSpaceApiError && (err.status === 401 || err.status === 403)) {
@@ -300,7 +302,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
       outcomes.push({
         ...group,
         status: "error",
-        message: `BaseSpace project ${group.projectId} needs read access again. Authorize it in New Run → BaseSpace, then re-fetch.`,
+        message: BASESPACE_FORBIDDEN_MESSAGE,
       });
       continue;
     }
@@ -308,7 +310,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
       outcomes.push({ ...group, status: "error", message: "Refusing to send a BaseSpace token to a non-BaseSpace API host." });
       continue;
     }
-    const api: Api = (path) => bsApiGet(session.apiBase, token, path, { fetch: doFetch, ...(signal ? { signal } : {}) });
+    const api: Api = (path) => bsApiGet(session.apiBase, token, path, apiOpts);
 
     try {
       const appSession = await api<{ Name?: string; Properties?: { Items?: RawProperty[] } }>(
@@ -348,7 +350,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
       const runToken = group.runId ? session.runTokens?.[group.runId] : undefined;
 
       if (file) {
-        const text = await downloadText(api, str(file.Id)!, doFetch, signal);
+        const text = await downloadText(api, str(file.Id)!, doFetch, signalInit);
         outcomes.push({
           ...group,
           status: "found",

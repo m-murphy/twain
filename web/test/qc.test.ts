@@ -567,7 +567,12 @@ describe("plate-match best match", () => {
     expect(bestPlateMatch(ctx, "S_src", parsed.get("S_src") ?? [])).toBeNull();
   });
 
-  it("prefers the most-flagged partner, then the higher loci share, and has no index without metadata", () => {
+  it("is absent on runs without index metadata", () => {
+    const { parsed } = contamRun(PLATE_META);
+    expect(bestPlateMatch(buildIndexContext(PLATE_META), "S_other", parsed.get("S_other") ?? [])).toBeNull();
+  });
+
+  it("prefers the most-flagged partner, then the higher loci share, and has no shared index when none is shared", () => {
     const tsv = [
       "sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags",
       "X\tL1\tA\t10\t0.1\t-5\t0\tmatches_plate_sample(Y, 90% of loci)",
@@ -576,7 +581,11 @@ describe("plate-match best match", () => {
       "X\tL4\tD\t10\t0.1\t-5\t0\tmatches_plate_sample(W, 95% of loci)",
     ].join("\n");
     const calls = parseCallsBySample(tsv).get("X") ?? [];
-    expect(bestPlateMatch(buildIndexContext({}), "X", calls)).toEqual({
+    const ctx = buildIndexContext({
+      X: { sample: "X", i7: "ATTACTCG", i5: "TATAGCCT" },
+      Z: { sample: "Z", i7: "TCCGGAGA", i5: "CCTATCCT" },
+    });
+    expect(bestPlateMatch(ctx, "X", calls)).toEqual({
       sample: "Z",
       flaggedCalls: 2,
       pctOfLoci: 40,

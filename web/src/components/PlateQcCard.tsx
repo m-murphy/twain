@@ -7,6 +7,7 @@ import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import { buildSampleSheetTemplate } from "../lib/sampleSheet";
 import { buildIndexContext } from "../lib/indexContext";
 import { plateIndexHighlight, sharedIndexLabel } from "../lib/qcIndexContext";
+import { InspectSampleButton } from "./InspectSampleButton";
 import type { SampleMeta, SampleQcRow } from "../types";
 import {
   SAMPLE_PRESETS,
@@ -148,13 +149,16 @@ export function PlateQcCard({
   const [metric, setMetric] = useState<Metric>("depth");
   const [hoveredSample, setHoveredSample] = useState<string | null>(null);
   const [indexHighlight, setIndexHighlight] = useState(false);
+  /** The well selected in shared-index mode; the highlight stays on it, while hovering another well previews. */
+  const [selectedWellSample, setSelectedWellSample] = useState<string | null>(null);
   const indexContext = useMemo(() => buildIndexContext(sampleMeta), [sampleMeta]);
+  const highlightFocus = hoveredSample ?? selectedWellSample;
   const highlighted = useMemo(
     () =>
       indexHighlight && indexContext.hasIndexes
-        ? plateIndexHighlight(indexContext, hoveredSample, samples)
+        ? plateIndexHighlight(indexContext, highlightFocus, samples)
         : null,
-    [indexHighlight, indexContext, hoveredSample, samples]
+    [indexHighlight, indexContext, highlightFocus, samples]
   );
 
   const displayMap = useMemo(
@@ -286,12 +290,26 @@ export function PlateQcCard({
                 type="button"
                 className={indexHighlight ? "active" : ""}
                 aria-pressed={indexHighlight}
-                onClick={() => setIndexHighlight((v) => !v)}
-                title="Hover a well to light up wells sharing its i7 or i5, alongside its physical neighbours"
+                onClick={() => {
+                  setIndexHighlight((v) => !v);
+                  setSelectedWellSample(null);
+                }}
+                title="Select a well to light up wells sharing its i7 or i5, alongside its physical neighbours (hover previews another well)"
               >
                 Shared index
               </button>
             </div>
+          )}
+
+          {indexHighlight && selectedWellSample && (
+            <span style={{ fontSize: 11.5 }}>
+              Inspect{" "}
+              <InspectSampleButton
+                sample={selectedWellSample}
+                displayMap={displayMap}
+                onInspectSample={onInspectSample}
+              />
+            </span>
           )}
 
           <button
@@ -367,9 +385,10 @@ export function PlateQcCard({
                             const glyph = wellGlyph(s, metric);
                             const isBrushed = brushedSamples.size > 0 && brushedSamples.has(s.sample);
                             const isHovered = hoveredSample === s.sample;
+                            const isFocus = isHovered || (indexHighlight && selectedWellSample === s.sample);
                             const hl = highlighted?.get(s.sample);
-                            const isDimmed = highlighted && hoveredSample
-                              ? !hl && !isHovered
+                            const isDimmed = highlighted && highlightFocus
+                              ? !hl && highlightFocus !== s.sample
                               : brushedSamples.size > 0 && !isBrushed;
                             return (
                               <button
@@ -377,7 +396,7 @@ export function PlateQcCard({
                                 type="button"
                                 className={`well ${s.role === "neg" ? "neg-ring" : ""} ${
                                   s.role === "pos" ? "pos-ring" : ""
-                                } ${isHovered ? "selected" : ""} ${hl?.sharedIndex ? "idx-share" : ""} ${
+                                } ${isFocus ? "selected" : ""} ${hl?.sharedIndex ? "idx-share" : ""} ${
                                   hl?.neighbour ? "idx-neighbour" : ""
                                 }`}
                                 style={{
@@ -389,7 +408,11 @@ export function PlateQcCard({
                                 }`}
                                 onMouseEnter={() => setHoveredSample(s.sample)}
                                 onMouseLeave={() => setHoveredSample(null)}
-                                onClick={() => onInspectSample(s.sample)}
+                                onClick={() =>
+                                  indexHighlight
+                                    ? setSelectedWellSample((cur) => (cur === s.sample ? null : s.sample))
+                                    : onInspectSample(s.sample)
+                                }
                               >
                                 {glyph && <span className="well-glyph">{glyph}</span>}
                               </button>

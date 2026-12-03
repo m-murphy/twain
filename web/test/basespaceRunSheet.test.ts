@@ -206,6 +206,19 @@ describe("BaseSpace sample-sheet producer run consent", () => {
     expect(producer.getRunConsent()).toEqual({});
   });
 
+  it("forgets a stored run token that BaseSpace refused", async () => {
+    const forgotten: string[] = [];
+    const producer = createBaseSpaceSheetProducer({
+      getSession: () => runSession,
+      fetch: fakeFetch({ ...projectRoutes, "/v2/runs/12345/files": { status: 401, json: {} } }).impl,
+      forgetRunToken: (runId) => forgotten.push(runId),
+    });
+    const { done } = stage(producer);
+    await done;
+    expect(producer.getStatus()).toMatchObject({ state: "done", groups: [{ status: "needs-run-consent", runId: "12345" }] });
+    expect(forgotten).toEqual(["12345"]);
+  });
+
   it("keeps staging usable without a sheet when run access is declined", async () => {
     const session: BaseSpaceDiscoverySession = { apiBase: API, projectTokens: { p1: "tok-p1" }, runTokens: {} };
     const producer = createBaseSpaceSheetProducer({

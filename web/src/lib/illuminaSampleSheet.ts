@@ -353,15 +353,15 @@ export interface IlluminaLayerSource
 }
 
 /**
- * Builds a sample-sheet layer (by default `basespace` kind) from fetched `SampleSheet.csv` text.
- * Returns the parsed sheet too, for its run name, reads and warnings. Throws like
- * `parseIlluminaSampleSheet` when the text has no data section.
+ * Builds a sample-sheet layer (by default `basespace` kind) from fetched `SampleSheet.csv` text, or
+ * from a sheet already parsed. Returns the parsed sheet too, for its run name, reads and warnings.
+ * Throws like `parseIlluminaSampleSheet` when the text has no data section.
  */
 export function illuminaSampleSheetLayer(
-  text: string,
+  input: string | IlluminaSampleSheet,
   source: IlluminaLayerSource
 ): { layer: SampleSheetLayer; sheet: IlluminaSampleSheet } {
-  const sheet = parseIlluminaSampleSheet(text);
+  const sheet = typeof input === "string" ? parseIlluminaSampleSheet(input) : input;
   const { id = newLayerId(), kind = "basespace", ...rest } = source;
   const layer: SampleSheetLayer = {
     ...rest,
