@@ -3,13 +3,14 @@
  * the session token, and returns plain descriptors. `drive.file` grants access to exactly what the
  * user picks here. Mode specs and result mapping are pure and tested; `pick` is browser-only.
  *
- * Modes: `fastq` (05), `spreadsheet` (07), `folder` (09 export destination), `exportFolder` (11).
+ * Modes: `fastq` (05), `spreadsheet` (07), `folder` (09 export destination), `exportFolder` and
+ * `exportFiles` (11: an export folder, or the files inside one shared from another account).
  */
 import { getGoogleConfig } from "./config";
 import { FOLDER_MIME_TYPE, SPREADSHEET_MIME_TYPE } from "./rest/drive";
 import { GAPI_SCRIPT_URL, loadScriptOnce } from "./scripts";
 
-export type PickMode = "fastq" | "spreadsheet" | "folder" | "exportFolder";
+export type PickMode = "fastq" | "spreadsheet" | "folder" | "exportFolder" | "exportFiles";
 
 export interface PickedItem {
   id: string;
@@ -73,6 +74,15 @@ export function pickerSpec(mode: PickMode): PickerViewSpec {
         multiselect: false,
         sharedDrives: true,
         title: "Choose a twain export folder",
+      };
+    case "exportFiles":
+      return {
+        viewId: "DOCS",
+        includeFolders: true,
+        selectFolders: true,
+        multiselect: true,
+        sharedDrives: true,
+        title: "Select every file in the twain export folder (and its evidence folder)",
       };
     default: {
       const _exhaustive: never = mode;

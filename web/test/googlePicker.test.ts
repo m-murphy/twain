@@ -29,6 +29,17 @@ describe("Google Picker modes", () => {
     }
   });
 
+  it("export-files mode multi-selects files and the evidence folder inside a shared export", () => {
+    expect(pickerSpec("exportFiles")).toMatchObject({
+      viewId: "DOCS",
+      includeFolders: true,
+      selectFolders: true,
+      multiselect: true,
+      sharedDrives: true,
+    });
+    expect(pickerSpec("exportFiles").mimeTypes).toBeUndefined();
+  });
+
   it("maps picked documents to plain descriptors", () => {
     expect(
       toPickedItems([
