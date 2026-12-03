@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runExportDestination, type ExportProgress } from "../src/lib/export/destinationRegistry";
 import {
   createGDriveDestination,
+  driveEvidenceOption,
   driveExportFolderName,
   type DriveExportChoice,
 } from "../src/lib/export/destinations/gdrive";
@@ -374,5 +375,24 @@ describe("Google Drive export destination", () => {
       destination: choice(),
     });
     expect(receipt).toBeNull();
+  });
+});
+
+describe("Drive export evidence option", () => {
+  it("is offered with the evidence size when the run has cached evidence", () => {
+    const option = driveEvidenceOption(fixtureRun({ evidenceBytes: 734 * 1024 * 1024 }));
+    expect(option).toEqual({ available: true, bytes: 734 * 1024 * 1024, sizeLabel: "734 MB" });
+  });
+
+  it("is disabled with a reason when the run kept no evidence or it was cleared", () => {
+    const run = fixtureRun();
+    const neverKept = driveEvidenceOption(
+      fixtureRun({ hasEvidenceCache: false, evidenceBytes: 0, options: { ...run.options, keepEvidence: false } })
+    );
+    expect(neverKept.available).toBe(false);
+    expect(neverKept.available === false && neverKept.reason).toMatch(/didn't keep Pass-1 evidence/);
+
+    const cleared = driveEvidenceOption(fixtureRun({ hasEvidenceCache: false, evidenceBytes: 0 }));
+    expect(cleared.available === false && cleared.reason).toMatch(/cleared from this device/);
   });
 });

@@ -8,7 +8,8 @@
 import { abortError, isAbortError } from "../abort";
 import type { ExportContext, ExportFileProgress } from "../export/destinationRegistry";
 import type { RunExportEntry } from "../export/bundle";
-import type { ExportReceipt } from "../../types";
+import type { ExportReceipt, RunRecord } from "../../types";
+import { formatBytes } from "../format";
 import { describeGoogleError, GoogleApiError } from "./errors";
 import {
   createFolder,
@@ -40,6 +41,23 @@ export interface DriveExportDeps {
 export function driveExportFolderName(runName: string, at: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${runName}_twain_${at.getFullYear()}${p(at.getMonth() + 1)}${p(at.getDate())}-${p(at.getHours())}${p(at.getMinutes())}`;
+}
+
+/** Whether the dialog can offer "Include Pass-1 evidence", and how big it is or why it can't. */
+export type DriveEvidenceOption =
+  | { available: true; bytes: number; sizeLabel: string }
+  | { available: false; reason: string };
+
+export function driveEvidenceOption(run: RunRecord): DriveEvidenceOption {
+  if (run.hasEvidenceCache) {
+    return { available: true, bytes: run.evidenceBytes, sizeLabel: formatBytes(run.evidenceBytes) };
+  }
+  return {
+    available: false,
+    reason: run.options.keepEvidence
+      ? "This run's Pass-1 evidence was cleared from this device, so it can't be exported."
+      : "This run didn't keep Pass-1 evidence (Keep evidence was off), so there's none to export.",
+  };
 }
 
 /** The folder link stored on the receipt: no query string, so it survives receipt normalisation. */

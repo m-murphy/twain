@@ -6,7 +6,12 @@ import type { GoogleRestDeps } from "../../google/rest/drive";
 import { googleSession } from "../../google/session";
 import type { ExportDestinationPlugin } from "../destinationRegistry";
 
-export { driveExportFolderName, type DriveExportChoice } from "../../google/driveExport";
+export {
+  driveEvidenceOption,
+  driveExportFolderName,
+  type DriveEvidenceOption,
+  type DriveExportChoice,
+} from "../../google/driveExport";
 
 export interface GDriveDestinationDeps {
   /** Built per export, so nothing touches the session or `fetch` at import. */
@@ -22,7 +27,7 @@ export function createGDriveDestination(deps: GDriveDestinationDeps): ExportDest
     label: "Save to Google Drive…",
     order: 20,
     description:
-      "Uploads the compact outputs (calls, allele data, qc_summary.tsv under your active QC profile, provenance, db_bundle) and the twain_run.json manifest into a new dated folder in Google Drive.",
+      "Uploads the compact outputs (calls, allele data, qc_summary.tsv under your active QC profile, provenance, db_bundle) and the twain_run.json manifest into a new dated folder in Google Drive. Optionally adds every saved output and the Pass-1 evidence for re-calling elsewhere.",
     available: (run) => run.status === "completed" && isGoogleConfigured(),
     dialog: DriveExportDialog,
     async choose() {
