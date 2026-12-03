@@ -31,7 +31,7 @@ import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
 import { SampleInspector } from "./SelectionInspector";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
-import { buildIndexContext } from "../lib/indexContext";
+import { buildIndexContext, flowcellOf } from "../lib/indexContext";
 import { annotateContamSources, bestPlateMatch } from "../lib/qcIndexContext";
 import { chemistrySourceLabel } from "../lib/ena/chemistry";
 
@@ -486,7 +486,10 @@ export function SamplesTable({
     () => (expandedSample ? qc.samples.find((s) => s.sample === expandedSample) ?? null : null),
     [qc.samples, expandedSample]
   );
-  const indexContext = useMemo(() => buildIndexContext(run.sampleMeta), [run.sampleMeta]);
+  const indexContext = useMemo(
+    () => buildIndexContext(run.sampleMeta, flowcellOf(run.demuxSummaries)),
+    [run.sampleMeta, run.demuxSummaries]
+  );
 
   const selectedInputSource = useMemo(
     () => (expandedSample ? run.inputSources?.find((s) => s.sample === expandedSample) : undefined),

@@ -5,7 +5,7 @@ import { median, naturalCompare } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import { buildSampleSheetTemplate } from "../lib/sampleSheet";
-import { buildIndexContext } from "../lib/indexContext";
+import { buildIndexContext, flowcellOf } from "../lib/indexContext";
 import { plateIndexHighlight, sharedIndexLabel } from "../lib/qcIndexContext";
 import { InspectSampleButton } from "./InspectSampleButton";
 import type { SampleMeta, SampleQcRow } from "../types";
@@ -22,6 +22,8 @@ interface PlateQcCardProps {
   samples: SampleQcRow[];
   /** Run's sample metadata, so the template carries known wells and indexes. */
   sampleMeta?: Record<string, SampleMeta>;
+  /** Per-sample flowcell/run (from demux), so only samples on the same run count as sharing an index. */
+  demuxSummaries?: ReadonlyArray<{ sample: string; flowcell_id?: string | null; sequencing_run?: string | null }>;
   poolNames: string[];
   thresholds?: QcThresholds;
   brushedSamples: Set<string>;
@@ -140,6 +142,7 @@ export function PlateQcCard({
   onCommitBrush,
   onAttachPlateMap,
   sampleMeta,
+  demuxSummaries,
   onInspectSample,
   onInspectBrushed,
   onViewUnmapped,
@@ -151,7 +154,10 @@ export function PlateQcCard({
   const [indexHighlight, setIndexHighlight] = useState(false);
   /** The well selected in shared-index mode; the highlight stays on it, while hovering another well previews. */
   const [selectedWellSample, setSelectedWellSample] = useState<string | null>(null);
-  const indexContext = useMemo(() => buildIndexContext(sampleMeta), [sampleMeta]);
+  const indexContext = useMemo(
+    () => buildIndexContext(sampleMeta, flowcellOf(demuxSummaries)),
+    [sampleMeta, demuxSummaries]
+  );
   const highlightFocus = hoveredSample ?? selectedWellSample;
   const highlighted = useMemo(
     () =>

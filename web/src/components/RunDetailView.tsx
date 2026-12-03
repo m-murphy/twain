@@ -26,7 +26,7 @@ import {
   type QcThresholds,
 } from "../lib/qcThresholds";
 import { buildSampleDisplayMap } from "../lib/sampleNames";
-import { INDEX_EXPORT_COLUMNS, buildIndexContext, indexExportCells } from "../lib/indexContext";
+import { INDEX_EXPORT_COLUMNS, buildIndexContext, flowcellOf, indexExportCells } from "../lib/indexContext";
 import { runIndexNote } from "../lib/qcIndexContext";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
 import {
@@ -392,7 +392,7 @@ export function RunDetailView({
   };
 
   const exportSamplesTsv = (rows: SampleQcRow[], label = "selected") => {
-    const indexContext = buildIndexContext(run.sampleMeta);
+    const indexContext = buildIndexContext(run.sampleMeta, flowcellOf(run.demuxSummaries));
     const header =
       "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tmerge_pct\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tdensity\tflag_count\tflags\t" +
       INDEX_EXPORT_COLUMNS.join("\t");
@@ -622,7 +622,10 @@ export function RunDetailView({
     () => reasons.filter((r) => r.severity === "fail" || r.severity === "warn"),
     [reasons]
   );
-  const indexNote = useMemo(() => runIndexNote(buildIndexContext(run.sampleMeta)), [run.sampleMeta]);
+  const indexNote = useMemo(
+    () => runIndexNote(buildIndexContext(run.sampleMeta, flowcellOf(run.demuxSummaries))),
+    [run.sampleMeta, run.demuxSummaries]
+  );
   const keptRatePct =
     qc.funnel.input > 0 ? ((qc.funnel.kept / qc.funnel.input) * 100).toFixed(1) : null;
   const contamNegs = useMemo(
@@ -1420,6 +1423,7 @@ export function RunDetailView({
             runName={run.name}
             samples={qc.samples}
             sampleMeta={run.sampleMeta}
+            demuxSummaries={run.demuxSummaries}
             poolNames={poolNames}
             thresholds={qcThresholds}
             brushedSamples={brushedSamples}
