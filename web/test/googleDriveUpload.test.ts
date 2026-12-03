@@ -52,7 +52,41 @@ describe("Drive createFolder", () => {
       name: "Plate7_twain_20261203-0915",
       mimeType: "application/vnd.google-apps.folder",
       parents: ["parent-9"],
+      appProperties: { twainCreateId: expect.any(String) },
     });
+  });
+
+  it("after a 5xx, finds the folder its own failed POST created instead of creating a duplicate", async () => {
+    // The POST reached Drive (it made the folder) but answered 503.
+    const f = fakeFetch([503, { files: [{ id: "fold-1", name: "Plate7", mimeType: "application/vnd.google-apps.folder" }] }]);
+    const folder = await createFolder(deps(f.fetch), { name: "Plate7", parentId: "parent-9" });
+    expect(folder.id).toBe("fold-1");
+    expect(f.sent.map((r) => r.method)).toEqual(["POST", "GET"]);
+
+    const createId = (JSON.parse(new TextDecoder().decode(f.sent[0]!.body)) as { appProperties: { twainCreateId: string } })
+      .appProperties.twainCreateId;
+    expect(createId).toMatch(/^[0-9a-f]{16,}$/);
+    const q = new URL(f.sent[1]!.url).searchParams.get("q")!;
+    expect(q).toContain(`appProperties has { key='twainCreateId' and value='${createId}' }`);
+    expect(q).toContain("'parent-9' in parents");
+    expect(q).toContain("trashed = false");
+  });
+
+  it("retries the POST with the same create id when the lookup finds nothing", async () => {
+    const f = fakeFetch([503, { files: [] }, { id: "fold-2", name: "Plate7" }]);
+    const folder = await createFolder(deps(f.fetch), { name: "Plate7", parentId: "parent-9" });
+    expect(folder.id).toBe("fold-2");
+    expect(f.sent.map((r) => r.method)).toEqual(["POST", "GET", "POST"]);
+    const ids = [f.sent[0]!, f.sent[2]!].map(
+      (r) => (JSON.parse(new TextDecoder().decode(r.body)) as { appProperties: { twainCreateId: string } }).appProperties.twainCreateId
+    );
+    expect(ids[0]).toBe(ids[1]);
+  });
+
+  it("gives up after a bounded number of failed creates", async () => {
+    const f = fakeFetch([503, { files: [] }, 503, { files: [] }, 503]);
+    await expect(createFolder(deps(f.fetch), { name: "x", parentId: "p" })).rejects.toMatchObject({ kind: "server" });
+    expect(f.sent.filter((r) => r.method === "POST")).toHaveLength(3);
   });
 
   it("maps a 403 on a read-only parent to a forbidden GoogleApiError", async () => {

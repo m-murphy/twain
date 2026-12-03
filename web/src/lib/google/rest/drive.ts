@@ -158,7 +158,36 @@ function parseCreatedFile(json: unknown, what: string): DriveFile {
   };
 }
 
-/** Creates a folder inside `parentId` (My Drive or a shared drive). A read-only parent fails with `forbidden`. */
+/** `appProperties` key that tags a folder with the create call that made it. */
+const CREATE_ID_KEY = "twainCreateId";
+
+/** Finds the folder a create call tagged with `createId`, if that call reached Drive. */
+async function findCreatedFolder(
+  deps: GoogleRestDeps,
+  args: DriveCreateFolderArgs,
+  createId: string,
+  signal: AbortSignal | undefined
+): Promise<DriveFile | null> {
+  const what = `check whether the folder “${args.name}” was created`;
+  const params = new URLSearchParams({
+    q: `'${args.parentId.replace(/['\\]/g, "\\$&")}' in parents and appProperties has { key='${CREATE_ID_KEY}' and value='${createId}' } and trashed = false`,
+    fields: `files(${CREATED_FIELDS})`,
+    supportsAllDrives: "true",
+    includeItemsFromAllDrives: "true",
+    corpora: "allDrives",
+  });
+  const res = await createGoogleFetch(deps)(`${DRIVE_API}/files?${params}`, { what, signal });
+  const json = await readGoogleJson(res, what);
+  const files = typeof json === "object" && json !== null ? Reflect.get(json, "files") : undefined;
+  return Array.isArray(files) && files.length > 0 ? parseCreatedFile(files[0], what) : null;
+}
+
+/**
+ * Creates a folder inside `parentId` (My Drive or a shared drive). A read-only parent fails with
+ * `forbidden`. A folder-create POST isn't idempotent: after a 5xx or network failure the folder may
+ * exist anyway, so the POST carries a random create id in `appProperties` and, before trying again,
+ * twain looks for a folder with that id. That avoids empty duplicate folders.
+ */
 export async function createFolder(
   deps: GoogleRestDeps,
   args: DriveCreateFolderArgs,
@@ -166,14 +195,38 @@ export async function createFolder(
 ): Promise<DriveFile> {
   const what = `create the folder “${args.name}”`;
   const url = `${DRIVE_API}/files?supportsAllDrives=true&fields=${encodeURIComponent(CREATED_FIELDS)}`;
-  const res = await createGoogleFetch(deps)(url, {
-    what,
-    method: "POST",
-    headers: { "Content-Type": "application/json; charset=UTF-8" },
-    body: JSON.stringify({ name: args.name, mimeType: FOLDER_MIME_TYPE, parents: [args.parentId] }),
-    signal: opts.signal,
+  const createId = randomHex(16);
+  const body = JSON.stringify({
+    name: args.name,
+    mimeType: FOLDER_MIME_TYPE,
+    parents: [args.parentId],
+    appProperties: { [CREATE_ID_KEY]: createId },
   });
-  return parseCreatedFile(await readGoogleJson(res, what), what);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await createGoogleFetch(deps)(url, {
+        what,
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=UTF-8" },
+        body,
+        signal: opts.signal,
+        noRetry: true,
+      });
+      return parseCreatedFile(await readGoogleJson(res, what), what);
+    } catch (err) {
+      const unknownOutcome = err instanceof GoogleApiError && (err.kind === "server" || err.kind === "network") && err.status !== 200;
+      if (!unknownOutcome || attempt >= MAX_ATTEMPTS) throw err;
+      const existing = await findCreatedFolder(deps, args, createId, opts.signal);
+      if (existing) return existing;
+      await (deps.retry?.sleep ?? defaultSleep)(backoffMs(attempt, deps.retry?.random ?? Math.random), opts.signal);
+    }
+  }
+}
+
+function randomHex(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Builds a `multipart/related` body: JSON metadata part, then the media part. */
@@ -234,7 +287,7 @@ export async function uploadMultipart(deps: GoogleRestDeps, args: DriveUploadArg
 // (imports kept inside this block so parallel tickets' blocks merge cleanly)
 // ---------------------------------------------------------------------------------------------
 import { abortError, isAbortError } from "../../abort";
-import { backoffMs, defaultSleep } from "../../remote/fetchPipeline";
+import { backoffMs, defaultSleep, MAX_ATTEMPTS } from "../../remote/fetchPipeline";
 import { googleNetworkError, mapGoogleHttpError } from "../errors";
 
 /** Drive requires resumable chunks to be multiples of this. */

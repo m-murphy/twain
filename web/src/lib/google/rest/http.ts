@@ -19,6 +19,8 @@ export interface GoogleRestDeps {
 export interface GoogleRequestInit extends RequestInit {
   /** Short verb phrase for error messages, e.g. "read the spreadsheet". */
   what: string;
+  /** Don't retry 5xx or network failures (429 still retries): for non-idempotent calls that recover themselves. */
+  noRetry?: boolean;
 }
 
 export type GoogleFetch = (url: string, init: GoogleRequestInit) => Promise<Response>;
@@ -28,7 +30,7 @@ export const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 export const SHEETS_API = "https://sheets.googleapis.com/v4";
 
 export function createGoogleFetch(deps: GoogleRestDeps): GoogleFetch {
-  return async (url, { what, headers, signal, ...init }) => {
+  return async (url, { what, headers, signal, noRetry = false, ...init }) => {
     const token = await deps.getToken();
     const plan = { url, displayName: what };
     try {
@@ -41,11 +43,11 @@ export function createGoogleFetch(deps: GoogleRestDeps): GoogleFetch {
             res = await deps.fetch(url, { ...init, headers: merged, signal });
           } catch (err) {
             if (signal?.aborted || isAbortError(err)) throw abortError();
-            throw new RemoteFetchError({ plan, failure: "network", detail: "network error", retryable: true });
+            throw new RemoteFetchError({ plan, failure: "network", detail: "network error", retryable: !noRetry });
           }
           if (!res.ok) {
             await res.body?.cancel().catch(() => {});
-            const retryable = res.status === 429 || res.status >= 500;
+            const retryable = res.status === 429 || (res.status >= 500 && !noRetry);
             throw new RemoteFetchError({ plan, failure: "http", status: res.status, detail: `HTTP ${res.status}`, retryable });
           }
           return res;
