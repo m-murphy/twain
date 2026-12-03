@@ -1,12 +1,19 @@
 /**
  * Google Drive v3 REST client. Every function takes `GoogleRestDeps` (injected `fetch` and token
- * getter) and goes through `createGoogleFetch`. Tokens never leave this module and `session.ts`.
+ * getter) and goes through `createGoogleFetch`, except `driveMediaRequest`: by design it hands the
+ * `gdrive` resolver a `Bearer` header to put in a FASTQ fetch plan. Tokens live only in memory and
+ * the session's `sessionStorage`; nothing here persists one.
  *
- * Call groups, appended by later tickets (append; don't reorganise):
+ * Call groups, appended by later tickets:
  * - metadata + media request for the `gdrive` FASTQ resolver (05)
  * - create folder + multipart upload (09), resumable upload (10)
  * - list children of a twain-created folder + download (11)
  */
+import { abortError, isAbortError } from "../../abort";
+import { backoffMs, defaultSleep, MAX_ATTEMPTS } from "../../remote/fetchPipeline";
+import { GoogleApiError, googleNetworkError, mapGoogleHttpError } from "../errors";
+import { createGoogleFetch, DRIVE_API, DRIVE_UPLOAD_API, readGoogleJson, type GoogleRestDeps } from "./http";
+
 export type { GoogleRestDeps } from "./http";
 export { DRIVE_API, DRIVE_UPLOAD_API } from "./http";
 
@@ -58,11 +65,28 @@ export interface DriveUploadArgs {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 05: file metadata + media request for the `gdrive` FASTQ resolver
-// (imports kept inside this block so parallel tickets' blocks merge cleanly)
+// Shared helpers
 // ---------------------------------------------------------------------------------------------
-import { GoogleApiError } from "../errors";
-import { createGoogleFetch, DRIVE_API, readGoogleJson, type GoogleRestDeps } from "./http";
+
+/** `alt=media` URL for one file, in My Drive or a shared drive. */
+function driveMediaUrl(fileId: string): string {
+  return `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+}
+
+/** The `files.list` query clause for the children of `folderId`, quoted for Drive's query syntax. */
+function inParentsClause(folderId: string): string {
+  return `'${folderId.replace(/['\\]/g, "\\$&")}' in parents`;
+}
+
+function randomHex(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 05: file metadata + media request for the `gdrive` FASTQ resolver
+// ---------------------------------------------------------------------------------------------
 
 /** Fields `getDriveFile` asks for. */
 const DRIVE_FILE_FIELDS = "id,name,mimeType,size,md5Checksum,resourceKey,parents,driveId";
@@ -80,7 +104,7 @@ function resourceKeyHeader({ fileId, resourceKey }: DriveFileRef): Record<string
 /** The `alt=media` download request for one file. The caller owns the token. */
 export function driveMediaRequest(args: DriveFileRef & { token: string }): DriveMediaRequest {
   return {
-    url: `${DRIVE_API}/files/${encodeURIComponent(args.fileId)}?alt=media&supportsAllDrives=true`,
+    url: driveMediaUrl(args.fileId),
     headers: { Authorization: `Bearer ${args.token}`, ...resourceKeyHeader(args) },
   };
 }
@@ -89,7 +113,7 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-/** Validates a `files.get` body; `null` when it isn't a file. */
+/** Validates a Drive file resource (`files.get`, `files.list` entry, create reply); `null` when it isn't one. */
 function parseDriveFile(value: unknown): DriveFile | null {
   if (typeof value !== "object" || value === null) return null;
   const get = (key: string): unknown => Reflect.get(value, key);
@@ -121,42 +145,24 @@ export async function getDriveFile(deps: GoogleRestDeps, ref: DriveFileRef & { s
     headers: resourceKeyHeader(ref),
     signal: ref.signal,
   });
-  const file = parseDriveFile(await readGoogleJson(res, what));
+  return requireDriveFile(await readGoogleJson(res, what), what, res.status);
+}
+
+/** `parseDriveFile`, throwing a `server` error when Google's reply isn't a file. */
+function requireDriveFile(json: unknown, what: string, status: number): DriveFile {
+  const file = parseDriveFile(json);
   if (!file) {
-    throw new GoogleApiError({ kind: "server", status: res.status, message: `Couldn't ${what}: Google returned an unreadable response.` });
+    throw new GoogleApiError({ kind: "server", status, message: `Couldn't ${what}: Google returned no file id.` });
   }
   return file;
 }
 
 // ---------------------------------------------------------------------------------------------
 // 09: create folder + multipart upload (run export destination)
-// (imports kept inside this block so parallel tickets' blocks merge cleanly)
 // ---------------------------------------------------------------------------------------------
-import { DRIVE_UPLOAD_API } from "./http";
 
 /** The fields twain asks for on files it creates. */
 const CREATED_FIELDS = "id,name,mimeType,size,parents,driveId";
-
-function parseCreatedFile(json: unknown, what: string): DriveFile {
-  const get = (key: string): unknown => (typeof json === "object" && json !== null ? Reflect.get(json, key) : undefined);
-  const id = get("id");
-  if (typeof id !== "string" || !id) {
-    throw new GoogleApiError({ kind: "server", status: 200, message: `Couldn't ${what}: Google returned no file id.` });
-  }
-  const name = get("name");
-  const mimeType = get("mimeType");
-  const size = get("size");
-  const driveId = get("driveId");
-  const parents = get("parents");
-  return {
-    id,
-    name: typeof name === "string" ? name : "",
-    mimeType: typeof mimeType === "string" ? mimeType : "",
-    ...(typeof size === "string" ? { size } : {}),
-    ...(typeof driveId === "string" ? { driveId } : {}),
-    ...(Array.isArray(parents) ? { parents: parents.filter((p): p is string => typeof p === "string") } : {}),
-  };
-}
 
 /** `appProperties` key that tags a folder with the create call that made it. */
 const CREATE_ID_KEY = "twainCreateId";
@@ -170,7 +176,7 @@ async function findCreatedFolder(
 ): Promise<DriveFile | null> {
   const what = `check whether the folder “${args.name}” was created`;
   const params = new URLSearchParams({
-    q: `'${args.parentId.replace(/['\\]/g, "\\$&")}' in parents and appProperties has { key='${CREATE_ID_KEY}' and value='${createId}' } and trashed = false`,
+    q: `${inParentsClause(args.parentId)} and appProperties has { key='${CREATE_ID_KEY}' and value='${createId}' } and trashed = false`,
     fields: `files(${CREATED_FIELDS})`,
     supportsAllDrives: "true",
     includeItemsFromAllDrives: "true",
@@ -179,7 +185,7 @@ async function findCreatedFolder(
   const res = await createGoogleFetch(deps)(`${DRIVE_API}/files?${params}`, { what, signal });
   const json = await readGoogleJson(res, what);
   const files = typeof json === "object" && json !== null ? Reflect.get(json, "files") : undefined;
-  return Array.isArray(files) && files.length > 0 ? parseCreatedFile(files[0], what) : null;
+  return Array.isArray(files) && files.length > 0 ? requireDriveFile(files[0], what, res.status) : null;
 }
 
 /**
@@ -212,7 +218,7 @@ export async function createFolder(
         signal: opts.signal,
         noRetry: true,
       });
-      return parseCreatedFile(await readGoogleJson(res, what), what);
+      return requireDriveFile(await readGoogleJson(res, what), what, res.status);
     } catch (err) {
       const unknownOutcome = err instanceof GoogleApiError && (err.kind === "server" || err.kind === "network") && err.status !== 200;
       if (!unknownOutcome || attempt >= MAX_ATTEMPTS) throw err;
@@ -221,12 +227,6 @@ export async function createFolder(
       await (deps.retry?.sleep ?? defaultSleep)(backoffMs(attempt, deps.retry?.random ?? Math.random), opts.signal);
     }
   }
-}
-
-function randomHex(byteCount: number): string {
-  const bytes = new Uint8Array(byteCount);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Builds a `multipart/related` body: JSON metadata part, then the media part. */
@@ -250,9 +250,7 @@ export function buildMultipartBody(
 }
 
 function randomBoundary(): string {
-  const bytes = new Uint8Array(12);
-  crypto.getRandomValues(bytes);
-  return `twain_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  return `twain_${randomHex(12)}`;
 }
 
 /**
@@ -277,18 +275,14 @@ export async function uploadMultipart(deps: GoogleRestDeps, args: DriveUploadArg
     body,
     signal: args.signal,
   });
-  const file = parseCreatedFile(await readGoogleJson(res, what), what);
+  const file = requireDriveFile(await readGoogleJson(res, what), what, res.status);
   args.onProgress?.(args.bytes.byteLength);
   return file;
 }
 
 // ---------------------------------------------------------------------------------------------
 // 10: resumable upload (files of MULTIPART_MAX_BYTES and up)
-// (imports kept inside this block so parallel tickets' blocks merge cleanly)
 // ---------------------------------------------------------------------------------------------
-import { abortError, isAbortError } from "../../abort";
-import { backoffMs, defaultSleep, MAX_ATTEMPTS } from "../../remote/fetchPipeline";
-import { googleNetworkError, mapGoogleHttpError } from "../errors";
 
 /** Drive requires resumable chunks to be multiples of this. */
 const RESUMABLE_CHUNK_UNIT = 256 * 1024;
@@ -335,7 +329,7 @@ async function putToSession(
     return { kind: "transient", status: null };
   }
   if (res.status === 200 || res.status === 201) {
-    return { kind: "done", file: parseCreatedFile(await readGoogleJson(res, what), what) };
+    return { kind: "done", file: requireDriveFile(await readGoogleJson(res, what), what, res.status) };
   }
   await res.body?.cancel().catch(() => {});
   if (res.status === 308) return { kind: "incomplete", received: receivedFromRange(res.headers.get("Range")) };
@@ -447,7 +441,7 @@ export async function listFolderChildren(
   let pageToken: string | undefined;
   do {
     const params = new URLSearchParams({
-      q: `'${args.folderId.replace(/['\\]/g, "\\$&")}' in parents and trashed = false`,
+      q: `${inParentsClause(args.folderId)} and trashed = false`,
       fields: `nextPageToken,files(${DRIVE_FILE_FIELDS})`,
       pageSize: String(LIST_PAGE_SIZE),
       supportsAllDrives: "true",
@@ -476,8 +470,11 @@ export async function downloadDriveFile(
   ref: DriveFileRef & { name?: string; signal?: AbortSignal }
 ): Promise<Uint8Array> {
   const what = `download ${ref.name ?? "the Drive file"}`;
-  const url = `${DRIVE_API}/files/${encodeURIComponent(ref.fileId)}?alt=media&supportsAllDrives=true`;
-  const res = await createGoogleFetch(deps)(url, { what, headers: resourceKeyHeader(ref), signal: ref.signal });
+  const res = await createGoogleFetch(deps)(driveMediaUrl(ref.fileId), {
+    what,
+    headers: resourceKeyHeader(ref),
+    signal: ref.signal,
+  });
   try {
     return new Uint8Array(await res.arrayBuffer());
   } catch (err) {
