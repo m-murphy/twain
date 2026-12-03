@@ -30,7 +30,7 @@ describe("manifest layers", () => {
       rowOrder: false,
       rows: [{ sample: "S1", well: "A1", plate: "P7" }],
     });
-    expect(mergeLayers([layer], ["S1"]).metaBySample.S1).toMatchObject({ well: "A1", plate: "P7" });
+    expect(mergeLayers([layer!], ["S1"]).metaBySample.S1).toMatchObject({ well: "A1", plate: "P7" });
   });
 
   it("returns null when no staged sample has metadata", () => {

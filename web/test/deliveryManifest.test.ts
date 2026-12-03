@@ -145,6 +145,7 @@ describe("parseDeliveryManifest row problems", () => {
       )
     );
     expect(m.pairs.map((p) => p.sample)).toEqual(["A"]);
+    expect(m.orphans).toEqual(["C_R1.fastq.gz"]);
     expect(m.problems.map((p) => [p.row, p.code])).toEqual([
       [3, "insecure"],
       [4, "missing-mate"],

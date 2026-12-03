@@ -57,7 +57,9 @@ export interface DeliveryManifest {
   problems: ManifestProblem[];
   /** The URL-list parse, for `url-list` manifests (skipped lines, rejected links). */
   urlList?: UrlListParseResult;
-  /** FASTQ links in a URL list that don't follow any R1/R2 naming rule. */
+  /** URL list only: R1 or R2 file names without a mate (also reported as `missing-mate`). */
+  orphans: string[];
+  /** URL list only: FASTQ file names that don't follow any R1/R2 naming rule. */
   unpaired: string[];
 }
 
@@ -340,6 +342,7 @@ function parseTable(lines: Line[], sheetLine: Line | undefined): DeliveryManifes
     metadata,
     ...(sampleSheet ? { sampleSheet } : {}),
     problems: problems.sort((a, b) => a.row - b.row),
+    orphans: [],
     unpaired: [],
   };
 }
@@ -363,6 +366,7 @@ function parseJson(text: string): DeliveryManifest {
     pairs: [],
     metadata: [],
     problems,
+    orphans: [],
     unpaired: [],
   });
   let data: unknown;
@@ -431,6 +435,7 @@ function parseJson(text: string): DeliveryManifest {
     metadata,
     ...(sampleSheet ? { sampleSheet } : {}),
     problems: problems.sort((a, b) => a.row - b.row),
+    orphans: [],
     unpaired: [],
   };
 }
@@ -473,6 +478,7 @@ function parseUrlListManifest(text: string, sheetLine: Line | undefined): Delive
     ...(sampleSheet ? { sampleSheet } : {}),
     problems: problems.sort((a, b) => a.row - b.row),
     urlList,
+    orphans: plan.orphans,
     unpaired: plan.unpaired,
   };
 }

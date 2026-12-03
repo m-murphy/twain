@@ -120,3 +120,10 @@
   line-height: 1.45;
   color: var(--fg);
 }
+
+.cloud-problems {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  max-height: 160px;
+  overflow-y: auto;
+}
