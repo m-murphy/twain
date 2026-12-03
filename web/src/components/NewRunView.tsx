@@ -194,6 +194,8 @@ export function NewRunView({
       return;
     }
     stageMatchedResult(res, { id: sourceId, label: payload.sourceLabel }, payload.suggestedRunName);
+    const panelId = payload.suggestedPanelId;
+    if (panelId && PANEL_PRESETS.some((p) => p.id === panelId)) setPanelChoice(panelId);
   };
 
   const handlePriorUpload = async (file: File) => {

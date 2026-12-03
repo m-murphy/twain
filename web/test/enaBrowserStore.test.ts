@@ -73,4 +73,41 @@ describe("ENA browser store", () => {
     expect(s.text).toBe("SRP128900");
     expect(s.catalog?.runs.map((r) => r.studyAccession)).toEqual(["PRJNA428490", "PRJNA428490", "PRJNA428490"]);
   });
+
+  it("opens a deep link with its run subset selected and its panel hint, once per link", async () => {
+    let requests = 0;
+    const countingFetch: typeof fetch = (input, init) => {
+      requests++;
+      return fixtureFetch(input, init);
+    };
+    const store = createEnaBrowserStore({ fetch: countingFetch });
+    const link = { accessions: ["PRJNA1252738"], runs: ["SRR33216256", "SRR33216244"], panel: "preset:d1.1" };
+    await store.openDeepLink(link);
+    expect(store.getSnapshot()).toMatchObject({ text: "PRJNA1252738", status: "ready", panelHint: "preset:d1.1" });
+    expect(store.selectedRuns().map((r) => r.runAccession)).toEqual(["SRR33216244", "SRR33216256"]);
+
+    store.toggle(store.selectedRuns()[0]!);
+    await store.openDeepLink({ ...link });
+    expect(requests).toBe(1);
+    expect(store.selectedRuns().map((r) => r.runAccession)).toEqual(["SRR33216256"]);
+
+    await store.lookUp("PRJNA1252738");
+    expect(store.getSnapshot().panelHint).toBeNull();
+    expect(store.getSnapshot().selected.size).toBe(6);
+  });
+
+  it("says the archive needs a network connection when the browser is offline", async () => {
+    let requests = 0;
+    const store = createEnaBrowserStore({
+      fetch: async () => {
+        requests++;
+        return new Response("");
+      },
+      online: () => false,
+    });
+    await store.lookUp("PRJNA1252738");
+    expect(requests).toBe(0);
+    expect(store.getSnapshot()).toMatchObject({ status: "failed", catalog: null });
+    expect(store.getSnapshot().error).toMatch(/needs a network connection/);
+  });
 });

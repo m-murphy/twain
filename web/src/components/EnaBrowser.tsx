@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { AlertTriangle, CheckCircle2, Globe, Loader2, Search, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Copy, Globe, Link2, Loader2, Search, WifiOff, XCircle } from "lucide-react";
+import { enaAccessionListFromRuns } from "../lib/ena/accessionList";
 import { classifyAccessions } from "../lib/ena/accessions";
 import type { EnaRun } from "../lib/ena/catalog";
 import { enaBrowserStore, type EnaBrowserStore } from "../lib/ena/browserStore";
@@ -16,7 +17,10 @@ import {
   type CatalogSortKey,
 } from "../lib/ena/catalogView";
 import { CHEMISTRY_HINT_LABELS } from "../lib/ena/chemistry";
+import { enaDeepLinkFromCatalog, enaShareUrl } from "../lib/ena/deepLink";
 import { enaStagePayload } from "../lib/ena/staging";
+import { PANEL_PRESETS } from "../panels/catalog";
+import { EnaDiscover } from "./EnaDiscover";
 import { formatBytes } from "../lib/format";
 import type { StagePayload } from "../sources/staging";
 
@@ -69,6 +73,36 @@ function useStorageEstimate(): { quota: number; usage: number } | undefined {
     };
   }, []);
   return estimate;
+}
+
+/** `navigator.onLine`, kept current through the `online` / `offline` events. */
+function useOnline(): boolean {
+  const [online, setOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine !== false);
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine !== false);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+  return online;
+}
+
+/** Copies text and briefly reports which action copied it. */
+function useCopy(): [string | null, (key: string, text: string) => void] {
+  const [copied, setCopied] = useState<string | null>(null);
+  const copy = (key: string, text: string) => {
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        setCopied(key);
+        window.setTimeout(() => setCopied((c) => (c === key ? null : c)), 2000);
+      })
+      .catch(() => {});
+  };
+  return [copied, copy];
 }
 
 function RunRowCells({ run, checked, onToggle }: { run: EnaRun; checked: boolean; onToggle(): void }) {
@@ -130,8 +164,11 @@ function RunRowCells({ run, checked, onToggle }: { run: EnaRun; checked: boolean
 
 export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: EnaBrowserProps) {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const { text, status, progress, catalog, error, filter, sort, page, selected } = state;
+  const { text, status, progress, catalog, error, filter, sort, page, selected, panelHint } = state;
   const storage = useStorageEstimate();
+  const online = useOnline();
+  const [copied, copy] = useCopy();
+  const hintedPanel = PANEL_PRESETS.find((p) => p.id === panelHint);
 
   const typed = useMemo(() => classifyAccessions(text), [text]);
   const runs: readonly EnaRun[] = useMemo(() => catalog?.runs ?? [], [catalog]);
@@ -165,6 +202,16 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
         from <code>ftp.sra.ebi.ac.uk</code> straight into this browser. Data only flows in; nothing is uploaded.
       </div>
 
+      {!online && (
+        <div className="alert-banner warn" role="status" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <WifiOff size={14} />
+          The public archive needs a network connection. You're offline; local files still work in the Local Files
+          tab.
+        </div>
+      )}
+
+      <EnaDiscover store={store} offline={!online} busy={status === "loading"} />
+
       <textarea
         className="bs-input"
         style={{ height: "auto", minHeight: 64, padding: "8px 10px", resize: "vertical" }}
@@ -192,7 +239,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
         <button
           type="button"
           className="btn"
-          disabled={loading || typed.accessions.length === 0}
+          disabled={loading || !online || typed.accessions.length === 0}
           onClick={() => void store.lookUp()}
         >
           {loading ? <Loader2 size={14} className="spin" /> : <Search size={14} />}
@@ -378,6 +425,33 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
                 {summary.runCount > 0 && ` · download and demux ${formatEta(summary.etaSeconds)}`}
                 {summary.runCount > 0 && ` · up to ${formatBytes(summary.peakTempBytes)} temporary storage`}
               </span>
+              {hintedPanel && <span>Staging also selects the suggested panel, {hintedPanel.shortLabel}.</span>}
+              {summary.runCount > 0 && catalog && (
+                <span style={{ display: "inline-flex", gap: 10 }}>
+                  <button
+                    type="button"
+                    className="inline-link"
+                    onClick={() =>
+                      copy(
+                        "link",
+                        enaShareUrl(
+                          enaDeepLinkFromCatalog(catalog, selected, panelHint),
+                          `${window.location.origin}${window.location.pathname}${window.location.search}`
+                        )
+                      )
+                    }
+                  >
+                    <Link2 size={12} /> {copied === "link" ? "Link copied" : "Copy share link"}
+                  </button>
+                  <button
+                    type="button"
+                    className="inline-link"
+                    onClick={() => copy("list", enaAccessionListFromRuns(selectedRuns))}
+                  >
+                    <Copy size={12} /> {copied === "list" ? "Accession list copied" : "Copy accession list"}
+                  </button>
+                </span>
+              )}
               {stagedCount > 0 && (
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--ok)" }}>
                   <CheckCircle2 size={13} /> {stagedCount} paired samples staged below. Change the selection and stage
@@ -389,7 +463,9 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
               type="button"
               className="btn primary"
               disabled={summary.runCount === 0}
-              onClick={() => onStage(enaStagePayload(selectedRuns))}
+              onClick={() =>
+                onStage({ ...enaStagePayload(selectedRuns), ...(panelHint ? { suggestedPanelId: panelHint } : {}) })
+              }
             >
               <Globe size={14} />
               {stagedCount > 0 ? "Restage" : "Stage"} {summary.runCount} run{summary.runCount === 1 ? "" : "s"}

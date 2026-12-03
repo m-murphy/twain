@@ -21,6 +21,8 @@ export interface StagePayload {
   /** Explicit pairs, staged as given. */
   pairs?: readonly ExplicitFastqPair[];
   suggestedRunName?: string;
+  /** A `PANEL_PRESETS` id to preselect; ignored when no embedded preset has that id. */
+  suggestedPanelId?: string;
   /** Short label for the staged-summary pill, e.g. "BaseSpace". */
   sourceLabel: string;
   /** Non-secret per-source hints for input-source provenance. */

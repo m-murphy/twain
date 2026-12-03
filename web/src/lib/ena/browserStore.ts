@@ -8,10 +8,12 @@
  */
 import { isAbortError } from "../abort";
 import { resolveEnaAccessions, type EnaCatalog, type EnaRun } from "./catalog";
+import { enaDeepLinkParams, type EnaDeepLink } from "./deepLink";
 import {
   clearVisible,
   defaultSelection,
   EMPTY_FILTER,
+  isSelectable,
   selectVisible,
   toggleRun,
   viewCatalog,
@@ -34,7 +36,19 @@ export interface EnaBrowserState {
   sort: CatalogSort;
   page: number;
   selected: ReadonlySet<string>;
+  /** Panel preset the loaded example or deep link suggests; staging passes it on to New Run. */
+  panelHint: string | null;
 }
+
+export interface EnaLookupOptions {
+  /** Runs to select instead of the default selection (unselectable ones are skipped). */
+  select?: readonly string[];
+  panelHint?: string | null;
+}
+
+/** Shown instead of a fetch error when the browser reports it is offline. */
+export const ENA_OFFLINE_MESSAGE =
+  "The public archive needs a network connection. You're offline; reconnect and look up the accessions again.";
 
 export interface EnaBrowserStore {
   subscribe(listener: () => void): () => void;
@@ -42,7 +56,9 @@ export interface EnaBrowserStore {
   getSnapshot(): EnaBrowserState;
   setText(text: string): void;
   /** Resolves `text` (or the current text) and replaces the catalog. A newer lookup supersedes it. */
-  lookUp(text?: string): Promise<void>;
+  lookUp(text?: string, opts?: EnaLookupOptions): Promise<void>;
+  /** Looks up a deep link, unless this same link was already opened (so remounting keeps edits). */
+  openDeepLink(link: EnaDeepLink): Promise<void>;
   setFilter(patch: Partial<CatalogFilter>): void;
   setSort(sort: CatalogSort): void;
   setPage(page: number): void;
@@ -57,7 +73,11 @@ export interface EnaBrowserStore {
 
 export interface EnaBrowserStoreDeps {
   fetch?: typeof fetch;
+  /** Whether the browser is online. Defaults to `navigator.onLine`. */
+  online?: () => boolean;
 }
+
+const browserOnline = () => typeof navigator === "undefined" || navigator.onLine !== false;
 
 const INITIAL: EnaBrowserState = {
   text: "",
@@ -69,12 +89,15 @@ const INITIAL: EnaBrowserState = {
   sort: { key: "input", dir: "asc" },
   page: 0,
   selected: new Set(),
+  panelHint: null,
 };
 
 export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowserStore {
   let state = INITIAL;
   const listeners = new Set<() => void>();
   let current: AbortController | null = null;
+  let lastDeepLink: string | null = null;
+  const online = deps.online ?? browserOnline;
 
   const set = (patch: Partial<EnaBrowserState>) => {
     state = { ...state, ...patch };
@@ -82,7 +105,7 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
   };
   const visible = () => viewCatalog(state.catalog?.runs ?? [], state.filter, state.sort);
 
-  return {
+  const store: EnaBrowserStore = {
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -90,8 +113,13 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
     getSnapshot: () => state,
     setText: (text) => set({ text }),
 
-    async lookUp(text = state.text) {
+    async lookUp(text = state.text, opts = {}) {
       current?.abort();
+      if (!online()) {
+        current = null;
+        set({ text, status: "failed", progress: null, error: ENA_OFFLINE_MESSAGE });
+        return;
+      }
       const ctrl = new AbortController();
       current = ctrl;
       set({ text, status: "loading", progress: null, error: null });
@@ -110,7 +138,12 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
           catalog,
           filter: EMPTY_FILTER,
           page: 0,
-          selected: defaultSelection(catalog.runs),
+          selected: opts.select?.length
+            ? new Set(
+                catalog.runs.filter((r) => isSelectable(r) && opts.select!.includes(r.runAccession)).map((r) => r.runAccession)
+              )
+            : defaultSelection(catalog.runs),
+          panelHint: opts.panelHint ?? null,
         });
       } catch (err) {
         if (current !== ctrl || isAbortError(err)) return;
@@ -122,6 +155,13 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
       }
     },
 
+    async openDeepLink(link) {
+      const key = new URLSearchParams(enaDeepLinkParams(link)).toString();
+      if (key === lastDeepLink) return;
+      lastDeepLink = key;
+      await store.lookUp(link.accessions.join(" "), { select: link.runs, panelHint: link.panel ?? null });
+    },
+
     setFilter: (patch) => set({ filter: { ...state.filter, ...patch }, page: 0 }),
     setSort: (sort) => set({ sort, page: 0 }),
     setPage: (page) => set({ page }),
@@ -130,6 +170,7 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
     clearVisible: () => set({ selected: clearVisible(state.selected, visible()) }),
     selectedRuns: () => (state.catalog?.runs ?? []).filter((r) => state.selected.has(r.runAccession)),
   };
+  return store;
 }
 
 /** The app-wide instance the ENA source tab uses. */
