@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeDemuxSummary, normalizeFunnelTotals, normalizeRunRecord } from "../src/storage/db";
-import type { RunRecord } from "../src/types";
+import type { ExportReceipt, RunImportOrigin, RunRecord } from "../src/types";
 
 describe("legacy IndexedDB RunRecord normalization", () => {
   it("migrates pre-pass1=5 FunnelTotals onto the 7-stage schema", () => {
@@ -75,5 +75,147 @@ describe("legacy IndexedDB RunRecord normalization", () => {
     expect(norm.qc.funnel.kept).toBe(420);
     expect(norm.qc.funnel.noPrimer).toBe(30);
     expect(norm.demuxSummaries[0]!.pairs_merged).toBe(420);
+  });
+
+  it("normalises runs saved before layered sample sheets and index fields", () => {
+    const legacyRun = {
+      id: "run_old",
+      name: "Old",
+      sampleMeta: { S1: { sample: "S1", well: "A1", plate: "P1", density: 12 } },
+      demuxSummaries: [],
+      qc: { funnel: {} },
+    } as unknown as RunRecord;
+    const norm = normalizeRunRecord(legacyRun);
+    expect(norm.sampleSheetSources).toBeUndefined();
+    expect(norm.sampleMeta).toEqual({ S1: { sample: "S1", well: "A1", plate: "P1", density: 12 } });
+
+    const noMeta = normalizeRunRecord({ ...legacyRun, sampleMeta: undefined } as unknown as RunRecord);
+    expect(noMeta.sampleMeta).toEqual({});
+  });
+
+  it("round-trips sampleSheetSources and the new SampleMeta fields", () => {
+    const run = {
+      id: "run_new",
+      name: "New",
+      demuxSummaries: [],
+      qc: { funnel: normalizeFunnelTotals({}) },
+      sampleMeta: {
+        ZNZ_101_S1_L001: {
+          sample: "ZNZ_101_S1_L001",
+          sheetSampleId: "ZNZ 101",
+          well: "A1",
+          i7: "ACGTACGT",
+          i5: "TTGGCCAA",
+          i7Id: "D701",
+          i5Id: "D501",
+          project: "ZNZ",
+        },
+      },
+      sampleSheetSources: [
+        { kind: "manual-upload", label: "plate.csv", rowsMatched: 96 },
+        {
+          kind: "gsheets",
+          label: "qPCR",
+          rowsMatched: 90,
+          externalIds: ["sheet-1"],
+          fetchedAt: 1796170272805,
+          sheetVersion: "v3",
+          sourceRef: { spreadsheetId: "abc", tabs: ["Plate 1"], headerRow: 2 },
+        },
+      ],
+    } as unknown as RunRecord;
+    const stored = structuredClone(run);
+    expect(normalizeRunRecord(stored).sampleMeta).toEqual(run.sampleMeta);
+    expect(normalizeRunRecord(stored).sampleSheetSources).toEqual(run.sampleSheetSources);
+  });
+
+  it("drops malformed sampleSheetSources entries", () => {
+    const run = {
+      id: "r",
+      demuxSummaries: [],
+      qc: { funnel: {} },
+      sampleMeta: {},
+      sampleSheetSources: [{ kind: "manual-upload", label: "ok", rowsMatched: 3 }, null, { label: "no kind" }],
+    } as unknown as RunRecord;
+    expect(normalizeRunRecord(run).sampleSheetSources).toEqual([{ kind: "manual-upload", label: "ok", rowsMatched: 3 }]);
+    expect(normalizeRunRecord({ ...run, sampleSheetSources: "bad" } as unknown as RunRecord).sampleSheetSources).toBeUndefined();
+  });
+});
+
+describe("RunRecord export receipts and import origin", () => {
+  const base = {
+    id: "run_1",
+    name: "Run",
+    createdAt: 1,
+    updatedAt: 1,
+    status: "completed",
+    demuxSummaries: [],
+    qc: { funnel: {} },
+  };
+
+  it("normalises records saved before exports/importedFrom existed", () => {
+    const norm = normalizeRunRecord(base as unknown as RunRecord);
+    expect(norm.exports).toBeUndefined();
+    expect(norm.importedFrom).toBeUndefined();
+    expect("exports" in norm).toBe(false);
+  });
+
+  it("round-trips receipts and import origin", () => {
+    const exports: ExportReceipt[] = [
+      {
+        provider: "gdrive",
+        destinationId: "gdrive",
+        destinationLabel: "Google Drive",
+        webUrl: "https://drive.google.com/drive/folders/abc",
+        exportedAt: "2026-11-30T12:00:00.000Z",
+        includedEvidence: false,
+        files: [{ path: "calls.tsv", bytes: 9, ok: true }],
+        partial: false,
+      },
+    ];
+    const importedFrom: RunImportOrigin = {
+      provider: "gdrive",
+      locator: "folder123",
+      exportedAt: "2026-11-29T12:00:00.000Z",
+      sourceAppVersion: "0.9.0",
+      sourceRunId: "run_0",
+    };
+    const stored = structuredClone({ ...base, exports, importedFrom }) as unknown as RunRecord;
+    const norm = normalizeRunRecord(stored);
+    expect(norm.exports).toEqual(exports);
+    expect(norm.importedFrom).toEqual(importedFrom);
+  });
+
+  it("keeps only receipt fields, so a stray token never survives", () => {
+    const stored = {
+      ...base,
+      exports: [
+        {
+          provider: "s3",
+          destinationId: "s3",
+          destinationLabel: "bucket",
+          webUrl: "https://bucket.s3.amazonaws.com/run/?X-Amz-Signature=abc",
+          exportedAt: "2026-11-30T12:00:00.000Z",
+          includedEvidence: true,
+          files: [{ path: "calls.tsv", bytes: 9, ok: true, accessToken: "x" }],
+          partial: true,
+          accessToken: "secret",
+        },
+        "garbage",
+      ],
+    } as unknown as RunRecord;
+    const norm = normalizeRunRecord(stored);
+    expect(norm.exports).toEqual([
+      {
+        provider: "s3",
+        destinationId: "s3",
+        destinationLabel: "bucket",
+        exportedAt: "2026-11-30T12:00:00.000Z",
+        includedEvidence: true,
+        files: [{ path: "calls.tsv", bytes: 9, ok: true }],
+        partial: true,
+      },
+    ]);
+    expect(JSON.stringify(norm.exports)).not.toMatch(/token|Signature/i);
   });
 });

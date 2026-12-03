@@ -13,3 +13,8 @@ interface TwainBuildInfo {
 }
 
 declare const __TWAIN_BUILD__: TwainBuildInfo;
+
+declare module "virtual:twain-csp" {
+  /** The deployed CSP `connect-src` sources (registry plus `VITE_EXTRA_CONNECT_ORIGINS`). */
+  export const connectSrc: readonly string[];
+}

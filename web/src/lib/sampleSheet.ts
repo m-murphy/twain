@@ -1,10 +1,31 @@
 import type { SampleMeta, SampleRole } from "../types";
+import { DEFAULT_PLATE, mergeLayers, type SampleSheetLayer } from "./sampleSheetMerge";
 
+export { DEFAULT_PLATE };
+
+/** One sheet row before matching: the sheet's own sample ID plus whatever metadata the row carries. */
+export type SampleSheetRow = { sample: string } & Partial<Omit<SampleMeta, "sample" | "sheetSampleId">>;
+
+const PLATE_ROWS = "ABCDEFGHIJKLMNOP";
+
+/** Normalises 96- and 384-well coordinates (`A1`/`A01` … `P24`) to `A1` form. */
 export function normalizeWell(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
-  const m = raw.trim().toUpperCase().match(/^([A-H])0?([1-9]|1[0-2])$/);
+  const m = raw.trim().toUpperCase().match(/^([A-P])0?([1-9]|1[0-9]|2[0-4])$/);
   if (!m) return undefined;
   return `${m[1]}${Number(m[2])}`;
+}
+
+/**
+ * Tolerant qPCR density parser: strips thousands separators and treats `NA`, `ND`, `<LOD`,
+ * blank, zero and anything non-numeric as "no density".
+ */
+export function parseDensity(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const v = raw.trim().replace(/[,\s]/g, "");
+  if (!v || /^(n\/?a|n\.?d\.?|<\s*lod|lod)$/i.test(v) || v.startsWith("<")) return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
 function parseRole(raw: string | undefined): { role?: SampleRole; strain?: string } {
@@ -46,6 +67,211 @@ function splitRow(line: string, delim: string): string[] {
   return out;
 }
 
+/**
+ * Splits TSV/CSV text into a 2-D cell array. Blank lines become empty rows (they separate stacked
+ * grid blocks); `#` comment lines are dropped. The delimiter is taken from the first line that
+ * contains a tab or comma.
+ */
+export function splitSampleSheetText(text: string): string[][] {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => !l.startsWith("#"));
+  const first = lines.find((l) => l.includes("\t") || l.includes(","));
+  const delim = first && first.includes("\t") ? "\t" : ",";
+  return lines.map((l) => (l.length === 0 ? [] : splitRow(l, delim)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grid (plate-map) detection
+// ---------------------------------------------------------------------------------------------
+
+interface GridBlock {
+  headerRow: number;
+  labelCol: number;
+  nRows: number;
+  nCols: number;
+}
+
+const cellAt = (cells: string[][], r: number, c: number): string => (cells[r]?.[c] ?? "").trim();
+
+function findGridBlocks(cells: string[][]): GridBlock[] {
+  const blocks: GridBlock[] = [];
+  for (let r = 0; r < cells.length; r++) {
+    const row = cells[r]!;
+    for (let j = 1; j < row.length; j++) {
+      if (Number(cellAt(cells, r, j)) !== 1) continue;
+      let nCols = 0;
+      while (nCols < 24 && Number(cellAt(cells, r, j + nCols)) === nCols + 1 && cellAt(cells, r, j + nCols) !== "") {
+        nCols++;
+      }
+      let nRows = 0;
+      while (nRows < 16 && cellAt(cells, r + 1 + nRows, j - 1).toUpperCase() === PLATE_ROWS[nRows]) nRows++;
+      const is96 = nCols >= 12 && nRows >= 8;
+      if (!is96) continue;
+      const is384 = nCols === 24 && nRows === 16;
+      blocks.push({ headerRow: r, labelCol: j - 1, nRows: is384 ? 16 : 8, nCols: is384 ? 24 : 12 });
+      r += nRows; // skip past this block's body
+      break;
+    }
+  }
+  return blocks;
+}
+
+function gridBlockLabel(cells: string[][], block: GridBlock, floorRow: number): string | undefined {
+  const corner = cellAt(cells, block.headerRow, block.labelCol);
+  if (corner) return corner;
+  for (let r = block.headerRow - 1; r >= floorRow; r--) {
+    const label = (cells[r] ?? []).map((c) => c.trim()).find((c) => c.length > 0);
+    if (label) return label;
+  }
+  return undefined;
+}
+
+function parseGridBlocks(cells: string[][], blocks: GridBlock[], fallbackPlateName?: string): SampleSheetRow[] {
+  const out: SampleSheetRow[] = [];
+  let floorRow = 0;
+  blocks.forEach((block, i) => {
+    const label = gridBlockLabel(cells, block, floorRow);
+    const fallback = fallbackPlateName
+      ? blocks.length > 1
+        ? `${fallbackPlateName} ${i + 1}`
+        : fallbackPlateName
+      : `Plate ${i + 1}`;
+    const plate = label ?? fallback;
+    for (let ri = 0; ri < block.nRows; ri++) {
+      for (let ci = 0; ci < block.nCols; ci++) {
+        const sample = cellAt(cells, block.headerRow + 1 + ri, block.labelCol + 1 + ci);
+        if (!sample) continue;
+        const row: SampleSheetRow = { sample, plate, well: `${PLATE_ROWS[ri]}${ci + 1}` };
+        const { role, strain } = parseRole(sample);
+        if (role && role !== "sample") row.role = role;
+        if (strain) row.strain = strain;
+        out.push(row);
+      }
+    }
+    floorRow = block.headerRow + block.nRows + 1;
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Long-format (one row per sample) parsing
+// ---------------------------------------------------------------------------------------------
+
+const normHeader = (c: string) => c.toLowerCase().replace(/[^a-z0-9_]/g, "");
+
+const SAMPLE_NAMES = new Set(["sample", "sampleid", "sample_id", "name", "id"]);
+const WELL_NAMES = new Set(["well", "wellid", "well_id", "position", "pos"]);
+const PLATE_NAMES = new Set(["plate", "plateid", "plate_id"]);
+const ROLE_NAMES = new Set(["role", "control", "type", "sampletype", "sample_type", "strain"]);
+const DENSITY_NAMES = new Set(["density", "parasitemia", "qpcr", "copies", "genomes"]);
+const I7_NAMES = new Set(["i7", "index", "index1", "i7_index", "i7index", "i7_seq", "i7_sequence"]);
+const I5_NAMES = new Set(["i5", "index2", "i5_index", "i5index", "i5_seq", "i5_sequence"]);
+const I7_ID_NAMES = new Set(["i7_id", "i7id", "i7_index_id", "index_id", "index1_id"]);
+const I5_ID_NAMES = new Set(["i5_id", "i5id", "i5_index_id", "index2_id"]);
+const PROJECT_NAMES = new Set(["project", "sample_project", "sampleproject"]);
+const ALL_HEADER_SETS = [
+  SAMPLE_NAMES,
+  WELL_NAMES,
+  PLATE_NAMES,
+  ROLE_NAMES,
+  DENSITY_NAMES,
+  I7_NAMES,
+  I5_NAMES,
+  I7_ID_NAMES,
+  I5_ID_NAMES,
+  PROJECT_NAMES,
+];
+
+const aliasCount = (row: string[]) =>
+  row.map(normHeader).filter((c) => ALL_HEADER_SETS.some((s) => s.has(c))).length;
+
+/** Index of the header row: the first row with ≥2 recognised aliases, else the first row if it has one. */
+function findHeaderRow(rows: string[][]): number {
+  const strong = rows.findIndex((r) => aliasCount(r) >= 2);
+  if (strong >= 0) return strong;
+  return rows.length > 0 && aliasCount(rows[0]!) >= 1 ? 0 : -1;
+}
+
+function parseLongFormat(cells: string[][]): SampleSheetRow[] {
+  const rows = cells.filter((r) => r.some((c) => c.trim().length > 0));
+  if (rows.length === 0) return [];
+  const headerIdx = findHeaderRow(rows);
+  const hasHeader = headerIdx >= 0;
+  const head = hasHeader ? rows[headerIdx]!.map(normHeader) : [];
+  const col = (names: Set<string>) => head.findIndex((c) => names.has(c));
+
+  let iSample = col(SAMPLE_NAMES);
+  let iWell = col(WELL_NAMES);
+  const iPlate = col(PLATE_NAMES);
+  const iRole = col(ROLE_NAMES);
+  let iDensity = col(DENSITY_NAMES);
+  const iI7 = col(I7_NAMES);
+  const iI5 = col(I5_NAMES);
+  const iI7Id = col(I7_ID_NAMES);
+  const iI5Id = col(I5_ID_NAMES);
+  const iProject = col(PROJECT_NAMES);
+
+  if (!hasHeader) {
+    // twain's headerless 2-column `sample<TAB>density` (or `sample<TAB>well`)
+    iSample = 0;
+    const second = rows[0]![1];
+    if (Number.isFinite(Number(second))) iDensity = 1;
+    else if (normalizeWell(second)) iWell = 1;
+  } else if (iSample < 0) {
+    iSample = 0;
+  }
+
+  const text = (cols: string[], i: number) => (i >= 0 ? cols[i]?.trim() || undefined : undefined);
+  const out: SampleSheetRow[] = [];
+  for (let i = hasHeader ? headerIdx + 1 : 0; i < rows.length; i++) {
+    const cols = rows[i]!;
+    const sample = cols[iSample]?.trim();
+    if (!sample) continue;
+    const row: SampleSheetRow = { sample };
+    const well = iWell >= 0 ? normalizeWell(cols[iWell]) : undefined;
+    const plate = text(cols, iPlate);
+    if (well) row.well = well;
+    if (plate) row.plate = plate;
+    if (iRole >= 0) {
+      const { role, strain } = parseRole(cols[iRole]);
+      if (role) row.role = role;
+      if (strain) row.strain = strain;
+    }
+    const density = iDensity >= 0 ? parseDensity(cols[iDensity]) : undefined;
+    if (density !== undefined) row.density = density;
+    const i7 = text(cols, iI7)?.toUpperCase();
+    const i5 = text(cols, iI5)?.toUpperCase();
+    if (i7) row.i7 = i7;
+    if (i5) row.i5 = i5;
+    const i7Id = text(cols, iI7Id);
+    const i5Id = text(cols, iI5Id);
+    const project = text(cols, iProject);
+    if (i7Id) row.i7Id = i7Id;
+    if (i5Id) row.i5Id = i5Id;
+    if (project) row.project = project;
+    out.push(row);
+  }
+  return out;
+}
+
+export interface ParseRowsOptions {
+  /** Plate name for grid blocks without a label (tab or file name). */
+  fallbackPlateName?: string;
+}
+
+/**
+ * Rows core: a 2-D array of cell strings in, partial sample-metadata rows out (sheet order).
+ * Recognises 96/384-well grid plate maps; otherwise reads a long-format sheet (one row per sample),
+ * tolerating title rows above the header.
+ */
+export function parseSampleSheetRows(cells: string[][], options: ParseRowsOptions = {}): SampleSheetRow[] {
+  const blocks = findGridBlocks(cells);
+  if (blocks.length > 0) return parseGridBlocks(cells, blocks, options.fallbackPlateName);
+  return parseLongFormat(cells);
+}
+
 export interface ParsedSampleSheet {
   metaBySample: Record<string, SampleMeta>;
   matchedCount: number;
@@ -59,119 +285,40 @@ export interface ParsedSampleSheet {
  * Accepts:
  * - Multi-column TSV/CSV with `sample` + optional `well`, `plate`, `role`/`control`, `density`
  * - `twain`'s existing headerless or headed 2-column `sample\tdensity` TSV
+ * - 96/384-well grid plate maps
  */
-export function parseSampleSheet(
-  text: string,
-  knownSamples?: string[]
-): ParsedSampleSheet {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith("#"));
-
-  if (lines.length === 0) {
-    return { metaBySample: {}, matchedCount: 0, hasWells: false, hasDensities: false, plates: [] };
+export function parseSampleSheet(text: string, knownSamples?: string[]): ParsedSampleSheet {
+  const rows = parseSampleSheetRows(splitSampleSheetText(text));
+  const plates: string[] = [];
+  for (const r of rows) {
+    const plate = r.plate ?? DEFAULT_PLATE;
+    if (r.well && !plates.includes(plate)) plates.push(plate);
   }
-
-  const delim = lines[0]!.includes("\t") ? "\t" : ",";
-  const firstCols = splitRow(lines[0]!, delim).map((c) => c.toLowerCase().replace(/[^a-z0-9_]/g, ""));
-
-  const sampleNames = new Set(["sample", "sampleid", "sample_id", "name", "id"]);
-  const wellNames = new Set(["well", "wellid", "well_id", "position", "pos"]);
-  const plateNames = new Set(["plate", "plateid", "plate_id"]);
-  const roleNames = new Set(["role", "control", "type", "sampletype", "sample_type", "strain"]);
-  const densityNames = new Set(["density", "parasitemia", "qpcr", "copies", "genomes"]);
-
-  let hasHeader = firstCols.some(
-    (c) => sampleNames.has(c) || wellNames.has(c) || densityNames.has(c) || roleNames.has(c)
-  );
-
-  let iSample = firstCols.findIndex((c) => sampleNames.has(c));
-  let iWell = firstCols.findIndex((c) => wellNames.has(c));
-  let iPlate = firstCols.findIndex((c) => plateNames.has(c));
-  let iRole = firstCols.findIndex((c) => roleNames.has(c));
-  let iDensity = firstCols.findIndex((c) => densityNames.has(c));
-
-  if (!hasHeader) {
-    // Check if headerless 2-column `sample\tdensity`
-    iSample = 0;
-    const secondNum = Number(splitRow(lines[0]!, delim)[1]);
-    if (Number.isFinite(secondNum)) {
-      iDensity = 1;
-    } else if (normalizeWell(splitRow(lines[0]!, delim)[1])) {
-      iWell = 1;
-    }
-  } else if (iSample < 0) {
-    iSample = 0;
-  }
-
-  // Build fuzzy matcher from known FASTQ sample IDs
-  const exactMap = new Map<string, string>();
-  const prefixList: Array<{ norm: string; canonical: string }> = [];
-  if (knownSamples) {
-    for (const s of knownSamples) {
-      exactMap.set(s, s);
-      exactMap.set(s.toLowerCase(), s);
-      const stripped = s.replace(/_S\d+(_L\d+)?$/i, "").toLowerCase();
-      prefixList.push({ norm: stripped, canonical: s });
-    }
-  }
-
-  const resolveSample = (raw: string): string => {
-    if (!knownSamples || knownSamples.length === 0) return raw;
-    const hit = exactMap.get(raw) ?? exactMap.get(raw.toLowerCase());
-    if (hit) return hit;
-    const clean = raw.replace(/\.(fastq|fq)(\.gz)?$/i, "").replace(/_R[12](_001)?$/i, "").toLowerCase();
-    const hit2 = exactMap.get(clean);
-    if (hit2) return hit2;
-    const pref = prefixList.find((p) => p.norm === clean || p.canonical.toLowerCase().startsWith(clean + "_"));
-    return pref ? pref.canonical : raw;
+  const summary = {
+    hasWells: rows.some((r) => Boolean(r.well)),
+    hasDensities: rows.some((r) => r.density !== undefined),
+    plates,
   };
 
-  const metaBySample: Record<string, SampleMeta> = {};
-  const plateSet = new Set<string>();
-  let hasWells = false;
-  let hasDensities = false;
-  let matchedCount = 0;
-  const knownSet = knownSamples ? new Set(knownSamples) : null;
-
-  for (let i = hasHeader ? 1 : 0; i < lines.length; i++) {
-    const cols = splitRow(lines[i]!, delim);
-    const rawSample = cols[iSample]?.trim();
-    if (!rawSample) continue;
-    const canonical = resolveSample(rawSample);
-
-    const well = iWell >= 0 ? normalizeWell(cols[iWell]) : undefined;
-    const plateRaw = iPlate >= 0 ? cols[iPlate]?.trim() : undefined;
-    const plate = well ? plateRaw || "Plate 1" : plateRaw || undefined;
-    const parsedRole = iRole >= 0 ? parseRole(cols[iRole]) : {};
-    const dRaw = iDensity >= 0 ? Number(cols[iDensity]) : NaN;
-    const density = Number.isFinite(dRaw) && dRaw > 0 ? dRaw : undefined;
-
-    if (well) {
-      hasWells = true;
-      if (plate) plateSet.add(plate);
+  if (!knownSamples || knownSamples.length === 0) {
+    const metaBySample: Record<string, SampleMeta> = {};
+    for (const row of rows) {
+      metaBySample[row.sample] = row.well && !row.plate ? { ...row, plate: DEFAULT_PLATE } : { ...row };
     }
-    if (density !== undefined) hasDensities = true;
-    if (!knownSet || knownSet.has(canonical)) matchedCount += 1;
-
-    metaBySample[canonical] = {
-      sample: canonical,
-      well,
-      plate,
-      role: parsedRole.role,
-      strain: parsedRole.strain,
-      density,
-    };
+    return { metaBySample, matchedCount: rows.length, ...summary };
   }
 
-  return {
-    metaBySample,
-    matchedCount,
-    hasWells,
-    hasDensities,
-    plates: [...plateSet],
-  };
+  // The single-sheet case is a one-layer merge; unmatched rows stay keyed by their sheet ID.
+  const layer: SampleSheetLayer = { id: "sheet", kind: "manual-upload", label: "sheet", rows, rowOrder: false };
+  const merged = mergeLayers([layer], knownSamples);
+  const metaBySample: Record<string, SampleMeta> = { ...merged.metaBySample };
+  for (const raw of merged.unmatchedRows[layer.id] ?? []) {
+    const row = rows.find((r) => r.sample === raw);
+    if (row && !metaBySample[raw]) {
+      metaBySample[raw] = row.well && !row.plate ? { ...row, plate: DEFAULT_PLATE } : { ...row };
+    }
+  }
+  return { metaBySample, matchedCount: merged.matchCounts[layer.id]?.matched ?? 0, ...summary };
 }
 
 /**
@@ -179,12 +326,17 @@ export function parseSampleSheet(
  * so users can paste wells, control roles, or qPCR densities in Excel and drop it right back.
  */
 export function buildSampleSheetTemplate(
-  samples: Array<{ sample: string; detectedRole?: SampleRole; detectedStrain?: string }>
+  samples: Array<{ sample: string; detectedRole?: SampleRole; detectedStrain?: string }>,
+  known: Record<string, SampleMeta> = {}
 ): string {
-  const rows = ["sample\tplate\twell\trole\tdensity"];
+  const rows = ["sample\tplate\twell\trole\tdensity\ti7\ti5"];
   for (const s of samples) {
-    const role = s.detectedStrain || (s.detectedRole && s.detectedRole !== "sample" ? s.detectedRole : "");
-    rows.push(`${s.sample}\tPlate 1\t\t${role}\t`);
+    const k = known[s.sample];
+    const strain = k?.strain ?? s.detectedStrain;
+    const roleValue = k?.role ?? s.detectedRole;
+    const role = strain || (roleValue && roleValue !== "sample" ? roleValue : "");
+    const cols = [s.sample, k?.plate ?? "Plate 1", k?.well ?? "", role, k?.density ?? "", k?.i7 ?? "", k?.i5 ?? ""];
+    rows.push(cols.join("\t"));
   }
   return rows.join("\n") + "\n";
 }

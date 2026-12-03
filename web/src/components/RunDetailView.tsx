@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { buildCompletedProgressFromRun, canRunBeUsedAsPrior } from "../engine/runner";
-import { formatBytes, formatDuration, triggerDownload } from "../lib/format";
+import { formatBytes, formatDuration, formatRelativeTime, triggerDownload } from "../lib/format";
 import {
   buildCleanCallsTsv,
   classifyRerunAction,
@@ -27,9 +27,15 @@ import {
 } from "../lib/qcThresholds";
 import { buildSampleDisplayMap } from "../lib/sampleNames";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
-import { buildZipBlob } from "../lib/zip";
-import { readRunOutputBytes, readRunOutputText } from "../storage/opfs";
+import {
+  latestReceiptsByProvider,
+  listExportDestinations,
+  runExportDestination,
+  type ExportDestinationPlugin,
+} from "../lib/export/destinationRegistry";
+import { opfsRunBundleReader, readRunOutputBytes, readRunOutputText } from "../storage/opfs";
 import type {
+  ExportReceipt,
   LocusQcRow,
   PriorDbRecord,
   QcVerdictReason,
@@ -70,6 +76,7 @@ interface RunDetailViewProps {
   onAttachPlateMap: (file: File) => void;
   onUpdateSampleRole?: (sample: string, role: SampleRole) => void;
   onDeleteRun: (runId: string) => void;
+  onRecordExport: (runId: string, receipt: ExportReceipt) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -79,8 +86,6 @@ function describeOutputFile(fileName: string): string {
       return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
     case "__clean__":
       return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
-    case "__zip__":
-      return "ZIP archive of all raw output files below plus qc_summary.tsv (evaluated with your active QC profile).";
     case "calls.tsv":
       return "Final per-sample, per-locus haplotype calls with read counts, shares, log10_tail evidence, prior odds, and flags.";
     case "allele_data.txt":
@@ -130,6 +135,7 @@ export function RunDetailView({
   onAttachPlateMap,
   onUpdateSampleRole,
   onDeleteRun,
+  onRecordExport,
   onNotify,
 }: RunDetailViewProps) {
   const [openPop, setOpenPop] = useState<"recall" | "export" | "rules" | "issues" | null>(null);
@@ -143,6 +149,11 @@ export function RunDetailView({
   const [recallLog10p, setRecallLog10p] = useState<number>(run.options.log10p);
   const [recallDbWeight, setRecallDbWeight] = useState<number>(run.options.dbWeight);
   const [exporting, setExporting] = useState(false);
+  const exportDestinations = useMemo(
+    () => listExportDestinations().filter((d) => d.available(run)),
+    [run]
+  );
+  const latestExports = useMemo(() => latestReceiptsByProvider(run.exports), [run.exports]);
 
   const otherEligibleRuns = useMemo(
     () => allRuns.filter((r) => r.id !== run.id && canRunBeUsedAsPrior(r)),
@@ -487,49 +498,17 @@ export function RunDetailView({
     }
   };
 
-  const handleDownloadZip = async () => {
+  const handleExportTo = async (destination: ExportDestinationPlugin<unknown>) => {
     setOpenPop(null);
     setExporting(true);
-    onNotify("Assembling ZIP bundle from OPFS…");
     try {
-      const entries = [];
-      for (const out of run.outputs) {
-        const data = await readRunOutputBytes(run.id, out.opfsKey);
-        entries.push({ name: `${run.name}/${out.fileName}`, data });
-      }
-      const qcLines =
-        [
-          "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tflag_count\tflags",
-          ...qc.samples.map((s) =>
-            [
-              s.sample,
-              s.role,
-              s.plate ?? "",
-              s.well ?? "",
-              s.status,
-              s.statusLabel ?? "",
-              s.inputPairs,
-              ...pass1Cells(s.sample),
-              s.lociCalled,
-              s.lociTotal,
-              s.medianDepth,
-              Number.isFinite(s.genomes) ? s.genomes.toFixed(1) : "NA",
-              s.role === "neg" ? 0 : s.moi,
-              s.flagCount,
-              s.flagTypes.join(";"),
-            ].join("\t")
-          ),
-        ].join("\n") + "\n";
-      entries.push({
-        name: `${run.name}/qc_summary.tsv`,
-        data: new TextEncoder().encode(qcLines),
+      const receipt = await runExportDestination(destination, {
+        source: { run, qc, profile: activeQcProfile },
+        reader: opfsRunBundleReader(run.id),
+        notify: onNotify,
+        download: triggerDownload,
       });
-
-      const blob = buildZipBlob(entries);
-      triggerDownload(blob, `${run.name}_twain_results.zip`);
-      onNotify(`Exported ${run.name}_twain_results.zip (${formatBytes(blob.size)})`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "ZIP export failed");
+      if (receipt) onRecordExport(run.id, receipt);
     } finally {
       setExporting(false);
     }
@@ -946,16 +925,19 @@ export function RunDetailView({
                   <strong>Clean Allele Calls (.tsv)</strong>
                   <small>{displayPassed} passing</small>
                 </button>
-                <button
-                  type="button"
-                  className="pop-item"
-                  onMouseEnter={() => setHoveredExport("__zip__")}
-                  onFocus={() => setHoveredExport("__zip__")}
-                  onClick={() => void handleDownloadZip()}
-                >
-                  <span>Full Run Bundle (.zip)</span>
-                  <small>{formatBytes(totalRawBytes)}</small>
-                </button>
+                {exportDestinations.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    className="pop-item"
+                    onMouseEnter={() => setHoveredExport(`__dest__:${d.id}`)}
+                    onFocus={() => setHoveredExport(`__dest__:${d.id}`)}
+                    onClick={() => void handleExportTo(d)}
+                  >
+                    <span>{d.label}</span>
+                    {d.id === "zip" && <small>{formatBytes(totalRawBytes)}</small>}
+                  </button>
+                ))}
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
                 {run.outputs.map((o) => (
                   <button
@@ -983,7 +965,9 @@ export function RunDetailView({
                   }}
                 >
                   {hoveredExport
-                    ? describeOutputFile(hoveredExport)
+                    ? hoveredExport.startsWith("__dest__:")
+                      ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
+                      : describeOutputFile(hoveredExport)
                     : "Hover any export to see what it contains."}
                 </div>
               </div>
@@ -991,6 +975,34 @@ export function RunDetailView({
           </div>
         </div>
       </div>
+
+      {/* Latest export per destination provider (ZIP downloads aren't shown) and import origin */}
+      {(latestExports.length > 0 || run.importedFrom) && (
+        <div className="alert-banner info" style={{ flexWrap: "wrap", gap: "4px 16px", fontSize: 12 }}>
+          {run.importedFrom && (
+            <span>
+              Imported from {run.importedFrom.provider} · exported{" "}
+              {formatRelativeTime(Date.parse(run.importedFrom.exportedAt))} by twain v
+              {run.importedFrom.sourceAppVersion}
+            </span>
+          )}
+          {latestExports.map((r) => (
+            <span key={r.provider}>
+              {r.partial ? "Partially exported" : "Exported"} to {r.destinationLabel}{" "}
+              {formatRelativeTime(Date.parse(r.exportedAt))}
+              {r.includedEvidence ? " (with evidence)" : ""}
+              {r.webUrl && (
+                <>
+                  {" · "}
+                  <a href={r.webUrl} target="_blank" rel="noopener noreferrer">
+                    Open
+                  </a>
+                </>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Mixed-run / mixed-chemistry calibration QC warning (Overview only) */}
       {sub === "qc" && (qc.mixedSequencingRuns || qc.mixedChemistry) && (
@@ -1345,6 +1357,7 @@ export function RunDetailView({
           <PlateQcCard
             runName={run.name}
             samples={qc.samples}
+            sampleMeta={run.sampleMeta}
             poolNames={poolNames}
             thresholds={qcThresholds}
             brushedSamples={brushedSamples}

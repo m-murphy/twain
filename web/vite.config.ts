@@ -1,9 +1,11 @@
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
+import { twainCspPlugin } from "./build/cspPlugin";
+import { workboxOptions } from "./build/pwaWorkbox";
 
 interface BuildInfo {
   appVersion: string;
@@ -86,13 +88,16 @@ function twainVersionPlugin(info: BuildInfo): Plugin {
 
 const buildInfo = resolveBuildInfo();
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   define: {
     __TWAIN_BUILD__: JSON.stringify(buildInfo),
   },
   plugins: [
     react(),
     twainVersionPlugin(buildInfo),
+    twainCspPlugin({
+      extraConnectOrigins: loadEnv(mode, __dirname, "VITE_").VITE_EXTRA_CONNECT_ORIGINS,
+    }),
     VitePWA({
       registerType: "prompt",
       includeAssets: ["favicon.svg"],
@@ -115,13 +120,7 @@ export default defineConfig({
           },
         ],
       },
-      workbox: {
-        globPatterns: ["**/*.{js,css,html,svg,wasm,json}"],
-        globIgnores: ["version.json"],
-        navigateFallbackDenylist: [/^\/version\.json$/],
-        maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-        cleanupOutdatedCaches: true,
-      },
+      workbox: workboxOptions,
     }),
   ],
   resolve: {
@@ -145,4 +144,4 @@ export default defineConfig({
     target: "es2022",
     sourcemap: false,
   },
-});
+}));

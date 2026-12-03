@@ -4,7 +4,7 @@ Local-first Progressive Web App for running `twain` (Two-read Amplicon Inference
 
 ## Features
 
-- **Zero-upload privacy:** Raw `.fastq.gz` files are streamed in chunks inside Web Workers and never leave the user's device. Enforced via CSP (`connect-src 'self'`) in `public/_headers`.
+- **Local-first privacy:** FASTQs are processed in Web Workers on the user's device. Data only flows *in* from sources the user chooses, and twain only uploads to destinations the user picks. See [Privacy and Content Security Policy](#privacy-and-content-security-policy).
 - **Embedded MADHatTeR & PfPHAST panels:** All 15 pools from `../panel/` are synced at build time (`scripts/sync-panels.mjs`) and precached offline by the Service Worker, with automatic `target_name` deduplication (e.g., `D1.1 + R1.2` merges the 3 shared `ldh` targets into 214 unique loci) plus custom panel upload.
 - **Persistent local storage & instant Re-call:** Runs, QC metrics, and compressed outputs are stored in IndexedDB + OPFS. Retaining compact Pass-1 `.tpe1` blobs (~0.4 MB/sample) enables instant re-calling with different `db.tsv` allele priors or `log10p` thresholds without re-demuxing.
 - **Built-in QA/QC:** Pass rate, median depth, cross-talk rate, negative/positive control checks, six-stage read-loss funnel (kept, no primer, primer mismatch/ambiguous, short/PhiX, low quality, unmerged) that sums to input pairs, 96-well spatial plate map (or ranked sample QC strip when no plate map is provided, with post-run plate-map attachment), searchable per-sample allele inspector, and sortable per-locus dropout table.
@@ -24,4 +24,69 @@ pnpm build     # sync panels, typecheck, and produce static dist/ PWA
 
 ## Deploying to `https://twain.eppi.center`
 
-Deploy `web/dist/` to any static host (Cloudflare Pages, Netlify, S3 + CloudFront, GitHub Pages). No backend and **no COOP/COEP headers** are required. `public/_headers` ships strict CSP headers for Cloudflare Pages / Netlify.
+Deploy `web/dist/` to any static host (Cloudflare Pages, Netlify, S3 + CloudFront, GitHub Pages). No backend and **no COOP/COEP headers** are required. The build writes `dist/_headers` (CSP plus `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`) for header-capable hosts such as Cloudflare Pages and Netlify, and injects the same CSP into `dist/index.html` as a `<meta>` tag.
+
+## Privacy and Content Security Policy
+
+twain runs entirely in the browser. There is no twain backend that receives your data.
+
+- **Data flows in only from sources you choose:** local files you pick, or a remote source you sign in to or paste a link for (BaseSpace, S3-compatible presigned URLs, Google Drive, ENA).
+- **Data flows out only to destinations you pick:** a ZIP download, or an export destination you choose and authorise. Nothing is uploaded by default.
+
+The Content Security Policy (CSP) enforces this at the browser level. `connect-src` lists every remote origin the page may fetch from, and there is no `https:` wildcard. All remote origins are declared in one registry, [`src/lib/csp/registry.ts`](src/lib/csp/registry.ts), with the owning integration and a reason. The build generates both `dist/_headers` and the `<meta http-equiv="Content-Security-Policy">` tag from it (`frame-ancestors 'none'` is header-only, because `<meta>` can't carry it). The dev server doesn't get the `<meta>` CSP, because Vite HMR needs inline scripts and `ws:`. The app checks URLs against the deployed `connect-src` with `isOriginAllowed` ([`src/lib/csp/allowed.ts`](src/lib/csp/allowed.ts)) so it can explain a blocked host before making a request.
+
+### Allowed remote origins
+
+Base policy: `default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `worker-src 'self' blob:`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data: blob:`, `connect-src 'self'`, `frame-src 'self'`, `font-src 'self'`, `object-src 'none'`, `base-uri 'self'`.
+
+**BaseSpace**
+
+| Directive | Origin | Why |
+| --- | --- | --- |
+| `connect-src` | `https://twain-basespace-auth.cloudflare-35b.workers.dev` | OAuth token exchange proxy for BaseSpace sign-in (holds the client secret). |
+| `connect-src` | `https://*.basespace.illumina.com` | BaseSpace API in every region. |
+| `connect-src` | `https://*.amazonaws.com` | BaseSpace serves file content from presigned S3 URLs. Also covers AWS S3 buckets in every region, virtual-hosted and path-style. |
+
+**S3-compatible storage (presigned URLs)** (AWS S3 is covered by `https://*.amazonaws.com` above)
+
+| Directive | Origin | Why |
+| --- | --- | --- |
+| `connect-src` | `https://*.r2.cloudflarestorage.com` | Cloudflare R2. |
+| `connect-src` | `https://storage.googleapis.com` | Google Cloud Storage, path-style. |
+| `connect-src` | `https://*.storage.googleapis.com` | Google Cloud Storage, virtual-hosted style. |
+
+**Google Drive and Sheets**
+
+| Directive | Origin | Why |
+| --- | --- | --- |
+| `connect-src` | `https://www.googleapis.com` | Drive API (listing, FASTQ download, export upload). |
+| `connect-src` | `https://sheets.googleapis.com` | Sheets API (read sample sheets). |
+| `connect-src` | `https://oauth2.googleapis.com` | OAuth token endpoint. |
+| `connect-src` | `https://accounts.google.com` | Google Identity Services token client. |
+| `script-src` | `https://accounts.google.com/gsi/client` | Google Identity Services library. |
+| `script-src` | `https://apis.google.com` | Google API loader for the Drive Picker. |
+| `frame-src` | `https://accounts.google.com` | Sign-in and consent frames. |
+| `frame-src` | `https://docs.google.com` | Drive Picker. |
+| `frame-src` | `https://drive.google.com` | Drive Picker. |
+| `img-src` | `https://*.googleusercontent.com` | Account avatars and Drive thumbnails. |
+
+**ENA (European Nucleotide Archive)**
+
+| Directive | Origin | Why |
+| --- | --- | --- |
+| `connect-src` | `https://www.ebi.ac.uk` | ENA Portal and Browser APIs. |
+| `connect-src` | `https://ftp.sra.ebi.ac.uk` | FASTQ downloads over HTTPS. No `ftp:` and no `*.ebi.ac.uk`. |
+
+### Self-hosting: extra `connect-src` origins
+
+To use an endpoint that isn't listed (MinIO, an on-premises object store, another presigned host), build your own copy with `VITE_EXTRA_CONNECT_ORIGINS`:
+
+```sh
+VITE_EXTRA_CONNECT_ORIGINS="https://minio.lab.example.org:9000 https://*.s3.example.net" pnpm build
+```
+
+Separate values with commas or whitespace. Each value must be `https://host[:port]` (a leading `*.` wildcard is allowed) with no path. Anything else, including `http:` origins, fails the build. A source without a port matches only port 443, so list non-default ports explicitly.
+
+### GitHub Pages caveat: worker fetches
+
+GitHub Pages ignores `_headers`, so on GitHub Pages the CSP comes only from the `<meta>` tag. A `<meta>` CSP covers the document only. Dedicated Web Workers take their CSP from their script's response headers, which GitHub Pages can't set, so fetches made inside workers (for example, FASTQ downloads) are not CSP-restricted there. A header-capable host such as Cloudflare Pages or Netlify serves `_headers` and enforces the policy for both the page and its workers.

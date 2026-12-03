@@ -30,6 +30,7 @@ import type {
   RunOutputIndex,
   RunRecord,
   SampleMeta,
+  SampleSheetSourceRef,
 } from "../types";
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { CredentialError } from "../lib/remote/fetchPlan";
@@ -476,6 +477,8 @@ export interface ExecuteNewRunArgs {
   panel: MergedPanelPayload;
   prior: PriorDbRecord | null;
   sampleMeta: Record<string, SampleMeta>;
+  /** Sample-sheet layers that supplied `sampleMeta`, recorded on the run. */
+  sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
   signal?: AbortSignal;
   onProgress: (p: ActiveRunProgress) => void;
@@ -784,6 +787,9 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       options,
       sampleNames,
       sampleMeta,
+      ...(args.sampleSheetSources && args.sampleSheetSources.length > 0
+        ? { sampleSheetSources: args.sampleSheetSources }
+        : {}),
       hasEvidenceCache: options.keepEvidence,
       evidenceBytes: options.keepEvidence ? evidenceBytes : 0,
       demuxSummaries,
