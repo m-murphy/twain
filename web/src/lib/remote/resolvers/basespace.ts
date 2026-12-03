@@ -3,11 +3,23 @@
  * BaseSpace session and asks the BaseSpace API for a fresh presigned S3 URL. The token never leaves
  * this module: the plan it returns carries only the presigned URL.
  */
-import { isBaseSpaceApiBase, loadBaseSpaceSession, type BaseSpaceSession } from "../../basespace";
+import {
+  authorizeBaseSpace,
+  BASESPACE_REGIONS,
+  fetchCurrentUser,
+  isBaseSpaceApiBase,
+  loadBaseSpaceSession,
+  resolveCustomBaseSpaceDomain,
+  saveBaseSpaceSession,
+  type BaseSpaceOAuthResult,
+  type BaseSpaceSession,
+  type BaseSpaceUser,
+} from "../../basespace";
 import type { BaseSpaceRemoteFastq } from "../../../types";
 import { abortError, isAbortError } from "../../abort";
 import { RemoteFetchError } from "../fetchPipeline";
 import { CredentialError, type FetchPlan } from "../fetchPlan";
+import { registerReconnect, type ReconnectProvider } from "../reconnect";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
 export interface BaseSpaceResolverDeps {
@@ -102,5 +114,84 @@ export function createBaseSpaceResolver(deps: BaseSpaceResolverDeps): RemoteFetc
     },
   });
 }
+
+export interface BaseSpaceReconnectDeps {
+  loadSession: () => BaseSpaceSession | null;
+  saveSession: (session: BaseSpaceSession) => void;
+  /** Opens the consent popup. It must be the first thing a click does, so each call is one click. */
+  authorize: (params: { scope: string; webBase: string; apiBase: string }) => Promise<BaseSpaceOAuthResult>;
+  fetchUser: (apiBase: string, token: string) => Promise<BaseSpaceUser>;
+}
+
+/** The region (or Enterprise domain) an API base belongs to. */
+function regionFor(apiBase: string): { regionId: string; webBase: string; apiBase: string } {
+  const known = BASESPACE_REGIONS.find((r) => r.apiBase === apiBase.replace(/\/+$/, ""));
+  if (known) return { regionId: known.id, webBase: known.webBase, apiBase: known.apiBase };
+  const custom = isBaseSpaceApiBase(apiBase) ? resolveCustomBaseSpaceDomain(apiBase) : null;
+  if (!custom) throw new Error(`Can't reconnect to BaseSpace at ${apiBase}.`);
+  return { regionId: "custom", ...custom };
+}
+
+/**
+ * "Reconnect BaseSpace": signs in to the descriptors' region when the tab has no session there,
+ * then approves `read project <id>` for each project they name that has no token. A browser lets a
+ * click open one popup, so each call opens at most one; when more approvals remain it rejects with
+ * what the next click does (progress so far is kept in the session).
+ */
+export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): ReconnectProvider {
+  const nextStep = (descriptors: readonly BaseSpaceRemoteFastq[]) => {
+    const session = deps.loadSession();
+    const apiBase = descriptors[0]?.apiBase ?? session?.apiBase ?? BASESPACE_REGIONS[0]!.apiBase;
+    if (!session || session.apiBase.replace(/\/+$/, "") !== apiBase.replace(/\/+$/, "")) {
+      return { kind: "sign-in" as const, region: regionFor(apiBase) };
+    }
+    const projectId = [...new Set(descriptors.flatMap((d) => (d.projectId ? [d.projectId] : [])))].find((id) => !session.projectTokens[id]);
+    return projectId ? { kind: "project" as const, session, projectId } : null;
+  };
+
+  return {
+    label: "BaseSpace",
+    async reconnect(target) {
+      const descriptors = (target?.descriptors ?? []).filter((d): d is BaseSpaceRemoteFastq => d.kind === "basespace");
+      const step = nextStep(descriptors);
+      if (!step) return;
+      if (step.kind === "sign-in") {
+        const auth = await deps.authorize({ scope: "browse global", webBase: step.region.webBase, apiBase: step.region.apiBase });
+        const user = await deps.fetchUser(auth.apiBase, auth.accessToken);
+        deps.saveSession({
+          regionId: step.region.regionId,
+          webBase: step.region.webBase,
+          apiBase: auth.apiBase,
+          browseToken: auth.accessToken,
+          user,
+          projectTokens: {},
+          runTokens: {},
+        });
+      } else {
+        const scope = `read project ${step.projectId}`;
+        const auth = await deps.authorize({ scope, webBase: step.session.webBase, apiBase: step.session.apiBase });
+        const latest = deps.loadSession() ?? step.session;
+        deps.saveSession({ ...latest, projectTokens: { ...latest.projectTokens, [step.projectId]: auth.accessToken } });
+      }
+      const after = nextStep(descriptors);
+      if (after?.kind === "project") {
+        const done = step.kind === "sign-in" ? "Signed in to BaseSpace." : `Approved BaseSpace project ${step.projectId}.`;
+        throw new Error(`${done} Click Reconnect BaseSpace again to approve project ${after.projectId}.`);
+      }
+      if (after) throw new Error("BaseSpace sign-in didn't complete. Try again.");
+    },
+  };
+}
+
+// Registration only stores the object; nothing touches `window` until the user clicks Reconnect.
+registerReconnect(
+  "basespace",
+  createBaseSpaceReconnect({
+    loadSession: loadBaseSpaceSession,
+    saveSession: saveBaseSpaceSession,
+    authorize: authorizeBaseSpace,
+    fetchUser: fetchCurrentUser,
+  })
+);
 
 export default createBaseSpaceResolver({ getSession: loadBaseSpaceSession });

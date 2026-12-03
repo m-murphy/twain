@@ -29,6 +29,8 @@ import { createOriginLimiter, type OriginLimits } from "./originLimiter";
 export interface PausedState {
   providerKind: RemoteFastqKind;
   message: string;
+  /** The paused item's descriptors from that provider (what reconnecting must make readable). */
+  descriptors?: RemoteFastqFile[];
   resume(): void;
 }
 
@@ -88,13 +90,15 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   const queue = items.map((_, i) => i);
   let pause: { state: PausedState; released: Promise<void> } | null = null;
 
-  const enterPause = (err: CredentialError) => {
+  const enterPause = (err: CredentialError, item: T) => {
     if (pause) return;
+    const descriptors = opts.inputsOf(item).filter((x): x is RemoteFastqFile => isRemoteFastq(x) && x.kind === err.kind);
     let release!: () => void;
     const released = new Promise<void>((r) => (release = r));
     const state: PausedState = {
       providerKind: err.kind,
       message: err.message,
+      ...(descriptors.length > 0 ? { descriptors } : {}),
       resume: () => {
         if (pause?.state !== state) return;
         pause = null;
@@ -174,7 +178,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
         if (signal.aborted || isAbortError(err)) throw abortError();
         if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
           queue.unshift(idx);
-          enterPause(err);
+          enterPause(err, item);
           continue;
         }
         if (resolving || isCredentialError(err) || opts.isSampleFailure?.(err)) {

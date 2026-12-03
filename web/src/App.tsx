@@ -127,14 +127,14 @@ type QueuedJob =
     }
   | {
       queueId: string;
-      /** An interrupted checkpoint that continues on its own (startup recovery). */
+      /** A checkpoint continuing in this tab (startup recovery, or the resume card). */
       kind: "resume";
       runId: string;
       runName: string;
       sampleCount: number;
       panelLabel: string;
       priorLabel: string;
-      /** Memory only: live inputs the user supplied for the remaining samples (never persisted). */
+      /** What the user supplied on the resume card (reconnected providers, live inputs). */
       bindings?: ResumeBindings;
     };
 

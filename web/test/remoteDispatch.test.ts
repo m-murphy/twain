@@ -129,6 +129,8 @@ describe("dispatchWithResolvers", () => {
     expect(paused).not.toBeNull();
     expect(paused!.providerKind).toBe("gdrive");
     expect(paused!.message).toMatch(/Reconnect Google Drive/);
+    // What reconnecting must make readable: the paused sample's descriptors from that provider.
+    expect(paused!.descriptors).toEqual(items[2]!.inputs);
     expect(ran).toEqual(["A", "B"]); // nothing new dispatched
 
     // In-flight B still completes while paused.

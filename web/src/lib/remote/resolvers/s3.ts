@@ -11,10 +11,12 @@ import type { S3RemoteFastq } from "../../../types";
 import { inspectPresignedUrl } from "../../cloud/presignedUrl";
 import { READ_EXPIRES_SECONDS, S3Error } from "../../s3/client";
 import { credentialFailureReason } from "../../s3/errors";
+import { s3ConnectionProfiles, type ConnectionProfileStore, type S3ConnectionProfile } from "../../s3/connectionProfiles";
 import { s3CredentialSession, type NeedsReconnectReason, type S3CredentialSession } from "../../s3/credentialSession";
 import { requestTarget, resolveConnection } from "../../s3/providers";
 import { CredentialError, type FetchPlan } from "../fetchPlan";
 import { RemoteFetchError } from "../fetchPipeline";
+import { registerReconnect, type ReconnectProvider } from "../reconnect";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
 export interface S3ResolverDeps {
@@ -134,5 +136,64 @@ export function createS3Resolver(deps: S3ResolverDeps): RemoteFetchResolver<"s3"
     },
   });
 }
+
+export interface S3ReconnectDeps {
+  session: Pick<S3CredentialSession, "status">;
+  profiles: Pick<ConnectionProfileStore, "get" | "lastUsed">;
+  /**
+   * Opens the S3 credentials dialog, pre-filled from `profile` when given. Resolves with the
+   * connection ID the user connected, or `null` when they dismissed it. Keys stay in the session.
+   */
+  openConnectDialog(opts: { profile?: S3ConnectionProfile; notice: string }): Promise<string | null>;
+}
+
+const usable = (session: S3ReconnectDeps["session"], connectionId: string) => {
+  const { state } = session.status(connectionId);
+  return state === "connected" || state === "expiring-soon";
+};
+
+/**
+ * "Reconnect S3": for each connection the descriptors name that this tab holds no usable keys for,
+ * opens the credentials dialog on that connection's saved profile and waits for the user to enter
+ * keys. The dialog is in-page, so several connections can be asked for in one click. Rejects when
+ * the user dismisses it or connects a different bucket.
+ */
+export function createS3Reconnect(deps: S3ReconnectDeps): ReconnectProvider {
+  return {
+    label: "S3",
+    async reconnect(target) {
+      const descriptors = (target?.descriptors ?? []).filter((d): d is S3RemoteFastq => d.kind === "s3");
+      if (descriptors.length === 0) {
+        const id = await deps.openConnectDialog({ profile: deps.profiles.lastUsed(), notice: "Enter keys for the bucket. They stay in this tab." });
+        if (!id) throw new Error("S3 reconnect was cancelled.");
+        return;
+      }
+      const byConnection = new Map<string, S3RemoteFastq>();
+      for (const d of descriptors) if (!byConnection.has(d.connectionId)) byConnection.set(d.connectionId, d);
+      for (const [connectionId, d] of byConnection) {
+        if (usable(deps.session, connectionId)) continue;
+        const profile = deps.profiles.get(connectionId);
+        const id = await deps.openConnectDialog({
+          ...(profile ? { profile } : {}),
+          notice: `Enter keys that can read s3://${d.bucket}/ (${d.endpointHost}) to resume. They stay in this tab.`,
+        });
+        if (!id) throw new Error("S3 reconnect was cancelled.");
+        if (id !== connectionId || !usable(deps.session, connectionId)) {
+          throw new Error(`Connect to s3://${d.bucket}/ at ${d.endpointHost}, the bucket this run's FASTQs came from.`);
+        }
+      }
+    },
+  };
+}
+
+// Registration only stores the object; the dialog (React) loads when the user clicks Reconnect.
+registerReconnect(
+  "s3",
+  createS3Reconnect({
+    session: s3CredentialSession,
+    profiles: s3ConnectionProfiles,
+    openConnectDialog: (opts) => import("../../../sources/cloud/S3ReconnectDialog").then((m) => m.openS3ReconnectDialog(opts)),
+  })
+);
 
 export default createS3Resolver({ session: s3CredentialSession });

@@ -562,6 +562,50 @@ describe("resuming interrupted Pass 1 runs", () => {
     await runner.calls[0]!.finish();
     expect((await done).status).toBe("completed");
   });
+
+  it("never dispatches S3 samples until S3 is reconnected, and a mixed run waits for every provider", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const s3 = (sample: string): MatchedFastqPair => {
+      const mate = (m: number) => ({
+        kind: "s3" as const, name: `${sample}_R${m}.fastq.gz`, size: 1, connectionId: "s3c_lab", endpointHost: "s3.example.org",
+        bucket: "lab", key: `runs/${sample}_R${m}.fastq.gz`, region: "us-east-1", addressing: "path" as const,
+      });
+      return { sample, totalBytes: 2, detectedRole: "sample", r1: mate(1), r2: mate(2) };
+    };
+    const bs = (sample: string): MatchedFastqPair => {
+      const mate = (m: number) => ({
+        kind: "basespace" as const, name: `${sample}_R${m}.fastq.gz`, size: 1, fileId: `${sample}${m}`,
+        apiBase: "https://api.basespace.illumina.com", projectId: "7",
+      });
+      return { sample, totalBytes: 2, detectedRole: "sample", r1: mate(1), r2: mate(2) };
+    };
+    await interruptInPass1(store, registry, "run_mix", [s3("A1"), bs("B1"), s3("A2"), bs("B2")], ["A1", "B1"]);
+    const { controller, runner } = tabOver(store, registry.tab());
+    expect(await controller.autoResumable()).toEqual([]);
+    expect(await controller.plan("run_mix")).toMatchObject({
+      requirements: [
+        { kind: "reconnect", provider: "s3", samples: ["A2"] },
+        { kind: "reconnect", provider: "basespace", samples: ["B2"] },
+      ],
+    });
+
+    expect(await controller.resume("run_mix", { onProgress: () => {} })).toMatchObject({ status: "needs-input" });
+    expect(await controller.resume("run_mix", { onProgress: () => {} }, { reconnected: ["basespace"] })).toMatchObject({
+      status: "needs-input",
+      unmet: [{ kind: "reconnect", provider: "s3", samples: ["A2"] }],
+    });
+    expect(runner.calls).toEqual([]);
+    expect(await stored(store, "run_mix")).toMatchObject({ status: "active", failedSamples: [] });
+
+    const done = controller.resume("run_mix", { onProgress: () => {} }, { reconnected: ["basespace", "s3"] });
+    for (let i = 0; i < 5; i++) await tick();
+    const args = runner.calls[0]!.args;
+    expect(Object.keys(args.resume!.completed)).toEqual(["A1", "B1"]);
+    expect(args.pairs[2]!.r1).toMatchObject({ kind: "s3", connectionId: "s3c_lab", key: "runs/A2_R1.fastq.gz" });
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+  });
 });
 
 describe("local folders staged through a directory handle", () => {
