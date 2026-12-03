@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CredentialError } from "../src/lib/remote/fetchPlan";
+import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { buildResolverRegistry, resolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
 import type { BaseSpaceSession } from "../src/lib/basespace";
@@ -97,5 +98,39 @@ describe("BaseSpace resolver", () => {
       /BaseSpace/
     );
     expect(f.calls).toHaveLength(0);
+  });
+
+  it("reports 429, 5xx and network failures as retryable, sanitised fetch errors", async () => {
+    for (const status of [429, 500, 503]) {
+      const r = createBaseSpaceResolver({ getSession: () => session({ P1: "secret-tok" }), fetch: metaFetch(status).fn });
+      const err = await r.resolve(desc, { purpose: "download" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RemoteFetchError);
+      expect(err).toMatchObject({ retryable: true, status });
+      expect((err as Error).message).toContain(desc.name);
+      expect((err as Error).message).not.toContain("secret-tok");
+    }
+    const offline = (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch;
+    const r = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: offline });
+    await expect(r.resolve(desc, { purpose: "download" })).rejects.toMatchObject({
+      name: "RemoteFetchError",
+      failure: "network",
+      retryable: true,
+    });
+  });
+
+  it("reports 404 and a missing download URL as non-retryable fetch errors", async () => {
+    const notFound = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: metaFetch(404).fn });
+    await expect(notFound.resolve(desc, { purpose: "download" })).rejects.toMatchObject({
+      name: "RemoteFetchError",
+      status: 404,
+      retryable: false,
+    });
+    const noHref = (async () => new Response("{}", { status: 200 })) as typeof fetch;
+    const r = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: noHref });
+    const err = await r.resolve(desc, { purpose: "download" }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: "RemoteFetchError", retryable: false });
+    expect((err as Error).message).toMatch(/download URL/);
   });
 });

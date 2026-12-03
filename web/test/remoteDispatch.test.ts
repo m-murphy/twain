@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { dispatchWithResolvers, type PausedState } from "../src/engine/remoteDispatch";
 import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
+import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { defineResolver } from "../src/lib/remote/resolver";
 import type { FastqInput, GDriveRemoteFastq } from "../src/types";
@@ -256,6 +257,120 @@ describe("dispatchWithResolvers", () => {
       inputsOf: (it) => it.inputs,
       run: async () => 1,
     });
-    await expect(results).rejects.toThrow(/No resolver for `gdrive`/);
+    const [r] = await results;
+    expect(r!.ok).toBe(false);
+    expect((r as { error: Error }).error.message).toMatch(/No resolver for `gdrive`/);
   });
 });
+
+/** A gdrive resolver whose `resolve` throws the scripted errors in turn, then returns a plan. */
+function flakyRegistry(failures: Record<string, unknown[]>) {
+  const calls: string[] = [];
+  const resolver = defineResolver({
+    kind: "gdrive",
+    toInputSource: () => ({ attributes: {} }),
+    async resolve(desc) {
+      calls.push(desc.name);
+      const next = failures[desc.name]?.shift();
+      if (next !== undefined) throw next;
+      return { url: `https://drive.example/${desc.fileId}`, displayName: desc.name };
+    },
+  });
+  return { registry: buildResolverRegistry([resolver]), calls };
+}
+
+const transient = (name: string, status: number) =>
+  new RemoteFetchError({
+    plan: { url: "https://api.example/x", displayName: name },
+    failure: "http",
+    status,
+    detail: `HTTP ${status}`,
+    retryable: true,
+  });
+
+describe("dispatchWithResolvers: resolver failures", () => {
+  it("retries 429/5xx/network presign failures with backoff, then dispatches", async () => {
+    const { registry, calls } = flakyRegistry({
+      "A_R1.fq.gz": [transient("A_R1.fq.gz", 429), transient("A_R1.fq.gz", 503)],
+    });
+    const sleeps: number[] = [];
+    const results = await dispatchWithResolvers({
+      items: [item("A")],
+      concurrency: 1,
+      registry,
+      purpose: "download",
+      retry: { sleep: async (ms) => void sleeps.push(ms), random: () => 0 },
+      inputsOf: (it) => it.inputs,
+      run: async (it) => it.sample,
+    });
+    expect(results).toEqual([{ ok: true, value: "A" }]);
+    expect(calls).toEqual(["A_R1.fq.gz", "A_R1.fq.gz", "A_R1.fq.gz", "A_R2.fq.gz"]);
+    expect(sleeps).toHaveLength(2);
+  });
+
+  it("fails only that sample once presign retries run out", async () => {
+    const { registry, calls } = flakyRegistry({
+      "A_R1.fq.gz": [500, 502, 503, 504].map((s) => transient("A_R1.fq.gz", s)),
+    });
+    const results = await dispatchWithResolvers({
+      items: [item("A"), item("B")],
+      concurrency: 1,
+      registry,
+      purpose: "download",
+      retry: { sleep: async () => {} },
+      inputsOf: (it) => it.inputs,
+      run: async (it) => it.sample,
+    });
+    expect(results[1]).toEqual({ ok: true, value: "B" });
+    expect(results[0]!.ok).toBe(false);
+    expect((results[0] as { error: Error }).error.message).toMatch(/A_R1\.fq\.gz.*gave up after 3 attempts/);
+    expect(calls.filter((c) => c === "A_R1.fq.gz")).toHaveLength(3);
+  });
+
+  it("fails only that sample, without retrying, on a 404 or any other resolver error", async () => {
+    const notFound = new RemoteFetchError({
+      plan: { url: "https://api.example/x", displayName: "A_R1.fq.gz" },
+      failure: "http",
+      status: 404,
+      detail: "HTTP 404",
+      retryable: false,
+    });
+    const { registry, calls } = flakyRegistry({
+      "A_R1.fq.gz": [notFound],
+      "B_R2.fq.gz": [new Error("BaseSpace did not return a download URL")],
+    });
+    const results = await dispatchWithResolvers({
+      items: [item("A"), item("B"), item("C")],
+      concurrency: 1,
+      registry,
+      purpose: "download",
+      retry: { sleep: async () => {} },
+      inputsOf: (it) => it.inputs,
+      run: async (it) => it.sample,
+    });
+    expect(results.map((r) => r.ok)).toEqual([false, false, true]);
+    expect((results[1] as { error: Error }).error.message).toMatch(/download URL/);
+    expect(calls.filter((c) => c === "A_R1.fq.gz")).toHaveLength(1);
+  });
+
+  it("retries transient failures when a worker asks for a fresh plan", async () => {
+    const failures: Record<string, unknown[]> = { "A_R2.fq.gz": [] };
+    const { registry, calls } = flakyRegistry(failures);
+    const results = await dispatchWithResolvers({
+      items: [item("A")],
+      concurrency: 1,
+      registry,
+      purpose: "download",
+      retry: { sleep: async () => {} },
+      inputsOf: (it) => it.inputs,
+      run: async (_it, ctx) => {
+        // The mid-run re-plan hits a 503 first.
+        failures["A_R2.fq.gz"]!.push(transient("A_R2.fq.gz", 503));
+        return (await ctx.freshPlan(1)).displayName;
+      },
+    });
+    expect(results).toEqual([{ ok: true, value: "A_R2.fq.gz" }]);
+    expect(calls.filter((c) => c === "A_R2.fq.gz")).toHaveLength(3);
+  });
+});
+

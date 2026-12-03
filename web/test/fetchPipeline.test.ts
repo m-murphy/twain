@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { md5Hex } from "../src/lib/remote/md5";
-import type { FetchPlan } from "../src/lib/remote/fetchPlan";
+import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
 import {
   PROBE_BYTES,
   RemoteFetchError,
@@ -147,6 +147,36 @@ describe("downloadRemoteFastq", () => {
       expect(f.calls[1]!.url).toContain("FRESH1");
     });
   }
+
+  it("fails with a sanitised, non-retryable fetch error when a retry can't get a fresh plan", async () => {
+    const f = fakeFetch([503, 200]);
+    const w = fakeWriter();
+    const d = deps(f, {
+      requestFreshPlan: async () => {
+        throw new Error("BaseSpace API error resolving S1 (HTTP 404) https://api.example/x?token=SECRET");
+      },
+    });
+    const err = await downloadRemoteFastq(plan(), w.writer, d).catch((e) => e);
+    expect(err).toBeInstanceOf(RemoteFetchError);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toMatch(/S1_R1_001\.fastq\.gz/);
+    expect(err.message).toMatch(/HTTP 404/);
+    expect(err.message).not.toContain("SECRET");
+    expect(f.calls).toHaveLength(1);
+    expect(w.exists()).toBe(false);
+  });
+
+  it("passes a credential error from a re-plan through unchanged", async () => {
+    const f = fakeFetch([503, 200]);
+    const d = deps(f, {
+      requestFreshPlan: async () => {
+        throw new CredentialError("basespace", "expired", "BaseSpace session expired");
+      },
+    });
+    const err = await downloadRemoteFastq(plan(), fakeWriter().writer, d).catch((e) => e);
+    expect(err).toBeInstanceOf(CredentialError);
+    expect(err.reason).toBe("expired");
+  });
 
   it("gives up after 3 attempts and deletes the temp file", async () => {
     const f = fakeFetch([503, 502, 500, 200]);

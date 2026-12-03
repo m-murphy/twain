@@ -7,6 +7,9 @@
  *   reports `paused { providerKind, message, resume() }`. `resume()` re-runs the hook and continues
  *   the remaining queue; completed items are never redone.
  * - `CredentialError("expired" | "rejected")` fails only that item.
+ * - Presign failures that are transient (429, 5xx, network) are retried under the same bounded
+ *   policy as downloads (`retryTransient`). Anything else a resolver or refresh hook throws (404,
+ *   a missing resolver, a plain `Error`) fails only that item; it never ends the run.
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
  */
 import { abortError, isAbortError } from "../lib/abort";
@@ -14,6 +17,7 @@ import { isRemoteFastq, type FastqInput, type RemoteFastqFile } from "../types";
 import { isCredentialError, type CredentialError, type FetchPlan } from "../lib/remote/fetchPlan";
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
 import type { ResolvePurpose } from "../lib/remote/resolver";
+import { retryTransient, type RetryDeps } from "../lib/remote/fetchPipeline";
 
 export interface PausedState {
   providerKind: string;
@@ -49,8 +53,10 @@ export interface DispatchOptions<T, R> {
    * as the New Run probe, which has no pause UI). Default true.
    */
   pauseOnUserGesture?: boolean;
-  /** Extra errors (besides expired/rejected credentials) that fail only the item. */
+  /** Extra errors thrown by `run` (besides expired/rejected credentials) that fail only the item. */
   isSampleFailure?(err: unknown): boolean;
+  /** Backoff hooks for presign retries (tests inject a no-op sleep). */
+  retry?: Omit<RetryDeps, "signal">;
 }
 
 function needsGesture(err: unknown): err is CredentialError {
@@ -104,9 +110,12 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
     if (signal.aborted) throw abortError();
   };
 
+  const resolveWithRetry = (d: RemoteFastqFile): Promise<FetchPlan> =>
+    retryTransient(async () => registry.resolve(d, { purpose, signal }), { ...opts.retry, signal });
+
   const resolveOne = async (d: RemoteFastqFile): Promise<FetchPlan> => {
     await registry.refreshBeforeDispatch([d], { signal });
-    return registry.resolve(d, { purpose, signal });
+    return resolveWithRetry(d);
   };
 
   const prepare = async (item: T): Promise<DispatchInput[]> => {
@@ -114,9 +123,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
     const remotes = inputs.filter(isRemoteFastq);
     if (remotes.length > 0) await registry.refreshBeforeDispatch(remotes, { signal });
     const out: DispatchInput[] = [];
-    for (const input of inputs) {
-      out.push(isRemoteFastq(input) ? await registry.resolve(input, { purpose, signal }) : input);
-    }
+    for (const input of inputs) out.push(isRemoteFastq(input) ? await resolveWithRetry(input) : input);
     return out;
   };
 
@@ -126,8 +133,11 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
       const idx = queue.shift();
       if (idx === undefined) return;
       const item = items[idx]!;
+      // True while the resolvers are building this item's plans: whatever they throw fails only it.
+      let resolving = true;
       try {
         const inputs = await prepare(item);
+        resolving = false;
         const all = opts.inputsOf(item);
         const value = await opts.run(item, {
           slot,
@@ -147,7 +157,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
           enterPause(err);
           continue;
         }
-        if (isCredentialError(err) || opts.isSampleFailure?.(err)) {
+        if (resolving || isCredentialError(err) || opts.isSampleFailure?.(err)) {
           results[idx] = { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
           continue;
         }

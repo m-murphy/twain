@@ -6,7 +6,7 @@
  */
 import { abortError, isAbortError } from "../abort";
 import { Md5 } from "./md5";
-import { scrubUrls, stripQuery, type FetchPlan, type MateVerification } from "./fetchPlan";
+import { isCredentialError, scrubUrls, stripQuery, type FetchPlan, type MateVerification } from "./fetchPlan";
 
 export const PROBE_BYTES = 256 * 1024;
 export const MAX_ATTEMPTS = 3;
@@ -126,18 +126,24 @@ async function openResponse(plan: FetchPlan, deps: PipelineDeps, extraHeaders?: 
   return res;
 }
 
-/** Runs `attempt` up to `MAX_ATTEMPTS` times, fetching a fresh plan before each retry. */
-async function withRetries<T>(
-  first: FetchPlan,
-  deps: PipelineDeps,
-  attempt: (plan: FetchPlan) => Promise<T>
-): Promise<T> {
+/** Backoff hooks for `retryTransient`; tests inject them to avoid real delays. */
+export interface RetryDeps {
+  signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
+}
+
+/**
+ * The one bounded-retry policy for remote fetches (downloads and presign requests alike): runs
+ * `attempt` up to `MAX_ATTEMPTS` times while it throws a retryable `RemoteFetchError`, with jittered
+ * exponential backoff between tries. Anything else, including an abort, is rethrown at once.
+ */
+export async function retryTransient<T>(attempt: (n: number) => Promise<T>, deps: RetryDeps = {}): Promise<T> {
   const sleep = deps.sleep ?? defaultSleep;
   const random = deps.random ?? Math.random;
-  let plan = first;
   for (let n = 1; ; n++) {
     try {
-      return await attempt(plan);
+      return await attempt(n);
     } catch (err) {
       if (isAbort(err, deps.signal)) throw abortError();
       if (!(err instanceof RemoteFetchError)) throw err;
@@ -145,7 +151,7 @@ async function withRetries<T>(
       if (!err.retryable) throw err;
       if (n >= MAX_ATTEMPTS) {
         throw new RemoteFetchError({
-          plan,
+          plan: { url: err.url, displayName: err.displayName },
           failure: err.failure,
           status: err.status,
           detail: `${err.detail}; gave up after ${n} attempts`,
@@ -154,10 +160,45 @@ async function withRetries<T>(
         });
       }
       await sleep(backoffMs(n, random), deps.signal);
-      const fresh = await deps.requestFreshPlan();
-      plan = { ...fresh, expected: fresh.expected ?? first.expected };
     }
   }
+}
+
+/**
+ * Asks for a fresh plan before a retry. A failure that isn't a credential problem or an abort
+ * (the main thread has already retried transient presign errors) ends this mate's download as a
+ * sanitised, non-retryable `RemoteFetchError`, so it fails only its sample.
+ */
+async function freshPlanFor(previous: FetchPlan, deps: PipelineDeps): Promise<FetchPlan> {
+  try {
+    return await deps.requestFreshPlan();
+  } catch (err) {
+    if (isAbort(err, deps.signal)) throw abortError();
+    if (isCredentialError(err) || err instanceof RemoteFetchError) throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new RemoteFetchError({
+      plan: previous,
+      failure: "http",
+      detail: `could not refresh the download link (${reason})`,
+      retryable: false,
+    });
+  }
+}
+
+/** Runs `attempt` under `retryTransient`, fetching a fresh plan before each retry. */
+async function withRetries<T>(
+  first: FetchPlan,
+  deps: PipelineDeps,
+  attempt: (plan: FetchPlan) => Promise<T>
+): Promise<T> {
+  let plan = first;
+  return retryTransient(async (n) => {
+    if (n > 1) {
+      const fresh = await freshPlanFor(plan, deps);
+      plan = { ...fresh, expected: fresh.expected ?? first.expected };
+    }
+    return attempt(plan);
+  }, deps);
 }
 
 /** Reads the first 256 KiB of a remote FASTQ with a `Range` request. */

@@ -5,6 +5,8 @@
  */
 import { isBaseSpaceApiBase, loadBaseSpaceSession, type BaseSpaceSession } from "../../basespace";
 import type { BaseSpaceRemoteFastq } from "../../../types";
+import { abortError, isAbortError } from "../../abort";
+import { RemoteFetchError } from "../fetchPipeline";
 import { CredentialError, type FetchPlan } from "../fetchPlan";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
@@ -55,10 +57,16 @@ export function createBaseSpaceResolver(deps: BaseSpaceResolverDeps): RemoteFetc
         throw new Error(`Refusing to send a BaseSpace token to a non-BaseSpace API host for ${d.name}.`);
       }
       const doFetch = deps.fetch ?? globalThis.fetch.bind(globalThis);
-      const res = await doFetch(
-        `${d.apiBase.replace(/\/+$/, "")}/v2/files/${encodeURIComponent(d.fileId)}/content?redirect=meta`,
-        { method: "GET", headers: { "x-access-token": token }, signal: ctx.signal }
-      );
+      const metaUrl = `${d.apiBase.replace(/\/+$/, "")}/v2/files/${encodeURIComponent(d.fileId)}/content?redirect=meta`;
+      // Errors name the API endpoint (query-free) and the file, never the token.
+      const apiPlan = { url: metaUrl, displayName: d.name };
+      let res: Response;
+      try {
+        res = await doFetch(metaUrl, { method: "GET", headers: { "x-access-token": token }, signal: ctx.signal });
+      } catch (err) {
+        if (ctx.signal?.aborted || isAbortError(err)) throw abortError();
+        throw new RemoteFetchError({ plan: apiPlan, failure: "network", detail: "BaseSpace API network error", retryable: true });
+      }
       if (res.status === 401) {
         throw new CredentialError("basespace", "expired", `BaseSpace session expired while resolving ${d.name}. Reconnect and re-run this sample.`);
       }
@@ -66,11 +74,24 @@ export function createBaseSpaceResolver(deps: BaseSpaceResolverDeps): RemoteFetc
         throw new CredentialError("basespace", "rejected", `BaseSpace denied access to ${d.name}. Re-authorize the project and re-run this sample.`);
       }
       if (!res.ok) {
-        throw new Error(`BaseSpace API error resolving ${d.name} (HTTP ${res.status}).`);
+        // 429 and 5xx are retried by the dispatch loop; 404 and the rest fail only this sample.
+        throw new RemoteFetchError({
+          plan: apiPlan,
+          failure: "http",
+          status: res.status,
+          detail: `BaseSpace API HTTP ${res.status}`,
+          retryable: res.status === 429 || res.status >= 500,
+        });
       }
-      const meta = (await res.json()) as { HrefContent?: string };
+      const meta = (await res.json().catch(() => ({}))) as { HrefContent?: string };
       if (!meta.HrefContent) {
-        throw new Error(`BaseSpace did not return a download URL for ${d.name}.`);
+        throw new RemoteFetchError({
+          plan: apiPlan,
+          failure: "http",
+          status: res.status,
+          detail: "BaseSpace did not return a download URL",
+          retryable: false,
+        });
       }
       const expected: NonNullable<FetchPlan["expected"]> = {};
       if (typeof d.size === "number" && d.size > 0) expected.bytes = d.size;
