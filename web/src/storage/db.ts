@@ -1,4 +1,4 @@
-import { assertSecretFree } from "../lib/export/manifest";
+import { isShareableUrl } from "../lib/secrets";
 import { normalizeInputSources } from "../lib/inputSources";
 import type {
   CustomPanelRecord,
@@ -90,15 +90,6 @@ function normalizeSampleSheetSources(raw: unknown): SampleSheetSourceRef[] | und
 
 const EXPORT_PROVIDERS: ReadonlySet<string> = new Set<ExportProvider>(["zip", "gdrive", "s3", "presigned"]);
 
-function isSecretFree(value: unknown): boolean {
-  try {
-    assertSecretFree(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Keeps only the declared `ExportReceipt` fields, so nothing a destination stashed by mistake
  * (a token, a signed link) is kept. Returns `null` for anything that isn't a receipt.
@@ -121,7 +112,7 @@ export function normalizeExportReceipt(raw: unknown): ExportReceipt | null {
       : [],
     partial: Boolean(r.partial),
   };
-  if (typeof r.webUrl === "string" && isSecretFree(r.webUrl)) {
+  if (typeof r.webUrl === "string" && isShareableUrl(r.webUrl)) {
     receipt.webUrl = r.webUrl;
   }
   return receipt;

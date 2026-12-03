@@ -1,6 +1,7 @@
 import type { QcProfile } from "../qcThresholds";
 import type { BuildInfo } from "../version";
 import { safeFileKey } from "../../storage/opfs";
+import { containsSecret, isLocalPath, isUrlWithQuery } from "../secrets";
 import type { RunImportOrigin, RunOutputIndex, RunRecord } from "../../types";
 
 export const RUN_MANIFEST_FILE = "twain_run.json";
@@ -86,14 +87,10 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   return manifest;
 }
 
-const SECRET_VALUE =
-  /X-Amz-Signature|X-Amz-Credential|X-Goog-Signature|X-Goog-Credential|Signature=|access_token|refresh_token|token=|Authorization|Bearer\s/i;
 const SECRET_KEY =
   /^(access_?token|refresh_?token|id_?token|token|secret|secret_?access_?key|password|credentials?|authorization|api_?key)$/i;
 /** Objects keyed by sample name, where a sample may be called anything (even "token"). */
 const DATA_KEYED_PATHS: ReadonlySet<string> = new Set(["$.run.sampleMeta"]);
-const URL_WITH_QUERY = /^[a-z][a-z0-9+.-]*:\/\/[^?#\s]*[?#]/i;
-const LOCAL_PATH = /^(\/|~\/|[A-Za-z]:[\\/]|\\\\|file:)/i;
 
 /**
  * Throws if a value contains something that must never be shared in an export:
@@ -105,10 +102,10 @@ export function assertSecretFree(
   dataKeyedPaths: ReadonlySet<string> = DATA_KEYED_PATHS
 ): void {
   if (typeof value === "string") {
-    if (SECRET_VALUE.test(value) || URL_WITH_QUERY.test(value)) {
+    if (containsSecret(value) || isUrlWithQuery(value)) {
       throw new Error(`twain_run.json: refusing to export a credential or signed URL at ${where}`);
     }
-    if (LOCAL_PATH.test(value)) {
+    if (isLocalPath(value)) {
       throw new Error(`twain_run.json: refusing to export an absolute local path at ${where}`);
     }
     return;

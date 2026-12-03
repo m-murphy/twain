@@ -4,6 +4,7 @@
  * guard here refuses anything that looks like a signed URL or a token.
  */
 import type { MateVerification } from "./remote/fetchPlan";
+import { containsSecret } from "./secrets";
 import type { InputSourceLink } from "./remote/resolver";
 import type { ResolverRegistry } from "./remote/resolverRegistry";
 import {
@@ -21,13 +22,10 @@ export type MateResult = MateVerification & { mate: 1 | 2 };
 
 const INPUT_PROVIDERS: ReadonlySet<string> = new Set<InputProvider>(["local", ...REMOTE_FASTQ_KINDS]);
 
-/** Fragments that only appear in credentials or signed URLs. */
-const CREDENTIAL_PATTERN = /X-Amz-Signature|X-Goog-Signature|Signature=|access_token|token=|Authorization/i;
-
 /** Throws if a record's `uri`, names or attribute values carry a credential or signed URL. */
 export function assertInputSourceSecretFree(record: InputSourceRecord): void {
   const check = (value: string | undefined, where: string) => {
-    if (value !== undefined && CREDENTIAL_PATTERN.test(value)) {
+    if (value !== undefined && containsSecret(value)) {
       throw new Error(`Input source for ${record.sample}: refusing to record a credential or signed URL in ${where}.`);
     }
   };
