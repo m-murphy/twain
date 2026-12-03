@@ -11,6 +11,7 @@ import type { GoogleRestDeps } from "../../google/rest/http";
 import { googleSession, type GoogleSession } from "../../google/session";
 import { RemoteFetchError } from "../fetchPipeline";
 import type { FetchPlan } from "../fetchPlan";
+import { registerReconnect, type ReconnectProvider } from "../reconnect";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
 /** Every dispatch gets a token good for at least this long (a 256 KiB probe or one FASTQ download). */
@@ -92,5 +93,19 @@ export function createGDriveResolver(deps: GDriveResolverDeps): RemoteFetchResol
     },
   });
 }
+
+/** The paused-run "Reconnect Google" action: an interactive sign-in that refreshes the session token. */
+export function createGDriveReconnect(session: Pick<GoogleSession, "connect" | "prepare">): ReconnectProvider {
+  return {
+    label: "Google",
+    async reconnect() {
+      await session.connect();
+    },
+    prepare: () => session.prepare(),
+  };
+}
+
+// Registration only stores the object; nothing touches `window` until the user clicks Reconnect.
+registerReconnect("gdrive", createGDriveReconnect(googleSession));
 
 export default createGDriveResolver({ session: googleSession });
