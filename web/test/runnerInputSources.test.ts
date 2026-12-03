@@ -163,6 +163,13 @@ const bsRegistry = buildResolverRegistry([
   }),
 ]);
 
+/** Runs `executeNewRun` to a saved record (fails the test if it pauses). */
+async function runToRecord(args: Parameters<typeof executeNewRun>[0]): Promise<RunRecord> {
+  const outcome = await executeNewRun(args);
+  if (outcome.status !== "completed") throw new Error(`run ended ${outcome.status}`);
+  return outcome.record;
+}
+
 const pair = (sample: string, r1: MatchedFastqPair["r1"], r2: MatchedFastqPair["r2"]): MatchedFastqPair => ({
   sample,
   r1,
@@ -172,7 +179,7 @@ const pair = (sample: string, r1: MatchedFastqPair["r1"], r2: MatchedFastqPair["
 });
 
 async function run(pairs: MatchedFastqPair[]): Promise<{ record: RunRecord; provenance: Record<string, unknown> }> {
-  const record = await executeNewRun({
+  const record = await runToRecord({
     runId: "run_test",
     runName: "R",
     pairs,
@@ -285,7 +292,7 @@ describe("ENA downloads through the runner", () => {
   }));
 
   function enaRun(pairs: MatchedFastqPair[], workers: number, onProgress: (p: ActiveRunProgress) => void = () => {}) {
-    return executeNewRun({
+    return runToRecord({
       runId: "run_ena",
       runName: "R",
       pairs,
@@ -382,7 +389,7 @@ describe("run ID and evidence retention", () => {
     pair(sample, new File([new Uint8Array(3)], `${sample}_R1.fastq.gz`), new File([new Uint8Array(4)], `${sample}_R2.fastq.gz`));
 
   function runWith(keepEvidence: boolean) {
-    return executeNewRun({
+    return runToRecord({
       runId: "run_from_caller",
       runName: "R",
       pairs: [local("S1"), local("S2")],
@@ -465,7 +472,7 @@ describe("run checkpoint", () => {
         await sink.remove();
       },
     };
-    return executeNewRun({
+    return runToRecord({
       runId: "run_cp", runName: "R", pairs, panel, prior: null, sampleMeta: {},
       options: { ...options, keepEvidence, workers: 3 }, onProgress: () => {},
       resolvers: buildResolverRegistry([createEnaResolver()]),
@@ -589,7 +596,7 @@ describe("resuming a checkpoint in Pass 2", () => {
   }
 
   function resumeFrom(cp: NewRunCheckpoint, extra: Partial<Parameters<typeof executeNewRun>[0]> = {}) {
-    return executeNewRun({
+    return runToRecord({
       runId: cp.runId, runName: cp.runName, pairs: cp.pairs, panel, prior: null, sampleMeta: cp.sampleMeta,
       options: { ...cp.options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
       resume: { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs },
@@ -599,7 +606,7 @@ describe("resuming a checkpoint in Pass 2", () => {
 
   it("sends no demux messages and saves a record shaped like an uninterrupted run", async () => {
     demuxOverride = failSRR3;
-    const uninterrupted = await executeNewRun({
+    const uninterrupted = await runToRecord({
       runId: "run_r", runName: "R", pairs, panel, prior: null, sampleMeta: {},
       options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
     });
@@ -670,7 +677,7 @@ describe("resuming a checkpoint in Pass 2", () => {
     const completed = Object.fromEntries(
       stored.map((p) => [p.sample, { demux: { ...SUMMARY, sample: p.sample }, evidenceByteLength: 100 }])
     ) as NewRunCheckpoint["completed"];
-    const record = await executeNewRun({
+    const record = await runToRecord({
       runId: "run_any", runName: "Any", pairs: stored, panel, prior: null, sampleMeta: {},
       options, onProgress: () => {},
       resume: { completed, failedSamples: [{ sample: "G2", error: "HTTP 403" }], demuxElapsedMs: 10 },
@@ -723,7 +730,7 @@ describe("resuming a checkpoint in Pass 1", () => {
   };
 
   function runWith(extra: Partial<Parameters<typeof executeNewRun>[0]> = {}) {
-    return executeNewRun({
+    return runToRecord({
       runId: "run_p1", runName: "R", pairs, panel, prior: null, sampleMeta: {},
       options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
       ...extra,
@@ -789,5 +796,129 @@ describe("resuming a checkpoint in Pass 1", () => {
     // 3 of the 5 samples still in the run (300 of 500 MB) were done before the interruption.
     expect(first.percent).toBeGreaterThanOrEqual(50);
     expect(first.telemetry!.demuxDone).toBe(3);
+  });
+});
+
+describe("pausing a run (soft stop)", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 500,
+  });
+  const accs = ["SRR1", "SRR2", "SRR3", "SRR4", "SRR5"];
+  const pairs = accs.map((a) => pair(a, ena(a, 1), ena(a, 2)));
+  const mates = [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false }));
+  const enaRegistry = buildResolverRegistry([createEnaResolver()]);
+  const ok = (msg: Msg) => ({
+    ok: true,
+    summaryJson: JSON.stringify({ ...SUMMARY, input_pairs: Number(String(msg.sample).slice(3)) }),
+    evidenceByteLength: 100,
+    mates,
+  });
+
+  async function freshStore(runId: string) {
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId, runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    return store;
+  }
+  async function checkpointOf(store: CheckpointStore, runId: string): Promise<NewRunCheckpoint> {
+    const e = await store.get(runId);
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    return e.checkpoint;
+  }
+
+  it("after 2 of 5 samples returns paused, saves no record, and the checkpoint lists exactly the finished samples", async () => {
+    const store = await freshStore("run_pause");
+    const stop = new AbortController();
+    let replies = 0;
+    demuxOverride = async (msg) => {
+      replies += 1;
+      // The second sample is in flight when Pause is pressed; it still finishes.
+      if (replies === 2) stop.abort();
+      return ok(msg);
+    };
+    const outcome = await executeNewRun({
+      runId: "run_pause", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options, onProgress: () => {}, resolvers: enaRegistry,
+      checkpoint: checkpointSink(store, "run_pause"), stopSignal: stop.signal,
+    });
+    expect(outcome).toEqual({ status: "paused" });
+    expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample)).toEqual(["SRR1", "SRR2"]);
+    expect(workerMessages.some((m) => m.type === "calibrate")).toBe(false);
+    expect(vi.mocked(db.saveRun)).not.toHaveBeenCalled();
+    const cp = await checkpointOf(store, "run_pause");
+    expect(Object.keys(cp.completed).sort()).toEqual(["SRR1", "SRR2"]);
+    expect(cp.failedSamples).toEqual([]);
+    expect(cp.stage).toBe("demux");
+    expect(vi.mocked(opfs.deleteRunEvidence)).not.toHaveBeenCalled();
+  });
+
+  it("waits for every in-flight sample before returning paused", async () => {
+    const store = await freshStore("run_pause2");
+    const stop = new AbortController();
+    const gates: Array<() => void> = [];
+    demuxOverride = (msg) => new Promise((resolve) => gates.push(() => resolve(ok(msg))));
+    let settled = false;
+    const done = executeNewRun({
+      runId: "run_pause2", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
+      checkpoint: checkpointSink(store, "run_pause2"), stopSignal: stop.signal,
+    }).finally(() => (settled = true));
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(gates).toHaveLength(2);
+    stop.abort();
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+    gates.forEach((g) => g());
+    expect(await done).toEqual({ status: "paused" });
+    expect(workerMessages.filter((m) => m.type === "demux")).toHaveLength(2);
+    expect(Object.keys((await checkpointOf(store, "run_pause2")).completed)).toHaveLength(2);
+  });
+
+  it("pausing during Pass 2 stops before saving and resumes into Pass 2 with no demux", async () => {
+    const store = await freshStore("run_p2pause");
+    const stop = new AbortController();
+    demuxOverride = async (msg) => ok(msg);
+    const worker = FakeWorker.prototype.postMessage;
+    // Pause arrives while calibrate is running; calibrate never answers (the pool is torn down).
+    vi.spyOn(FakeWorker.prototype, "postMessage").mockImplementation(function (this: FakeWorker, msg: Msg) {
+      if (msg.type === "calibrate") {
+        workerMessages.push(msg);
+        stop.abort();
+        return;
+      }
+      worker.call(this, msg);
+    });
+    const outcome = await executeNewRun({
+      runId: "run_p2pause", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options, onProgress: () => {}, resolvers: enaRegistry,
+      checkpoint: checkpointSink(store, "run_p2pause"), stopSignal: stop.signal,
+    });
+    vi.mocked(FakeWorker.prototype.postMessage).mockRestore();
+    expect(outcome).toEqual({ status: "paused" });
+    expect(vi.mocked(db.saveRun)).not.toHaveBeenCalled();
+    const cp = await checkpointOf(store, "run_p2pause");
+    expect(cp.stage).toBe("pass2");
+    expect(Object.keys(cp.completed)).toHaveLength(5);
+
+    workerMessages = [];
+    const resumed = await executeNewRun({
+      runId: cp.runId, runName: cp.runName, pairs: cp.pairs, panel, prior: null, sampleMeta: cp.sampleMeta,
+      options: cp.options, onProgress: () => {}, resolvers: enaRegistry,
+      checkpoint: checkpointSink(store, cp.runId),
+      resume: { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs },
+    });
+    expect(resumed.status).toBe("completed");
+    expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
+    expect(workerMessages.some((m) => m.type === "calibrate")).toBe(true);
   });
 });

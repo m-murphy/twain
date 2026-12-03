@@ -3,7 +3,7 @@
  * shared between simulated tabs, and the real OPFS helpers over an in-memory OPFS.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExecuteNewRunArgs } from "../src/engine/runner";
+import type { ExecuteNewRunArgs, NewRunOutcome } from "../src/engine/runner";
 import { abortError } from "../src/lib/abort";
 import { createRunController, RunInputsMissingError, type NewRunJob, type RunControllerDeps } from "../src/lib/runController";
 import { checkpointProgress, type RunCheckpoint } from "../src/lib/runCheckpoint";
@@ -50,19 +50,21 @@ const job = (runId: string, extra: Partial<NewRunJob> = {}): NewRunJob => ({
 const demux = (sample: string) => ({ sample, evidence_bytes: 9 }) as DemuxSummary;
 const record = (id: string) => ({ id }) as RunRecord;
 
-/** A runner the test drives by hand: it records args and waits for `finish`/`fail`. */
+/** A runner the test drives by hand: it records args and waits for `finish`/`pause`/`fail`. */
 function fakeRunner() {
-  const calls: Array<{ args: ExecuteNewRunArgs; finish(): Promise<void>; fail(err: Error): void }> = [];
+  const calls: Array<{ args: ExecuteNewRunArgs; finish(): Promise<void>; pause(): void; fail(err: Error): void }> = [];
   const run = (args: ExecuteNewRunArgs) =>
-    new Promise<RunRecord>((resolve, reject) => {
+    new Promise<NewRunOutcome>((resolve, reject) => {
       calls.push({
         args,
         finish: async () => {
           // What the real runner does at the end: save, then remove the checkpoint.
           saved.add(args.runId);
           await args.checkpoint!.remove();
-          resolve(record(args.runId));
+          resolve({ status: "completed", record: record(args.runId) });
         },
+        // What the real runner does once a soft stop has drained: return without a record.
+        pause: () => resolve({ status: "paused" }),
         fail: reject,
       });
     });
@@ -139,7 +141,7 @@ describe("run controller", () => {
     expect(runner.calls[0]!.args.runId).toBe("run_a");
 
     await runner.calls[0]!.finish();
-    expect(await done).toEqual(record("run_a"));
+    expect(await done).toEqual({ status: "completed", record: record("run_a") });
     expect(await store.get("run_a")).toBeUndefined();
     expect(registry.heldNames()).toEqual([]);
   });
@@ -707,5 +709,77 @@ describe("local folders staged through a directory handle", () => {
     await runner.calls[0]!.finish();
     expect((await done).status).toBe("completed");
     expect(await store.getDirHandle("run_dir")).toBeUndefined();
+  });
+});
+
+describe("pausing runs", () => {
+  it("passes the soft stop to the runner, then saves the checkpoint as paused and frees the lease", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab1 = tabOver(store, registry.tab());
+    const stop = new AbortController();
+    const done = tab1.controller.startNewRun(job("run_pz"), { onProgress: () => {}, stopSignal: stop.signal });
+    await tick();
+    const call = tab1.runner.calls[0]!;
+    expect(call.args.stopSignal).toBe(stop.signal);
+    await call.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    stop.abort();
+    call.pause();
+    expect(await done).toEqual({ status: "paused" });
+
+    expect(await stored(store, "run_pz")).toMatchObject({ status: "paused", completed: { S1: {} } });
+    expect(registry.heldNames()).toEqual([]);
+    const tab2 = tabOver(store, registry.tab());
+    expect((await tab2.controller.list())[0]).toMatchObject({ runId: "run_pz", state: "paused" });
+  });
+
+  it("a paused run stays paused after a reload and resumes with only the remaining samples", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks1 = registry.tab();
+    const tab1 = tabOver(store, locks1);
+    const done = tab1.controller.startNewRun(job("run_rl"), { onProgress: () => {}, stopSignal: AbortSignal.abort() });
+    await tick();
+    const call = tab1.runner.calls[0]!;
+    fs.put("twain-pwa/runs/run_rl/evidence/S1.tpe1", new Uint8Array(9));
+    await call.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    call.pause();
+    await done;
+    locks1.kill(); // reload
+
+    const tab2 = tabOver(store, registry.tab());
+    expect((await tab2.controller.recover()).map((c) => [c.runId, c.state])).toEqual([["run_rl", "paused"]]);
+    expect(await tab2.controller.autoResumable()).toEqual([]);
+    expect(tab2.runner.calls).toEqual([]);
+
+    // Local files died with the tab: the user re-selects S2 (S1 is done).
+    const s2 = localPair("S2");
+    const resumed = tab2.controller.resume("run_rl", { onProgress: () => {} }, { inputs: new Map([["S2", s2]]) });
+    await tick();
+    await tick();
+    const args = tab2.runner.calls[0]!.args;
+    expect(Object.keys(args.resume!.completed)).toEqual(["S1"]);
+    expect(args.pairs.find((p) => p.sample === "S2")!.r1).toBe(s2.r1);
+    expect(await stored(store, "run_rl")).toMatchObject({ status: "active" });
+    await tab2.runner.calls[0]!.finish();
+    expect((await resumed).status).toBe("completed");
+  });
+
+  it("a resume that is paused again goes back to paused", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab = tabOver(store, registry.tab());
+    const first = tab.controller.startNewRun(job("run_again"), { onProgress: () => {} });
+    await tick();
+    tab.runner.calls[0]!.pause();
+    await first;
+    const s = new Map([["S1", localPair("S1")], ["S2", localPair("S2")]]);
+    const again = tab.controller.resume("run_again", { onProgress: () => {} }, { inputs: s });
+    await tick();
+    await tick();
+    tab.runner.calls[1]!.pause();
+    expect(await again).toEqual({ status: "paused" });
+    expect(await stored(store, "run_again")).toMatchObject({ status: "paused" });
+    expect(registry.heldNames()).toEqual([]);
   });
 });

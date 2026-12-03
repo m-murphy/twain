@@ -17,6 +17,7 @@ import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
 import { createRunController, RunInputsMissingError, type ResumeBindings } from "./lib/runController";
 import type { LocalFolderSelection } from "./lib/localFolder";
 import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
+import { installLeaveGuard } from "./lib/runPause";
 import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
@@ -315,6 +316,10 @@ export function App() {
   /** Set while a resume waits for the browser to come online (ENA). */
   const [waitingRun, setWaitingRun] = useState<{ runName: string } | null>(null);
   const runningRef = useRef(false);
+  /** Soft stop (Pause) for the executing new run or resume; null when it can't be paused. */
+  const stopRef = useRef<AbortController | null>(null);
+  const [pausable, setPausable] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const runsRef = useRef<RunRecord[]>(runs);
   const priorsRef = useRef<PriorDbRecord[]>(priors);
   const routeRef = useRef<AppRoute>(route);
@@ -497,8 +502,9 @@ export function App() {
   );
 
   const applyUpdate = useCallback(async () => {
-    if (runningRef.current || queueLenRef.current > 0) {
-      notify("Wait for the active run to finish before reloading");
+    // Only a run executing here blocks the update; paused and queued work survives the reload.
+    if (runningRef.current) {
+      notify("Wait for the active run to finish (or pause it) before reloading");
       return;
     }
     if (updateSWRef.current) {
@@ -713,6 +719,17 @@ export function App() {
 
     const ac = new AbortController();
     abortRef.current = ac;
+    const stop = new AbortController();
+    if (job.kind !== "recall") {
+      stopRef.current = stop;
+      setPausable(true);
+    }
+    const onPaused = () => {
+      notify(`Paused ${job.runName}. Resume it from the sidebar when you're ready.`);
+      if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+        navigateRoute({ kind: "checkpoint", runId: job.runId }, "replace");
+      }
+    };
     // Mirrors `pausedRun` inside this closure, so a cancel while paused gets its own message.
     let pausedNow: PausedState | null = null;
     const onPause = (p: PausedState | null) => {
@@ -745,6 +762,7 @@ export function App() {
             job.runId,
             {
               signal: ac.signal,
+              stopSignal: stop.signal,
               onProgress: (p) => setActiveRun(p),
               onPause,
               onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
@@ -753,6 +771,8 @@ export function App() {
           );
           if (outcome.status === "completed") {
             await finishNewRun(outcome.record);
+          } else if (outcome.status === "paused") {
+            onPaused();
           } else {
             const first = outcome.unmet[0];
             const cp = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
@@ -766,7 +786,7 @@ export function App() {
             }
           }
         } else if (job.kind === "new-run") {
-          const record = await controller.startNewRun(
+          const outcome = await controller.startNewRun(
             {
               runId: job.runId,
               runName: job.runName,
@@ -778,9 +798,10 @@ export function App() {
               options: job.options,
               localFolder: job.localFolder,
             },
-            { signal: ac.signal, onProgress: (p) => setActiveRun(p), onPause }
+            { signal: ac.signal, stopSignal: stop.signal, onProgress: (p) => setActiveRun(p), onPause }
           );
-          await finishNewRun(record);
+          if (outcome.status === "completed") await finishNewRun(outcome.record);
+          else onPaused();
         } else {
           const targetRun = runsRef.current.find((r) => r.id === job.runId);
           if (!targetRun) {
@@ -815,6 +836,9 @@ export function App() {
         }
       } finally {
         abortRef.current = null;
+        stopRef.current = null;
+        setPausable(false);
+        setPausing(false);
         setPausedRun(null);
         setWaitingRun(null);
         runningRef.current = false;
@@ -824,7 +848,17 @@ export function App() {
         void refreshCheckpoints();
       }
     })();
-  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, refreshCheckpoints, notify, commitNav, controller]);
+  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, refreshCheckpoints, notify, commitNav, navigateRoute, controller]);
+
+  const handlePauseRun = useCallback(() => {
+    if (!stopRef.current || stopRef.current.signal.aborted) return;
+    stopRef.current.abort();
+    setPausing(true);
+  }, []);
+
+  // "Leave site?" only while a run executes in this tab; pausing, finishing or cancelling removes it.
+  const executingHere = activeRun !== null;
+  useEffect(() => (executingHere ? installLeaveGuard(window) : undefined), [executingHere]);
 
   // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
   useEffect(() => {
@@ -1479,11 +1513,9 @@ export function App() {
                 ) : (
                   <> — a newer version of twain is ready.</>
                 )}
-                {(activeRun || queue.length > 0) && (
-                  <> Reload once the active run finishes.</>
-                )}
+                {activeRun && <> Reload once the active run finishes or is paused.</>}
               </span>
-              {!activeRun && queue.length === 0 && (
+              {!activeRun && (
                 <button className="btn primary sm" onClick={() => void applyUpdate()}>
                   Update &amp; Reload
                 </button>
@@ -1534,6 +1566,8 @@ export function App() {
               queuedRuns={queuedSummaries}
               thresholds={qcThresholds}
               onCancel={() => abortRef.current?.abort()}
+              onPause={pausable ? handlePauseRun : undefined}
+              pausing={pausing}
               onRemoveQueued={handleRemoveQueued}
               onClearQueue={handleClearQueue}
             />

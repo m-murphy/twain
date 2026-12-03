@@ -11,6 +11,9 @@
  *   policy as downloads (`retryTransient`). Anything else a resolver or refresh hook throws (404,
  *   a missing resolver, a plain `Error`) fails only that item; it never ends the run.
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
+ * - Firing `stopSignal` (soft stop, for Pause) stops new dispatches and lets in-flight items finish;
+ *   every item never dispatched comes back as `{ ok: false, notRun: true }`. It also ends a
+ *   credential pause: the waiting slots return instead of resuming.
  * - `originLimits` caps items in flight per fetch-plan origin (see `originLimiter.ts`).
  */
 import { abortError, isAbortError } from "../lib/abort";
@@ -43,7 +46,11 @@ export interface DispatchContext {
   signal: AbortSignal;
 }
 
-export type DispatchResult<R> = { ok: true; value: R } | { ok: false; error: Error };
+export type DispatchResult<R> =
+  | { ok: true; value: R }
+  | { ok: false; error: Error; notRun?: undefined }
+  /** Never dispatched because `stopSignal` fired first. */
+  | { ok: false; notRun: true; error?: undefined };
 
 export interface DispatchOptions<T, R> {
   items: readonly T[];
@@ -53,6 +60,8 @@ export interface DispatchOptions<T, R> {
   inputsOf(item: T): readonly FastqInput[];
   run(item: T, ctx: DispatchContext): Promise<R>;
   signal?: AbortSignal;
+  /** Soft stop: no new dispatches, in-flight items complete, the rest come back `notRun`. */
+  stopSignal?: AbortSignal;
   onPause?(state: PausedState | null): void;
   /**
    * When false, `needs-user-gesture` fails the item instead of pausing (for best-effort work such
@@ -110,8 +119,16 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
     opts.onPause?.(state);
   };
 
+  const stop = opts.stopSignal;
+  const stopped = () => stop?.aborted === true;
+  const onStop = () => {
+    if (!pause) return;
+    pause.state.resume(); // wakes the waiting slots, which then see the stop and return
+  };
+  stop?.addEventListener("abort", onStop, { once: true });
+
   const waitWhilePaused = async () => {
-    while (pause) {
+    while (pause && !stopped()) {
       const current = pause;
       await new Promise<void>((resolve, reject) => {
         if (signal.aborted) return reject(abortError());
@@ -146,6 +163,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   const slotLoop = async (slot: number) => {
     while (true) {
       await waitWhilePaused();
+      if (stopped()) return;
       const idx = queue.shift();
       if (idx === undefined) return;
       const item = items[idx]!;
@@ -178,7 +196,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
         if (signal.aborted || isAbortError(err)) throw abortError();
         if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
           queue.unshift(idx);
-          enterPause(err, item);
+          if (!stopped()) enterPause(err, item);
           continue;
         }
         if (resolving || isCredentialError(err) || opts.isSampleFailure?.(err)) {
@@ -195,11 +213,13 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   try {
     const active = Math.max(1, Math.min(opts.concurrency, items.length));
     await Promise.all(Array.from({ length: active }, (_, slot) => slotLoop(slot)));
+    for (let i = 0; i < items.length; i++) results[i] ??= { ok: false, notRun: true };
     return results;
   } catch (err) {
     controller.abort();
     throw err;
   } finally {
     outer?.removeEventListener("abort", onOuterAbort);
+    stop?.removeEventListener("abort", onStop);
   }
 }

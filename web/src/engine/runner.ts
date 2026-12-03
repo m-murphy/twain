@@ -530,6 +530,29 @@ export interface ExecuteNewRunArgs {
    * nothing left to dispatch the run goes straight to calibrate.
    */
   resume?: RunResume;
+  /**
+   * Soft stop (Pause). In Pass 1 no new samples are dispatched and in-flight ones finish (and are
+   * checkpointed); in Pass 2 the run stops at once, since Pass 2 restarts from calibrate. Either way
+   * the run returns `{ status: "paused" }` without saving a record. Once saving starts it's ignored.
+   */
+  stopSignal?: AbortSignal;
+}
+
+/** How `executeNewRun` ended: a saved record, or paused by `stopSignal` (the checkpoint holds the progress). */
+export type NewRunOutcome = { status: "completed"; record: RunRecord } | { status: "paused" };
+
+/** Thrown inside `executeNewRun` when a soft stop lands during Pass 2. */
+class PausedInPass2 extends Error {}
+
+/** Races `work` against the soft stop: rejects with `PausedInPass2` once `stop` fires. */
+function untilStopped<T>(stop: AbortSignal | undefined, work: Promise<T>): Promise<T> {
+  if (!stop) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onStop = () => reject(new PausedInPass2());
+    if (stop.aborted) return onStop();
+    stop.addEventListener("abort", onStop, { once: true });
+    work.then(resolve, reject).finally(() => stop.removeEventListener("abort", onStop));
+  });
 }
 
 /** Runs a checkpoint write, turning its failure into a run failure with a clear message. */
@@ -542,8 +565,8 @@ async function saveProgress(write: (() => Promise<void>) | undefined): Promise<v
   }
 }
 
-export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord> {
-  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress, checkpoint, resume } = args;
+export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutcome> {
+  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress, checkpoint, resume, stopSignal } = args;
   const allPairs = args.pairs.map(normalizePairInputs);
   const carriedFailures = new Map((resume?.failedSamples ?? []).map((f) => [f.sample, f.error]));
   const carriedDone = (sample: string) => !carriedFailures.has(sample) && Boolean(resume?.completed[sample]);
@@ -701,6 +724,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       purpose: "download",
       originLimits: DOWNLOAD_ORIGIN_LIMITS,
       signal,
+      stopSignal,
       onPause: args.onPause,
       isSampleFailure: isRemoteFetchFailure,
       onItemFailed: ({ pair }, error) =>
@@ -786,10 +810,16 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
         }
       },
     });
+    if (demuxResults.some((r) => !r.ok && r.notRun)) {
+      // Paused in Pass 1: finished and failed samples are already in the checkpoint.
+      const elapsed = performance.now() - tDemux0 + (resume?.demuxElapsedMs ?? 0);
+      await saveProgress(checkpoint && (() => checkpoint.setStage("demux", Math.round(elapsed))));
+      return { status: "paused" };
+    }
     const newFailures = new Map<string, string>();
     indexedScheduled.forEach(({ pair }, i) => {
       const r = demuxResults[i];
-      if (r && !r.ok) newFailures.set(pair.sample, r.error.message);
+      if (r && !r.ok && r.error) newFailures.set(pair.sample, r.error.message);
     });
     // Earlier sessions' failures and this session's, in staging order.
     const failedSamples: FailedSample[] = allPairs.flatMap((p) => {
@@ -829,13 +859,13 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       true
     );
     const tCal0 = performance.now();
-    const calReply = await pool.runOn(0, {
+    const calReply = await untilStopped(stopSignal, pool.runOn(0, {
       type: "calibrate",
       runId,
       runName,
       samples: sampleNames,
       minParent: options.minParent,
-    });
+    }));
     const calibrationTsv = String(calReply.calibrationTsv);
     const tCal = performance.now() - tCal0;
 
@@ -847,17 +877,17 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       sampleMeta,
       options.negativePatterns
     );
-    const bundleReply = await pool.runOn(0, {
+    const bundleReply = await untilStopped(stopSignal, pool.runOn(0, {
       type: "build_bundle",
       runId,
       runName,
       panelLabel: panel.selection.label,
       samples: clinicalSamples,
-    });
+    }));
     const dbBundleTsv = String(bundleReply.bundleTsv);
 
     // 3..6 shared Pass-2 + Contam + Annotate + Persist
-    const pass2 = await runPass2Stages({
+    const pass2 = await untilStopped(stopSignal, runPass2Stages({
       pool,
       eta,
       telemetry,
@@ -876,15 +906,15 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       inputSources,
       signal,
       emit,
-    });
+    }));
 
     pass2.outputFiles.push({ fileName: "db_bundle.tsv", text: dbBundleTsv });
 
-    const outputs = await persistRunOutputs(pool, runId, pass2.outputFiles, signal, (done, total, remS) => {
+    const outputs = await untilStopped(stopSignal, persistRunOutputs(pool, runId, pass2.outputFiles, signal, (done, total, remS) => {
       const pct = Math.min(99, 95 + Math.round((done / Math.max(1, total)) * 4));
       telemetry.setSingleWorkerPhase("saving", `Outputs ${done}/${total}`, done / Math.max(1, total), 0);
       emit("saving", done, total, pct, `Saving compressed outputs (${done} / ${total})…`, remS);
-    });
+    }));
     emit("saving", pass2.outputFiles.length, pass2.outputFiles.length, 99, "Computing QA/QC summary…", 1);
     const qc = computeRunQc({
       demuxSummaries,
@@ -948,7 +978,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       await deleteRunEvidence(runId);
     }
     emit("saving", 1, 1, 100, "Complete", 0);
-    return record;
+    return { status: "completed", record };
+  } catch (err) {
+    // Pass 2 keeps nothing mid-way: the checkpoint already says `pass2`, so a resume restarts there.
+    if (err instanceof PausedInPass2) return { status: "paused" };
+    throw err;
   } finally {
     signal?.removeEventListener("abort", onAbort);
     pool.terminate();

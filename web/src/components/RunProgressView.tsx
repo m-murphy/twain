@@ -9,6 +9,7 @@ import {
 } from "../lib/liveQc";
 import { median, naturalCompare } from "../lib/qc";
 import { resumedChip } from "../lib/runRecovery";
+import { inFlightSamples, pausingMessage } from "../lib/runPause";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import type {
@@ -29,6 +30,10 @@ interface RunProgressViewProps {
   durationMs?: number;
   timingsMs?: RunRecord["timingsMs"];
   onCancel: () => void;
+  /** Shown as a Pause button next to Cancel when the run can be paused (new runs and resumes). */
+  onPause?: () => void;
+  /** Pause was pressed; the run is draining its in-flight samples. */
+  pausing?: boolean;
   onRemoveQueued: (queueId: string) => void;
   onClearQueue: () => void;
 }
@@ -141,9 +146,17 @@ export function RunProgressView({
   durationMs,
   timingsMs,
   onCancel,
+  onPause,
+  pausing = false,
   onRemoveQueued,
   onClearQueue,
 }: RunProgressViewProps) {
+  const statusMessage = pausing ? pausingMessage(inFlightSamples(progress)) : progress.message;
+  const pauseButton = onPause && (
+    <button type="button" className="btn sm" onClick={onPause} disabled={pausing}>
+      {pausing ? "Pausing…" : "Pause"}
+    </button>
+  );
   const curIdx = completed ? PHASE_ORDER.length : phaseIndex(progress.phase);
   const [now, setNow] = useState(() => Date.now());
   const [metric, setMetric] = useState<MatrixMetric>("status");
@@ -281,11 +294,12 @@ export function RunProgressView({
             <div className="prog-fill" style={{ width: `${progress.percent}%` }} />
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12.5, color: "var(--fg-2)" }}>
-            <span>{progress.message}</span>
+            <span>{statusMessage}</span>
             <span className="mono">{formatEta(progress.etaSeconds)}</span>
           </div>
           {!completed && (
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              {pauseButton}
               <button className="btn sm" onClick={onCancel}>
                 Cancel Current
               </button>
@@ -700,6 +714,7 @@ export function RunProgressView({
                 <span className="mono" style={{ fontSize: 12, color: "var(--fg-2)" }}>
                   {formatDuration(elapsedMs)} · {formatEta(progress.etaSeconds)}
                 </span>
+                {pauseButton}
                 <button type="button" className="btn sm" onClick={onCancel}>
                   Cancel
                 </button>
@@ -767,7 +782,7 @@ export function RunProgressView({
             </div>
 
             <div style={{ fontSize: 12, color: "var(--fg-2)", display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-              <span>{progress.message}</span>
+              <span>{statusMessage}</span>
               {progress.peakWasmBytes > 0 && (
                 <span className="mono" style={{ color: "var(--fg-3)", fontSize: 11.5 }}>
                   Peak {formatBytes(progress.peakWasmBytes)} WASM
