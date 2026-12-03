@@ -5,7 +5,9 @@
  *
  * Signed URLs are kept only in `entries[].url`. Errors and `displayUrl` never carry a query string.
  */
+import { detectDelimiter, splitDelimitedLine } from "./delimited";
 import { inspectPresignedUrl } from "./presignedUrl";
+import { firstArrayField, isRecord } from "./records";
 
 export interface PutManifestEntry {
   /** 1-based line (TSV/CSV) or record (JSON) number. */
@@ -37,31 +39,6 @@ const TYPE_ALIASES = new Set(["content_type", "contenttype", "mime", "mime_type"
 const normHeader = (h: string) => h.trim().toLowerCase().replace(/[\s-]+/g, "_");
 const looksLikeUrl = (v: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(v.trim());
 
-/** Splits one delimited line, honouring double quotes (`""` escapes a quote). */
-function splitLine(line: string, delim: string): string[] {
-  const out: string[] = [];
-  let cell = "";
-  let quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
-    if (quoted) {
-      if (ch === '"' && line[i + 1] === '"') {
-        cell += '"';
-        i++;
-      } else if (ch === '"') quoted = false;
-      else cell += ch;
-    } else if (ch === '"' && cell.trim() === "") {
-      quoted = true;
-      cell = "";
-    } else if (ch === delim) {
-      out.push(cell.trim());
-      cell = "";
-    } else cell += ch;
-  }
-  out.push(cell.trim());
-  return out;
-}
-
 class Collector {
   readonly result: PutManifestParseResult = { entries: [], errors: [] };
   private readonly seen = new Set<string>();
@@ -89,14 +66,14 @@ class Collector {
 function parseDelimited(text: string, c: Collector): void {
   const lines = text.split(/\r?\n/);
   const firstData = lines.find((l) => l.trim() !== "" && !l.trim().startsWith("#")) ?? "";
-  const delim = firstData.includes("\t") ? "\t" : ",";
+  const delim = detectDelimiter(firstData) ?? ",";
   let cols: { file: number; url: number; type: number } | null = null;
   let headerSeen = false;
 
   lines.forEach((raw, i) => {
     const line = i + 1;
     if (raw.trim() === "" || raw.trim().startsWith("#")) return;
-    const cells = splitLine(raw, delim);
+    const cells = splitDelimitedLine(raw, delim);
     if (!headerSeen) {
       headerSeen = true;
       const names = cells.map(normHeader);
@@ -133,12 +110,11 @@ function parseJson(text: string, c: Collector): void {
   } catch {
     return c.error(1, "The manifest isn't valid JSON.");
   }
-  if (data && typeof data === "object" && !Array.isArray(data)) {
-    const obj = data as Record<string, unknown>;
-    const wrapped = ["files", "uploads", "urls", "entries"].map((k) => obj[k]).find(Array.isArray);
+  if (isRecord(data)) {
+    const wrapped = firstArrayField(data, ["files", "uploads", "urls", "entries"]);
     if (wrapped) data = wrapped;
     else {
-      Object.entries(obj).forEach(([file, url], i) => {
+      Object.entries(data).forEach(([file, url], i) => {
         if (typeof url === "string") c.add(i + 1, file, url);
         else c.error(i + 1, `${file}: the value must be an upload URL string.`);
       });
@@ -148,9 +124,8 @@ function parseJson(text: string, c: Collector): void {
   if (!Array.isArray(data)) return c.error(1, "Expected a JSON object or array of { file, url } records.");
   data.forEach((item, i) => {
     if (typeof item === "string") return c.add(i + 1, "", item);
-    if (!item || typeof item !== "object") return c.error(i + 1, "Expected a { file, url } record.");
-    const rec = item as Record<string, unknown>;
-    c.add(i + 1, pick(rec, FILE_ALIASES) ?? "", pick(rec, URL_ALIASES) ?? "", pick(rec, TYPE_ALIASES));
+    if (!isRecord(item)) return c.error(i + 1, "Expected a { file, url } record.");
+    c.add(i + 1, pick(item, FILE_ALIASES) ?? "", pick(item, URL_ALIASES) ?? "", pick(item, TYPE_ALIASES));
   });
 }
 

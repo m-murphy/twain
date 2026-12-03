@@ -14,8 +14,10 @@
  */
 import { parseFastqName } from "../fastqMatch";
 import { parseSampleSheetRows, type SampleSheetRow } from "../sampleSheet";
+import { detectDelimiter, splitDelimitedLine } from "./delimited";
 import { pairParsedLinks, type PlannedPair } from "./presignedStaging";
 import { inspectPresignedUrl } from "./presignedUrl";
+import { firstArrayField, isRecord } from "./records";
 import { parseUrlList, type ParsedLink, type UrlListParseResult } from "./urlList";
 
 export type ManifestFormat = "tsv" | "csv" | "json" | "url-list";
@@ -105,6 +107,8 @@ const R2_KEYS = new Set([
   "rev",
   "reverse_url",
 ]);
+/** Keys of a JSON object manifest that hold its entries, in priority order. */
+const ENTRY_KEYS = ["samples", "files", "pairs"] as const;
 const SHEET_KEYS = new Set(["sample_sheet", "samplesheet", "sample_sheet_url", "samplesheet_url", "sheet", "sheet_url"]);
 
 type ColumnRole = "sample" | "r1" | "r2" | "meta";
@@ -268,31 +272,6 @@ function readSheet(row: number, raw: string, problems: ManifestProblem[]): Manif
 // TSV / CSV
 // ---------------------------------------------------------------------------------------------
 
-/** Splits one delimited line; double quotes group, `""` inside quotes is a literal quote. */
-function splitLine(line: string, delim: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
-    if (ch === '"') {
-      if (quoted && line[i + 1] === '"') {
-        cur += '"';
-        i++;
-      } else {
-        quoted = !quoted;
-      }
-    } else if (ch === delim && !quoted) {
-      out.push(cur.trim());
-      cur = "";
-    } else {
-      cur += ch;
-    }
-  }
-  out.push(cur.trim());
-  return out;
-}
-
 interface Line {
   row: number;
   text: string;
@@ -302,9 +281,9 @@ interface Line {
 function parseTable(lines: Line[], sheetLine: Line | undefined): DeliveryManifest | null {
   const header = lines[0];
   if (!header) return null;
-  const delim = header.text.includes("\t") ? "\t" : header.text.includes(",") ? "," : null;
+  const delim = detectDelimiter(header.text);
   if (!delim) return null;
-  const heads = splitLine(header.text, delim);
+  const heads = splitDelimitedLine(header.text, delim);
   const roles = heads.map(columnRole);
   const iR1 = roles.indexOf("r1");
   const iR2 = roles.indexOf("r2");
@@ -317,7 +296,7 @@ function parseTable(lines: Line[], sheetLine: Line | undefined): DeliveryManifes
   const sampleSheet = sheetLine ? readSheet(sheetLine.row, sheetLine.text, problems) : undefined;
   const rows: RawRow[] = [];
   for (const line of lines.slice(1)) {
-    const cells = splitLine(line.text, delim);
+    const cells = splitDelimitedLine(line.text, delim);
     if (cells.length > heads.length && cells.slice(heads.length).some((c) => c !== "")) {
       problems.push({
         row: line.row,
@@ -380,12 +359,10 @@ function parseJson(text: string): DeliveryManifest {
   let sheetRaw: unknown;
   if (Array.isArray(data)) {
     entries = data;
-  } else if (data && typeof data === "object") {
-    const obj = data as Record<string, unknown>;
-    const keyOf = (keys: Set<string>) => Object.keys(obj).find((k) => keys.has(normKey(k)));
-    const sheetKey = keyOf(SHEET_KEYS);
-    sheetRaw = sheetKey ? obj[sheetKey] : undefined;
-    entries = obj.samples ?? obj.files ?? obj.pairs;
+  } else if (isRecord(data)) {
+    const sheetKey = Object.keys(data).find((k) => SHEET_KEYS.has(normKey(k)));
+    sheetRaw = sheetKey ? data[sheetKey] : undefined;
+    entries = firstArrayField(data, ENTRY_KEYS);
   }
   if (!Array.isArray(entries)) {
     problems.push({
@@ -401,13 +378,13 @@ function parseJson(text: string): DeliveryManifest {
   const rows: RawRow[] = [];
   entries.forEach((entry, i) => {
     const row = i + 1;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    if (!isRecord(entry)) {
       problems.push({ row, code: "bad-row", message: "This entry is not an object." });
       return;
     }
     const raw: RawRow = { row, sample: "", r1: "", r2: "", meta: [] };
     let bad = false;
-    for (const [key, value] of Object.entries(entry as Record<string, unknown>)) {
+    for (const [key, value] of Object.entries(entry)) {
       const text = cellText(value);
       const role = columnRole(key);
       if (text === null) {

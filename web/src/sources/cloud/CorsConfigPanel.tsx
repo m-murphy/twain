@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Copy } from "lucide-react";
 import {
   CORS_PROVIDER_LABELS,
+  CORS_PROVIDERS,
   generateCorsConfig,
   type CorsAccess,
   type CorsProvider,
@@ -15,8 +16,6 @@ export interface CorsConfigPanelProps {
   origin?: string;
   bucket?: string;
 }
-
-const PROVIDERS = Object.keys(CORS_PROVIDER_LABELS) as CorsProvider[];
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -52,7 +51,7 @@ export function CorsConfigPanel({ provider, access = "read-only", origin, bucket
           {access === "read-only" ? "Read-only" : "Read-write"} CORS configuration for {config.origin}
         </span>
         <div className="cloud-segmented" role="tablist" aria-label="Storage provider">
-          {PROVIDERS.map((p) => (
+          {CORS_PROVIDERS.map((p) => (
             <button
               key={p}
               type="button"

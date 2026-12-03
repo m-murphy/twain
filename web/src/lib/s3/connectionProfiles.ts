@@ -7,6 +7,7 @@
  * descriptors. It is derived from the connection itself, so reconnecting to the same bucket with
  * fresh keys revives descriptors staged earlier.
  */
+import { isRecord } from "../cloud/records";
 import { containsSecret, isUrlWithQuery } from "../secrets";
 import { requestTarget, resolveConnection, type S3Connection, type S3ProviderId } from "./providers";
 
@@ -173,25 +174,31 @@ export function createConnectionProfileStore(deps: ConnectionProfileStoreDeps = 
   };
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 const optionalString = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
-/** Rebuilds a profile from untrusted JSON; drops it when invalid or secret-bearing. */
-function sanitizeProfile(entry: unknown): S3ConnectionProfile | undefined {
-  if (!isRecord(entry) || !isRecord(entry.connection)) return undefined;
-  const c = entry.connection;
-  const bucket = optionalString(c.bucket);
-  if (!isS3ProviderId(c.provider) || !bucket) return undefined;
-  const raw: S3Connection = { provider: c.provider, bucket };
-  const region = optionalString(c.region);
-  const endpoint = optionalString(c.endpoint);
-  const accountId = optionalString(c.accountId);
+/**
+ * Reads the connection fields from untrusted JSON, copying only known string fields. Not yet
+ * normalised or validated (see `normalizeConnection`, `resolveConnection`).
+ */
+export function parseConnectionRecord(value: unknown): S3Connection | undefined {
+  if (!isRecord(value)) return undefined;
+  const bucket = optionalString(value.bucket);
+  if (!isS3ProviderId(value.provider) || !bucket) return undefined;
+  const raw: S3Connection = { provider: value.provider, bucket };
+  const region = optionalString(value.region);
+  const endpoint = optionalString(value.endpoint);
+  const accountId = optionalString(value.accountId);
   if (region !== undefined) raw.region = region;
   if (endpoint !== undefined) raw.endpoint = endpoint;
   if (accountId !== undefined) raw.accountId = accountId;
+  return raw;
+}
+
+/** Rebuilds a profile from untrusted JSON; drops it when invalid or secret-bearing. */
+function sanitizeProfile(entry: unknown): S3ConnectionProfile | undefined {
+  if (!isRecord(entry)) return undefined;
+  const raw = parseConnectionRecord(entry.connection);
+  if (!raw) return undefined;
   const lastPrefix = optionalString(entry.lastPrefix) ?? "";
   const values = [...Object.values(raw), lastPrefix];
   if (values.some((v) => containsSecret(v) || isUrlWithQuery(v))) return undefined;

@@ -13,7 +13,8 @@
 import { isOriginAllowed as deployedIsOriginAllowed } from "../csp/allowed";
 import { DEFAULT_SOON_WITHIN_MS, expiryStatus } from "../cloud/presignedUrl";
 import { createS3Client, type S3Client } from "./client";
-import { connectionIdFor, isS3ProviderId, normalizeConnection } from "./connectionProfiles";
+import { isRecord } from "../cloud/records";
+import { connectionIdFor, normalizeConnection, parseConnectionRecord } from "./connectionProfiles";
 import { resolveConnection, S3ConfigError, type S3Connection } from "./providers";
 import type { S3Credentials } from "./sigv4";
 
@@ -224,20 +225,16 @@ function validateCredentials(c: S3Credentials): S3Credentials {
   return sessionToken ? { accessKeyId, secretAccessKey, sessionToken } : { accessKeyId, secretAccessKey };
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function parseStored(value: unknown): StoredEntry | undefined {
-  if (!isRecord(value) || !isRecord(value.connection) || !isRecord(value.credentials)) return undefined;
-  const { connection: c, credentials: k } = value;
-  if (typeof k.accessKeyId !== "string" || typeof k.secretAccessKey !== "string") return undefined;
-  if (k.sessionToken !== undefined && typeof k.sessionToken !== "string") return undefined;
-  if (!isS3ProviderId(c.provider) || typeof c.bucket !== "string") return undefined;
+  if (!isRecord(value) || !isRecord(value.credentials)) return undefined;
+  const raw = parseConnectionRecord(value.connection);
+  const { accessKeyId, secretAccessKey, sessionToken } = value.credentials;
+  if (!raw || typeof accessKeyId !== "string" || typeof secretAccessKey !== "string") return undefined;
+  if (sessionToken !== undefined && typeof sessionToken !== "string") return undefined;
   try {
-    const connection = normalizeConnection(c as unknown as S3Connection);
+    const connection = normalizeConnection(raw);
     resolveConnection(connection);
-    const credentials = validateCredentials(k as unknown as S3Credentials);
+    const credentials = validateCredentials(sessionToken === undefined ? { accessKeyId, secretAccessKey } : { accessKeyId, secretAccessKey, sessionToken });
     const out: StoredEntry = { connection, credentials };
     if (typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt)) out.expiresAt = value.expiresAt;
     return out;

@@ -8,7 +8,9 @@
  */
 import type { StorageProvider } from "./presignedUrl";
 
-export type CorsProvider = "aws" | "minio" | "r2" | "gcs";
+/** Every provider the CORS panel offers, in display order. */
+export const CORS_PROVIDERS = ["aws", "minio", "r2", "gcs"] as const;
+export type CorsProvider = (typeof CORS_PROVIDERS)[number];
 export type CorsAccess = "read-only" | "read-write";
 
 export interface CorsConfigSnippet {
