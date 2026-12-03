@@ -301,6 +301,46 @@ describe("ENA downloads through the runner", () => {
     expect(record.inputSources?.[0]?.mates.every((m) => m.md5Verified)).toBe(true);
   });
 
+  const hinted = (acc: string): MatchedFastqPair => {
+    const mate = (m: 1 | 2): EnaRemoteFastq => ({
+      ...enaMate(acc, m),
+      chemistryHint: "2colour",
+      sourceAttributes: { run_accession: acc, instrument_model: "Illumina NextSeq 500" },
+    });
+    return { ...pair(acc, mate(1), mate(2)), chemistryHint: "2colour" };
+  };
+  const passMates = async () => ({ ok: true, summaryJson: JSON.stringify(SUMMARY), mates: verifiedMates });
+
+  it("records each archive sample's chemistry hint in input_sources next to the run-level demux options", async () => {
+    demuxOverride = passMates;
+    const record = await enaRun([hinted("SRR100000")], 1);
+    expect(provenanceMessages[0]?.demuxOptionsJson).toBe('{"chemistry":"auto"}');
+    const entry = record.outputs.find((o) => o.fileName === "provenance.json")!;
+    const prov = JSON.parse(outputs.get(entry.opfsKey)!) as { input_sources: Array<{ attributes: object }> };
+    expect(prov.input_sources[0]?.attributes).toMatchObject({
+      chemistry_hint: "2colour",
+      instrument_model: "Illumina NextSeq 500",
+    });
+  });
+
+  it("a re-call labels and records chemistry from the parent's demux, since it doesn't demux again", async () => {
+    demuxOverride = passMates;
+    const parent = await enaRun([hinted("SRR100000")], 1);
+    provenanceMessages = [];
+    const sources = new Set<string | undefined>();
+    const recalled = await executeRecallRun({
+      run: parent,
+      panel,
+      prior: null,
+      options: { ...options, chemistry: "4colour" },
+      onProgress: (p) => p.telemetry?.samples.forEach((s) => sources.add(s.chemistrySource)),
+    });
+    expect([...sources]).toEqual(["ENA instrument_model: Illumina NextSeq 500"]);
+    expect(provenanceMessages[0]?.demuxOptionsJson).toBe('{"chemistry":"auto"}');
+    // The record keeps the demux chemistry too, so a later re-call labels it the same way.
+    expect(recalled.options.chemistry).toBe("auto");
+  });
+
   it("fails only the sample whose download failed, naming accession, URL and reason", async () => {
     const badUrl = `${ENA}/vol1/fastq/SRR100/SRR100002/SRR100002_2.fastq.gz`;
     demuxOverride = async (msg) => {

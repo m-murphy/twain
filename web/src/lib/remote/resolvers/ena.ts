@@ -50,6 +50,9 @@ export function createEnaResolver(): RemoteFetchResolver<"ena"> {
         const value = source[key];
         if (value) attributes[key] = value;
       }
+      // The archive's chemistry hint, applied as the sample's demux chemistry under a run-level
+      // `auto`; provenance keeps the run-level options, so this records the per-sample choice.
+      if (d.chemistryHint) attributes.chemistry_hint = d.chemistryHint;
       return { uri: d.url, attributes };
     },
 

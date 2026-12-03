@@ -958,7 +958,9 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       prior,
       sampleMeta,
       options,
-      demuxOptsJson: buildDemuxOptionsJson(options),
+      // A re-call reuses the parent's Pass-1 evidence without demuxing again, so provenance keeps the
+      // demux options that evidence came from.
+      demuxOptsJson: buildDemuxOptionsJson(run.options),
       callOptsJson: buildCallOptionsJson(options),
       contamOptsJson: buildContamOptionsJson(options),
       // `...run` below carries the parent's input sources onto the re-call record too.
@@ -1025,7 +1027,8 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
             rowCount: prior.rowCount,
           }
         : null,
-      options,
+      // Chemistry is a demux option, and the re-call didn't demux again.
+      options: { ...options, chemistry: run.options.chemistry },
       sampleMeta,
       callSummaries: pass2.callSummaries,
       contamSummary: pass2.contamSummary,
