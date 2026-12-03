@@ -236,7 +236,12 @@ export function mergeLayers(
     let total = 0;
     const targetsByRow: string[][] = [];
     layer.rows.forEach((row, rowIdx) => {
-      const targets = resolveSheetSampleId(row.sample, candidates, layer.rowOrder ? { ordinal: ordinals[rowIdx] } : {});
+      const resolveOpts = layer.rowOrder ? { ordinal: ordinals[rowIdx] } : {};
+      let targets = resolveSheetSampleId(row.sample, candidates, resolveOpts);
+      for (const alias of row.sampleAliases ?? []) {
+        if (targets.length > 0) break;
+        targets = resolveSheetSampleId(alias, candidates, resolveOpts);
+      }
       targetsByRow.push(targets);
       const undetermined = isUndetermined(row.sample);
       if (!undetermined) total += 1;
