@@ -7,8 +7,35 @@ import { describeSheetLayout, parseSampleSheetRows, type SheetLayout } from "../
 import { newLayerId, type SampleSheetLayer } from "../lib/sampleSheetMerge";
 import type { JsonValue } from "../types";
 
-/** One tab as recorded in a layer's `sourceRef`. */
-export type GsheetsTabRef = { sheetId: number; title: string } & SheetLayout;
+/** A source tab: Sheets id, title at import, and the layout recorded then. */
+export interface SheetTabRef {
+  sheetId: number;
+  title: string;
+  layout: SheetLayout["layout"];
+}
+
+/** One tab as recorded in a layer's `sourceRef`: a `SheetTabRef` plus where its header and sample column were. */
+export type GsheetsTabRef = SheetTabRef & SheetLayout;
+
+/** What `readGsheetsSourceRef` recovers from a layer's `sourceRef`. */
+export interface GsheetsSourceSummary {
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  tabs: SheetTabRef[];
+}
+
+/**
+ * The first of `tabs` that's gone from `spreadsheet` (matched by sheet id, so renames don't count),
+ * with a message naming it; undefined when every tab is still there.
+ */
+export function findMissingTab(
+  tabs: readonly SheetTabRef[],
+  spreadsheet: Pick<SpreadsheetMeta, "title" | "sheets">
+): { tab: SheetTabRef; message: string } | undefined {
+  const present = new Set(spreadsheet.sheets.map((t) => t.sheetId));
+  const tab = tabs.find((t) => !present.has(t.sheetId));
+  return tab && { tab, message: `The tab "${tab.title}" no longer exists in "${spreadsheet.title}".` };
+}
 
 /** The `gsheets` layer `sourceRef`: ids, names and layout only, never a token. */
 export interface GsheetsSourceRef {
@@ -88,15 +115,9 @@ export async function importSheetTabs(deps: GoogleRestDeps, args: ImportSheetTab
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The spreadsheet id, title and tabs (id, title, recorded layout) a layer was imported from, or null. */
-export function readGsheetsSourceRef(
-  value: JsonValue | undefined
-): {
-  spreadsheetId: string;
-  spreadsheetTitle: string;
-  tabs: { sheetId: number; title: string; layout: SheetLayout["layout"] }[];
-} | null {
+export function readGsheetsSourceRef(value: JsonValue | undefined): GsheetsSourceSummary | null {
   if (!isRecord(value) || typeof value.spreadsheetId !== "string" || !Array.isArray(value.tabs)) return null;
-  const tabs: { sheetId: number; title: string; layout: SheetLayout["layout"] }[] = [];
+  const tabs: SheetTabRef[] = [];
   for (const t of value.tabs) {
     if (!isRecord(t) || typeof t.sheetId !== "number") return null;
     tabs.push({
@@ -121,11 +142,8 @@ export async function refreshSheetLayer(
   const ref = readGsheetsSourceRef(layer.sourceRef);
   if (!ref) throw new Error(`"${layer.label}" isn't linked to a Google Sheet, so it can't be refreshed.`);
   const spreadsheet = await getSpreadsheet(deps, ref.spreadsheetId, { signal: opts.signal });
-  const present = new Set(spreadsheet.sheets.map((t) => t.sheetId));
-  const missing = ref.tabs.find((t) => !present.has(t.sheetId));
-  if (missing) {
-    throw new Error(`The tab "${missing.title}" no longer exists in "${spreadsheet.title}". Remove this layer or import another tab.`);
-  }
+  const missing = findMissingTab(ref.tabs, spreadsheet);
+  if (missing) throw new Error(`${missing.message} Remove this layer or import another tab.`);
   const layerIds = new Map(ref.tabs.slice(0, 1).map((t) => [t.sheetId, layer.id] as const));
   return importSheetTabs(deps, {
     spreadsheet,

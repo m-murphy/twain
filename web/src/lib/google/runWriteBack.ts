@@ -2,7 +2,7 @@
  * Run-level QC write-back: finds the Google Sheets tabs a run's sample sheet came from, re-reads
  * them, and plans the write for each spreadsheet. Network goes through injected REST deps.
  */
-import { readGsheetsSourceRef } from "../../sampleSheet/gsheetsLayers";
+import { findMissingTab, readGsheetsSourceRef, type SheetTabRef } from "../../sampleSheet/gsheetsLayers";
 import type { RunRecord } from "../../types";
 import { batchGetValues, getSpreadsheet, sheetRangeForTab, type GoogleRestDeps } from "./rest/sheets";
 import {
@@ -10,15 +10,12 @@ import {
   TWAIN_QC_TAB,
   type WriteBackPlan,
   type WriteBackSample,
-  type WriteBackTab,
 } from "./writeBack";
-
-type SourceTab = { sheetId: number; title: string; layout: WriteBackTab["layout"] };
 
 interface SheetsSource {
   spreadsheetId: string;
   spreadsheetTitle: string;
-  tabs: SourceTab[];
+  tabs: SheetTabRef[];
 }
 
 /** The run's `gsheets` sample-sheet sources, one per spreadsheet, tabs de-duplicated by sheet id. */
@@ -68,14 +65,9 @@ async function prepareOne(
     plan,
   });
 
+  const missing = findMissingTab(source.tabs, meta);
+  if (missing) return result({ kind: "refused", reason: `${missing.message} twain can't find its rows.` });
   const live = new Map(meta.sheets.map((t) => [t.sheetId, t] as const));
-  const missing = source.tabs.find((t) => !live.has(t.sheetId));
-  if (missing) {
-    return result({
-      kind: "refused",
-      reason: `The tab "${missing.title}" no longer exists in "${meta.title}", so twain can't find its rows.`,
-    });
-  }
   const tabs = source.tabs.map((t) => ({ ...t, live: live.get(t.sheetId)! }));
   const qcMeta = tabs.some((t) => t.layout === "grid") ? meta.sheets.find((t) => t.title === TWAIN_QC_TAB) : undefined;
   const titles = [...tabs.map((t) => t.live.title), ...(qcMeta ? [qcMeta.title] : [])];
