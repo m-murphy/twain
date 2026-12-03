@@ -40,6 +40,29 @@ export function classifyAccession(token: string): EnaAccession | null {
   return null;
 }
 
+/** NCBI-only IDs that ENA doesn't mirror, with what to paste instead. */
+const UNSUPPORTED_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [
+    /^GSE\d+$/,
+    "is a GEO series, which ENA doesn't index. Paste the BioProject (PRJNA…) or SRA study (SRP…) linked from its GEO page instead.",
+  ],
+  [
+    /^GSM\d+$/,
+    "is a GEO sample, which ENA doesn't index. Paste the SRA experiment (SRX…), run (SRR…) or BioSample (SAMN…) linked from its GEO page instead.",
+  ],
+  [
+    /^(GDS|GPL)\d+$/,
+    "is a GEO dataset or platform, which ENA doesn't index. Paste the BioProject (PRJNA…) or SRA study (SRP…) of the GEO series instead.",
+  ],
+];
+
+/** Why a token that isn't a supported accession was rejected, when there's a known better input; else null. */
+export function unsupportedAccessionHint(token: string): string | null {
+  const id = token.trim().toUpperCase();
+  const hint = UNSUPPORTED_HINTS.find(([re]) => re.test(id))?.[1];
+  return hint ? `${token.trim()} ${hint}` : null;
+}
+
 /** Classifies comma-, whitespace- or newline-separated accessions. */
 export function classifyAccessions(text: string): ClassifiedAccessions {
   const accessions: EnaAccession[] = [];

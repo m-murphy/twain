@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AlertTriangle, CheckCircle2, Copy, Globe, Link2, Loader2, Search, WifiOff, XCircle } from "lucide-react";
 import { enaAccessionListFromRuns } from "../lib/ena/accessionList";
-import { classifyAccessions } from "../lib/ena/accessions";
+import { classifyAccessions, unsupportedAccessionHint } from "../lib/ena/accessions";
 import type { EnaRun } from "../lib/ena/catalog";
 import { enaBrowserStore, type EnaBrowserStore } from "../lib/ena/browserStore";
 import {
@@ -217,6 +217,9 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
 
       {typed.invalid.length > 0 && (
         <div className="bs-list-sub" style={{ color: "var(--warn)" }}>
+          {typed.invalid.map(unsupportedAccessionHint).filter((h): h is string => h !== null).map((h) => (
+            <div key={h}>{h}</div>
+          ))}
           Not a supported accession, skipped: {typed.invalid.join(", ")}. Taxon IDs and submission accessions (ERA…)
           aren't accepted because they can match millions of runs.
         </div>

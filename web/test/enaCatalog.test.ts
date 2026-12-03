@@ -19,7 +19,7 @@ import prjna1252738 from "./fixtures/ena/filereport-PRJNA1252738.tsv?raw";
 import srp128900 from "./fixtures/ena/filereport-SRP128900.tsv?raw";
 import srx8418045 from "./fixtures/ena/filereport-SRX8418045.tsv?raw";
 import samn15037156 from "./fixtures/ena/filereport-SAMN15037156.tsv?raw";
-import { classifyAccessions } from "../src/lib/ena/accessions";
+import { classifyAccessions, unsupportedAccessionHint } from "../src/lib/ena/accessions";
 
 type Route = string | { status: number; body: string } | "network";
 
@@ -343,5 +343,16 @@ describe("classifyAccessions", () => {
       "sample", "sample", "sample", "sample",
       "run", "run", "run",
     ]);
+  });
+
+  it("rejects GEO-only IDs and says which linked accession to paste instead", () => {
+    const res = classifyAccessions("GSE123456 gsm7654321 GDS1234 PRJNA428490");
+    expect(res.invalid).toEqual(["GSE123456", "gsm7654321", "GDS1234"]);
+    expect(res.accessions.map((a) => a.accession)).toEqual(["PRJNA428490"]);
+    expect(unsupportedAccessionHint("GSE123456")).toMatch(/GEO series.*BioProject \(PRJNA…\) or SRA study \(SRP…\)/);
+    expect(unsupportedAccessionHint("gsm7654321")).toMatch(/GEO sample.*SRX…|SRR…|SAMN…/);
+    expect(unsupportedAccessionHint("GDS1234")).toMatch(/GEO/);
+    expect(unsupportedAccessionHint("PRJNA428490")).toBeNull();
+    expect(unsupportedAccessionHint("hello")).toBeNull();
   });
 });
