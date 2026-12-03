@@ -1345,6 +1345,7 @@ export function RunDetailView({
           <PlateQcCard
             runName={run.name}
             samples={qc.samples}
+            sampleMeta={run.sampleMeta}
             poolNames={poolNames}
             thresholds={qcThresholds}
             brushedSamples={brushedSamples}

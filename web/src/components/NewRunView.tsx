@@ -1,10 +1,18 @@
-import { useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Cloud, Download, FolderOpen, Layers, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ChevronDown, ChevronRight, Cloud, FolderOpen, Layers, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
 import { matchFastqFiles, matchRemoteFastqFiles, type FastqMatchResult } from "../lib/fastqMatch";
 import { BaseSpaceBrowser } from "./BaseSpaceBrowser";
 import { formatBytes, triggerDownload } from "../lib/format";
-import { buildSampleSheetTemplate, parseSampleSheet, type ParsedSampleSheet } from "../lib/sampleSheet";
+import { buildSampleSheetTemplate } from "../lib/sampleSheet";
+import {
+  layersToSourceRefs,
+  mergeLayers,
+  sliceSampleSheetForSamples,
+  type SampleSheetLayer,
+} from "../lib/sampleSheetMerge";
+import { listSampleSheetProducers } from "../sampleSheet/registry";
+import { SampleSheetPanel } from "./SampleSheetPanel";
 import { detectWorkerHardware } from "../lib/workers";
 import {
   buildCustomPanelPayload,
@@ -24,6 +32,7 @@ import {
   type RunOptions,
   type RunRecord,
   type SampleMeta,
+  type SampleSheetSourceRef,
 } from "../types";
 
 export interface RunSubmission {
@@ -32,6 +41,8 @@ export interface RunSubmission {
   panel: MergedPanelPayload;
   prior: PriorDbRecord | null;
   sampleMeta: Record<string, SampleMeta>;
+  /** Sample-sheet layers that supplied `sampleMeta` (filtered to this submission's samples). */
+  sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
 }
 
@@ -94,7 +105,6 @@ export function NewRunView({
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
   const priorInputRef = useRef<HTMLInputElement>(null);
-  const sheetInputRef = useRef<HTMLInputElement>(null);
 
   const [sourceMode, setSourceMode] = useState<"local" | "basespace">(() =>
     typeof window !== "undefined" && window.location.hash.startsWith("#bs_oauth=") ? "basespace" : "local"
@@ -112,8 +122,8 @@ export function NewRunView({
   const [runNameManual, setRunNameManual] = useState(false);
   const [options, setOptions] = useState<RunOptions>({ ...DEFAULT_RUN_OPTIONS });
   const [workersManual, setWorkersManual] = useState(false);
-  const [sheet, setSheet] = useState<ParsedSampleSheet | null>(null);
-  const [sheetName, setSheetName] = useState<string>("");
+  const [sheetLayers, setSheetLayers] = useState<SampleSheetLayer[]>([]);
+  const stagingAbortRef = useRef<AbortController | null>(null);
   const [customAmpFile, setCustomAmpFile] = useState<File | null>(null);
   const [customFastaFile, setCustomFastaFile] = useState<File | null>(null);
   const [customPanelName, setCustomPanelName] = useState("Custom Panel");
@@ -121,6 +131,12 @@ export function NewRunView({
   const [uploadingPrior, setUploadingPrior] = useState(false);
   const [selectedPriorRunIds, setSelectedPriorRunIds] = useState<string[]>([]);
   const [buildingPrior, setBuildingPrior] = useState(false);
+
+  const stagedSampleIds = useMemo(() => match?.pairs.map((p) => p.sample) ?? [], [match]);
+  // Layers keep their raw rows, so restaging re-resolves every layer against the new sample IDs.
+  const sheetMerge = useMemo(() => mergeLayers(sheetLayers, stagedSampleIds), [sheetLayers, stagedSampleIds]);
+
+  useEffect(() => () => stagingAbortRef.current?.abort(), []);
 
   const eligiblePriorRuns = useMemo(() => runs.filter(canRunBeUsedAsPrior), [runs]);
   const usingPreviousRuns = priorId === "__from_runs__";
@@ -181,9 +197,36 @@ export function NewRunView({
   const selfLeakWarning =
     selectedPrior && runName.trim() && selectedPrior.runs.some((r) => r.toLowerCase() === runName.trim().toLowerCase());
 
+  const proposeSheetLayer = (layer: SampleSheetLayer) =>
+    setSheetLayers((prev) => [...prev.filter((l) => l.id !== layer.id), { ...layer, proposed: true }]);
+
+  const runAutomaticSheetProducers = (stagedIds: string[], source: string) => {
+    stagingAbortRef.current?.abort();
+    const ac = new AbortController();
+    stagingAbortRef.current = ac;
+    for (const p of listSampleSheetProducers()) {
+      if (!p.onStaged || !p.available()) continue;
+      void Promise.resolve(
+        p.onStaged({
+          stagedSampleIds: stagedIds,
+          matchSource: source,
+          proposeLayer: (layer) => {
+            if (!ac.signal.aborted) proposeSheetLayer(layer);
+          },
+          signal: ac.signal,
+        })
+      ).catch(() => {
+        // Automatic discovery is best-effort; manual layers still work.
+      });
+    }
+  };
+
   const stageMatchedResult = (res: FastqMatchResult, source: "local" | "basespace", suggestedName?: string) => {
     setMatch(res);
     setMatchSource(source);
+    // Drop layers that describe the previous staging; manual layers re-resolve automatically.
+    setSheetLayers((prev) => prev.filter((l) => !l.tiedToStaging));
+    runAutomaticSheetProducers(res.pairs.map((p) => p.sample), source);
     if (suggestedName && !runNameManual) {
       setRunName(suggestedName);
     }
@@ -249,24 +292,9 @@ export function NewRunView({
     }
   };
 
-  const handleSheetUpload = async (file: File) => {
-    setError(null);
-    try {
-      const text = await file.text();
-      const parsed = parseSampleSheet(
-        text,
-        match?.pairs.map((p) => p.sample)
-      );
-      setSheet(parsed);
-      setSheetName(file.name);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to parse sample sheet.");
-    }
-  };
-
   const handleDownloadTemplate = () => {
     if (!match) return;
-    const tsv = buildSampleSheetTemplate(match.pairs);
+    const tsv = buildSampleSheetTemplate(match.pairs, sheetMerge.metaBySample);
     triggerDownload(new Blob([tsv], { type: "text/tab-separated-values" }), `${runName || "run"}_sample_sheet.tsv`);
   };
 
@@ -324,15 +352,16 @@ export function NewRunView({
       ...options,
       workers: effectiveWorkers,
     };
-    const allMeta = sheet?.metaBySample ?? {};
+    const allMeta = sheetMerge.metaBySample;
+    const allSources = layersToSourceRefs(sheetLayers, sheetMerge);
 
     const submissions: RunSubmission[] = willSplit
       ? runGroups.map((g, i) => {
-          const sampleSet = new Set(g.pairs.map((p) => p.sample));
-          const subMeta: Record<string, SampleMeta> = {};
-          for (const [k, v] of Object.entries(allMeta)) {
-            if (sampleSet.has(k)) subMeta[k] = v;
-          }
+          const slice = sliceSampleSheetForSamples(
+            sheetMerge,
+            sheetLayers,
+            g.pairs.map((p) => p.sample)
+          );
           const suggestedName =
             g.key === "__unknown__"
               ? `${runName.trim() || "RUN"}_other_${i + 1}`
@@ -342,7 +371,8 @@ export function NewRunView({
             pairs: g.pairs,
             panel: panelPayload,
             prior: resolvedPrior,
-            sampleMeta: subMeta,
+            sampleMeta: slice.sampleMeta,
+            sampleSheetSources: slice.sampleSheetSources,
             options: resolvedOpts,
           };
         })
@@ -353,6 +383,7 @@ export function NewRunView({
             panel: panelPayload,
             prior: resolvedPrior,
             sampleMeta: allMeta,
+            sampleSheetSources: allSources,
             options: resolvedOpts,
           },
         ];
@@ -364,8 +395,8 @@ export function NewRunView({
       setMatch(null);
       setMatchSource(null);
       setProbedMeta(null);
-      setSheet(null);
-      setSheetName("");
+      stagingAbortRef.current?.abort();
+      setSheetLayers([]);
       setRunNameManual(false);
       setRunName(`RUN_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}_${queuedCount + submissions.length + 1}`);
     }
@@ -745,51 +776,20 @@ export function NewRunView({
                   }}
                 />
               </div>
-
-              <div className="field">
-                <label>
-                  Plate map / qPCR densities <span className="hint">Optional</span>
-                </label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    style={{ flex: 1, justifyContent: "center" }}
-                    onClick={() => sheetInputRef.current?.click()}
-                  >
-                    <Upload size={13} /> {sheetName || "Upload TSV / CSV"}
-                  </button>
-                  {match && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      title="Download pre-filled TSV template with matched sample IDs"
-                      onClick={handleDownloadTemplate}
-                    >
-                      <Download size={13} />
-                    </button>
-                  )}
-                </div>
-                <input
-                  ref={sheetInputRef}
-                  type="file"
-                  accept=".tsv,.csv,.txt"
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) void handleSheetUpload(f);
-                    e.target.value = "";
-                  }}
-                />
-                {sheet && (
-                  <span style={{ fontSize: 11.5, color: "var(--ok)" }}>
-                    Matched {sheet.matchedCount} rows
-                    {sheet.hasWells ? " · 96-well layout ready" : ""}
-                    {sheet.hasDensities ? " · densities loaded" : ""}
-                  </span>
-                )}
-              </div>
             </div>
+
+            <SampleSheetPanel
+              layers={sheetLayers}
+              merge={sheetMerge}
+              stagedSampleIds={stagedSampleIds}
+              onAddLayers={(added) => setSheetLayers((prev) => [...prev, ...added])}
+              onRemoveLayer={(id) => setSheetLayers((prev) => prev.filter((l) => l.id !== id))}
+              onAcceptLayer={(id) =>
+                setSheetLayers((prev) => prev.map((l) => (l.id === id ? { ...l, proposed: false } : l)))
+              }
+              onDownloadTemplate={match ? handleDownloadTemplate : undefined}
+              onError={setError}
+            />
 
             <div className="form-grid-2">
               <div className="field">

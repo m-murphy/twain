@@ -5,7 +5,7 @@ import { median, naturalCompare } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import { buildSampleSheetTemplate } from "../lib/sampleSheet";
-import type { SampleQcRow } from "../types";
+import type { SampleMeta, SampleQcRow } from "../types";
 import {
   SAMPLE_PRESETS,
   STATUS_COLOR_VARS,
@@ -17,6 +17,8 @@ import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 interface PlateQcCardProps {
   runName: string;
   samples: SampleQcRow[];
+  /** Run's sample metadata, so the template carries known wells and indexes. */
+  sampleMeta?: Record<string, SampleMeta>;
   poolNames: string[];
   thresholds?: QcThresholds;
   brushedSamples: Set<string>;
@@ -134,6 +136,7 @@ export function PlateQcCard({
   onChangeBrush,
   onCommitBrush,
   onAttachPlateMap,
+  sampleMeta,
   onInspectSample,
   onInspectBrushed,
   onViewUnmapped,
@@ -209,7 +212,8 @@ export function PlateQcCard({
 
   const handleDownloadTemplate = () => {
     const tsv = buildSampleSheetTemplate(
-      samples.map((s) => ({ sample: s.sample, detectedRole: s.role, detectedStrain: s.strain }))
+      samples.map((s) => ({ sample: s.sample, detectedRole: s.role, detectedStrain: s.strain })),
+      sampleMeta
     );
     triggerDownload(
       new Blob([tsv], { type: "text/tab-separated-values" }),
@@ -271,7 +275,7 @@ export function PlateQcCard({
             onClick={() => fileRef.current?.click()}
             title="Upload TSV/CSV with sample, plate, well, role, and optional qPCR density"
           >
-            <Upload size={12} /> {hasSpatialMap ? "Replace plate map" : "Plate map"}
+            <Upload size={12} /> {hasSpatialMap ? "Add plate map" : "Plate map"}
           </button>
           <button
             type="button"

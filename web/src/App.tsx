@@ -21,7 +21,7 @@ import {
   type QcProfileStore,
   type QcThresholds,
 } from "./lib/qcThresholds";
-import { parseSampleSheet } from "./lib/sampleSheet";
+import { attachSampleSheetToRun } from "./sampleSheet/attachToRun";
 import {
   DEFAULT_RUN_VIEW,
   appStateEquals,
@@ -79,6 +79,7 @@ import type {
   RunRecord,
   SampleMeta,
   SampleRole,
+  SampleSheetSourceRef,
 } from "./types";
 
 type QueuedJob =
@@ -90,6 +91,7 @@ type QueuedJob =
       panel: MergedPanelPayload;
       prior: PriorDbRecord | null;
       sampleMeta: Record<string, SampleMeta>;
+      sampleSheetSources?: SampleSheetSourceRef[];
       options: RunOptions;
     }
   | {
@@ -571,6 +573,7 @@ export function App() {
             panel: job.panel,
             prior: job.prior,
             sampleMeta: job.sampleMeta,
+            sampleSheetSources: job.sampleSheetSources,
             options: job.options,
             signal: ac.signal,
             onProgress: (p) => setActiveRun(p),
@@ -797,6 +800,7 @@ export function App() {
         panel: s.panel,
         prior: s.prior,
         sampleMeta: s.sampleMeta,
+        sampleSheetSources: s.sampleSheetSources,
         options: s.options,
       }));
       setQueue((prev) => [...prev, ...jobs]);
@@ -857,13 +861,12 @@ export function App() {
   const handleAttachPlateMap = useCallback(
     async (run: RunRecord, file: File) => {
       try {
-        const text = await file.text();
-        const parsed = parseSampleSheet(text, run.sampleNames);
-        if (parsed.matchedCount === 0) {
+        const attached = attachSampleSheetToRun(run, await file.text(), file.name);
+        if (attached.matchedRows === 0) {
           notify("No sample IDs in that file matched this run");
           return;
         }
-        const mergedMeta = { ...run.sampleMeta, ...parsed.metaBySample };
+        const mergedMeta = attached.sampleMeta;
         const panel = resolvePanelForRun(run);
         const callsOut = run.outputs.find((o) => o.fileName === "calls.tsv");
         const callsTsv = callsOut ? await readRunOutputText(run.id, callsOut.opfsKey) : "";
@@ -880,6 +883,7 @@ export function App() {
         const updated: RunRecord = {
           ...run,
           sampleMeta: mergedMeta,
+          sampleSheetSources: attached.sampleSheetSources,
           qc,
           updatedAt: Date.now(),
         };
@@ -889,10 +893,13 @@ export function App() {
           run.options.contamination &&
           qc.negTotal !== (run.contamSummary?.negatives ?? 0);
         const notes: string[] = [];
-        if (parsed.hasDensities && run.hasEvidenceCache) notes.push("density priors");
+        if (attached.hasDensities && run.hasEvidenceCache) notes.push("density priors");
         if (negsChanged && run.hasEvidenceCache) notes.push("negative-control cross-talk");
         notify(
-          `Attached ${parsed.matchedCount} rows` +
+          `Attached ${attached.matchedRows} rows` +
+            (attached.conflicts > 0
+              ? ` (${attached.conflicts} conflicting value${attached.conflicts === 1 ? "" : "s"} kept from existing metadata)`
+              : "") +
             (notes.length > 0 ? ` — click Re-call to apply ${notes.join(" & ")}` : "")
         );
       } catch (err) {
