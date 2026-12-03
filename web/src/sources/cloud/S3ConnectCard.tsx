@@ -3,7 +3,7 @@ import { Database, Loader2, PlugZap, ShieldCheck } from "lucide-react";
 import type { FetchDiagnosis } from "../../lib/cloud/fetchDiagnosis";
 import { createS3Client } from "../../lib/s3/client";
 import { testS3Connection } from "../../lib/s3/connectionCheck";
-import { normalizeConnection, s3ConnectionProfiles, type S3ConnectionProfile } from "../../lib/s3/connectionProfiles";
+import { isS3ProviderId, normalizeConnection, s3ConnectionProfiles, type S3ConnectionProfile } from "../../lib/s3/connectionProfiles";
 import { s3CredentialSession } from "../../lib/s3/credentialSession";
 import { parsePrefixInput } from "../../lib/s3/prefixBrowser";
 import { DEFAULT_REGION, resolveConnection, S3ConfigError, type S3Connection, type S3ProviderId } from "../../lib/s3/providers";
@@ -167,7 +167,10 @@ export function S3ConnectCard({ profile, notice, onConnected, onCancel }: S3Conn
       <div className="form-grid-2">
         <div className="field">
           <label htmlFor="s3-provider">Provider</label>
-          <select id="s3-provider" value={provider} onChange={(e) => setProvider(e.target.value as S3ProviderId)}>
+          <select id="s3-provider" value={provider} onChange={(e) => {
+              const next = e.target.value;
+              if (isS3ProviderId(next)) setProvider(next);
+            }}>
             {PROVIDERS.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
