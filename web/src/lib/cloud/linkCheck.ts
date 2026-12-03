@@ -57,7 +57,7 @@ function sizeOf(res: Response): number | null {
   return null;
 }
 
-async function readErrorBody(res: Response): Promise<string | undefined> {
+export async function readErrorBody(res: Response): Promise<string | undefined> {
   try {
     return (await res.text()).slice(0, MAX_ERROR_BODY_CHARS);
   } catch {
@@ -74,7 +74,7 @@ async function discard(res: Response): Promise<void> {
 }
 
 /** The `no-cors` follow-up: an opaque response means the host is reachable. */
-async function probeNoCors(doFetch: typeof fetch, url: string, signal?: AbortSignal): Promise<NoCorsOutcome> {
+export async function probeNoCors(doFetch: typeof fetch, url: string, signal?: AbortSignal): Promise<NoCorsOutcome> {
   const ctl = new AbortController();
   const onAbort = () => ctl.abort();
   signal?.addEventListener("abort", onAbort, { once: true });
