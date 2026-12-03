@@ -7,10 +7,13 @@ import {
   checkpointProgress,
   type CheckpointEntry,
   type CheckpointInput,
+  type LocalFileFingerprint,
   type NewRunCheckpoint,
   type RunCheckpoint,
 } from "./runCheckpoint";
 import { HEARTBEAT_STALE_MS } from "./runLease";
+import type { FastqInput } from "../types";
+import { formatBytes } from "./format";
 
 export type CheckpointState =
   | "queued"
@@ -97,6 +100,8 @@ export type BlockedReason = Extract<ResumeRequirement, { kind: "blocked" }>["rea
 /** What the caller found out about one checkpoint outside the planner (its panel and prior still exist). */
 export interface CheckpointFacts {
   blocked?: BlockedReason | null;
+  /** Whether the run's local-folder handle is still stored (unknown: assume it is). */
+  hasDirHandle?: boolean;
 }
 
 export interface ResumePlan {
@@ -120,10 +125,12 @@ type SourceRequirement = Exclude<ResumeRequirement, { kind: "online" } | { kind:
 type SourceNeed = SourceRequirement extends infer R ? (R extends { samples: string[] } ? Omit<R, "samples"> : never) : never;
 
 /** The requirement a remaining sample's source adds, or `null` when the checkpoint holds all it needs. */
-function sourceRequirement(input: CheckpointInput, cp: NewRunCheckpoint): SourceNeed | "online" | null {
+function sourceRequirement(input: CheckpointInput, cp: NewRunCheckpoint, facts: CheckpointFacts): SourceNeed | "online" | null {
   switch (input.kind) {
     case "local":
-      return { kind: cp.localSource === "directory-handle" ? "local-permission" : "local-reselect" };
+      return {
+        kind: cp.localSource === "directory-handle" && facts.hasDirHandle !== false ? "local-permission" : "local-reselect",
+      };
     case "basespace":
     case "gdrive":
     case "s3":
@@ -160,7 +167,7 @@ export function planResume(c: PlannableCheckpoint, env: ResumeEnv, facts: Checkp
   let needsNetwork = false;
   for (const pair of remainingPairs) {
     for (const input of [pair.r1, pair.r2]) {
-      const need = sourceRequirement(input, cp);
+      const need = sourceRequirement(input, cp, facts);
       if (need === "online") {
         needsNetwork = true;
         continue;
@@ -228,4 +235,102 @@ export function blockedMessage(reason: BlockedReason, cp: RunCheckpoint): string
     case "target-run-missing":
       return "the run it re-calls was deleted";
   }
+}
+
+/** A local FASTQ a resume couldn't find among the files it was given. */
+export interface UnboundLocalFile {
+  sample: string;
+  mate: "r1" | "r2";
+  name: string;
+  size: number;
+}
+
+/** A file with the expected name (or path) but a different size: never bound. */
+export interface SizeMismatchedLocalFile extends UnboundLocalFile {
+  actualSize: number;
+}
+
+/** What `rebindLocal` matched: live inputs for remaining samples, and what it couldn't. */
+export interface LocalRebindResult {
+  /** Remaining samples whose local mates were all found (non-local mates keep their descriptor). */
+  bound: Map<string, { r1: FastqInput; r2: FastqInput }>;
+  missing: UnboundLocalFile[];
+  sizeMismatch: SizeMismatchedLocalFile[];
+}
+
+/**
+ * Matches the files the user gave back (a folder walk or a re-selection) to a checkpoint's remaining
+ * local mates. A mate matches by relative path and size when both sides know a path, otherwise by
+ * name and size. A file with the right name or path but a different size is never bound. Completed
+ * and failed samples are ignored; each file binds at most once.
+ */
+export function rebindLocal(
+  cp: NewRunCheckpoint,
+  files: readonly File[],
+  relativePathOf: (file: File) => string | undefined = webkitPath
+): LocalRebindResult {
+  const failed = new Set(cp.failedSamples.map((f) => f.sample));
+  const used = new Set<File>();
+  const result: LocalRebindResult = { bound: new Map(), missing: [], sizeMismatch: [] };
+  const unused = (f: File) => !used.has(f);
+
+  const find = (fp: LocalFileFingerprint): File | { mismatch: number } | null => {
+    const byPath = fp.relativePath ? files.filter((f) => unused(f) && relativePathOf(f) === fp.relativePath) : [];
+    const byName = files.filter((f) => unused(f) && f.name === fp.name);
+    for (const candidates of [byPath, byName]) {
+      const hit = candidates.find((f) => f.size === fp.size);
+      if (hit) return hit;
+    }
+    const wrongSize = byPath[0] ?? byName[0];
+    return wrongSize ? { mismatch: wrongSize.size } : null;
+  };
+
+  for (const pair of cp.pairs) {
+    if (cp.completed[pair.sample] || failed.has(pair.sample)) continue;
+    const live: Partial<Record<"r1" | "r2", FastqInput>> = {};
+    const claimed: File[] = [];
+    for (const mate of ["r1", "r2"] as const) {
+      const input = pair[mate];
+      if (input.kind !== "local") {
+        live[mate] = input;
+        continue;
+      }
+      const found = find(input);
+      const unbound = { sample: pair.sample, mate, name: input.name, size: input.size };
+      if (found instanceof File) {
+        live[mate] = found;
+        used.add(found);
+        claimed.push(found);
+      } else if (found) {
+        result.sizeMismatch.push({ ...unbound, actualSize: found.mismatch });
+      } else {
+        result.missing.push(unbound);
+      }
+    }
+    if (live.r1 && live.r2) result.bound.set(pair.sample, { r1: live.r1, r2: live.r2 });
+    else for (const f of claimed) used.delete(f);
+  }
+  return result;
+}
+
+const webkitPath = (file: File): string | undefined =>
+  (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
+
+/** The rebind result as the resume card shows it, before the user confirms. */
+export function rebindSummary(result: LocalRebindResult): {
+  found: string;
+  missing: string[];
+  sizeMismatch: string[];
+  /** Nothing missing and nothing the wrong size: every remaining local sample is bound. */
+  complete: boolean;
+} {
+  const n = result.bound.size;
+  return {
+    found: `Found files for ${n} sample${n === 1 ? "" : "s"}.`,
+    missing: result.missing.map((m) => `${m.name} (sample ${m.sample}) wasn't found.`),
+    sizeMismatch: result.sizeMismatch.map(
+      (m) => `${m.name} (sample ${m.sample}) is ${formatBytes(m.actualSize)}, expected ${formatBytes(m.size)}.`
+    ),
+    complete: result.missing.length === 0 && result.sizeMismatch.length === 0,
+  };
 }

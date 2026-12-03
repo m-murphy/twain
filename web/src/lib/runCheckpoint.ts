@@ -140,8 +140,17 @@ export function fingerprintLocalFile(file: File, relativePath?: string): LocalFi
 }
 
 /** The stored form of a pair mate. The normaliser strips secrets from remote descriptors. */
-export function toCheckpointInput(input: FastqInput): CheckpointInput {
-  return isRemoteFastq(input) ? input : fingerprintLocalFile(input);
+export function toCheckpointInput(input: FastqInput, relativePathOf?: (file: File) => string | undefined): CheckpointInput {
+  return isRemoteFastq(input) ? input : fingerprintLocalFile(input, relativePathOf?.(input));
+}
+
+/** True when the pairs have local mates and every one of them has a path (came from one staged folder). */
+export function everyLocalMateHasPath(
+  pairs: readonly MatchedFastqPair[],
+  relativePathOf: (file: File) => string | undefined
+): boolean {
+  const locals = pairs.flatMap((p) => [p.r1, p.r2]).filter((m): m is File => !isRemoteFastq(m));
+  return locals.length > 0 && locals.every((f) => relativePathOf(f) !== undefined);
 }
 
 export interface NewRunCheckpointArgs {
@@ -156,6 +165,10 @@ export interface NewRunCheckpointArgs {
   options: RunOptions;
   sampleMeta: Record<string, SampleMeta>;
   sampleSheetSources?: SampleSheetSourceRef[];
+  /** Paths of staged local files inside their folder (a directory-handle walk). */
+  relativePathOf?: (file: File) => string | undefined;
+  /** The folder's directory handle is stored for this run, so local mates resume by permission. */
+  dirHandleStored?: boolean;
 }
 
 /** A fresh `new-run` checkpoint for a submitted job (nothing completed yet, stage `demux`). */
@@ -180,8 +193,8 @@ export function newRunCheckpoint(args: NewRunCheckpointArgs): NewRunCheckpoint {
       : {}),
     pairs: args.pairs.map((p) => ({
       sample: p.sample,
-      r1: toCheckpointInput(p.r1),
-      r2: toCheckpointInput(p.r2),
+      r1: toCheckpointInput(p.r1, args.relativePathOf),
+      r2: toCheckpointInput(p.r2, args.relativePathOf),
       totalBytes: p.totalBytes,
       detectedRole: p.detectedRole,
       ...(p.chemistryHint ? { chemistryHint: p.chemistryHint } : {}),
@@ -190,7 +203,7 @@ export function newRunCheckpoint(args: NewRunCheckpointArgs): NewRunCheckpoint {
     completed: {},
     failedSamples: [],
     demuxElapsedMs: 0,
-    ...(hasLocal ? { localSource: "files" as const } : {}),
+    ...(hasLocal ? { localSource: args.dirHandleStored ? ("directory-handle" as const) : ("files" as const) } : {}),
   };
 }
 

@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { rebindFromDirectoryHandle, type HandleRebindOutcome } from "../lib/localFolder";
+import type { ResumeBindings } from "../lib/runController";
 import { checkpointProgress } from "../lib/runCheckpoint";
 import {
   blockedMessage,
@@ -7,14 +9,20 @@ import {
   type ClassifiedCheckpoint,
   type ResumePlan,
 } from "../lib/runRecovery";
+import { RebindResult } from "./RebindResult";
 
 interface CheckpointViewProps {
   checkpoint: ClassifiedCheckpoint;
   onDiscard: (runId: string) => Promise<void>;
   /** What resuming needs now (re-asked when the checkpoint changes or the network comes and goes). */
   loadPlan?: (runId: string) => Promise<ResumePlan | null>;
-  /** Continues the run in this tab. Offered when nothing but the network is missing. */
-  onResume?: (runId: string) => void;
+  /** The run's stored local-folder handle (Allow access & Resume). */
+  loadDirHandle?: (runId: string) => Promise<FileSystemDirectoryHandle | undefined>;
+  /**
+   * Continues the run in this tab with what the user supplied. Offered when nothing but the network
+   * is missing, or once a requirement is met on the card (folder access).
+   */
+  onResume?: (runId: string, bindings?: ResumeBindings) => void;
 }
 
 function explanation(c: ClassifiedCheckpoint): string {
@@ -35,12 +43,15 @@ function explanation(c: ClassifiedCheckpoint): string {
 }
 
 /** The resume card for a paused, interrupted or unreadable run checkpoint. */
-export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }: CheckpointViewProps) {
+export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, loadDirHandle, onResume }: CheckpointViewProps) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [plan, setPlan] = useState<ResumePlan | null>(null);
   const [networkTick, setNetworkTick] = useState(0);
+  const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandle | undefined>(undefined);
+  const [rebind, setRebind] = useState<HandleRebindOutcome | null>(null);
+  const [allowing, setAllowing] = useState(false);
   const { chip } = checkpointStatusLabel(c);
   const cp = c.checkpoint;
   const progress = cp ? checkpointProgress(cp) : null;
@@ -69,10 +80,49 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }:
     };
   }, [loadPlan, c.runId, cp?.updatedAt, resumable, networkTick]);
 
+  const needsPermission = Boolean(plan?.requirements.some((r) => r.kind === "local-permission"));
+
+  // Load the handle ahead of the click, so the permission prompt is asked inside the user gesture.
+  useEffect(() => {
+    let live = true;
+    if (!needsPermission || !loadDirHandle) return;
+    loadDirHandle(c.runId)
+      .then((h) => live && setDirHandle(h))
+      .catch(() => live && setDirHandle(undefined));
+    return () => {
+      live = false;
+    };
+  }, [needsPermission, loadDirHandle, c.runId]);
+
   const blocked = plan?.requirements.find((r) => r.kind === "blocked");
   const waitingForNetwork = Boolean(plan?.requirements.some((r) => r.kind === "online"));
   const userSteps = plan?.requirements.filter((r) => r.kind !== "online" && r.kind !== "blocked") ?? [];
   const canResume = Boolean(onResume) && resumable && plan !== null && !blocked && userSteps.length === 0;
+  const permissionStep = userSteps.find((r) => r.kind === "local-permission");
+  // Folder access is offered when it's the only thing the user has to do.
+  const canAllowAccess =
+    Boolean(onResume) && resumable && !blocked && permissionStep !== undefined && userSteps.length === 1;
+
+  /** Re-grants read access to the stored folder, matches the remaining samples, and resumes when all are found. */
+  const allowAccess = async () => {
+    if (!cp || cp.job !== "new-run") return;
+    setAllowing(true);
+    setError(null);
+    try {
+      const handle = dirHandle ?? (await loadDirHandle?.(c.runId));
+      const outcome: HandleRebindOutcome = handle
+        ? await rebindFromDirectoryHandle(handle, cp)
+        : { status: "unreadable", error: "the folder's handle is no longer stored" };
+      if (outcome.status === "read" && outcome.result.missing.length === 0 && outcome.result.sizeMismatch.length === 0) {
+        setRebind(null);
+        onResume?.(c.runId, { inputs: outcome.result.bound });
+        return;
+      }
+      setRebind(outcome);
+    } finally {
+      setAllowing(false);
+    }
+  };
 
   const discard = async () => {
     setBusy(true);
@@ -122,12 +172,30 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }:
             ))}
           </ul>
         )}
+        {rebind && (
+          <div className="alert-banner warn" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {rebind.status === "denied" && <div>twain wasn't allowed to read the folder.</div>}
+            {rebind.status === "unreadable" && <div>twain couldn't read the folder ({rebind.error}). It may have moved.</div>}
+            {rebind.status === "read" && <RebindResult result={rebind.result} />}
+            {permissionStep && (
+              <div>
+                Your finished samples are kept. Try again, or{" "}
+                {requirementMessage({ kind: "local-reselect", samples: permissionStep.samples }).replace(/^Re-select/, "re-select")}
+              </div>
+            )}
+          </div>
+        )}
         {!blocked && waitingForNetwork && (
           <div style={{ fontSize: 13 }}>Waiting for network: the remaining ENA downloads continue once you're online.</div>
         )}
 
         {canDiscard && (
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            {canAllowAccess && !confirm && progress && (
+              <button type="button" className="btn primary sm" disabled={allowing} onClick={() => void allowAccess()}>
+                {allowing ? "Reading folder…" : `Allow access & Resume (${progress.completed}/${progress.total} done)`}
+              </button>
+            )}
             {canResume && !confirm && (
               <button type="button" className="btn primary sm" onClick={() => onResume?.(c.runId)}>
                 Resume

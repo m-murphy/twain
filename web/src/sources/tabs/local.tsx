@@ -1,11 +1,30 @@
 import { useRef, useState } from "react";
 import { FolderOpen, Upload } from "lucide-react";
+import { isAbortError } from "../../lib/abort";
+import { directoryPicker, readDirectory, type LocalFolderSelection } from "../../lib/localFolder";
 import type { FastqSourceTab, FastqSourceTabProps } from "../sourceTab";
 
-async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
-  const items = Array.from(dataTransfer.items ?? []);
-  const files: File[] = [];
+type HandleItem = DataTransferItem & { getAsFileSystemHandle?(): Promise<FileSystemHandle | null> };
 
+/**
+ * What a drop yields: a directory handle when the browser gives one for a single dropped folder
+ * (Chrome, Edge), otherwise the files from walking the dropped entries.
+ */
+async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[] | LocalFolderSelection> {
+  const items = Array.from(dataTransfer.items ?? []);
+  // Both calls must happen synchronously inside the drop event; the items go dead after it.
+  const handles = items.map((i) => (i as HandleItem).getAsFileSystemHandle?.());
+  const entries = items
+    .map((i) => i.webkitGetAsEntry?.())
+    .filter((e): e is FileSystemEntry => Boolean(e));
+  const looseFiles = Array.from(dataTransfer.files);
+
+  if (handles.length === 1 && handles[0]) {
+    const handle = await handles[0].catch(() => null);
+    if (handle?.kind === "directory") return readDirectory(handle as FileSystemDirectoryHandle);
+  }
+
+  const files: File[] = [];
   async function walkEntry(entry: FileSystemEntry): Promise<void> {
     if (entry.isFile) {
       const f = await new Promise<File>((resolve, reject) =>
@@ -24,15 +43,11 @@ async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
     }
   }
 
-  const entries = items
-    .map((i) => i.webkitGetAsEntry?.())
-    .filter((e): e is FileSystemEntry => Boolean(e));
-
   if (entries.length > 0) {
     for (const e of entries) await walkEntry(e);
     return files;
   }
-  return Array.from(dataTransfer.files);
+  return looseFiles;
 }
 
 function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
@@ -41,14 +56,37 @@ function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
   const [dragging, setDragging] = useState(false);
 
   const stage = (files: File[]) => onStage({ files, sourceLabel: "Local" });
+  const stageFolder = (folder: LocalFolderSelection) =>
+    onStage({
+      files: folder.files,
+      sourceLabel: "Local",
+      directoryHandle: folder.handle,
+      relativePaths: folder.relativePaths,
+    });
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
     try {
-      stage(await readDroppedFiles(e.dataTransfer));
+      const dropped = await readDroppedFiles(e.dataTransfer);
+      if (Array.isArray(dropped)) stage(dropped);
+      else stageFolder(dropped);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to read dropped files.");
+    }
+  };
+
+  const chooseFolder = async () => {
+    const pick = directoryPicker();
+    if (!pick) {
+      folderInputRef.current?.click();
+      return;
+    }
+    try {
+      stageFolder(await readDirectory(await pick({ mode: "read" })));
+    } catch (err) {
+      if (isAbortError(err)) return; // The user closed the picker.
+      onError(err instanceof Error ? err.message : "Failed to read the folder.");
     }
   };
 
@@ -70,7 +108,7 @@ function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
       </div>
 
       <div className="dropzone-actions">
-        <button type="button" className="btn" onClick={() => folderInputRef.current?.click()}>
+        <button type="button" className="btn" onClick={() => void chooseFolder()}>
           <FolderOpen size={14} /> Choose Folder
         </button>
         <button type="button" className="btn" onClick={() => filesInputRef.current?.click()}>

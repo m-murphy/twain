@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Layers, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
 import type { FastqMatchResult } from "../lib/fastqMatch";
+import type { LocalFolderSelection } from "../lib/localFolder";
 import { matchStagePayload, type StagePayload } from "../sources/staging";
 import { fastqSourceTabs } from "../sources/sourceTabs";
 import { formatBytes, triggerDownload } from "../lib/format";
@@ -45,6 +46,8 @@ export interface RunSubmission {
   /** Sample-sheet layers that supplied `sampleMeta` (filtered to this submission's samples). */
   sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
+  /** The folder the local pairs were staged from through a directory handle (resumable by permission). */
+  localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
 }
 
 interface NewRunViewProps {
@@ -78,6 +81,8 @@ export function NewRunView({
   const [match, setMatch] = useState<FastqMatchResult | null>(null);
   /** Plug-in id and label of the source tab the staged pairs came from. */
   const [matchSource, setMatchSource] = useState<{ id: string; label: string } | null>(null);
+  /** The staged files' folder handle and paths, when the source gave one. */
+  const [stagedFolder, setStagedFolder] = useState<Pick<LocalFolderSelection, "handle" | "relativePaths"> | null>(null);
   const [probedMeta, setProbedMeta] = useState<Record<string, FastqMeta> | null>(null);
   const [probing, setProbing] = useState(false);
   const [splitByRun, setSplitByRun] = useState(true);
@@ -195,6 +200,11 @@ export function NewRunView({
       return;
     }
     stageMatchedResult(res, { id: sourceId, label: payload.sourceLabel }, payload.suggestedRunName);
+    setStagedFolder(
+      payload.directoryHandle && payload.relativePaths
+        ? { handle: payload.directoryHandle, relativePaths: payload.relativePaths }
+        : null
+    );
     const panelId = payload.suggestedPanelId;
     if (panelId && PANEL_PRESETS.some((p) => p.id === panelId)) setPanelChoice(panelId);
   };
@@ -291,6 +301,7 @@ export function NewRunView({
             sampleMeta: slice.sampleMeta,
             sampleSheetSources: slice.sampleSheetSources,
             options: resolvedOpts,
+            ...(stagedFolder ? { localFolder: stagedFolder } : {}),
           };
         })
       : [
@@ -302,6 +313,7 @@ export function NewRunView({
             sampleMeta: allMeta,
             sampleSheetSources: allSources,
             options: resolvedOpts,
+            ...(stagedFolder ? { localFolder: stagedFolder } : {}),
           },
         ];
 
@@ -311,6 +323,7 @@ export function NewRunView({
     if (activeRunName || submissions.length > 1) {
       setMatch(null);
       setMatchSource(null);
+      setStagedFolder(null);
       setProbedMeta(null);
       stagingAbortRef.current?.abort();
       setSheetLayers([]);
