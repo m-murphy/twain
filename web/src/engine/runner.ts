@@ -6,6 +6,7 @@ import { LiveTelemetryCollector } from "../lib/liveQc";
 import { computeRunQc } from "../lib/qc";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { saveRun } from "../storage/db";
+import type { RunCheckpointSink } from "../storage/checkpointStore";
 import {
   deleteRunEvidence,
   deleteRunTempFastqs,
@@ -506,10 +507,26 @@ export interface ExecuteNewRunArgs {
   onPause?: (state: PausedState | null) => void;
   /** Defaults to the plug-in resolver directory. */
   resolvers?: ResolverRegistry;
+  /**
+   * The run's checkpoint. Patched after each sample's evidence lands or fails, flipped to `pass2`
+   * before calibrate, and removed after the record is saved (before evidence is dropped). A write
+   * that fails fails the run ("Couldn't save progress: …").
+   */
+  checkpoint?: RunCheckpointSink;
+}
+
+/** Runs a checkpoint write, turning its failure into a run failure with a clear message. */
+async function saveProgress(write: (() => Promise<void>) | undefined): Promise<void> {
+  if (!write) return;
+  try {
+    await write();
+  } catch (err) {
+    throw new Error(`Couldn't save progress: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord> {
-  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress } = args;
+  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress, checkpoint } = args;
   let pairs = args.pairs.map(normalizePairInputs);
   const startedAt = Date.now();
   const tStart = performance.now();
@@ -626,6 +643,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       signal,
       onPause: args.onPause,
       isSampleFailure: isRemoteFetchFailure,
+      onItemFailed: ({ pair }, error) =>
+        saveProgress(checkpoint && (() => checkpoint.patchFailed(pair.sample, error.message))),
       inputsOf: ({ pair }) => [pair.r1, pair.r2],
       run: async ({ pair, origIdx }, ctx) => {
         const wi = ctx.slot;
@@ -667,6 +686,17 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
             { freshPlan: ctx.freshPlan, signal: ctx.signal }
           );
           const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
+          const mates = Array.isArray(reply.mates) ? (reply.mates as DemuxMateResult[]) : undefined;
+          // The worker replies only after the `.tpe1` is flushed, so "recorded" implies "on disk".
+          await saveProgress(
+            checkpoint &&
+              (() =>
+                checkpoint.patchCompleted(pair.sample, {
+                  demux: parsed,
+                  evidenceByteLength: Number(reply.evidenceByteLength ?? parsed.evidence_bytes),
+                  ...(mates ? { mates } : {}),
+                }))
+          );
           inFlightBytes[wi] = 0;
           completedBytes += pair.totalBytes;
           evidenceBytesSoFar += parsed.evidence_bytes;
@@ -688,7 +718,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
             demuxDone === pairs.length
           );
           demuxByOrigIdx[origIdx] = parsed;
-          if (Array.isArray(reply.mates)) mateVerification[pair.sample] = reply.mates as DemuxMateResult[];
+          if (mates) mateVerification[pair.sample] = mates;
         } catch (err) {
           inFlightBytes[wi] = 0;
           telemetry.failDemux(pair.sample, wi);
@@ -720,6 +750,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     const sampleNames = pairs.map((p) => p.sample);
     const evidenceBytes = demuxSummaries.reduce((acc, s) => acc + s.evidence_bytes, 0);
     eta.finishDemux(evidenceBytes);
+    await saveProgress(checkpoint && (() => checkpoint.setStage("pass2")));
 
     // 2. Calibrate-run (two-pass streaming from OPFS)
     const calSnap = eta.updatePass2({ phase: "calibrate" });
@@ -847,7 +878,9 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     if (inputSources.length > 0) record.inputSources = inputSources;
 
     await saveRun(record);
-    // Evidence goes only once the record is saved, so a crash in between never loses the run.
+    // Record saved -> checkpoint gone -> evidence dropped: every crash point lands in a state
+    // startup recovery understands (a checkpoint next to a saved record is just cleaned up).
+    await saveProgress(checkpoint && (() => checkpoint.remove()));
     if (!options.keepEvidence) {
       await deleteRunEvidence(runId);
     }

@@ -478,6 +478,21 @@ export async function deleteTempFastq(runId: string, sample: string, mate: 1 | 2
   }
 }
 
+/** Names of the run directories under `runs/` (saved, checkpointed or orphaned). */
+export async function listRunDirIds(): Promise<string[]> {
+  const ids: string[] = [];
+  try {
+    const runsDir = await getDir(["runs"], false);
+    // @ts-expect-error values() async iterator
+    for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
+      if (entry.kind === "directory") ids.push(entry.name);
+    }
+  } catch {
+    // no runs yet
+  }
+  return ids;
+}
+
 export async function deleteRunTempFastqs(runId: string): Promise<void> {
   try {
     const runDir = await getDir(["runs", runId], false);

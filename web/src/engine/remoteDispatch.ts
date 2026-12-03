@@ -59,6 +59,8 @@ export interface DispatchOptions<T, R> {
   pauseOnUserGesture?: boolean;
   /** Extra errors thrown by `run` (besides expired/rejected credentials) that fail only the item. */
   isSampleFailure?(err: unknown): boolean;
+  /** Awaited as soon as an item fails on its own (before the other items finish). A throw aborts the dispatch. */
+  onItemFailed?(item: T, error: Error): Promise<void> | void;
   /** Backoff hooks for presign retries (tests inject a no-op sleep). */
   retry?: Omit<RetryDeps, "signal">;
   /**
@@ -176,7 +178,9 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
           continue;
         }
         if (resolving || isCredentialError(err) || opts.isSampleFailure?.(err)) {
-          results[idx] = { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
+          const error = err instanceof Error ? err : new Error(String(err));
+          results[idx] = { ok: false, error };
+          await opts.onItemFailed?.(item, error);
           continue;
         }
         throw err;
