@@ -70,6 +70,8 @@ export interface CellUpdate {
 
 export interface GridResize {
   sheetId: number;
+  /** The tab's title, for the preview. */
+  tab: string;
   dimension: "ROWS" | "COLUMNS";
   /** Rows or columns to append (Sheets `appendDimension.length`). */
   length: number;
@@ -88,6 +90,12 @@ export interface ReadyWriteBackPlan {
   unmatchedRunSamples: string[];
   /** Sheet rows (1-based) whose sample ID matches no run sample. */
   unmatchedSheetRows: { tab: string; row: number; sampleId: string }[];
+}
+
+/** A resize in the preview's words: `adds 6 columns to the end of "Plate map"`. */
+export function describeGridResize(r: GridResize): string {
+  const unit = r.dimension === "COLUMNS" ? "column" : "row";
+  return `adds ${r.length} ${unit}${r.length === 1 ? "" : "s"} to the end of "${r.tab}"`;
 }
 
 export type WriteBackPlan = ReadyWriteBackPlan | { kind: "refused"; reason: string };
@@ -237,7 +245,12 @@ function planLongTab(tab: WriteBackTab, input: WriteBackInput, byId: Map<string,
 
   const neededColumns = Math.max(...columns.values()) + 1;
   if (neededColumns > tab.grid.columnCount) {
-    plan.gridResizes.push({ sheetId: tab.sheetId, dimension: "COLUMNS", length: neededColumns - tab.grid.columnCount });
+    plan.gridResizes.push({
+      sheetId: tab.sheetId,
+      tab: tab.title,
+      dimension: "COLUMNS",
+      length: neededColumns - tab.grid.columnCount,
+    });
   }
   return plan;
 }
@@ -281,8 +294,11 @@ function planQcTab(
   }
   const gridResizes: GridResize[] = [];
   const { sheetId, grid } = input.qcTab;
-  if (neededRows > grid.rowCount) gridResizes.push({ sheetId, dimension: "ROWS", length: neededRows - grid.rowCount });
-  if (neededColumns > grid.columnCount) gridResizes.push({ sheetId, dimension: "COLUMNS", length: neededColumns - grid.columnCount });
+  const tab = TWAIN_QC_TAB;
+  if (neededRows > grid.rowCount) gridResizes.push({ sheetId, tab, dimension: "ROWS", length: neededRows - grid.rowCount });
+  if (neededColumns > grid.columnCount) {
+    gridResizes.push({ sheetId, tab, dimension: "COLUMNS", length: neededColumns - grid.columnCount });
+  }
   return { cellUpdates, gridResizes, addQcTab: null };
 }
 

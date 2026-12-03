@@ -9,7 +9,7 @@ import { describeGoogleError } from "../../lib/google/errors";
 import type { GoogleRestDeps } from "../../lib/google/rest/sheets";
 import { prepareRunWriteBack, type SpreadsheetWriteBack } from "../../lib/google/runWriteBack";
 import { googleSession } from "../../lib/google/session";
-import { TWAIN_QC_TAB } from "../../lib/google/writeBack";
+import { describeGridResize, TWAIN_QC_TAB } from "../../lib/google/writeBack";
 import { applySheetWriteBack, type WriteBackResult } from "../../lib/google/writeBackApply";
 import { GoogleConnect } from "./GoogleConnect";
 
@@ -53,6 +53,11 @@ function PlanPreview({ prepared }: { prepared: SpreadsheetWriteBack }) {
             {plan.addQcTab && `, new "${TWAIN_QC_TAB}" tab`}
           </div>
           <ListLine label="Columns to add" items={plan.columnsToAdd.map((c) => `${c.header} (${c.tab} ${c.column})`)} />
+          {plan.gridResizes.map((r) => (
+            <div key={`${r.sheetId}:${r.dimension}`} style={{ color: "var(--fg-2)" }}>
+              Resizes the sheet: {describeGridResize(r)}.
+            </div>
+          ))}
           <ListLine label="Run samples not in the sheet" items={plan.unmatchedRunSamples} />
           <ListLine
             label="Sheet rows matching no run sample"
