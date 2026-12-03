@@ -103,27 +103,75 @@ describe("twain_run.json manifest", () => {
     expect(m.sampleSheetSources).toEqual(sampleSheetSources);
   });
 
-  it("refuses to write tokens, presigned query strings or absolute local paths", async () => {
-    const leaks: Array<[string, unknown]> = [
-      ["presigned", [{ sample: "S1", provider: "presigned", mates: [], attributes: { url: "https://b.s3.amazonaws.com/k?X-Amz-Signature=abc" } }]],
-      ["token", [{ sample: "S1", provider: "basespace", mates: [], attributes: { access_token: "x" } }]],
-      ["bearer", [{ sample: "S1", provider: "s3", mates: [], attributes: { h: "Authorization: Bearer abc" } }]],
-      ["posix path", [{ sample: "S1", provider: "local", mates: [{ mate: 1, name: "/Users/me/data/S1_R1.fastq.gz" }], attributes: {} }]],
-      ["windows path", [{ sample: "S1", provider: "local", mates: [{ mate: 1, name: "C:\\data\\S1_R1.fastq.gz" }], attributes: {} }]],
-      ["file uri", [{ sample: "S1", provider: "local", mates: [{ mate: 1, name: "S1", uri: "file:///home/me/S1.fq" }], attributes: {} }]],
+  it("redacts tokens, presigned query strings and absolute local paths instead of failing", async () => {
+    const inputSources = [
+      {
+        sample: "S1",
+        provider: "local",
+        mates: [
+          { mate: 1, name: "/Users/me/data/S1_R1.fastq.gz", bytes: 1, bytesVerified: false, md5Verified: false },
+          { mate: 2, name: "C:\\data\\S1_R2.fastq.gz", bytes: 1, uri: "file:///home/me/S1.fq", bytesVerified: false, md5Verified: false },
+        ],
+        attributes: {
+          url: "https://b.s3.amazonaws.com/k?X-Amz-Signature=SIGSECRET&X-Amz-Credential=CREDSECRET",
+          access_token: "TOKSECRET",
+          h: "Authorization: Bearer BEARERSECRET",
+          project_id: "P1",
+        },
+      },
+      {
+        sample: "S2",
+        provider: "s3",
+        mates: [
+          { mate: 1, name: "S2_R1.fq", bytes: 1, uri: "s3://bucket/S2_R1.fq?versionId=QSECRET", bytesVerified: false, md5Verified: false },
+        ],
+        attributes: {},
+      },
     ];
-    for (const [label, inputSources] of leaks) {
-      const run = { ...fixtureRun(), inputSources } as unknown as RunRecord;
-      await expect(readManifest(bundle(run).entries), label).rejects.toThrow(/twain_run\.json/);
-    }
+    const sampleSheetSources = [
+      { kind: "gsheets", label: "Sheet", rowsMatched: 1, sourceRef: { link: "https://docs.example/d?access_token=REFSECRET", tab: "A" } },
+    ];
+    const failedSamples = [{ sample: "S3", error: "S3_R1.fq: HTTP 404 (https://x.example/f?sig=ERRSECRET)" }];
+    const run = { ...fixtureRun(), inputSources, sampleSheetSources, failedSamples } as unknown as RunRecord;
+    const { text, manifest } = await readManifest(bundle(run).entries);
+    for (const secret of ["SECRET", "/Users/me", "C:\\", "file:", "?"]) expect(text, secret).not.toContain(secret);
+    const m = manifest.run as unknown as {
+      inputSources: Array<{ mates: Array<{ name: string; uri?: string }>; attributes: Record<string, string> }>;
+      sampleSheetSources: Array<{ sourceRef: Record<string, string> }>;
+      failedSamples: Array<{ error: string }>;
+    };
+    expect(m.inputSources[0]!.mates.map((x) => x.name)).toEqual(["S1_R1.fastq.gz", "S1_R2.fastq.gz"]);
+    expect(m.inputSources[0]!.mates[1]).not.toHaveProperty("uri");
+    expect(m.inputSources[0]!.attributes).toEqual({ url: "https://b.s3.amazonaws.com/k", project_id: "P1" });
+    expect(m.inputSources[1]!.mates[0]!.uri).toBe("s3://bucket/S2_R1.fq");
+    expect(m.sampleSheetSources[0]!.sourceRef).toEqual({ link: "https://docs.example/d", tab: "A" });
+    expect(m.failedSamples[0]!.error).toMatch(/^S3_R1\.fq: HTTP 404 \(https:\/\/x\.example\/f/);
   });
 });
 
-describe("twain_run.json secret guard", () => {
-  it("rejects credential-named fields but allows samples with any name", async () => {
-    const tokenField = { ...fixtureRun(), inputSources: [{ sample: "S1", accessToken: "abc" }] } as unknown as RunRecord;
-    await expect(readManifest(bundle(tokenField).entries)).rejects.toThrow(/credential field/);
+describe("twain_run.json with benign names", () => {
+  it("never fails, and keeps sample names and labels as written", async () => {
+    const names = ["token=1", "Authorization", "/plate-7", "Bearer of news", "Token"];
+    const run = fixtureRun({
+      name: "Signature=run",
+      sampleNames: names,
+      sampleMeta: Object.fromEntries(names.map((n) => [n, { sample: n, project: "access_token study" }])),
+      sampleSheetSources: [{ kind: "manual-upload", label: "/Authorization token=.csv", rowsMatched: 2 }],
+    });
+    const { manifest } = await readManifest(bundle(run).entries);
+    expect(manifest.run.name).toBe("Signature=run");
+    expect(manifest.run.sampleNames).toEqual(names);
+    expect(Object.keys(manifest.run.sampleMeta)).toEqual(names);
+    expect(manifest.run.sampleMeta["token=1"]!.project).toBe("access_token study");
+    expect(manifest.run.sampleSheetSources![0]!.label).toBe("/Authorization token=.csv");
+  });
+
+  it("drops credential-named fields but keeps samples with any name", async () => {
+    const tokenField = { ...fixtureRun(), inputSources: [{ sample: "S1", accessToken: "abc", mates: [], attributes: {} }] } as unknown as RunRecord;
+    const { text } = await readManifest(bundle(tokenField).entries);
+    expect(text).not.toContain("accessToken");
     const oddSample = fixtureRun({ sampleMeta: { Token: { sample: "Token" } } });
-    await expect(readManifest(bundle(oddSample).entries)).resolves.toBeTruthy();
+    const { manifest } = await readManifest(bundle(oddSample).entries);
+    expect(manifest.run.sampleMeta.Token).toEqual({ sample: "Token" });
   });
 });

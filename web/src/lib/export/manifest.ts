@@ -1,7 +1,8 @@
 import type { QcProfile } from "../qcThresholds";
 import type { BuildInfo } from "../version";
 import { safeFileKey } from "../../storage/opfs";
-import { containsSecret, isLocalPath, isUrlWithQuery } from "../secrets";
+import { scrubUrls } from "../remote/fetchPlan";
+import { containsSecret, isLocalPath } from "../secrets";
 import type { RunImportOrigin, RunOutputIndex, RunRecord } from "../../types";
 
 export const RUN_MANIFEST_FILE = "twain_run.json";
@@ -39,19 +40,17 @@ export interface RunManifest {
   files: RunManifestFile[];
 }
 
-const DEVICE_LOCAL_FIELDS = [
-  "id",
-  "telemetry",
-  "outputs",
-  "exports",
-  "hasEvidenceCache",
-  "evidenceBytes",
-] as const;
-
 export function toManifestRun(run: RunRecord): ManifestRun {
-  const copy: Record<string, unknown> = { ...run };
-  for (const field of DEVICE_LOCAL_FIELDS) delete copy[field];
-  return copy as unknown as ManifestRun;
+  const {
+    id: _id,
+    telemetry: _telemetry,
+    outputs: _outputs,
+    exports: _exports,
+    hasEvidenceCache: _hasEvidenceCache,
+    evidenceBytes: _evidenceBytes,
+    ...shared
+  } = run;
+  return shared;
 }
 
 export interface BuildRunManifestInput {
@@ -63,9 +62,12 @@ export interface BuildRunManifestInput {
   build: Pick<BuildInfo, "appVersion" | "engineVersion" | "commit">;
 }
 
-/** Builds and checks `twain_run.json`. Throws if any value looks like a secret or a local path. */
+/**
+ * Builds `twain_run.json`. The run is redacted (see `redactManifestRun`) rather than checked, so an
+ * export never fails because a sample or file happens to be called something like "token=".
+ */
 export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
-  const manifest: RunManifest = {
+  return {
     schemaVersion: RUN_MANIFEST_SCHEMA_VERSION,
     app: {
       appVersion: input.build.appVersion,
@@ -80,11 +82,9 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
       name: input.profile.name,
       thresholds: input.profile.thresholds,
     },
-    run: toManifestRun(input.run),
+    run: redactManifestRun(toManifestRun(input.run)),
     files: input.files,
   };
-  assertSecretFree(manifest);
-  return manifest;
 }
 
 const SECRET_KEY =
@@ -93,35 +93,54 @@ const SECRET_KEY =
 const DATA_KEYED_PATHS: ReadonlySet<string> = new Set(["$.run.sampleMeta"]);
 
 /**
- * Throws if a value contains something that must never be shared in an export:
- * tokens, credentials, presigned query strings, or absolute local paths.
+ * Fields that hold URLs, locators or provider references. A value there that carries a credential
+ * or names a local path is dropped. Paths use `[]` for any array index.
  */
-export function assertSecretFree(
-  value: unknown,
-  where = "$",
-  dataKeyedPaths: ReadonlySet<string> = DATA_KEYED_PATHS
-): void {
-  if (typeof value === "string") {
-    if (containsSecret(value) || isUrlWithQuery(value)) {
-      throw new Error(`twain_run.json: refusing to export a credential or signed URL at ${where}`);
-    }
-    if (isLocalPath(value)) {
-      throw new Error(`twain_run.json: refusing to export an absolute local path at ${where}`);
-    }
-    return;
+const LINK_FIELDS = ["$.run.inputSources[].mates[].uri", "$.run.importedFrom.locator"];
+const LINK_SUBTREES = ["$.run.inputSources[].attributes.", "$.run.sampleSheetSources[].sourceRef"];
+/** File names: an absolute path is cut down to its base name. */
+const FILE_NAME_FIELDS = ["$.run.inputSources[].mates[].name"];
+
+const baseName = (path: string) => path.split(/[\\/]/).pop() ?? "";
+
+/** Returns the redacted string, or `undefined` to drop it. */
+function redactString(value: string, path: string): string | undefined {
+  // Query strings and fragments are where presigned signatures live: strip them everywhere.
+  const scrubbed = scrubUrls(value);
+  if (LINK_FIELDS.includes(path) || LINK_SUBTREES.some((prefix) => path.startsWith(prefix))) {
+    return containsSecret(scrubbed) || isLocalPath(scrubbed) ? undefined : scrubbed;
   }
+  if (FILE_NAME_FIELDS.includes(path) && isLocalPath(scrubbed)) return baseName(scrubbed);
+  return scrubbed;
+}
+
+function redactValue(value: unknown, path: string): unknown {
+  if (typeof value === "string") return redactString(value, path);
   if (Array.isArray(value)) {
-    value.forEach((v, i) => assertSecretFree(v, `${where}[${i}]`, dataKeyedPaths));
-    return;
+    return value.map((v) => redactValue(v, `${path}[]`)).filter((v) => v !== undefined);
   }
   if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
     for (const [key, v] of Object.entries(value)) {
-      if (!dataKeyedPaths.has(where) && SECRET_KEY.test(key)) {
-        throw new Error(`twain_run.json: refusing to export a credential field at ${where}.${key}`);
-      }
-      assertSecretFree(v, `${where}.${key}`, dataKeyedPaths);
+      const dataKeyed = DATA_KEYED_PATHS.has(path);
+      if (!dataKeyed && SECRET_KEY.test(key)) continue;
+      const redacted = redactValue(v, dataKeyed ? `${path}.*` : `${path}.${key}`);
+      if (redacted !== undefined) out[key] = redacted;
     }
+    return out;
   }
+  return value;
+}
+
+/**
+ * Makes a run safe to share. Everywhere: credential-named fields are dropped and URLs lose their
+ * query string and fragment. In link fields (input-source URIs and attributes, import locators,
+ * sample-sheet source references) a value that still carries a credential, or names a local path,
+ * is dropped; an input file name given as an absolute path keeps only its base name. Names, labels
+ * and other free text are otherwise kept as written.
+ */
+export function redactManifestRun(run: ManifestRun): ManifestRun {
+  return redactValue(run, "$.run") as ManifestRun;
 }
 
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
