@@ -16,7 +16,7 @@ import {
   type MatchedFastqPair,
   type RunRecord,
 } from "../src/types";
-import { newRunCheckpoint, type CheckpointEntry } from "../src/lib/runCheckpoint";
+import { newRunCheckpoint, type CheckpointEntry, type CheckpointPair, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import type { CheckpointStore } from "../src/storage/checkpointStore";
 
 const outputs = new Map<string, string>();
@@ -530,5 +530,171 @@ describe("run checkpoint", () => {
     };
     await expect(startRun(store)).rejects.toThrow(/Couldn't save progress: QuotaExceededError/);
     expect(vi.mocked(db.saveRun)).not.toHaveBeenCalled();
+  });
+});
+
+describe("resuming a checkpoint in Pass 2", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 500,
+  });
+  const accs = ["SRR1", "SRR2", "SRR3", "SRR4"];
+  const pairs = accs.map((a) => pair(a, ena(a, 1), ena(a, 2)));
+  const mates = [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false }));
+  const enaRegistry = buildResolverRegistry([createEnaResolver()]);
+  const failSRR3 = async (msg: Msg) => {
+    if (msg.sample === "SRR3") {
+      const message = "SRR3_1.fastq.gz: HTTP 404";
+      return { ok: false, error: message, errorInfo: { message, errorName: "RemoteFetchError" } };
+    }
+    return { ok: true, summaryJson: JSON.stringify({ ...SUMMARY, input_pairs: Number(String(msg.sample).slice(3)) }), evidenceByteLength: 100, mates };
+  };
+
+  /** Runs to the start of Pass 2, crashes at calibrate, and returns the checkpoint left behind. */
+  async function crashAtCalibrate(keepEvidence = true): Promise<NewRunCheckpoint> {
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_r", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options: { ...options, keepEvidence }, sampleMeta: {},
+      })
+    );
+    demuxOverride = failSRR3;
+    let calibrate = false;
+    const worker = FakeWorker.prototype.postMessage;
+    vi.spyOn(FakeWorker.prototype, "postMessage").mockImplementation(function (this: FakeWorker, msg: Msg) {
+      if (msg.type === "calibrate" && !calibrate) {
+        calibrate = true;
+        this.onmessage?.({ data: { id: msg.id, ok: false, error: "tab closed" } });
+        return;
+      }
+      worker.call(this, msg);
+    });
+    await expect(
+      executeNewRun({
+        runId: "run_r", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+        options: { ...options, keepEvidence, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
+        checkpoint: checkpointSink(store, "run_r"),
+      })
+    ).rejects.toThrow(/tab closed/);
+    vi.mocked(FakeWorker.prototype.postMessage).mockRestore();
+    const e = await store.get("run_r");
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    return e.checkpoint;
+  }
+
+  function resumeFrom(cp: NewRunCheckpoint, extra: Partial<Parameters<typeof executeNewRun>[0]> = {}) {
+    return executeNewRun({
+      runId: cp.runId, runName: cp.runName, pairs: cp.pairs, panel, prior: null, sampleMeta: cp.sampleMeta,
+      options: { ...cp.options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
+      resume: { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs },
+      ...extra,
+    });
+  }
+
+  it("sends no demux messages and saves a record shaped like an uninterrupted run", async () => {
+    demuxOverride = failSRR3;
+    const uninterrupted = await executeNewRun({
+      runId: "run_r", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
+    });
+
+    const cp = await crashAtCalibrate();
+    expect(cp.stage).toBe("pass2");
+    workerMessages = [];
+    const resumed = await resumeFrom({ ...cp, demuxElapsedMs: 5000 });
+
+    expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
+    expect(workerMessages.some((m) => m.type === "calibrate")).toBe(true);
+    expect(resumed.id).toBe("run_r");
+    expect(resumed.sampleNames).toEqual(["SRR1", "SRR2", "SRR4"]);
+    expect(resumed.sampleNames).toEqual(uninterrupted.sampleNames);
+    expect(resumed.demuxSummaries).toEqual(uninterrupted.demuxSummaries);
+    expect(resumed.inputSources).toEqual(uninterrupted.inputSources);
+    expect(resumed.failedSamples).toEqual(uninterrupted.failedSamples);
+    expect(resumed.failedSamples).toEqual([{ sample: "SRR3", error: expect.stringContaining("HTTP 404") }]);
+    expect(resumed.timingsMs.demux).toBeGreaterThanOrEqual(5000);
+    expect(resumed.timingsMs.demux).toBeLessThan(5000 + 1000);
+  });
+
+  it("reports the resume on progress and records the summed demux time when entering Pass 2", async () => {
+    const cp = await crashAtCalibrate();
+    const store = createMemoryCheckpointStore();
+    await store.put({ ...cp, demuxElapsedMs: 5000 });
+    const seen: ActiveRunProgress[] = [];
+    let atPass2: CheckpointEntry | undefined;
+    const sink = checkpointSink(store, cp.runId);
+    await resumeFrom({ ...cp, demuxElapsedMs: 5000 }, {
+      onProgress: (p) => seen.push(p),
+      checkpoint: { ...sink, setStage: async (stage, ms) => { await sink.setStage(stage, ms); atPass2 = await store.get(cp.runId); } },
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((p) => p.resumed?.completed === 3 && p.resumed.total === 4)).toBe(true);
+    expect(seen.some((p) => p.phase === "demux")).toBe(false);
+    expect(atPass2?.ok && atPass2.checkpoint.job === "new-run" && atPass2.checkpoint.demuxElapsedMs).toBeGreaterThanOrEqual(5000);
+  });
+
+  it("with keepEvidence off, saves the record, then removes the checkpoint, then deletes the evidence", async () => {
+    const cp = await crashAtCalibrate(false);
+    const store = createMemoryCheckpointStore();
+    await store.put(cp);
+    vi.mocked(db.saveRun).mockImplementationOnce(async () => void eventLog.push("saveRun"));
+    vi.mocked(opfs.deleteRunEvidence).mockImplementationOnce(async () => void eventLog.push("deleteRunEvidence"));
+    const sink = checkpointSink(store, cp.runId);
+    eventLog = [];
+    await resumeFrom(cp, { checkpoint: { ...sink, remove: async () => { eventLog.push("checkpoint:remove"); await sink.remove(); } } });
+    expect(eventLog.filter((e) => !e.startsWith("worker:"))).toEqual(["saveRun", "checkpoint:remove", "deleteRunEvidence"]);
+    expect(await store.get(cp.runId)).toBeUndefined();
+  });
+
+  it("finishes a Pass 2 checkpoint from any source without credentials, links or files", async () => {
+    const local = (name: string) => ({ kind: "local" as const, name, size: 3, lastModified: 1 });
+    const stored: CheckpointPair[] = [
+      { sample: "L1", r1: local("L1_R1.fastq.gz"), r2: local("L1_R2.fastq.gz"), totalBytes: 6, detectedRole: "sample" },
+      { sample: "B1", r1: bs("11", "B1_R1.fastq.gz"), r2: bs("12", "B1_R2.fastq.gz"), totalBytes: 1998, detectedRole: "sample" },
+      ...(["1", "2"] as const).map((n) => ({ sample: `G${n}`, totalBytes: 2, detectedRole: "sample" as const,
+        r1: { kind: "gdrive" as const, fileId: `g${n}a`, name: `G${n}_R1.fastq.gz`, size: 1 },
+        r2: { kind: "gdrive" as const, fileId: `g${n}b`, name: `G${n}_R2.fastq.gz`, size: 1 } })),
+      { sample: "S1", totalBytes: 2, detectedRole: "sample",
+        r1: { kind: "s3", connectionId: "c1", endpointHost: "s3.example", bucket: "b", key: "k/S1_R1.fastq.gz", region: "us-east-1", addressing: "path", name: "S1_R1.fastq.gz", size: 1 },
+        r2: { kind: "s3", connectionId: "c1", endpointHost: "s3.example", bucket: "b", key: "k/S1_R2.fastq.gz", region: "us-east-1", addressing: "path", name: "S1_R2.fastq.gz", size: 1 } },
+      { sample: "P1", totalBytes: 2, detectedRole: "sample",
+        r1: { kind: "presigned", linkId: "link_gone1", displayUrl: "https://x.example/P1_R1.fastq.gz", name: "P1_R1.fastq.gz", size: 1 },
+        r2: { kind: "presigned", linkId: "link_gone2", displayUrl: "https://x.example/P1_R2.fastq.gz", name: "P1_R2.fastq.gz", size: 1 } },
+    ];
+    const completed = Object.fromEntries(
+      stored.map((p) => [p.sample, { demux: { ...SUMMARY, sample: p.sample }, evidenceByteLength: 100 }])
+    ) as NewRunCheckpoint["completed"];
+    const record = await executeNewRun({
+      runId: "run_any", runName: "Any", pairs: stored, panel, prior: null, sampleMeta: {},
+      options, onProgress: () => {},
+      resume: { completed, failedSamples: [{ sample: "G2", error: "HTTP 403" }], demuxElapsedMs: 10 },
+    });
+    expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
+    expect(record.sampleNames).toEqual(["L1", "B1", "G1", "S1", "P1"]);
+    expect(record.failedSamples).toEqual([{ sample: "G2", error: "HTTP 403" }]);
+    expect(record.inputSources?.map((s) => [s.sample, s.provider, s.mates[0]!.uri ?? null])).toEqual([
+      ["L1", "local", null],
+      ["B1", "basespace", "basespace://files/11"],
+      ["G1", "gdrive", "gdrive://files/g1a"],
+      ["S1", "s3", "s3://b/k/S1_R1.fastq.gz"],
+      ["P1", "presigned", "https://x.example/P1_R1.fastq.gz"],
+    ]);
+  });
+
+  it("refuses a remaining sample it has no FASTQ for", async () => {
+    const local = { kind: "local" as const, name: "x", size: 1, lastModified: 1 };
+    await expect(
+      executeNewRun({
+        runId: "run_x", runName: "X", panel, prior: null, sampleMeta: {}, options, onProgress: () => {},
+        pairs: [{ sample: "L1", r1: local, r2: local, totalBytes: 2, detectedRole: "sample" }],
+        resume: { completed: {}, failedSamples: [], demuxElapsedMs: 0 },
+      })
+    ).rejects.toThrow(/No FASTQ inputs for remaining sample L1/);
   });
 });

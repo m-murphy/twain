@@ -8,6 +8,7 @@ import {
   evaluateLiveAlerts,
 } from "../lib/liveQc";
 import { median, naturalCompare } from "../lib/qc";
+import { resumedChip } from "../lib/runRecovery";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import type {
@@ -693,6 +694,7 @@ export function RunProgressView({
                 <span className="live-pulse-dot" />
                 <span className="page-title">{progress.runName}</span>
                 <span className="pill brand">{phaseBadgeText(progress.phase, telemetry.isRecall)}</span>
+                {resumedChip(progress.resumed) && <span className="pill">{resumedChip(progress.resumed)}</span>}
               </div>
               <div className="actions-wrap">
                 <span className="mono" style={{ fontSize: 12, color: "var(--fg-2)" }}>

@@ -88,6 +88,7 @@ function tabOver(store: MemoryCheckpointStore, locks: ReturnType<ReturnType<type
     runNewRun: runner.run,
     files: opfs,
     savedRunIds: async () => new Set([...saved, ...runner.saved]),
+    resolveRun: async () => ({ panel, prior: null }),
   };
   return { controller: createRunController(deps), runner };
 }
@@ -279,5 +280,108 @@ describe("startup recovery", () => {
     expect((await controller.checkpointRunIds()).sort()).toEqual(["run_bad", "run_k"]);
     await opfs.sweepOrphanedTwainStorage([], [], await controller.checkpointRunIds());
     expect(fs.list("twain-pwa/runs/run_k/evidence")).toEqual(["S1.tpe1"]);
+  });
+});
+
+describe("auto-resuming interrupted Pass 2 runs", () => {
+  /** Starts a run in a tab, finishes Pass 1 for both samples (evidence on disk), then kills the tab. */
+  async function interruptInPass2(store: MemoryCheckpointStore, registry: ReturnType<typeof memoryLockRegistry>, runId: string) {
+    const locks = registry.tab();
+    const tab = tabOver(store, locks);
+    void tab.controller.startNewRun(job(runId), { onProgress: () => {} });
+    await tick();
+    const sink = tab.runner.calls[0]!.args.checkpoint!;
+    for (const s of ["S1", "S2"]) {
+      fs.put(`twain-pwa/runs/${runId}/evidence/${s}.tpe1`, new Uint8Array(9));
+      await sink.patchCompleted(s, { demux: demux(s), evidenceByteLength: 9 });
+    }
+    await sink.setStage("pass2", 1234);
+    locks.kill();
+  }
+
+  it("resumes straight into Pass 2 with the run's ID, stored pairs and earlier progress", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass2(store, registry, "run_p2");
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    await controller.recover();
+    expect(await controller.autoResumable()).toEqual(["run_p2"]);
+    const done = controller.resume("run_p2", { onProgress: () => {} });
+    await tick();
+
+    const args = runner.calls[0]!.args;
+    expect(args.runId).toBe("run_p2");
+    expect(args.pairs.map((p) => p.sample)).toEqual(["S1", "S2"]);
+    expect(args.pairs[0]!.r1).toEqual({ kind: "local", name: "S1_R1.fastq.gz", size: 3, lastModified: 11 });
+    expect(args.resume).toEqual({
+      completed: {
+        S1: { demux: expect.objectContaining({ sample: "S1", evidence_bytes: 9 }), evidenceByteLength: 9 },
+        S2: { demux: expect.objectContaining({ sample: "S2", evidence_bytes: 9 }), evidenceByteLength: 9 },
+      },
+      failedSamples: [],
+      demuxElapsedMs: 1234,
+    });
+    expect(args.options.keepEvidence).toBe(false);
+    expect(registry.heldNames()).toEqual(["twain-run:run_p2"]);
+
+    await runner.calls[0]!.finish();
+    expect(await done).toEqual({ status: "completed", record: record("run_p2") });
+    expect(await store.get("run_p2")).toBeUndefined();
+    expect(registry.heldNames()).toEqual([]);
+  });
+
+  it("a missing or short .tpe1 sends its sample back to Pass 1 instead of resuming into Pass 2", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass2(store, registry, "run_torn");
+    fs.put("twain-pwa/runs/run_torn/evidence/S2.tpe1", new Uint8Array(4));
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    const outcome = await controller.resume("run_torn", { onProgress: () => {} });
+
+    expect(runner.calls).toEqual([]);
+    expect(outcome).toMatchObject({ status: "needs-input", plan: { remaining: ["S2"], auto: false } });
+    const cp = await stored(store, "run_torn");
+    expect(cp).toMatchObject({ stage: "demux", status: "active" });
+    expect(cp?.job === "new-run" && Object.keys(cp.completed)).toEqual(["S1"]);
+    expect(await controller.autoResumable()).toEqual([]);
+    expect((await controller.list())[0]).toMatchObject({ runId: "run_torn", state: "interrupted" });
+    expect(registry.heldNames()).toEqual([]);
+  });
+
+  it("runs several eligible checkpoints one at a time, oldest first", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    vi.setSystemTime(2_000);
+    await interruptInPass2(store, registry, "run_new");
+    vi.setSystemTime(1_000);
+    await interruptInPass2(store, registry, "run_old");
+    vi.useRealTimers();
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    const order = await controller.autoResumable();
+    expect(order).toEqual(["run_old", "run_new"]);
+    const results = order.map((id) => controller.resume(id, { onProgress: () => {} }));
+    await tick();
+    expect(runner.calls.map((c) => c.args.runId)).toEqual(["run_old"]);
+    await runner.calls[0]!.finish();
+    await tick();
+    await tick();
+    expect(runner.calls.map((c) => c.args.runId)).toEqual(["run_old", "run_new"]);
+    await runner.calls[1]!.finish();
+    expect((await Promise.all(results)).map((r) => r.status)).toEqual(["completed", "completed"]);
+  });
+
+  it("won't resume a run another tab is executing", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab1 = tabOver(store, registry.tab());
+    void tab1.controller.startNewRun(job("run_live"), { onProgress: () => {} });
+    await tick();
+    const tab2 = tabOver(store, registry.tab());
+    expect(await tab2.controller.autoResumable()).toEqual([]);
+    await expect(tab2.controller.resume("run_live", { onProgress: () => {} })).rejects.toThrow(/another tab/);
   });
 });

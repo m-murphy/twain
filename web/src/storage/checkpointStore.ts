@@ -26,7 +26,8 @@ export interface CheckpointStore {
   delete(runId: string): Promise<void>;
   patchCompleted(runId: string, sample: string, done: CompletedSample): Promise<void>;
   patchFailed(runId: string, sample: string, error: string): Promise<void>;
-  setStage(runId: string, stage: CheckpointStage): Promise<void>;
+  /** `demuxElapsedMs` (summed across sessions) is recorded alongside, when given. */
+  setStage(runId: string, stage: CheckpointStage, demuxElapsedMs?: number): Promise<void>;
   setStatus(runId: string, status: CheckpointStatus): Promise<void>;
   /** Rewrites `updatedAt` (the heartbeat when Web Locks are missing). */
   touch(runId: string): Promise<void>;
@@ -64,7 +65,8 @@ export function applyPatch(runId: string, raw: unknown, patch: CheckpointPatch, 
 export const patches = {
   completed: (sample: string, done: CompletedSample): CheckpointPatch => (cp, now) => withCompleted(cp, sample, done, now),
   failed: (sample: string, error: string): CheckpointPatch => (cp, now) => withFailed(cp, sample, error, now),
-  stage: (stage: CheckpointStage): CheckpointPatch => (cp, now) => withStage(cp, stage, now),
+  stage: (stage: CheckpointStage, demuxElapsedMs?: number): CheckpointPatch => (cp, now) =>
+    withStage(cp, stage, now, demuxElapsedMs),
   status: (status: CheckpointStatus): CheckpointPatch => (cp, now) => withStatus(cp, status, now),
   touch: (): CheckpointPatch => (cp, now) => ({ ...cp, updatedAt: now }),
 };
@@ -101,7 +103,7 @@ export function createMemoryCheckpointStore(opts: { now?: () => number } = {}): 
     },
     patchCompleted: (runId, sample, done) => patch(runId, patches.completed(sample, done)),
     patchFailed: (runId, sample, error) => patch(runId, patches.failed(sample, error)),
-    setStage: (runId, stage) => patch(runId, patches.stage(stage)),
+    setStage: (runId, stage, demuxElapsedMs) => patch(runId, patches.stage(stage, demuxElapsedMs)),
     setStatus: (runId, status) => patch(runId, patches.status(status)),
     touch: (runId) => patch(runId, patches.touch()),
     async putDirHandle(runId, handle) {
@@ -120,7 +122,7 @@ export function createMemoryCheckpointStore(opts: { now?: () => number } = {}): 
 export interface RunCheckpointSink {
   patchCompleted(sample: string, done: CompletedSample): Promise<void>;
   patchFailed(sample: string, error: string): Promise<void>;
-  setStage(stage: CheckpointStage): Promise<void>;
+  setStage(stage: CheckpointStage, demuxElapsedMs?: number): Promise<void>;
   /** Called once the run record is saved and before evidence is dropped. */
   remove(): Promise<void>;
 }
@@ -129,7 +131,7 @@ export function checkpointSink(store: CheckpointStore, runId: string): RunCheckp
   return {
     patchCompleted: (sample, done) => store.patchCompleted(runId, sample, done),
     patchFailed: (sample, error) => store.patchFailed(runId, sample, error),
-    setStage: (stage) => store.setStage(runId, stage),
+    setStage: (stage, demuxElapsedMs) => store.setStage(runId, stage, demuxElapsedMs),
     remove: () => store.delete(runId),
   };
 }

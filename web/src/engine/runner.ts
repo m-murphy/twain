@@ -7,6 +7,7 @@ import { computeRunQc } from "../lib/qc";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { saveRun } from "../storage/db";
 import type { RunCheckpointSink } from "../storage/checkpointStore";
+import type { FailedSample, ResumablePair, RunResume } from "../lib/runCheckpoint";
 import {
   deleteRunEvidence,
   deleteRunTempFastqs,
@@ -190,9 +191,15 @@ function workerError(reply: WorkerResultReply): Error {
 }
 
 /** Drops legacy secret fields (BaseSpace `accessToken`) from any remote inputs before dispatch. */
-function normalizePairInputs(pair: MatchedFastqPair): MatchedFastqPair {
-  const norm = (x: FastqInput) => (isRemoteFastq(x) ? normalizeRemoteFastq(x) : x);
+function normalizePairInputs<P extends ResumablePair>(pair: P): P {
+  const norm = <T>(x: T): T => (isRemoteFastq(x) ? (normalizeRemoteFastq(x) as T) : x);
   return { ...pair, r1: norm(pair.r1), r2: norm(pair.r2) };
+}
+
+/** A pair whose mates can be read: a local `File` or a remote descriptor (not a stored fingerprint). */
+function isDispatchable(pair: ResumablePair): pair is MatchedFastqPair {
+  const live = (x: unknown) => isRemoteFastq(x) || (typeof File !== "undefined" && x instanceof File);
+  return live(pair.r1) && live(pair.r2);
 }
 
 /** Remote download failures (sanitised, already retried) fail only their sample. */
@@ -494,7 +501,11 @@ export interface ExecuteNewRunArgs {
   /** Minted by the caller (`newRunId()`); the saved record and every OPFS path use it. */
   runId: string;
   runName: string;
-  pairs: MatchedFastqPair[];
+  /**
+   * Every sample in staging order (the record's sample order). On a resume, samples `resume`
+   * already completed or failed may be the checkpoint's stored pairs; the rest need live inputs.
+   */
+  pairs: ResumablePair[];
   panel: MergedPanelPayload;
   prior: PriorDbRecord | null;
   sampleMeta: Record<string, SampleMeta>;
@@ -513,6 +524,12 @@ export interface ExecuteNewRunArgs {
    * that fails fails the run ("Couldn't save progress: …").
    */
   checkpoint?: RunCheckpointSink;
+  /**
+   * Continues a checkpointed run: completed samples aren't dispatched (their summaries, evidence and
+   * provenance carry over), earlier failures stay failed, and earlier demux time is added. With
+   * nothing left to dispatch the run goes straight to calibrate.
+   */
+  resume?: RunResume;
 }
 
 /** Runs a checkpoint write, turning its failure into a run failure with a clear message. */
@@ -526,28 +543,40 @@ async function saveProgress(write: (() => Promise<void>) | undefined): Promise<v
 }
 
 export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord> {
-  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress, checkpoint } = args;
-  let pairs = args.pairs.map(normalizePairInputs);
+  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress, checkpoint, resume } = args;
+  const allPairs = args.pairs.map(normalizePairInputs);
+  const carriedFailures = new Map((resume?.failedSamples ?? []).map((f) => [f.sample, f.error]));
+  const carriedDone = (sample: string) => !carriedFailures.has(sample) && Boolean(resume?.completed[sample]);
+  // Earlier failures aren't retried; they're merged back into `failedSamples` at the end.
+  const candidatePairs = allPairs.filter((p) => !carriedFailures.has(p.sample));
+  const toDispatch = candidatePairs.filter((p) => !carriedDone(p.sample));
+  for (const p of toDispatch) {
+    if (!isDispatchable(p)) throw new Error(`No FASTQ inputs for remaining sample ${p.sample}.`);
+  }
+  const pending = toDispatch as MatchedFastqPair[];
+  const resumedFrom = resume
+    ? { completed: candidatePairs.length - pending.length, total: allPairs.length }
+    : undefined;
   const startedAt = Date.now();
   const tStart = performance.now();
   await requestPersistentStorage();
 
-  const workerCount = Math.min(Math.max(1, options.workers), Math.max(1, pairs.length));
+  const workerCount = Math.min(Math.max(1, options.workers), Math.max(1, candidatePairs.length));
   const pool = new Pool(workerCount);
   const onAbort = () => pool.terminate();
   signal?.addEventListener("abort", onAbort, { once: true });
   // Samples that can download at once under the per-origin limits (all of them for local runs).
   // Pass 2 still uses the whole pool.
   const demuxWorkers = cappedConcurrency(
-    pairs.map((p) => [knownOriginOf(p.r1), knownOriginOf(p.r2)]),
+    pending.map((p) => [knownOriginOf(p.r1), knownOriginOf(p.r2)]),
     workerCount,
     DOWNLOAD_ORIGIN_LIMITS
   );
 
-  const totalDemuxBytes = Math.max(1, pairs.reduce((acc, p) => acc + p.totalBytes, 0));
+  const totalDemuxBytes = Math.max(1, pending.reduce((acc, p) => acc + p.totalBytes, 0));
   const eta = new BatchEtaTracker({
     totalDemuxBytes,
-    sampleCount: pairs.length,
+    sampleCount: candidatePairs.length,
     workerCount,
     demuxWorkerCount: demuxWorkers,
     hasPriorDb: Boolean(prior),
@@ -557,7 +586,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
   const priorLabel = prior ? prior.name : "No prior";
   const telemetry = new LiveTelemetryCollector({
-    samples: pairs.map((p) => ({
+    samples: candidatePairs.map((p) => ({
       sample: p.sample,
       totalBytes: p.totalBytes,
       chemistrySource: chemistrySourceLabel({
@@ -571,6 +600,9 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     locusToPool: panel.locusToPool,
     workerCount,
     startedAt,
+    initialDemuxSummaries: candidatePairs.flatMap((p) =>
+      carriedDone(p.sample) ? [resume!.completed[p.sample]!.demux] : []
+    ),
   });
 
   let lastProgressEmitMs = 0;
@@ -602,6 +634,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       activeWorkers: phase === "demux" ? demuxWorkers : workerCount,
       peakWasmBytes: pool.peakWasmBytes,
       telemetry: telemetry.snapshot(nowMs, demuxRateMBps, forceTrace),
+      ...(resumedFrom ? { resumed: resumedFrom } : {}),
     });
   };
 
@@ -613,7 +646,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     // 1. Demux + Pass 1 (LPT largest-first scheduling to avoid straggler tails, while
     // keeping canonical `pairs` sample order for downstream calibrate/call/outputs).
     const tDemux0 = performance.now();
-    let demuxDone = 0;
+    const pairs = candidatePairs;
+    let demuxDone = candidatePairs.length - pending.length;
     let completedBytes = 0;
     let evidenceBytesSoFar = 0;
     const inFlightBytes = new Float64Array(workerCount);
@@ -625,16 +659,36 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
     const indexedScheduled = pairs
       .map((pair, origIdx) => ({ pair, origIdx }))
+      .filter((x): x is { pair: MatchedFastqPair; origIdx: number } => !carriedDone(x.pair.sample))
       .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes);
-
-    emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${demuxWorkers} workers…`, null, 0, true);
 
     const demuxByOrigIdx = new Array<DemuxSummary | undefined>(pairs.length);
     // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample,
     // recorded on the run as input-source provenance.
     const mateVerification: Record<string, DemuxMateResult[]> = {};
+    pairs.forEach((p, i) => {
+      const done = carriedDone(p.sample) ? resume!.completed[p.sample] : undefined;
+      if (!done) return;
+      demuxByOrigIdx[i] = done.demux;
+      if (done.mates) mateVerification[p.sample] = done.mates;
+    });
+
+    if (indexedScheduled.length > 0) {
+      emit(
+        "demux",
+        demuxDone,
+        pairs.length,
+        1,
+        resumedFrom
+          ? `Resuming ${indexedScheduled.length} remaining samples across ${demuxWorkers} workers…`
+          : `Starting ${pairs.length} samples across ${demuxWorkers} workers…`,
+        null,
+        0,
+        true
+      );
+    }
     const registry = args.resolvers ?? resolverRegistry;
-    const demuxResults = await dispatchWithResolvers({
+    const demuxResults = indexedScheduled.length === 0 ? [] : await dispatchWithResolvers({
       items: indexedScheduled,
       concurrency: workerCount,
       registry,
@@ -726,31 +780,34 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
         }
       },
     });
-    const failedSamples = indexedScheduled.flatMap(({ pair }, i) => {
+    const newFailures = new Map<string, string>();
+    indexedScheduled.forEach(({ pair }, i) => {
       const r = demuxResults[i];
-      return r && !r.ok ? [{ sample: pair.sample, error: r.error.message }] : [];
+      if (r && !r.ok) newFailures.set(pair.sample, r.error.message);
     });
-    if (failedSamples.length > 0) {
-      if (failedSamples.length === pairs.length) {
-        throw new Error(
-          `Every sample failed to download: ${failedSamples[0]!.sample}: ${failedSamples[0]!.error}`
-        );
-      }
-      const failed = new Set(failedSamples.map((f) => f.sample));
-      const keep = pairs.map((p) => !failed.has(p.sample));
-      pairs = pairs.filter((_, i) => keep[i]);
-      for (let i = demuxByOrigIdx.length - 1; i >= 0; i--) if (!keep[i]) demuxByOrigIdx.splice(i, 1);
+    // Earlier sessions' failures and this session's, in staging order.
+    const failedSamples: FailedSample[] = allPairs.flatMap((p) => {
+      const error = carriedFailures.get(p.sample) ?? newFailures.get(p.sample);
+      return error === undefined ? [] : [{ sample: p.sample, error }];
+    });
+    const okIdx = pairs.flatMap((p, i) => (newFailures.has(p.sample) ? [] : [i]));
+    if (okIdx.length === 0) {
+      const first = failedSamples[0];
+      throw new Error(
+        first ? `Every sample failed to download: ${first.sample}: ${first.error}` : "This run has no samples."
+      );
     }
-    const demuxSummaries = demuxByOrigIdx as DemuxSummary[];
-    const tDemux = performance.now() - tDemux0;
-    const inputSources = buildInputSources(pairs, mateVerification, registry);
+    const keptPairs = okIdx.map((i) => pairs[i]!);
+    const demuxSummaries = okIdx.map((i) => demuxByOrigIdx[i]!);
+    const tDemux = performance.now() - tDemux0 + (resume?.demuxElapsedMs ?? 0);
+    const inputSources = buildInputSources(keptPairs, mateVerification, registry);
 
     throwIfAborted(signal);
 
-    const sampleNames = pairs.map((p) => p.sample);
+    const sampleNames = keptPairs.map((p) => p.sample);
     const evidenceBytes = demuxSummaries.reduce((acc, s) => acc + s.evidence_bytes, 0);
     eta.finishDemux(evidenceBytes);
-    await saveProgress(checkpoint && (() => checkpoint.setStage("pass2")));
+    await saveProgress(checkpoint && (() => checkpoint.setStage("pass2", Math.round(tDemux))));
 
     // 2. Calibrate-run (two-pass streaming from OPFS)
     const calSnap = eta.updatePass2({ phase: "calibrate" });
