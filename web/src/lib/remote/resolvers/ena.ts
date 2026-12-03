@@ -66,7 +66,10 @@ export function createEnaResolver(): RemoteFetchResolver<"ena"> {
           retryable: false,
         });
       }
-      if (typeof d.size === "number" && d.size > 0) plan.expected = { bytes: d.size };
+      const expected: NonNullable<FetchPlan["expected"]> = {};
+      if (typeof d.size === "number" && d.size > 0) expected.bytes = d.size;
+      if (d.expectedMd5) expected.md5 = d.expectedMd5;
+      if (Object.keys(expected).length > 0) plan.expected = expected;
       return plan;
     },
   });

@@ -47,6 +47,25 @@ describe("BatchEtaTracker", () => {
     expect(s2.etaSeconds!).toBeLessThanOrEqual(s1.etaSeconds!);
   });
 
+  it("projects demux from the workers that can actually download, not the whole pool", () => {
+    const base = {
+      totalDemuxBytes: 2 * 1024 * 1024 * 1024,
+      sampleCount: 24,
+      workerCount: 8,
+      hasPriorDb: false,
+      runContam: false,
+      runAnnotate: false,
+      nowMs: 0,
+    };
+    const progress = { bytesReadTotal: 3 * 1024 * 1024, samplesDone: 0, evidenceBytesSoFar: 0, nowMs: 1000 };
+    const pool = new BatchEtaTracker(base).updateDemux(progress);
+    const capped = new BatchEtaTracker({ ...base, demuxWorkerCount: 3 }).updateDemux(progress);
+    const threeWorkers = new BatchEtaTracker({ ...base, workerCount: 3 }).updateDemux(progress);
+    expect(capped.etaSeconds!).toBeGreaterThan(2 * pool.etaSeconds!);
+    // Pass 2 still runs on all 8 workers, so the capped run finishes sooner than a 3-worker pool.
+    expect(capped.etaSeconds!).toBeLessThanOrEqual(threeWorkers.etaSeconds!);
+  });
+
   it("formats ETAs into human-friendly strings", () => {
     expect(formatEta(null)).toBe("Estimating…");
     expect(formatEta(0)).toBe("Almost done…");
