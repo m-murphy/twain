@@ -547,15 +547,22 @@ export function createRunController(deps: RunControllerDeps): RunController {
       let plan = await planFor(c);
       let unmet = unmetRequirements(plan.requirements, bindings);
       if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
-      // Only the network is missing: hold the lease and wait, never fail samples for it.
+      // Only the network is missing: hold the lease and wait, never fail samples for it. Pause
+      // (the soft stop) ends the wait too: the run is saved as paused and the lease released.
       while (unmet.length > 0) {
         onWaiting?.("network");
         try {
-          await whenOnline(hooks.signal);
+          await whenOnline(anySignal(hooks.signal, hooks.stopSignal));
+        } catch (err) {
+          if (!(isAbortError(err) && hooks.stopSignal?.aborted && !hooks.signal?.aborted)) throw err;
         } finally {
           onWaiting?.(null);
         }
         if (hooks.signal?.aborted) throw abortError();
+        if (hooks.stopSignal?.aborted) {
+          await store.setStatus(runId, "paused");
+          return { status: "paused" };
+        }
         plan = await planFor(c);
         unmet = unmetRequirements(plan.requirements, bindings);
         if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
@@ -914,6 +921,18 @@ function browserCapabilities(): Omit<ResumeEnv, "online"> {
     directoryHandles: directoryPicker() !== null,
     reconnectable: new Set(REMOTE_PROVIDERS.filter((p) => getReconnect(p) !== undefined)),
   };
+}
+
+/** Aborts when either signal does (`undefined` when neither is given). */
+function anySignal(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  const given = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (given.length <= 1) return given[0];
+  const ac = new AbortController();
+  for (const s of given) {
+    if (s.aborted) ac.abort();
+    else s.addEventListener("abort", () => ac.abort(), { once: true });
+  }
+  return ac.signal;
 }
 
 /** Resolves on the window's next `online` event; rejects with an AbortError when `signal` aborts. */

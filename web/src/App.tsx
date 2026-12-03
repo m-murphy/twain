@@ -1598,7 +1598,12 @@ export function App() {
               <div style={{ fontSize: 13, color: "var(--fg-2)" }}>
                 This run downloads from ENA. It continues on its own once your browser is back online.
               </div>
-              <div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {pausable && (
+                  <button type="button" className="btn sm" disabled={pausing} onClick={handlePauseRun}>
+                    {pausing ? "Pausing…" : "Pause"}
+                  </button>
+                )}
                 <button type="button" className="btn danger sm" onClick={() => void handleCancelRun()}>
                   Cancel
                 </button>

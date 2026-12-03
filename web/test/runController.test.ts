@@ -585,6 +585,28 @@ describe("resuming interrupted Pass 1 runs", () => {
     expect(registry.heldNames()).toEqual([]);
   });
 
+  it("pausing while waiting for the network saves it as paused and frees the lease", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_hold", ["E1", "E2"].map(enaPair), ["E1"]);
+    const { controller, runner } = tabOver(store, registry.tab(), new Set(), {
+      online: () => false,
+      whenOnline: (signal) => new Promise<void>((_, reject) => signal?.addEventListener("abort", () => reject(abortError()))),
+    });
+    const stop = new AbortController();
+    const waiting: Array<string | null> = [];
+    const done = controller.resume("run_hold", { onProgress: () => {}, stopSignal: stop.signal, onWaiting: (w) => waiting.push(w) });
+    await tick();
+    expect(registry.heldNames()).toEqual(["twain-run:run_hold"]);
+    stop.abort();
+    expect(await done).toEqual({ status: "paused" });
+    expect(waiting).toEqual(["network", null]);
+    expect(runner.calls).toEqual([]);
+    expect(await stored(store, "run_hold")).toMatchObject({ status: "paused" });
+    expect(registry.heldNames()).toEqual([]);
+    expect(await controller.autoResumable()).toEqual([]);
+  });
+
   it("a deleted custom panel or prior blocks the resume and leaves only Discard", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
