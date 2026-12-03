@@ -84,12 +84,16 @@ interface RunDetailViewProps {
   onNotify: (msg: string) => void;
 }
 
+/** The Export menu item under the pointer or keyboard focus, for the description footer. */
+type ExportMenuItem =
+  | { kind: "rerun" }
+  | { kind: "clean" }
+  | { kind: "destination"; id: string }
+  | { kind: "action"; id: string }
+  | { kind: "output"; fileName: string };
+
 function describeOutputFile(fileName: string): string {
   switch (fileName) {
-    case "__rerun__":
-      return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
-    case "__clean__":
-      return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
     case "calls.tsv":
       return "Final per-sample, per-locus haplotype calls with read counts, shares, log10_tail evidence, prior odds, and flags.";
     case "allele_data.txt":
@@ -143,7 +147,7 @@ export function RunDetailView({
   onNotify,
 }: RunDetailViewProps) {
   const [openPop, setOpenPop] = useState<"recall" | "export" | "rules" | "issues" | null>(null);
-  const [hoveredExport, setHoveredExport] = useState<string | null>(null);
+  const [hoveredExport, setHoveredExport] = useState<ExportMenuItem | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(run.name);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -160,6 +164,25 @@ export function RunDetailView({
   const latestExports = useMemo(() => latestReceiptsByProvider(run.exports), [run.exports]);
   const runActions = useMemo(() => listRunActions().filter((a) => a.available(run)), [run]);
   const [activeRunAction, setActiveRunAction] = useState<RunActionPlugin | null>(null);
+
+  const describeExportMenuItem = (item: ExportMenuItem): string | undefined => {
+    switch (item.kind) {
+      case "rerun":
+        return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
+      case "clean":
+        return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
+      case "destination":
+        return exportDestinations.find((d) => d.id === item.id)?.description;
+      case "action":
+        return runActions.find((a) => a.id === item.id)?.description;
+      case "output":
+        return describeOutputFile(item.fileName);
+      default: {
+        const _exhaustive: never = item;
+        return _exhaustive;
+      }
+    }
+  };
 
   const otherEligibleRuns = useMemo(
     () => allRuns.filter((r) => r.id !== run.id && canRunBeUsedAsPrior(r)),
@@ -908,8 +931,8 @@ export function RunDetailView({
                   <button
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport("__rerun__")}
-                    onFocus={() => setHoveredExport("__rerun__")}
+                    onMouseEnter={() => setHoveredExport({ kind: "rerun" })}
+                    onFocus={() => setHoveredExport({ kind: "rerun" })}
                     onClick={() => exportRerunListTsv(rerunSummary.rows)}
                   >
                     <strong>Re-run Pick List (.tsv)</strong>
@@ -920,8 +943,8 @@ export function RunDetailView({
                   type="button"
                   className="pop-item"
                   disabled={displayPassed === 0}
-                  onMouseEnter={() => setHoveredExport("__clean__")}
-                  onFocus={() => setHoveredExport("__clean__")}
+                  onMouseEnter={() => setHoveredExport({ kind: "clean" })}
+                  onFocus={() => setHoveredExport({ kind: "clean" })}
                   onClick={() => void handleDownloadCleanCalls()}
                 >
                   <strong>Clean Allele Calls (.tsv)</strong>
@@ -932,8 +955,8 @@ export function RunDetailView({
                     key={d.id}
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport(`__dest__:${d.id}`)}
-                    onFocus={() => setHoveredExport(`__dest__:${d.id}`)}
+                    onMouseEnter={() => setHoveredExport({ kind: "destination", id: d.id })}
+                    onFocus={() => setHoveredExport({ kind: "destination", id: d.id })}
                     onClick={() => handleExportTo(d)}
                   >
                     <span>{d.label}</span>
@@ -945,8 +968,8 @@ export function RunDetailView({
                     key={a.id}
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport(`__action__:${a.id}`)}
-                    onFocus={() => setHoveredExport(`__action__:${a.id}`)}
+                    onMouseEnter={() => setHoveredExport({ kind: "action", id: a.id })}
+                    onFocus={() => setHoveredExport({ kind: "action", id: a.id })}
                     onClick={() => {
                       setOpenPop(null);
                       setActiveRunAction(a);
@@ -961,8 +984,8 @@ export function RunDetailView({
                     key={o.fileName}
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport(o.fileName)}
-                    onFocus={() => setHoveredExport(o.fileName)}
+                    onMouseEnter={() => setHoveredExport({ kind: "output", fileName: o.fileName })}
+                    onFocus={() => setHoveredExport({ kind: "output", fileName: o.fileName })}
                     onClick={() => void handleDownloadSingle(o.fileName, o.opfsKey)}
                   >
                     <span>{o.fileName}</span>
@@ -981,13 +1004,7 @@ export function RunDetailView({
                     minHeight: 44,
                   }}
                 >
-                  {hoveredExport
-                    ? hoveredExport.startsWith("__dest__:")
-                      ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
-                      : hoveredExport.startsWith("__action__:")
-                        ? runActions.find((a) => `__action__:${a.id}` === hoveredExport)?.description
-                        : describeOutputFile(hoveredExport)
-                    : "Hover any export to see what it contains."}
+                  {hoveredExport ? describeExportMenuItem(hoveredExport) : "Hover any export to see what it contains."}
                 </div>
               </div>
             )}
