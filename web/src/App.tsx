@@ -14,9 +14,9 @@ import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type P
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
-import { createRunController } from "./lib/runController";
+import { createRunController, RunInputsMissingError } from "./lib/runController";
 import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
-import type { ClassifiedCheckpoint } from "./lib/runRecovery";
+import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
@@ -279,7 +279,9 @@ export function App() {
           let panel: MergedPanelPayload;
           if (cp.panel.isCustom) {
             const found = customPanelsRef.current.find((c) => c.id === cp.panel.id);
-            if (!found) throw new Error(`Custom panel '${cp.panel.label}' is no longer in local storage.`);
+            if (!found) {
+              throw new RunInputsMissingError("panel-missing", `Custom panel '${cp.panel.label}' is no longer in local storage.`);
+            }
             panel = buildCustomPanelPayload(found);
           } else {
             panel = resolvePresetPanel(cp.panel.id);
@@ -289,7 +291,7 @@ export function App() {
           const prior =
             priorsRef.current.find((p) => p.id === ref.id) ??
             priorsRef.current.find((p) => p.contentHash === ref.contentHash);
-          if (!prior) throw new Error(`Prior '${ref.name}' is no longer in local storage.`);
+          if (!prior) throw new RunInputsMissingError("prior-missing", `Prior '${ref.name}' is no longer in local storage.`);
           return { panel, prior };
         },
       }),
@@ -297,12 +299,16 @@ export function App() {
   );
   /** Stored run checkpoints (paused, interrupted, running elsewhere, unreadable). */
   const [checkpoints, setCheckpoints] = useState<ClassifiedCheckpoint[]>([]);
+  const checkpointsRef = useRef<ClassifiedCheckpoint[]>(checkpoints);
+  checkpointsRef.current = checkpoints;
   /** False until startup recovery has listed the checkpoints. */
   const [checkpointsReady, setCheckpointsReady] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   /** Set while the active run waits for the user to re-authorise a remote provider. */
   const [pausedRun, setPausedRun] = useState<PausedState | null>(null);
+  /** Set while a resume waits for the browser to come online (ENA). */
+  const [waitingRun, setWaitingRun] = useState<{ runName: string } | null>(null);
   const runningRef = useRef(false);
   const runsRef = useRef<RunRecord[]>(runs);
   const priorsRef = useRef<PriorDbRecord[]>(priors);
@@ -549,7 +555,7 @@ export function App() {
           setQueue((prev) => [...resumeJobs, ...prev]);
           notify(
             resumeJobs.length === 1
-              ? `Resuming ${resumeJobs[0]!.runName}, which was interrupted while calling`
+              ? `Resuming ${resumeJobs[0]!.runName}, which was interrupted`
               : `Resuming ${resumeJobs.length} interrupted runs, one at a time`
           );
         }
@@ -734,13 +740,21 @@ export function App() {
             signal: ac.signal,
             onProgress: (p) => setActiveRun(p),
             onPause,
+            onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
           });
           if (outcome.status === "completed") {
             await finishNewRun(outcome.record);
           } else {
+            const first = outcome.unmet[0];
+            const cp = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
             notify(
-              `${job.runName} can't continue straight into calling: ${outcome.plan.remaining.length} finished sample(s) need processing again`
+              first?.kind === "blocked" && cp
+                ? `${job.runName}: Can't resume: ${blockedMessage(first.reason, cp)}`
+                : `${job.runName} needs you to resume it: ${first ? requirementMessage(first) : "open it from the sidebar"}`
             );
+            if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+              navigateRoute({ kind: "checkpoint", runId: job.runId }, "replace");
+            }
           }
         } else if (job.kind === "new-run") {
           const record = await controller.startNewRun(
@@ -792,6 +806,7 @@ export function App() {
       } finally {
         abortRef.current = null;
         setPausedRun(null);
+        setWaitingRun(null);
         runningRef.current = false;
         setActiveRun(null);
         setDrainTick((t) => t + 1);
@@ -1484,6 +1499,21 @@ export function App() {
             />
           )}
 
+          {route.kind === "running" && !activeRun && waitingRun && (
+            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="page-title">{waitingRun.runName}</div>
+              <div style={{ fontSize: 15, fontWeight: 600 }}>Waiting for network</div>
+              <div style={{ fontSize: 13, color: "var(--fg-2)" }}>
+                This run downloads from ENA. It continues on its own once your browser is back online.
+              </div>
+              <div>
+                <button type="button" className="btn danger sm" onClick={() => abortRef.current?.abort()}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           {route.kind === "running" && activeRun && pausedRun && <RunPauseBanner paused={pausedRun} />}
 
           {route.kind === "running" && activeRun && (
@@ -1502,6 +1532,7 @@ export function App() {
               key={selectedCheckpoint.runId}
               checkpoint={selectedCheckpoint}
               onDiscard={handleDiscardCheckpoint}
+              loadPlan={controller.plan}
               onResume={handleResumeCheckpoint}
             />
           )}

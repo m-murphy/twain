@@ -6,23 +6,41 @@
  * On startup `recover()` finishes post-save leftovers silently, deletes temp FASTQs for runs no tab
  * holds, and classifies the rest. `autoResumable()` names the interrupted checkpoints that can
  * continue without the user, oldest first, and `resume()` continues one: lease, verify evidence,
- * plan, then run with the checkpoint's progress. This tab runs one job at a time.
+ * plan, then run the remaining samples with the checkpoint's progress. Source-specific flows meet
+ * a plan's requirements by passing `ResumeBindings` (live inputs, reconnected providers) to
+ * `resume()`. This tab runs one job at a time.
  * Later tickets add pause, cancel-choice and the persisted queue here.
  */
 import type { ExecuteNewRunArgs } from "../engine/runner";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { checkpointSink, type CheckpointStore } from "../storage/checkpointStore";
-import type { MatchedFastqPair, PriorDbRecord, RunOptions, RunRecord, SampleMeta, SampleSheetSourceRef } from "../types";
-import { isAbortError } from "./abort";
-import { newRunCheckpoint, resumeOf, withEvidenceMissing, type NewRunCheckpoint } from "./runCheckpoint";
+import type {
+  FastqInput,
+  MatchedFastqPair,
+  PriorDbRecord,
+  RunOptions,
+  RunRecord,
+  SampleMeta,
+  SampleSheetSourceRef,
+} from "../types";
+import { abortError, isAbortError } from "./abort";
+import {
+  newRunCheckpoint,
+  resumeOf,
+  withEvidenceMissing,
+  type NewRunCheckpoint,
+  type ResumablePair,
+} from "./runCheckpoint";
 import { LeaseHeldError, type RunLeases } from "./runLease";
 import {
   classifyCheckpoints,
   planResume,
+  type BlockedReason,
   type ClassifiedCheckpoint,
   type PlannableCheckpoint,
   type ResumeEnv,
   type ResumePlan,
+  type ResumeRequirement,
 } from "./runRecovery";
 
 /** A new run as submitted from New Run (the run ID is minted at submit). */
@@ -38,7 +56,41 @@ export interface NewRunJob {
 }
 
 /** What the caller wires to the UI for one run. */
-export type RunHooks = Pick<ExecuteNewRunArgs, "signal" | "onProgress" | "onPause" | "resolvers">;
+export type RunHooks = Pick<ExecuteNewRunArgs, "signal" | "onProgress" | "onPause" | "resolvers"> & {
+  /** A resume is waiting for something outside the app (`"network"`), or no longer (`null`). */
+  onWaiting?: (waiting: "network" | null) => void;
+};
+
+/**
+ * What the user supplied for a resume's requirements. Source-specific resume flows (reconnect,
+ * folder permission, re-select, re-paste) build one of these and pass it to `resume()`.
+ */
+export interface ResumeBindings {
+  /** Live inputs for remaining samples (re-selected `File`s, re-pasted presigned descriptors). */
+  inputs?: ReadonlyMap<string, { r1: FastqInput; r2: FastqInput }>;
+  /** Providers the caller reconnected (inside the click) before calling `resume()`. */
+  reconnected?: ReadonlyArray<Extract<ResumeRequirement, { kind: "reconnect" }>["provider"]>;
+}
+
+/** Thrown by `resolveRun` when the checkpoint's custom panel or prior no longer exists. */
+export class RunInputsMissingError extends Error {
+  readonly reason: BlockedReason;
+  constructor(reason: BlockedReason, message: string) {
+    super(message);
+    this.name = "RunInputsMissingError";
+    this.reason = reason;
+  }
+}
+
+/** The requirements `bindings` leave unmet (sample lists shrink to the unbound samples). */
+export function unmetRequirements(requirements: ResumeRequirement[], bindings: ResumeBindings = {}): ResumeRequirement[] {
+  return requirements.flatMap((r): ResumeRequirement[] => {
+    if (r.kind === "online" || r.kind === "blocked") return [r];
+    if (r.kind === "reconnect" && bindings.reconnected?.includes(r.provider)) return [];
+    const samples = r.samples.filter((s) => !bindings.inputs?.has(s));
+    return samples.length === 0 ? [] : [{ ...r, samples }];
+  });
+}
 
 /** The OPFS operations the controller needs (`storage/opfs.ts` in the app). */
 export interface RunFiles {
@@ -59,8 +111,8 @@ export interface ResolvedRunInputs {
 /** How a `resume()` call ended. */
 export type ResumeOutcome =
   | { status: "completed"; record: RunRecord }
-  /** It can't continue without the user (or its stage isn't resumable yet); it stays where it is. */
-  | { status: "needs-input"; plan: ResumePlan };
+  /** It can't continue without the user; it stays where it is. `unmet` is what `bindings` left open. */
+  | { status: "needs-input"; plan: ResumePlan; unmet: ResumeRequirement[] };
 
 export interface RunControllerDeps {
   store: CheckpointStore;
@@ -69,10 +121,15 @@ export interface RunControllerDeps {
   files: RunFiles;
   /** IDs of saved run records. */
   savedRunIds(): Promise<ReadonlySet<string>>;
-  /** Resolves a checkpoint's panel selection and prior reference for a resume. */
+  /**
+   * Resolves a checkpoint's panel selection and prior reference for a resume. Throws
+   * `RunInputsMissingError` when the custom panel or prior is gone (the resume is blocked).
+   */
   resolveRun(checkpoint: NewRunCheckpoint): Promise<ResolvedRunInputs>;
   /** Defaults to `navigator.onLine` (true when unknown). */
   online?: () => boolean;
+  /** Resolves when the browser comes back online. Defaults to the window `online` event. */
+  whenOnline?: (signal?: AbortSignal) => Promise<void>;
   now?: () => number;
 }
 
@@ -89,20 +146,38 @@ export interface RunController {
   checkpointRunIds(): Promise<string[]>;
   /** Interrupted checkpoints that can continue without the user, oldest first. */
   autoResumable(): Promise<string[]>;
+  /** What resuming a stored new-run checkpoint needs now (`null` for unreadable or re-call ones). */
+  plan(runId: string): Promise<ResumePlan | null>;
   /**
    * Continues a paused or interrupted checkpoint in this tab. It verifies the completed samples'
    * evidence first: a missing or damaged `.tpe1` puts that sample back to remaining (and the run
-   * back into Pass 1). Returns `needs-input` without running when requirements are left.
+   * back into Pass 1). Only remaining samples are dispatched; `bindings` supply their live inputs
+   * where the checkpoint's descriptors aren't enough. While the only thing missing is the network
+   * it holds the lease and waits (`hooks.onWaiting`). Returns `needs-input` without running when
+   * other requirements are left.
    */
-  resume(runId: string, hooks: RunHooks): Promise<ResumeOutcome>;
+  resume(runId: string, hooks: RunHooks, bindings?: ResumeBindings): Promise<ResumeOutcome>;
 }
 
 export function createRunController(deps: RunControllerDeps): RunController {
   const { store, leases, files } = deps;
   const now = deps.now ?? Date.now;
-  const env = (): ResumeEnv => ({
-    online: deps.online ? deps.online() : typeof navigator === "undefined" || navigator.onLine !== false,
-  });
+  const isOnline = () => (deps.online ? deps.online() : typeof navigator === "undefined" || navigator.onLine !== false);
+  const env = (): ResumeEnv => ({ online: isOnline() });
+  const whenOnline = deps.whenOnline ?? windowOnline;
+
+  /** Why the checkpoint's panel or prior can't be resolved, or `null` when both are there. */
+  const blockedReason = async (cp: NewRunCheckpoint): Promise<BlockedReason | null> => {
+    try {
+      await deps.resolveRun(cp);
+      return null;
+    } catch (err) {
+      if (err instanceof RunInputsMissingError) return err.reason;
+      throw err;
+    }
+  };
+  const planFor = async (c: PlannableCheckpoint): Promise<ResumePlan> =>
+    planResume(c, env(), c.checkpoint.job === "new-run" ? { blocked: await blockedReason(c.checkpoint) } : {});
 
   // One worker pool at a time: jobs started through this controller run one after another.
   let tail: Promise<unknown> = Promise.resolve();
@@ -210,15 +285,23 @@ export function createRunController(deps: RunControllerDeps): RunController {
     },
 
     async autoResumable() {
-      const e = env();
-      return (await classify())
-        .filter((c): c is PlannableCheckpoint => c.state === "interrupted" && Boolean(c.checkpoint))
-        .filter((c) => planResume(c, e).auto)
+      const interrupted = (await classify()).filter(
+        (c): c is PlannableCheckpoint => c.state === "interrupted" && Boolean(c.checkpoint)
+      );
+      const eligible: PlannableCheckpoint[] = [];
+      for (const c of interrupted) if ((await planFor(c)).auto) eligible.push(c);
+      return eligible
         .sort((a, b) => a.checkpoint.createdAt - b.checkpoint.createdAt || a.checkpoint.queueOrder - b.checkpoint.queueOrder)
         .map((c) => c.runId);
     },
 
-    resume: (runId, hooks) =>
+    async plan(runId) {
+      const c = (await classify()).find((x) => x.runId === runId);
+      if (!c?.checkpoint || c.checkpoint.job !== "new-run") return null;
+      return planFor(c);
+    },
+
+    resume: (runId, { onWaiting, ...hooks }, bindings = {}) =>
       exclusive(async () => {
         const current = (await classify()).find((c) => c.runId === runId);
         if (!current) throw new Error(`There's no saved progress for run ${runId}.`);
@@ -237,18 +320,36 @@ export function createRunController(deps: RunControllerDeps): RunController {
             cp = withEvidenceMissing(cp, damaged, now()) as NewRunCheckpoint;
             await store.put(cp);
           }
-          const plan = planResume({ runId, state: current.state, checkpoint: cp }, env());
-          // Pass 1 resume (only the remaining samples) arrives in ticket 04.
-          if (plan.requirements.length > 0 || cp.stage !== "pass2" || plan.remaining.length > 0) {
-            return { status: "needs-input", plan };
+          const c: PlannableCheckpoint = { runId, state: current.state, checkpoint: cp };
+          let plan = await planFor(c);
+          let unmet = unmetRequirements(plan.requirements, bindings);
+          if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
+          // Only the network is missing: hold the lease and wait, never fail samples for it.
+          while (unmet.length > 0) {
+            onWaiting?.("network");
+            try {
+              await whenOnline(hooks.signal);
+            } finally {
+              onWaiting?.(null);
+            }
+            if (hooks.signal?.aborted) throw abortError();
+            plan = await planFor(c);
+            unmet = unmetRequirements(plan.requirements, bindings);
+            if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
           }
           const { panel, prior } = await deps.resolveRun(cp);
+          // Leftover partial downloads from the interrupted session are never reused.
+          await files.deleteRunTempFastqs(runId);
           if (cp.status !== "active") await store.setStatus(runId, "active");
+          const pairs: ResumablePair[] = cp.pairs.map((p) => {
+            const live = bindings.inputs?.get(p.sample);
+            return live && plan.remaining.includes(p.sample) ? { ...p, r1: live.r1, r2: live.r2 } : p;
+          });
           const record = await runWithCheckpoint(runId, {
             ...hooks,
             runId,
             runName: cp.runName,
-            pairs: cp.pairs,
+            pairs,
             panel,
             prior,
             sampleMeta: cp.sampleMeta,
@@ -262,4 +363,23 @@ export function createRunController(deps: RunControllerDeps): RunController {
         }
       }),
   };
+}
+
+/** Resolves on the window's next `online` event; rejects with an AbortError when `signal` aborts. */
+function windowOnline(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    if (typeof window === "undefined") return resolve();
+    const done = () => {
+      window.removeEventListener("online", done);
+      signal?.removeEventListener("abort", aborted);
+      resolve();
+    };
+    const aborted = () => {
+      window.removeEventListener("online", done);
+      reject(abortError());
+    };
+    window.addEventListener("online", done, { once: true });
+    signal?.addEventListener("abort", aborted, { once: true });
+  });
 }

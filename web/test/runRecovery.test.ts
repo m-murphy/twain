@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { newRunCheckpoint, type CheckpointEntry, type CheckpointStatus } from "../src/lib/runCheckpoint";
-import { checkpointStatusLabel, classifyCheckpoints, planResume, resumedChip } from "../src/lib/runRecovery";
+import { blockedMessage, checkpointStatusLabel, classifyCheckpoints, planResume, requirementMessage, resumedChip } from "../src/lib/runRecovery";
 import type { NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import type { RemoteFastqFile } from "../src/types";
 import { DEFAULT_RUN_OPTIONS } from "../src/types";
@@ -100,7 +100,7 @@ describe("planResume", () => {
   function cp(stage: "demux" | "pass2", done: string[], failed: string[] = []): NewRunCheckpoint {
     const e = entry("r");
     if (!e.ok || e.checkpoint.job !== "new-run") throw new Error("fixture");
-    const kinds = ["local", "basespace", "gdrive", "s3", "presigned"] as const;
+    const kinds = ["local", "basespace", "gdrive", "s3", "presigned", "ena"] as const;
     return {
       ...e.checkpoint,
       stage,
@@ -115,11 +115,11 @@ describe("planResume", () => {
   }
 
   it("an interrupted Pass 2 checkpoint needs nothing, whatever its sources, and resumes on its own", () => {
-    const c = cp("pass2", ["local", "basespace", "gdrive", "s3"], ["presigned"]);
+    const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "ena"], ["presigned"]);
     for (const online of [true, false]) {
       expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online })).toEqual({
-        completedCount: 4,
-        totalCount: 5,
+        completedCount: 5,
+        totalCount: 6,
         remaining: [],
         requirements: [],
         auto: true,
@@ -128,13 +128,49 @@ describe("planResume", () => {
   });
 
   it("never resumes a paused Pass 2 checkpoint on its own", () => {
-    const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "presigned"]);
+    const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "presigned", "ena"]);
     expect(planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true }).auto).toBe(false);
   });
 
-  it("a Pass 1 checkpoint lists its remaining samples in staging order and isn't resumed automatically", () => {
+  it("a Pass 1 checkpoint lists one requirement per unmet source, covering only remaining samples", () => {
     const plan = planResume({ runId: "r", state: "interrupted", checkpoint: cp("demux", ["gdrive"], ["s3"]) }, { online: true });
-    expect(plan).toMatchObject({ completedCount: 1, totalCount: 5, remaining: ["local", "basespace", "presigned"], auto: false });
+    expect(plan).toEqual({
+      completedCount: 1,
+      totalCount: 6,
+      remaining: ["local", "basespace", "presigned", "ena"],
+      requirements: [
+        { kind: "local-reselect", samples: ["local"] },
+        { kind: "reconnect", provider: "basespace", samples: ["basespace"] },
+        { kind: "presigned-repaste", samples: ["presigned"] },
+      ],
+      auto: false,
+    });
+  });
+
+  it("asks for folder permission instead of re-selecting when the folder's handle is stored", () => {
+    const c = { ...cp("demux", ["basespace", "gdrive", "s3", "presigned", "ena"]), localSource: "directory-handle" as const };
+    expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true }).requirements).toEqual([
+      { kind: "local-permission", samples: ["local"] },
+    ]);
+  });
+
+  it("an interrupted ENA run in Pass 1 resumes on its own, and while offline it waits for the network", () => {
+    const c = cp("demux", ["local", "basespace", "gdrive", "s3", "presigned"]);
+    const online = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true });
+    expect(online).toMatchObject({ remaining: ["ena"], requirements: [], auto: true });
+    const offline = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: false });
+    expect(offline).toMatchObject({ remaining: ["ena"], requirements: [{ kind: "online" }], auto: true });
+    expect(planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true }).auto).toBe(false);
+  });
+
+  it("a deleted custom panel or prior blocks the resume", () => {
+    const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "presigned", "ena"]);
+    for (const reason of ["panel-missing", "prior-missing"] as const) {
+      expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true }, { blocked: reason })).toMatchObject({
+        requirements: [{ kind: "blocked", reason }],
+        auto: false,
+      });
+    }
   });
 });
 
@@ -142,5 +178,19 @@ describe("resumedChip", () => {
   it("labels a resumed run's progress with what was already done", () => {
     expect(resumedChip({ completed: 3, total: 4 })).toBe("Resumed (3/4 done)");
     expect(resumedChip(undefined)).toBeNull();
+  });
+});
+
+describe("resume card copy", () => {
+  it("says why a blocked run can't resume and what each requirement needs", () => {
+    const e = entry("r");
+    if (!e.ok || e.checkpoint.job !== "new-run") throw new Error("fixture");
+    const cp = { ...e.checkpoint, panel: { ...e.checkpoint.panel, label: "My panel", isCustom: true }, prior: { id: "p1", name: "Lab prior", contentHash: "h" } };
+    expect(blockedMessage("panel-missing", cp)).toBe("the custom panel 'My panel' was deleted");
+    expect(blockedMessage("prior-missing", cp)).toBe("the prior 'Lab prior' was deleted");
+    expect(requirementMessage({ kind: "reconnect", provider: "basespace", samples: ["a", "b"] })).toBe(
+      "Reconnect BaseSpace to download the 2 remaining samples."
+    );
+    expect(requirementMessage({ kind: "local-reselect", samples: ["a"] })).toBe("Re-select the folder to resume the 1 remaining sample.");
   });
 });
