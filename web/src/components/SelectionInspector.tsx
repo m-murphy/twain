@@ -3,9 +3,13 @@ import { ArrowRight, Check, ChevronDown, ChevronRight, ChevronUp, Copy, X } from
 import {
   classifyRerunAction,
   hasMeaningfulGenomes,
-  type ContamSourceMatch,
   type ParsedCallEntry,
 } from "../lib/qc";
+import {
+  sharedIndexLabel,
+  type AnnotatedContamSource,
+  type PlateMatch,
+} from "../lib/qcIndexContext";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
 import { formatBytes } from "../lib/format";
@@ -41,7 +45,9 @@ interface SampleInspectorProps {
   sample: SampleQcRow;
   calls: ParsedCallEntry[] | null;
   loadingCalls: boolean;
-  contamSources?: ContamSourceMatch[];
+  contamSources?: AnnotatedContamSource[];
+  /** Best match among this sample's `matches_plate_sample` flags, with any shared index. */
+  plateMatch?: PlateMatch | null;
   displayMap?: SampleDisplayMap;
   thresholds?: QcThresholds;
   positionLabel?: string; // e.g. "12 / 192"
@@ -67,6 +73,7 @@ export function SampleInspector({
   calls,
   loadingCalls,
   contamSources = [],
+  plateMatch = null,
   displayMap,
   thresholds = DEFAULT_QC_THRESHOLDS,
   positionLabel,
@@ -302,9 +309,10 @@ export function SampleInspector({
             <div className="inspector-contam-title">Likely contamination source</div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               {contamSources.map((src) => (
+                <div key={src.sample}>
                 <button
-                  key={src.sample}
                   type="button"
+                  style={{ width: "100%" }}
                   className="inspector-contam-row"
                   onClick={() => onInspectSample?.(src.sample)}
                   title={`Inspect ${src.sample}`}
@@ -316,8 +324,43 @@ export function SampleInspector({
                     {src.sharedAlleles}/{src.targetAlleles} ({src.overlapPct}%)
                   </span>
                 </button>
+                {src.sharedIndex && (
+                  <div className="mono" style={{ fontSize: 11, color: "var(--fg-2)", padding: "1px 8px" }}>
+                    {sharedIndexLabel(src.sharedIndex)}
+                  </div>
+                )}
+                </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* Best plate-match partner for samples carrying matches_plate_sample flags */}
+        {plateMatch && (
+          <div className="inspector-note" aria-label="Plate match">
+            <div>
+              Best plate match:{" "}
+              {onInspectSample ? (
+                <button
+                  type="button"
+                  className="btn ghost sm mono"
+                  style={{ padding: "0 2px", fontSize: 11.5 }}
+                  title={`Inspect ${plateMatch.sample}`}
+                  onClick={() => onInspectSample(plateMatch.sample)}
+                >
+                  {shortSampleName(displayMap, plateMatch.sample)}
+                </button>
+              ) : (
+                <span className="mono">{shortSampleName(displayMap, plateMatch.sample)}</span>
+              )}{" "}
+              ({plateMatch.flaggedCalls} flagged call{plateMatch.flaggedCalls === 1 ? "" : "s"},{" "}
+              {plateMatch.pctOfLoci}% of loci)
+            </div>
+            {plateMatch.sharedIndex && (
+              <div className="mono" style={{ fontSize: 11 }}>
+                {sharedIndexLabel(plateMatch.sharedIndex)}
+              </div>
+            )}
           </div>
         )}
 

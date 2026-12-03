@@ -5,6 +5,8 @@ import { median, naturalCompare } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import { buildSampleSheetTemplate } from "../lib/sampleSheet";
+import { buildIndexContext } from "../lib/indexContext";
+import { plateIndexHighlight, sharedIndexLabel } from "../lib/qcIndexContext";
 import type { SampleMeta, SampleQcRow } from "../types";
 import {
   SAMPLE_PRESETS,
@@ -145,6 +147,15 @@ export function PlateQcCard({
   const fileRef = useRef<HTMLInputElement>(null);
   const [metric, setMetric] = useState<Metric>("depth");
   const [hoveredSample, setHoveredSample] = useState<string | null>(null);
+  const [indexHighlight, setIndexHighlight] = useState(false);
+  const indexContext = useMemo(() => buildIndexContext(sampleMeta), [sampleMeta]);
+  const highlighted = useMemo(
+    () =>
+      indexHighlight && indexContext.hasIndexes
+        ? plateIndexHighlight(indexContext, hoveredSample, samples)
+        : null,
+    [indexHighlight, indexContext, hoveredSample, samples]
+  );
 
   const displayMap = useMemo(
     () => buildSampleDisplayMap(samples.map((s) => s.sample)),
@@ -269,6 +280,20 @@ export function PlateQcCard({
             </div>
           )}
 
+          {hasSpatialMap && indexContext.hasIndexes && (
+            <div className="seg sm" role="group" aria-label="Plate highlight mode">
+              <button
+                type="button"
+                className={indexHighlight ? "active" : ""}
+                aria-pressed={indexHighlight}
+                onClick={() => setIndexHighlight((v) => !v)}
+                title="Hover a well to light up wells sharing its i7 or i5, alongside its physical neighbours"
+              >
+                Shared index
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             className="btn ghost sm"
@@ -341,20 +366,27 @@ export function PlateQcCard({
                             }
                             const glyph = wellGlyph(s, metric);
                             const isBrushed = brushedSamples.size > 0 && brushedSamples.has(s.sample);
-                            const isDimmed = brushedSamples.size > 0 && !isBrushed;
                             const isHovered = hoveredSample === s.sample;
+                            const hl = highlighted?.get(s.sample);
+                            const isDimmed = highlighted && hoveredSample
+                              ? !hl && !isHovered
+                              : brushedSamples.size > 0 && !isBrushed;
                             return (
                               <button
                                 key={`${row}${col}`}
                                 type="button"
                                 className={`well ${s.role === "neg" ? "neg-ring" : ""} ${
                                   s.role === "pos" ? "pos-ring" : ""
-                                } ${isHovered ? "selected" : ""}`}
+                                } ${isHovered ? "selected" : ""} ${hl?.sharedIndex ? "idx-share" : ""} ${
+                                  hl?.neighbour ? "idx-neighbour" : ""
+                                }`}
                                 style={{
                                   background: wellColor(s, metric, p90Depth, thresholds),
                                   opacity: isDimmed ? 0.28 : 1,
                                 }}
-                                title={`${s.well} · ${shortSampleName(displayMap, s.sample)} · ${sampleStatusPill(s).label}`}
+                                title={`${s.well} · ${shortSampleName(displayMap, s.sample)} · ${sampleStatusPill(s).label}${
+                                  hl?.sharedIndex ? ` · ${sharedIndexLabel(hl.sharedIndex)}` : ""
+                                }`}
                                 onMouseEnter={() => setHoveredSample(s.sample)}
                                 onMouseLeave={() => setHoveredSample(null)}
                                 onClick={() => onInspectSample(s.sample)}
