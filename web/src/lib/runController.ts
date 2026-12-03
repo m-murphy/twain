@@ -367,6 +367,22 @@ export function createRunController(deps: RunControllerDeps): RunController {
     return classifyCheckpoints(entries, { heldHere: leases.heldHere(), heldAnywhere, savedRunIds, now: now() });
   };
 
+  /**
+   * Deletes `temp-fastq/` under every run directory no tab holds (partial downloads are never
+   * reused), plus `own`: the run this tab is about to resume under its own lease.
+   */
+  const cleanTempFastqs = async (classified: readonly ClassifiedCheckpoint[], own?: string) => {
+    const held = new Set([
+      ...((await leases.heldAnywhere()) ?? []),
+      ...leases.heldHere(),
+      ...classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId),
+    ]);
+    if (own) held.delete(own);
+    for (const runId of await files.listRunDirIds()) {
+      if (!held.has(runId)) await files.deleteRunTempFastqs(runId);
+    }
+  };
+
   const completedCount = async (runId: string): Promise<number> => {
     const entry = await store.get(runId);
     return entry?.ok ? checkpointProgress(entry.checkpoint).completed : 0;
@@ -546,7 +562,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       }
       const { panel, prior } = await deps.resolveRun(cp);
       // Leftover partial downloads from the interrupted session are never reused.
-      await files.deleteRunTempFastqs(runId);
+      await cleanTempFastqs(await classify(), runId);
       const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
       const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
       if (skipped.length > 0 || repasted) {
@@ -592,7 +608,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         return { status: "discarded" };
       }
       const { panel, prior } = await deps.resolveRun(cp);
-      await files.deleteRunTempFastqs(runId);
+      await cleanTempFastqs(await classify(), runId);
       if (cp.status !== "active") await store.setStatus(runId, "active");
       const outcome = await runWithCheckpoint(runId, {
         ...hooks,
@@ -725,14 +741,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         await store.delete(c.runId);
         if (c.checkpoint && !c.checkpoint.options.keepEvidence) await files.deleteRunEvidence(c.runId);
       }
-      const held = new Set([
-        ...((await leases.heldAnywhere()) ?? []),
-        ...leases.heldHere(),
-        ...classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId),
-      ]);
-      for (const runId of await files.listRunDirIds()) {
-        if (!held.has(runId)) await files.deleteRunTempFastqs(runId);
-      }
+      await cleanTempFastqs(classified);
       return classified.filter((c) => c.state !== "saved");
     },
 

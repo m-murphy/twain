@@ -515,6 +515,28 @@ describe("resuming interrupted Pass 1 runs", () => {
     expect(await done).toEqual({ status: "completed", record: record("run_ena") });
   });
 
+  it("before resuming, deletes temp FASTQs under every run directory no tab holds", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_a", ["E1", "E2"].map(enaPair), ["E1"]);
+    await interruptInPass1(store, registry, "run_b", ["E1", "E2"].map(enaPair), ["E1"]);
+    const busy = tabOver(store, registry.tab());
+    void busy.controller.startNewRun(job("run_live", { pairs: ["E1"].map(enaPair) }), { onProgress: () => {} });
+    await tick();
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    await controller.recover();
+    for (const id of ["run_a", "run_b", "run_live", "run_gone"]) fs.put(`twain-pwa/runs/${id}/temp-fastq/x.fastq.gz`, new Uint8Array(3));
+    void controller.resume("run_a", { onProgress: () => {} });
+    for (let i = 0; i < 5; i++) await tick();
+
+    expect(runner.calls.map((c) => c.args.runId)).toEqual(["run_a"]);
+    expect(fs.list("twain-pwa/runs/run_a")).toEqual(["evidence"]);
+    expect(fs.list("twain-pwa/runs/run_b")).toEqual(["evidence"]);
+    expect(fs.list("twain-pwa/runs/run_gone")).toEqual([]);
+    expect(fs.list("twain-pwa/runs/run_live")).toEqual(["temp-fastq"]);
+  });
+
   it("offline, an interrupted ENA run waits for the network under its lease and starts once online", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
