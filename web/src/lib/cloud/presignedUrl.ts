@@ -4,9 +4,9 @@
  * host, and redacts signature-bearing query strings for display and error text.
  *
  * A presigned URL is a bearer credential while it is valid. Anything shown to the user, logged or
- * recorded goes through `redactPresignedUrl` / `redactUrlsInText` first.
+ * recorded goes through the foundation sanitisers first: `redactUrlForDisplay` for a URL,
+ * `scrubUrls` for free text.
  */
-import { scrubUrls } from "../remote/fetchPlan";
 import { redactUrlForDisplay } from "../remote/presignedLinkStore";
 
 export type PresignedScheme = "aws-sigv4" | "aws-sigv2" | "gcs-v4" | "gcs-v2" | "cloudfront" | "unsigned";
@@ -103,7 +103,7 @@ function detectScheme(p: Map<string, string>): { scheme: PresignedScheme; expiry
 }
 
 export function inspectPresignedUrl(url: string): PresignedUrlInfo {
-  const displayUrl = redactPresignedUrl(url);
+  const displayUrl = redactUrlForDisplay(url);
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -119,16 +119,6 @@ export function inspectPresignedUrl(url: string): PresignedUrlInfo {
   };
   if (expiry !== undefined) info.expiry = expiry;
   return info;
-}
-
-/** The URL without its query string or fragment (where every signature scheme puts its secrets). */
-export function redactPresignedUrl(url: string): string {
-  return redactUrlForDisplay(url);
-}
-
-/** Strips query strings from every URL embedded in free text (error messages, logs). */
-export function redactUrlsInText(text: string): string {
-  return scrubUrls(text);
 }
 
 export function guessStorageProvider(url: string): StorageProvider {

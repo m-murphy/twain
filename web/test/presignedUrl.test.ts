@@ -3,9 +3,9 @@ import {
   expiryStatus,
   guessStorageProvider,
   inspectPresignedUrl,
-  redactPresignedUrl,
-  redactUrlsInText,
 } from "../src/lib/cloud/presignedUrl";
+import { scrubUrls } from "../src/lib/remote/fetchPlan";
+import { redactUrlForDisplay } from "../src/lib/remote/presignedLinkStore";
 
 const AWS =
   "https://my-bucket.s3.us-west-2.amazonaws.com/run1/S1_L001_R1_001.fastq.gz" +
@@ -89,18 +89,18 @@ describe("inspectPresignedUrl naming", () => {
   });
 });
 
-describe("redaction", () => {
+describe("redaction (foundation sanitisers on presigned URLs)", () => {
   it("removes every signature-bearing query string from a URL", () => {
     for (const url of [AWS, GCS, CLOUDFRONT_CANNED]) {
-      const red = redactPresignedUrl(url);
+      const red = redactUrlForDisplay(url);
       expect(red).not.toMatch(/Signature|Credential|Key-Pair-Id|\?/);
     }
-    expect(redactPresignedUrl(AWS)).toBe("https://my-bucket.s3.us-west-2.amazonaws.com/run1/S1_L001_R1_001.fastq.gz");
+    expect(redactUrlForDisplay(AWS)).toBe("https://my-bucket.s3.us-west-2.amazonaws.com/run1/S1_L001_R1_001.fastq.gz");
   });
 
   it("scrubs signed URLs embedded in free text", () => {
     const text = `TypeError: Failed to fetch ${AWS} and also <${GCS}>`;
-    const red = redactUrlsInText(text);
+    const red = scrubUrls(text);
     expect(red).not.toMatch(/Signature|Credential|deadbeef|cafe/);
     expect(red).toContain("https://storage.googleapis.com/lab-bucket/S2_R2.fastq.gz");
   });

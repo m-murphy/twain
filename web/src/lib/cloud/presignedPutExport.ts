@@ -177,7 +177,8 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
         return d ? [[m.path, d] as const] : [];
       })
     );
-    if (blocked.size === match.matched.length) throw new Error([...blocked.values()][0]!.message);
+    const [firstBlocked] = blocked.values();
+    if (firstBlocked && blocked.size === match.matched.length) throw new Error(firstBlocked.message);
 
     const files: ExportFileOption[] = match.matched.flatMap(({ path }) => {
       const entry = byPath.get(path);

@@ -3,10 +3,10 @@
  * link store; this resolver looks it up and hands it to the worker as the fetch plan. Descriptors
  * and input-source records carry the URL without its query string.
  */
-import { inspectPresignedUrl, redactPresignedUrl } from "../../cloud/presignedUrl";
+import { inspectPresignedUrl } from "../../cloud/presignedUrl";
 import type { PresignedRemoteFastq } from "../../../types";
 import { CredentialError, type FetchPlan } from "../fetchPlan";
-import { presignedLinkStore, type PresignedLinkStore } from "../presignedLinkStore";
+import { presignedLinkStore, redactUrlForDisplay, type PresignedLinkStore } from "../presignedLinkStore";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
 export interface PresignedResolverDeps {
@@ -39,7 +39,7 @@ export function createPresignedResolver(deps: PresignedResolverDeps): RemoteFetc
       const attributes: Record<string, string> = {};
       const host = d.sourceAttributes?.host;
       if (host) attributes.host = host;
-      return { uri: redactPresignedUrl(d.displayUrl), attributes };
+      return { uri: redactUrlForDisplay(d.displayUrl), attributes };
     },
 
     async resolve(d): Promise<FetchPlan> {

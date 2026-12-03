@@ -8,7 +8,8 @@
  * follow-up to the same URL resolves (opaque response), the endpoint is reachable, so CORS is the
  * cause. Callers run that follow-up and pass its outcome here.
  */
-import { expiryStatus, guessStorageProvider, inspectPresignedUrl, redactUrlsInText, type StorageProvider } from "./presignedUrl";
+import { scrubUrls } from "../remote/fetchPlan";
+import { expiryStatus, guessStorageProvider, inspectPresignedUrl, type StorageProvider } from "./presignedUrl";
 
 export type FetchDiagnosisCode =
   | "csp-blocked"
@@ -151,7 +152,7 @@ export function diagnoseFetch(input: FetchDiagnosisInput): FetchDiagnosis | null
   const make = (code: FetchDiagnosisCode, title: string, message: string, extra: Partial<FetchDiagnosis> = {}): FetchDiagnosis => ({
     code,
     title,
-    message: redactUrlsInText(message),
+    message: scrubUrls(message),
     retryable: false,
     host,
     provider,
@@ -183,7 +184,7 @@ export function diagnoseFetch(input: FetchDiagnosisInput): FetchDiagnosis | null
     const codes = { ...PROVIDER_ERROR_CODES, ...input.providerCodes };
     const extra: Partial<FetchDiagnosis> = { status: outcome.status };
     if (providerCode) extra.providerCode = providerCode;
-    if (parsed.message) extra.detail = redactUrlsInText(parsed.message);
+    if (parsed.message) extra.detail = scrubUrls(parsed.message);
     if (parsed.region) extra.region = parsed.region;
 
     let code = (providerCode && codes[providerCode]) || statusCode(outcome.status);

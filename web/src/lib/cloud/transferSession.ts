@@ -5,7 +5,7 @@
  */
 import { isAbortError } from "../abort";
 import type { FetchDiagnosis } from "./fetchDiagnosis";
-import { redactUrlsInText } from "./presignedUrl";
+import { scrubUrls } from "../remote/fetchPlan";
 
 export type TransferStatus = "pending" | "active" | "done" | "failed";
 
@@ -119,12 +119,12 @@ export function createTransferSession<T extends TransferItem>(
         } catch (err) {
           const error = ctl.signal.aborted || isAbortError(err)
             ? "Cancelled"
-            : redactUrlsInText(err instanceof Error ? err.message : String(err));
+            : scrubUrls(err instanceof Error ? err.message : String(err));
           outcome = { ok: false, error };
         }
         if (outcome.ok) update(index, { status: "done", bytesSent: outcome.bytes }, ["detail"]);
         else {
-          const patch: Partial<TransferItemState> = { status: "failed", error: redactUrlsInText(outcome.error) };
+          const patch: Partial<TransferItemState> = { status: "failed", error: scrubUrls(outcome.error) };
           if (outcome.diagnosis) patch.diagnosis = outcome.diagnosis;
           update(index, patch, ["detail"]);
         }
