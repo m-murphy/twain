@@ -16,5 +16,5 @@
       "@twain-wasm": ["../ts/wasm/twain_wasm.d.ts"]
     }
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "build"]
 }
