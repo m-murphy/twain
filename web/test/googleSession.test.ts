@@ -101,7 +101,7 @@ describe("Google session: connect", () => {
     await t.session.connect();
     t.advance(60_000);
     await t.session.connect();
-    expect(t.requests.map((r) => r.prompt)).toEqual(["consent", ""]);
+    expect(t.requests.map((r) => [r.prompt, r.interactive])).toEqual([["consent", true], ["", true]]);
   });
 
   it("rejects with a popup-blocked reason when the browser blocks the popup", async () => {
@@ -140,7 +140,7 @@ describe("Google session: getAccessToken", () => {
     await t.session.connect();
     t.advance(3_100_000); // 500 s left
     await expect(t.session.getAccessToken({ minValiditySeconds: 600 })).resolves.toBe("tok-2");
-    expect(t.requests[1]).toEqual({ prompt: "", hint: "ada@example.org" });
+    expect(t.requests[1]).toEqual({ prompt: "", hint: "ada@example.org", interactive: false });
     // The refreshed token is cached and persisted.
     await expect(t.session.getAccessToken({ minValiditySeconds: 600 })).resolves.toBe("tok-2");
     expect(t.storage.getItem(GOOGLE_SESSION_KEY)).toContain("tok-2");

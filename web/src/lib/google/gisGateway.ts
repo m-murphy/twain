@@ -1,12 +1,13 @@
 /**
  * The real `IdentityGateway` over Google Identity Services' token model
- * (`google.accounts.oauth2.initTokenClient`). Browser-only and not unit-tested; the session's
- * behaviour is tested against a fake gateway.
+ * (`google.accounts.oauth2.initTokenClient`). Browser-only and not unit-tested; the request rules
+ * live in `tokenRequests.ts` and the session's behaviour is tested against a fake gateway.
  */
 import { GOOGLE_SCOPES, getGoogleConfig } from "./config";
 import { IdentityGatewayError, type IdentityErrorType } from "./errors";
 import { GIS_SCRIPT_URL, loadScriptOnce } from "./scripts";
-import type { GoogleTokenResponse, IdentityGateway, TokenRequest } from "./session";
+import type { IdentityGateway, TokenRequest } from "./session";
+import { createTokenRequestCoordinator, type TokenAttempt } from "./tokenRequests";
 
 /** The subset of the GIS token-model API twain uses. */
 interface GisTokenResponse {
@@ -54,30 +55,26 @@ function errorType(raw: string | undefined): IdentityErrorType {
   return KNOWN_TYPES.find((t) => t === raw) ?? "unknown";
 }
 
-interface Pending {
-  resolve(res: GoogleTokenResponse): void;
-  reject(err: IdentityGatewayError): void;
-}
-
 export interface GisGatewayDeps {
   loadScript?: () => Promise<void>;
   getClientId?: () => string | null;
 }
 
+/** Settles `attempt` from a GIS token callback. */
+function settleFromResponse(attempt: TokenAttempt, res: GisTokenResponse): void {
+  if (res.error || !res.access_token) {
+    attempt.reject(new IdentityGatewayError(errorType(res.error), res.error_description ?? res.error ?? "No token returned"));
+    return;
+  }
+  attempt.resolve({ access_token: res.access_token, expires_in: Number(res.expires_in) || 0, scope: res.scope ?? "" });
+}
+
 export function createGisGateway(deps: GisGatewayDeps = {}): IdentityGateway {
   const loadScript = deps.loadScript ?? (() => loadScriptOnce(GIS_SCRIPT_URL));
   const getClientId = deps.getClientId ?? (() => getGoogleConfig()?.clientId ?? null);
-  let client: GisTokenClient | null = null;
-  let pending: Pending | null = null;
+  const requests = createTokenRequestCoordinator();
 
-  function settle(fn: (p: Pending) => void): void {
-    const p = pending;
-    pending = null;
-    if (p) fn(p);
-  }
-
-  async function ensureClient(): Promise<GisTokenClient> {
-    if (client) return client;
+  async function ensureLoaded(): Promise<{ oauth2: GisOAuth2; clientId: string }> {
     const clientId = getClientId();
     if (!clientId) throw new IdentityGatewayError("unavailable", "Google sign-in isn't configured for this build.");
     try {
@@ -87,40 +84,36 @@ export function createGisGateway(deps: GisGatewayDeps = {}): IdentityGateway {
     }
     const oauth2 = gisOAuth2();
     if (!oauth2) throw new IdentityGatewayError("unavailable", "Google sign-in didn't initialise.");
-    client = oauth2.initTokenClient({
-      client_id: clientId,
-      scope: GOOGLE_SCOPES.join(" "),
-      callback: (res) => {
-        if (res.error || !res.access_token) {
-          settle((p) => p.reject(new IdentityGatewayError(errorType(res.error), res.error_description ?? res.error ?? "No token returned")));
-          return;
-        }
-        const token: GoogleTokenResponse = {
-          access_token: res.access_token,
-          expires_in: Number(res.expires_in) || 0,
-          scope: res.scope ?? "",
-        };
-        settle((p) => p.resolve(token));
-      },
-      error_callback: (err) => {
-        settle((p) => p.reject(new IdentityGatewayError(errorType(err.type), err.message ?? "Google sign-in failed")));
-      },
-    });
-    return client;
+    return { oauth2, clientId };
+  }
+
+  /**
+   * GIS has one callback per token client, with nothing tying a callback to the request that
+   * caused it. A client per request binds each callback to its own attempt, so a late answer to
+   * an abandoned request can't settle a newer one. Creating a client is local and synchronous.
+   */
+  function issue(oauth2: GisOAuth2, clientId: string, req: TokenRequest, attempt: TokenAttempt): void {
+    try {
+      const client = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: GOOGLE_SCOPES.join(" "),
+        callback: (res) => settleFromResponse(attempt, res),
+        error_callback: (err) =>
+          attempt.reject(new IdentityGatewayError(errorType(err.type), err.message ?? "Google sign-in failed")),
+      });
+      client.requestAccessToken({ prompt: req.prompt, ...(req.hint ? { login_hint: req.hint } : {}) });
+    } catch (err) {
+      attempt.reject(new IdentityGatewayError("unknown", err instanceof Error ? err.message : "Google sign-in failed"));
+    }
   }
 
   return {
     async prepare() {
-      await ensureClient();
+      await ensureLoaded();
     },
     async requestToken(req: TokenRequest) {
-      const c = await ensureClient();
-      // GIS has one callback per client: a newer request supersedes an unanswered one.
-      settle((p) => p.reject(new IdentityGatewayError("popup_closed", "Superseded by a newer sign-in request")));
-      return new Promise<GoogleTokenResponse>((resolve, reject) => {
-        pending = { resolve, reject };
-        c.requestAccessToken({ prompt: req.prompt, ...(req.hint ? { login_hint: req.hint } : {}) });
-      });
+      const { oauth2, clientId } = await ensureLoaded();
+      return requests.request(req, (attempt) => issue(oauth2, clientId, req, attempt));
     },
     async revoke(token: string) {
       const oauth2 = gisOAuth2();

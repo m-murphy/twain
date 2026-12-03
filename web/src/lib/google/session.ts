@@ -28,6 +28,11 @@ export interface TokenRequest {
   prompt: "" | "consent";
   /** Account email to preselect, so a silent request picks the connected account. */
   hint?: string;
+  /**
+   * True when a click started the request (`connect()`), even with `prompt: ""`. A background
+   * refresh (false) never cancels an interactive request in flight.
+   */
+  interactive: boolean;
 }
 
 export interface GoogleTokenResponse {
@@ -202,7 +207,10 @@ export function createGoogleSession(deps: GoogleSessionDeps): GoogleSession {
     const prior = read();
     let res: GoogleTokenResponse;
     try {
-      res = await deps.gateway.requestToken(prior ? { prompt: "", hint: prior.profile.email } : { prompt: "consent" });
+      const req: TokenRequest = prior
+        ? { prompt: "", hint: prior.profile.email, interactive: true }
+        : { prompt: "consent", interactive: true };
+      res = await deps.gateway.requestToken(req);
     } catch (err) {
       throw toConnectError(err);
     }
@@ -220,7 +228,7 @@ export function createGoogleSession(deps: GoogleSessionDeps): GoogleSession {
   async function refreshSilently(session: StoredSession): Promise<string> {
     let res: GoogleTokenResponse;
     try {
-      res = await withTimeout(deps.gateway.requestToken({ prompt: "", hint: session.profile.email }), silentTimeoutMs);
+      res = await withTimeout(deps.gateway.requestToken({ prompt: "", hint: session.profile.email, interactive: false }), silentTimeoutMs);
     } catch {
       throw needsGestureError("Google needs you to reconnect to keep going.");
     }
