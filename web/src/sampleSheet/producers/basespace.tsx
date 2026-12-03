@@ -14,7 +14,7 @@ import type { SampleSheetProducer, SampleSheetStagingContext } from "../types";
 
 /** What the panel shows for one group of staged datasets after discovery. */
 export type BaseSpaceSheetGroupStatus =
-  | (BaseSpaceSheetGroup & { status: "found"; label: string; layerId: string })
+  | (BaseSpaceSheetGroup & { status: "found"; label: string; layerId: string; sampleCount: number })
   | Exclude<BaseSpaceSheetOutcome, { status: "found" }>;
 
 export type BaseSpaceSheetStatus =
@@ -43,14 +43,46 @@ export function stagedBaseSpaceDatasets(pairs: readonly MatchedFastqPair[]): Sta
   return [...out.values()];
 }
 
+/** Staged sample IDs whose FASTQs come from any of `datasetIds`, in staging order (a BaseSpace layer's `scope`). */
+export function stagedSamplesForDatasets(pairs: readonly MatchedFastqPair[], datasetIds: readonly string[]): string[] {
+  const wanted = new Set(datasetIds);
+  const fromDataset = (f: MatchedFastqPair["r1"]) =>
+    isRemoteFastq(f) && f.kind === "basespace" && !!f.datasetId && wanted.has(f.datasetId);
+  return pairs.filter((p) => fromDataset(p.r1) || fromDataset(p.r2)).map((p) => p.sample);
+}
+
+const runKey = (g: BaseSpaceSheetGroup) =>
+  g.runId ? `run:${g.runId}` : `appsession:${g.projectId}:${g.appSessionId ?? ""}`;
+
+/**
+ * Folds discovery outcomes into one per run, in first-seen order. App sessions that regenerated
+ * FASTQs from the same run share that run's sheet, so a found sheet covers them all (no consent
+ * prompt for that run), and an unreachable run is asked about once. Groups without a run stay per
+ * app session. Each folded outcome's `datasetIds` is the union over the run.
+ */
+export function groupOutcomesByRun(outcomes: readonly BaseSpaceSheetOutcome[]): BaseSpaceSheetOutcome[] {
+  const byRun = new Map<string, BaseSpaceSheetOutcome[]>();
+  for (const o of outcomes) {
+    const key = runKey(o);
+    byRun.set(key, [...(byRun.get(key) ?? []), o]);
+  }
+  return [...byRun.values()].map((members) => {
+    const chosen =
+      members.find((o) => o.status === "found") ??
+      members.find((o) => o.status === "needs-run-consent") ??
+      members[0]!;
+    return { ...chosen, datasetIds: [...new Set(members.flatMap((o) => o.datasetIds))] };
+  });
+}
+
 /**
  * Turns a found sheet into a `basespace` layer labelled "From BaseSpace: <run or app session name> /
  * SampleSheet.csv (fetched automatically)", whose source descriptor names the run, app session and file.
  */
-function foundToLayer(o: Extract<BaseSpaceSheetOutcome, { status: "found" }>): SampleSheetLayer {
+function foundToLayer(o: Extract<BaseSpaceSheetOutcome, { status: "found" }>, scope: string[]): SampleSheetLayer {
   const { layer, sheet } = illuminaSampleSheetLayer(o.text, {
-    // Stable per app session, so "Re-fetch" replaces the earlier proposal instead of stacking a copy.
-    id: `basespace:${o.projectId}:${o.appSessionId}`,
+    // Stable per run (else per app session), so "Re-fetch" replaces the earlier proposal instead of stacking a copy.
+    id: o.runId ? `basespace:run:${o.runId}` : `basespace:${o.projectId}:${o.appSessionId}`,
     label: "",
     fetchedAt: o.fetchedAt,
     tiedToStaging: true,
@@ -60,6 +92,8 @@ function foundToLayer(o: Extract<BaseSpaceSheetOutcome, { status: "found" }>): S
   return {
     ...layer,
     label: `From BaseSpace: ${name} / ${o.sheet.fileName} (fetched automatically)`,
+    // Only this run's staged samples, so a matching sample ID in another run's sheet can't claim them.
+    scope,
     externalIds: [...(o.runId ? [`run:${o.runId}`] : []), `appsession:${o.appSessionId}`, `file:${o.sheet.fileId}`],
     sourceRef: {
       projectId: o.projectId,
@@ -126,13 +160,14 @@ export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): 
       return;
     }
     if (!current()) return;
-    const groups: BaseSpaceSheetGroupStatus[] = outcomes.map((o) => {
+    const groups: BaseSpaceSheetGroupStatus[] = groupOutcomesByRun(outcomes).map((o) => {
       if (o.status !== "found") return o;
       const { status: _s, sheet: _f, text: _t, fetchedAt: _at, ...group } = o;
       try {
-        const layer = foundToLayer(o);
+        const scope = stagedSamplesForDatasets(ctx.pairs, o.datasetIds);
+        const layer = foundToLayer(o, scope);
         ctx.proposeLayer(layer);
-        return { ...group, status: "found", label: layer.label, layerId: layer.id };
+        return { ...group, status: "found", label: layer.label, layerId: layer.id, sampleCount: scope.length };
       } catch (err) {
         return {
           ...group,
@@ -186,7 +221,7 @@ const groupName = (g: BaseSpaceSheetGroup) =>
 function groupMessage(g: BaseSpaceSheetGroupStatus): string {
   switch (g.status) {
     case "found":
-      return "Found the run's sample sheet. Review the proposed layer below.";
+      return `Found the run's sample sheet for ${g.sampleCount} staged sample${g.sampleCount === 1 ? "" : "s"}. Review the proposed layer below.`;
     case "needs-run-consent":
       return `Run ${g.runId}${g.runName ? ` (${g.runName})` : ""} found, but its SampleSheet.csv isn't reachable with project access. Reading it needs read-only access to that run. You can carry on or upload a sheet.`;
     case "not-found":
@@ -217,7 +252,7 @@ function BaseSpaceSheetStatusPanel({ status, onRefetch }: { status: BaseSpaceShe
         </span>
       ) : (
         status.groups.map((g) => (
-          <span key={`${g.projectId}:${g.appSessionId ?? "uploaded"}`}>
+          <span key={runKey(g)}>
             {g.status === "found" ? <Cloud size={13} /> : <AlertTriangle size={13} />}{" "}
             {status.groups.length > 1 && <strong>{groupName(g)}: </strong>}
             {groupMessage(g)}

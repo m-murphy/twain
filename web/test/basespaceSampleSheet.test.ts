@@ -4,7 +4,7 @@ import {
   type BaseSpaceDiscoverySession,
   type StagedBaseSpaceDataset,
 } from "../src/lib/basespaceSampleSheet";
-import { layersToSourceRefs, mergeLayers, type SampleSheetLayer } from "../src/lib/sampleSheetMerge";
+import { layersToSourceRefs, mergeLayers, sliceSampleSheetForSamples, type SampleSheetLayer } from "../src/lib/sampleSheetMerge";
 import { createBaseSpaceSheetProducer } from "../src/sampleSheet/producers/basespace";
 import { listSampleSheetProducers } from "../src/sampleSheet/registry";
 import type { BaseSpaceRemoteFastq, MatchedFastqPair } from "../src/types";
@@ -343,5 +343,126 @@ describe("BaseSpace sample-sheet producer", () => {
     await producer.refetch();
     expect(proposed).toHaveLength(2);
     expect(proposed[1]!.id).toBe(proposed[0]!.id);
+  });
+});
+
+describe("BaseSpace sample sheets across several runs", () => {
+  const pair = (sample: string, datasetId: string, appSessionId: string): MatchedFastqPair => {
+    const f = (name: string): BaseSpaceRemoteFastq => ({
+      kind: "basespace",
+      fileId: `${sample}-${name}`,
+      name: `${sample}_${name}_001.fastq.gz`,
+      size: 10,
+      apiBase: API,
+      projectId: "p1",
+      datasetId,
+      appSessionId,
+    });
+    return { sample, r1: f("R1"), r2: f("R2"), totalBytes: 20, detectedRole: "sample" };
+  };
+
+  const sheetFor = (runName: string, i7: string) =>
+    ["[Header]", "FileFormatVersion,2", `RunName,${runName}`, "[BCLConvert_Data]", "Sample_ID,index,index2", `S1,${i7},TATAGCCT`, ""].join("\n");
+
+  const runProp = (id: string, name: string) => ({
+    Items: [{ Name: "Input.Runs", Type: "run[]", Items: [{ Id: id, Name: name, ExperimentName: name }] }],
+  });
+
+  /** App sessions as1 (run 777, sheet A), as2 (run 888, sheet B); as3 regenerated FASTQs from run 777 (own sheet copy only when asked). */
+  const routes = (opts: { as3Sheet?: boolean } = {}): Record<string, Route> => ({
+    "/v2/appsessions/as1": { json: { Id: "as1", Name: "BCL Convert", Properties: runProp("777", "RunA") } },
+    "/v2/appsessions/as2": { json: { Id: "as2", Name: "BCL Convert", Properties: runProp("888", "RunB") } },
+    "/v2/appsessions/as3": { json: { Id: "as3", Name: "FASTQ Generation", Properties: runProp("777", "RunA") } },
+    "/v2/projects/p1/datasets": {
+      json: {
+        Items: [
+          { Id: "rep1", AppSession: { Id: "as1" }, DatasetType: { Id: "common.files" } },
+          { Id: "rep2", AppSession: { Id: "as2" }, DatasetType: { Id: "common.files" } },
+          ...(opts.as3Sheet ? [{ Id: "rep3", AppSession: { Id: "as3" }, DatasetType: { Id: "common.files" } }] : []),
+        ],
+      },
+    },
+    "/v2/datasets/rep1/files": { json: { Items: [{ Id: "fA", Name: "SampleSheet.csv" }] } },
+    "/v2/datasets/rep2/files": { json: { Items: [{ Id: "fB", Name: "SampleSheet.csv" }] } },
+    "/v2/datasets/rep3/files": { json: { Items: [{ Id: "fA3", Name: "SampleSheet.csv" }] } },
+    "/v2/files/fA/content": { json: { HrefContent: `${S3}/a.csv` } },
+    "/v2/files/fB/content": { json: { HrefContent: `${S3}/b.csv` } },
+    "/v2/files/fA3/content": { json: { HrefContent: `${S3}/a3.csv` } },
+    [`${S3}/a.csv`]: { text: sheetFor("RunA", "AAAAAAAA") },
+    [`${S3}/b.csv`]: { text: sheetFor("RunB", "CCCCCCCC") },
+    [`${S3}/a3.csv`]: { text: sheetFor("RunA", "AAAAAAAA") },
+  });
+
+  const stageAll = async (pairs: MatchedFastqPair[], fetchImpl: typeof fetch) => {
+    const producer = createBaseSpaceSheetProducer({ getSession: () => session, fetch: fetchImpl, now: () => 1 });
+    const proposed: SampleSheetLayer[] = [];
+    await producer.onStaged({
+      stagedSampleIds: pairs.map((p) => p.sample),
+      pairs,
+      matchSource: "basespace",
+      proposeLayer: (l) => proposed.push(l),
+      signal: new AbortController().signal,
+    });
+    return { producer, proposed };
+  };
+
+  const runAPairs = [pair("S1_S1_L001", "fqA", "as1")];
+  const runBPairs = [pair("S1_S1_L002", "fqB", "as2")];
+
+  it("gives each run's S1 FASTQs the metadata from their own run's sheet", async () => {
+    const { proposed } = await stageAll([...runAPairs, ...runBPairs], fakeFetch(routes()).impl);
+    expect(proposed).toHaveLength(2);
+    expect(proposed.map((l) => l.scope)).toEqual([["S1_S1_L001"], ["S1_S1_L002"]]);
+
+    const layers = proposed.map((l) => ({ ...l, proposed: false }));
+    const merge = mergeLayers(layers, ["S1_S1_L001", "S1_S1_L002"]);
+    expect(merge.metaBySample["S1_S1_L001"]).toMatchObject({ sheetSampleId: "S1", i7: "AAAAAAAA" });
+    expect(merge.metaBySample["S1_S1_L002"]).toMatchObject({ sheetSampleId: "S1", i7: "CCCCCCCC" });
+    expect(merge.conflicts).toEqual([]);
+    expect(Object.values(merge.matchCounts)).toEqual([
+      { matched: 1, total: 1 },
+      { matched: 1, total: 1 },
+    ]);
+  });
+
+  it("gives each split-by-run submission only its own run's basespace source", async () => {
+    const { proposed } = await stageAll([...runAPairs, ...runBPairs], fakeFetch(routes()).impl);
+    const layers = proposed.map((l) => ({ ...l, proposed: false }));
+    const merge = mergeLayers(layers, ["S1_S1_L001", "S1_S1_L002"]);
+
+    const runIdsOf = (samples: string[]) =>
+      sliceSampleSheetForSamples(merge, layers, samples).sampleSheetSources.map(
+        (s) => (s.sourceRef as { runId?: string }).runId
+      );
+    expect(runIdsOf(["S1_S1_L001"])).toEqual(["777"]);
+    expect(runIdsOf(["S1_S1_L002"])).toEqual(["888"]);
+  });
+
+  it("proposes one layer per run when several app sessions regenerated FASTQs from the same run", async () => {
+    const pairs = [...runAPairs, pair("S2_S2_L001", "fqA3", "as3")];
+    const { proposed, producer } = await stageAll(pairs, fakeFetch(routes({ as3Sheet: true })).impl);
+    expect(proposed).toHaveLength(1);
+    expect(proposed[0]!.scope).toEqual(["S1_S1_L001", "S2_S2_L001"]);
+    expect(producer.getStatus()).toMatchObject({ state: "done", groups: [{ status: "found", runId: "777" }] });
+  });
+
+  it("asks for each run's consent once, and not for a run whose sheet was already found", async () => {
+    const fetchImpl = fakeFetch({
+      ...routes(),
+      // Run 888's sheet is only reachable with run access; as4 also regenerated FASTQs from run 888.
+      "/v2/datasets/rep2/files": { json: { Items: [] } },
+      "/v2/appsessions/as4": { json: { Id: "as4", Name: "FASTQ Generation", Properties: runProp("888", "RunB") } },
+    }).impl;
+    // as3 names run 777 but has no sheet of its own: as1's sheet for run 777 covers it.
+    const pairs = [...runAPairs, pair("S2_S2_L001", "fqA3", "as3"), ...runBPairs, pair("S3_S3_L002", "fqB4", "as4")];
+    const { producer, proposed } = await stageAll(pairs, fetchImpl);
+    expect(proposed.map((l) => l.scope)).toEqual([["S1_S1_L001", "S2_S2_L001"]]);
+    const status = producer.getStatus();
+    if (status.state !== "done") throw new Error(`expected done, got ${status.state}`);
+    expect(status.groups.map((g) => [g.status, g.runId])).toEqual([
+      ["found", "777"],
+      ["needs-run-consent", "888"],
+    ]);
+    expect(status.groups[1]!.datasetIds).toEqual(["fqB", "fqB4"]);
   });
 });
