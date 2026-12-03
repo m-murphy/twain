@@ -59,8 +59,8 @@ Base policy: `default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `work
 
 | Directive | Origin | Why |
 | --- | --- | --- |
-| `connect-src` | `https://www.googleapis.com` | Drive API (listing, FASTQ download, export upload). |
-| `connect-src` | `https://sheets.googleapis.com` | Sheets API (read sample sheets). |
+| `connect-src` | `https://www.googleapis.com` | Drive API (listing, FASTQ download, run export and import). |
+| `connect-src` | `https://sheets.googleapis.com` | Sheets API (read sample sheets, write QC status back). |
 | `connect-src` | `https://oauth2.googleapis.com` | OAuth token endpoint. |
 | `connect-src` | `https://accounts.google.com` | Google Identity Services token client. |
 | `script-src` | `https://accounts.google.com/gsi/client` | Google Identity Services library. |
@@ -89,7 +89,7 @@ Separate values with commas or whitespace. Each value must be `https://host[:por
 
 ### Google Drive and Sheets configuration
 
-Google features (the "Google Drive" FASTQ source and later Sheets and Drive export) appear only when all three of these build-time values are set. If any is missing, every Google entry point is hidden.
+Google features appear only when all three of these build-time values are set: the "Google Drive" FASTQ source, sample sheets imported from Google Sheets (with QC status written back to the sheet), and saving runs to Google Drive or importing them from it. If any is missing, every Google entry point is hidden.
 
 | Variable | Value |
 | --- | --- |
