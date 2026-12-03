@@ -1,4 +1,4 @@
-import type { JsonValue, SampleMeta, SampleSheetSourceRef } from "../types";
+import type { JsonValue, SampleMeta, SampleRole, SampleSheetSourceRef } from "../types";
 import type { SampleSheetRow } from "./sampleSheet";
 
 /** Plate name given to wells whose sheets name no plate. */
@@ -166,6 +166,24 @@ const FIELD_GROUP: Record<Exclude<SampleSheetField, "sheetSampleId">, keyof Prec
 };
 const MERGED_FIELDS = [...PLACEMENT_FIELDS, ...INDEX_FIELDS];
 
+const SAMPLE_ROLES: ReadonlySet<string> = new Set<SampleRole>(["sample", "neg", "pos"]);
+
+const isSampleRole = (v: FieldValue): v is SampleRole => typeof v === "string" && SAMPLE_ROLES.has(v);
+
+/** Writes one merged field, keeping only values of the field's type. */
+function setMetaField(meta: SampleMeta, field: SampleSheetField, value: FieldValue): void {
+  switch (field) {
+    case "density":
+      if (typeof value === "number") meta.density = value;
+      return;
+    case "role":
+      if (isSampleRole(value)) meta.role = value;
+      return;
+    default:
+      if (typeof value === "string") meta[field] = value;
+  }
+}
+
 /** Illumina `S<n>` ordinal per row: 1-based position of the row's sample ID among unique IDs. */
 function rowOrdinals(rows: SampleSheetRow[]): number[] {
   const seen = new Map<string, number>();
@@ -248,13 +266,13 @@ export function mergeLayers(
 
   for (const sample of sampleOrder) {
     const byField = contributions.get(sample)!;
-    const meta: Record<string, FieldValue> = { sample };
+    const meta: SampleMeta = { sample };
     const prov: Partial<Record<SampleSheetField, string>> = {};
     for (const [field, list] of byField) {
       const group = field === "sheetSampleId" ? "placement" : FIELD_GROUP[field];
       const sorted = [...list].sort(order(group));
       const winner = sorted[0]!;
-      meta[field] = winner.value;
+      setMetaField(meta, field, winner.value);
       prov[field] = winner.layerId;
       if (field === "sheetSampleId") continue;
       const distinct: SampleSheetConflict["values"] = [];
@@ -277,7 +295,7 @@ export function mergeLayers(
       meta.plate = DEFAULT_PLATE;
       prov.plate = prov.well;
     }
-    metaBySample[sample] = meta as unknown as SampleMeta;
+    metaBySample[sample] = meta;
     provenance[sample] = prov;
   }
 
