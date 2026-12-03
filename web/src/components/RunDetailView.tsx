@@ -26,6 +26,7 @@ import {
   type QcThresholds,
 } from "../lib/qcThresholds";
 import { buildSampleDisplayMap } from "../lib/sampleNames";
+import { INDEX_EXPORT_COLUMNS, buildIndexContext, indexExportCells } from "../lib/indexContext";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
 import {
   latestReceiptsByProvider,
@@ -363,8 +364,10 @@ export function RunDetailView({
   };
 
   const exportSamplesTsv = (rows: SampleQcRow[], label = "selected") => {
+    const indexContext = buildIndexContext(run.sampleMeta);
     const header =
-      "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tmerge_pct\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tdensity\tflag_count\tflags";
+      "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tmerge_pct\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tdensity\tflag_count\tflags\t" +
+      INDEX_EXPORT_COLUMNS.join("\t");
     const body = rows.map((s) => {
       const mRate = s.mergeRate ?? (s.inputPairs > 0 ? s.mergedPairs / s.inputPairs : 0);
       return [
@@ -385,6 +388,7 @@ export function RunDetailView({
         typeof s.density === "number" ? s.density : "",
         s.flagCount,
         s.flagTypes.join(";"),
+        ...indexExportCells(indexContext, s.sample),
       ].join("\t");
     });
     const tsv = [header, ...body].join("\n") + "\n";

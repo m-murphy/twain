@@ -10,9 +10,11 @@ import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
 import { formatBytes } from "../lib/format";
 import { INPUT_PROVIDER_LABELS } from "../lib/inputSources";
+import type { SampleIndexInfo } from "../lib/indexContext";
 import type { InputSourceLink } from "../lib/remote/resolver";
 import type { InputSourceRecord, LocusQcRow, SampleQcRow, SampleRole } from "../types";
 import { sampleStatusPill } from "./PlateQcCard";
+import { SampleIndexNote } from "./SampleIndexNote";
 
 const FLAG_ABBREV: Record<string, string> = {
   cross_talk: "XT",
@@ -53,12 +55,15 @@ interface SampleInspectorProps {
   inputSource?: InputSourceRecord;
   /** Provider links for `inputSource` from its resolver plug-in. */
   inputSourceLinks?: InputSourceLink[];
+  /** i7/i5 and shared-index partners from the sample sheet; omitted when the sample has no index. */
+  indexInfo?: SampleIndexInfo;
 }
 
 export function SampleInspector({
   sample,
   inputSource,
   inputSourceLinks = [],
+  indexInfo,
   calls,
   loadingCalls,
   contamSources = [],
@@ -314,6 +319,10 @@ export function SampleInspector({
               ))}
             </div>
           </div>
+        )}
+
+        {indexInfo && (
+          <SampleIndexNote info={indexInfo} displayMap={displayMap} onInspectSample={onInspectSample} />
         )}
 
         {inputSource && (
