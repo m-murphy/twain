@@ -27,6 +27,12 @@ export interface InputSourceLink {
   href: string;
 }
 
+/** Plain text a run's records can be cited with (e.g. an accession list), and its copy-action label. */
+export interface InputSourceCitation {
+  label: string;
+  text: string;
+}
+
 export type RemoteFastqOf<K extends RemoteFastqKind> = Extract<RemoteFastqFile, { kind: K }>;
 
 export interface RemoteFetchResolver<K extends RemoteFastqKind = RemoteFastqKind> {
@@ -43,6 +49,8 @@ export interface RemoteFetchResolver<K extends RemoteFastqKind = RemoteFastqKind
   toInputSource(descriptor: RemoteFastqOf<K>): InputSourceFields;
   /** Optional links (e.g. a provider's browser page) for a recorded input source. */
   presentInputSource?(record: InputSourceRecord): InputSourceLink[];
+  /** Optional citation for all of a run's records from this provider; null when there's nothing to cite. */
+  citeInputSources?(records: readonly InputSourceRecord[]): InputSourceCitation | null;
 }
 
 /** Helper so plug-in modules get the descriptor type narrowed to their kind. */

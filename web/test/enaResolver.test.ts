@@ -113,4 +113,22 @@ describe("ENA resolver", () => {
       { label: "ENA run SRR11867614", href: "https://www.ebi.ac.uk/ena/browser/view/SRR11867614" },
     ]);
   });
+
+  it("offers the run's ENA accession list as a citation, ignoring other providers' records", () => {
+    const rec = (sample: string, provider: InputSourceRecord["provider"], attributes: Record<string, string>) => ({
+      sample,
+      provider,
+      mates: [],
+      attributes,
+    });
+    const records: InputSourceRecord[] = [
+      rec("S2", "ena", { run_accession: "SRR18550801", study_accession: "PRJNA428490", secondary_study_accession: "SRP128900" }),
+      rec("S1", "ena", { run_accession: "SRR11867614", study_accession: "PRJNA428490", secondary_study_accession: "SRP128900" }),
+      rec("L1", "local", {}),
+    ];
+    expect(resolverRegistry.citeInputSources(records)).toEqual([
+      { provider: "ena", label: "Copy accession list", text: "PRJNA428490 (SRP128900): SRR11867614, SRR18550801" },
+    ]);
+    expect(resolverRegistry.citeInputSources([rec("L1", "local", {})])).toEqual([]);
+  });
 });

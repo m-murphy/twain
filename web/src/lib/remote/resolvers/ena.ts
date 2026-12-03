@@ -3,6 +3,7 @@
  * `ftp.sra.ebi.ac.uk`, so the plan is the descriptor's URL with no credentials and no API call.
  */
 import type { InputSourceRecord } from "../../../types";
+import { enaAccessionListFromInputSources } from "../../ena/accessionList";
 import { classifyAccession, type EnaAccessionKind } from "../../ena/accessions";
 import { isEnaFastqUrl } from "../../ena/catalog";
 import { ENA_FASTQ_ORIGIN, INSTRUMENT_MODEL_ATTRIBUTE, enaBrowserUrl } from "../../ena/endpoints";
@@ -57,6 +58,11 @@ export function createEnaResolver(): RemoteFetchResolver<"ena"> {
     },
 
     presentInputSource: enaBrowserLinks,
+
+    citeInputSources(records) {
+      const text = enaAccessionListFromInputSources(records);
+      return text ? { label: "Copy accession list", text } : null;
+    },
 
     async resolve(d): Promise<FetchPlan> {
       const plan: FetchPlan = { url: d.url, displayName: d.name };

@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { Copy } from "lucide-react";
 import { INPUT_PROVIDER_LABELS, inputSourceLinks, summarizeInputSources } from "../lib/inputSources";
 import { formatBytes } from "../lib/format";
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
@@ -13,10 +14,21 @@ export function SourcesCard({
   registry,
 }: {
   inputSources: readonly InputSourceRecord[];
-  registry: Pick<ResolverRegistry, "presentInputSource">;
+  registry: Pick<ResolverRegistry, "presentInputSource" | "citeInputSources">;
 }) {
   const rows = useMemo(() => summarizeInputSources(inputSources), [inputSources]);
   const links = useMemo(() => inputSourceLinks(inputSources, registry), [inputSources, registry]);
+  const citations = useMemo(() => registry.citeInputSources(inputSources), [inputSources, registry]);
+  const [copied, setCopied] = useState<string | null>(null);
+  const copy = (provider: string, text: string) => {
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        setCopied(provider);
+        window.setTimeout(() => setCopied((c) => (c === provider ? null : c)), 2000);
+      })
+      .catch(() => {});
+  };
 
   return (
     <div className="card">
@@ -65,6 +77,22 @@ export function SourcesCard({
           {links.length > MAX_LINKS && (
             <span style={{ color: "var(--fg-3)" }}>+{links.length - MAX_LINKS} more in the sample inspector</span>
           )}
+        </div>
+      )}
+      {citations.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 8, fontSize: 12 }}>
+          {citations.map((c) => (
+            <button
+              key={c.provider}
+              type="button"
+              className="inline-link"
+              title={c.text}
+              onClick={() => copy(c.provider, c.text)}
+            >
+              <Copy size={12} /> {copied === c.provider ? "Copied" : c.label}
+              {citations.length > 1 ? ` (${INPUT_PROVIDER_LABELS[c.provider]})` : ""}
+            </button>
+          ))}
         </div>
       )}
     </div>
