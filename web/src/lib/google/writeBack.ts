@@ -83,6 +83,8 @@ export interface ReadyWriteBackPlan {
   addQcTab: GridSize | null;
   gridResizes: GridResize[];
   /** Run samples no sheet row (and no `twain_qc` row) describes. */
+  /** Sheet rows (and `twain_qc` rows) that get written. */
+  rowsToUpdate: number;
   unmatchedRunSamples: string[];
   /** Sheet rows (1-based) whose sample ID matches no run sample. */
   unmatchedSheetRows: { tab: string; row: number; sampleId: string }[];
@@ -188,6 +190,7 @@ interface TabPlan {
   cellUpdates: CellUpdate[];
   gridResizes: GridResize[];
   matched: Set<string>;
+  rowsToUpdate: number;
   unmatchedSheetRows: ReadyWriteBackPlan["unmatchedSheetRows"];
 }
 
@@ -209,6 +212,7 @@ function planLongTab(tab: WriteBackTab, input: WriteBackInput, byId: Map<string,
     cellUpdates: [],
     gridResizes: [],
     matched: new Set(),
+    rowsToUpdate: 0,
     unmatchedSheetRows: [],
   };
   if (appended.length > 0) {
@@ -227,6 +231,7 @@ function planLongTab(tab: WriteBackTab, input: WriteBackInput, byId: Map<string,
     }
     const s = byId.get(hits[0]!)!;
     plan.matched.add(s.sample);
+    plan.rowsToUpdate++;
     plan.cellUpdates.push(...rowSegments(tab.title, r, columns, (c) => valueFor(c, s, input), s.sample));
   }
 
@@ -297,6 +302,7 @@ export function planSheetWriteBack(input: WriteBackInput): WriteBackPlan {
     addQcTab: null,
     gridResizes: [],
     unmatchedRunSamples: [],
+    rowsToUpdate: 0,
     unmatchedSheetRows: [],
   };
   const matched = new Set<string>();
@@ -309,6 +315,7 @@ export function planSheetWriteBack(input: WriteBackInput): WriteBackPlan {
     plan.gridResizes.push(...tabPlan.gridResizes);
     plan.unmatchedSheetRows.push(...tabPlan.unmatchedSheetRows);
     for (const id of tabPlan.matched) matched.add(id);
+    plan.rowsToUpdate += tabPlan.rowsToUpdate;
   }
 
   if (input.tabs.some((t) => t.layout === "grid")) {
@@ -317,6 +324,7 @@ export function planSheetWriteBack(input: WriteBackInput): WriteBackPlan {
     plan.gridResizes.push(...qc.gridResizes);
     plan.addQcTab = qc.addQcTab;
     for (const s of samples) matched.add(s.sample);
+    plan.rowsToUpdate += samples.length;
   }
 
   plan.unmatchedRunSamples = samples.map((s) => s.sample).filter((id) => !matched.has(id));

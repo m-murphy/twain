@@ -112,6 +112,7 @@ describe("write-back planner: long layout", () => {
       ["'Samples'!C2:H2", "S03", "fail"],
       ["'Samples'!C4:H4", "S01", "pass"],
     ]);
+    expect(plan.rowsToUpdate).toBe(2);
     expect(plan.unmatchedRunSamples).toEqual(["S02"]);
     expect(plan.unmatchedSheetRows).toEqual([{ tab: "Samples", row: 3, sampleId: "Stray" }]);
   });
@@ -185,6 +186,7 @@ describe("write-back planner: grid layout → twain_qc", () => {
     );
     if (plan.kind !== "ready") throw new Error(plan.reason);
     expect(plan.addQcTab).toBeNull();
+    expect(plan.rowsToUpdate).toBe(2);
     expect(plan.cellUpdates.map((u) => [u.a1Range, u.sample])).toEqual([
       ["'twain_qc'!A4:G4", "S01"],
       ["'twain_qc'!A3:G3", "S02"],
