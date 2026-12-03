@@ -1,20 +1,31 @@
 import { useEffect, useState } from "react";
+import { getReconnect, reconnectForResume } from "../lib/remote/reconnect";
+import type { ResumeBindings } from "../lib/runController";
 import { checkpointProgress } from "../lib/runCheckpoint";
 import {
   blockedMessage,
   checkpointStatusLabel,
+  providerLabel,
+  reconnectActionLabel,
+  reconnectDescriptors,
   requirementMessage,
   type ClassifiedCheckpoint,
+  type ReconnectRequirement,
   type ResumePlan,
 } from "../lib/runRecovery";
+
+type Provider = ReconnectRequirement["provider"];
 
 interface CheckpointViewProps {
   checkpoint: ClassifiedCheckpoint;
   onDiscard: (runId: string) => Promise<void>;
   /** What resuming needs now (re-asked when the checkpoint changes or the network comes and goes). */
   loadPlan?: (runId: string) => Promise<ResumePlan | null>;
-  /** Continues the run in this tab. Offered when nothing but the network is missing. */
-  onResume?: (runId: string) => void;
+  /**
+   * Continues the run in this tab with what the user supplied. Offered when nothing but the network
+   * is missing, and after the card's reconnect buttons met every reconnect requirement.
+   */
+  onResume?: (runId: string, bindings?: ResumeBindings) => void;
 }
 
 function explanation(c: ClassifiedCheckpoint): string {
@@ -41,6 +52,8 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }:
   const [error, setError] = useState<string | null>(null);
   const [plan, setPlan] = useState<ResumePlan | null>(null);
   const [networkTick, setNetworkTick] = useState(0);
+  const [reconnected, setReconnected] = useState<Provider[]>([]);
+  const [reconnecting, setReconnecting] = useState<Provider | null>(null);
   const { chip } = checkpointStatusLabel(c);
   const cp = c.checkpoint;
   const progress = cp ? checkpointProgress(cp) : null;
@@ -73,6 +86,39 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }:
   const waitingForNetwork = Boolean(plan?.requirements.some((r) => r.kind === "online"));
   const userSteps = plan?.requirements.filter((r) => r.kind !== "online" && r.kind !== "blocked") ?? [];
   const canResume = Boolean(onResume) && resumable && plan !== null && !blocked && userSteps.length === 0;
+  const reconnects = blocked ? [] : userSteps.filter((r): r is ReconnectRequirement => r.kind === "reconnect");
+  const otherSteps = userSteps.filter((r) => r.kind !== "reconnect");
+  const reconnectKey = reconnects.map((r) => r.provider).join(",");
+
+  useEffect(() => {
+    // Warm up sign-in scripts so the click can open its popup straight away.
+    for (const r of reconnects) void getReconnect(r.provider)?.prepare?.();
+    // Only when the set of providers changes, not on every plan reload.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconnectKey]);
+
+  /** Runs the provider's connect flow inside the click, then resumes once every provider is reconnected. */
+  const reconnect = async (r: ReconnectRequirement) => {
+    if (!cp || !plan || !onResume) return;
+    setReconnecting(r.provider);
+    setError(null);
+    try {
+      const next = await reconnectForResume({
+        provider: r.provider,
+        descriptors: reconnectDescriptors(cp, r),
+        reconnected,
+        required: reconnects.map((x) => x.provider),
+        resume: (providers) => {
+          if (otherSteps.length === 0) onResume(c.runId, { reconnected: providers });
+        },
+      });
+      setReconnected(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't reconnect. Try again.");
+    } finally {
+      setReconnecting(null);
+    }
+  };
 
   const discard = async () => {
     setBusy(true);
@@ -124,6 +170,28 @@ export function CheckpointView({ checkpoint: c, onDiscard, loadPlan, onResume }:
         )}
         {!blocked && waitingForNetwork && (
           <div style={{ fontSize: 13 }}>Waiting for network: the remaining ENA downloads continue once you're online.</div>
+        )}
+
+        {canDiscard && onResume && resumable && reconnects.length > 0 && !confirm && (
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            {reconnects.map((r) =>
+              reconnected.includes(r.provider) ? (
+                <span key={r.provider} className="pill">
+                  {providerLabel(r.provider)} reconnected
+                </span>
+              ) : (
+                <button
+                  key={r.provider}
+                  type="button"
+                  className="btn primary sm"
+                  disabled={reconnecting !== null}
+                  onClick={() => void reconnect(r)}
+                >
+                  {reconnecting === r.provider ? "Reconnecting…" : reconnectActionLabel(r, plan!)}
+                </button>
+              )
+            )}
+          </div>
         )}
 
         {canDiscard && (

@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { newRunCheckpoint, type CheckpointEntry, type CheckpointStatus } from "../src/lib/runCheckpoint";
-import { blockedMessage, checkpointStatusLabel, classifyCheckpoints, planResume, requirementMessage, resumedChip } from "../src/lib/runRecovery";
+import {
+  blockedMessage,
+  checkpointStatusLabel,
+  classifyCheckpoints,
+  planResume,
+  reconnectActionLabel,
+  reconnectDescriptors,
+  requirementMessage,
+  resumedChip,
+  type ReconnectRequirement,
+} from "../src/lib/runRecovery";
 import type { NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import type { RemoteFastqFile } from "../src/types";
 import { DEFAULT_RUN_OPTIONS } from "../src/types";
@@ -161,6 +171,26 @@ describe("planResume", () => {
     const offline = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: false });
     expect(offline).toMatchObject({ remaining: ["ena"], requirements: [{ kind: "online" }], auto: true });
     expect(planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true }).auto).toBe(false);
+  });
+
+  it("S3 remaining samples need a reconnect before dispatch (the S3 resolver would fail them, not pause)", () => {
+    const c = cp("demux", ["local", "basespace", "gdrive", "presigned", "ena"]);
+    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true });
+    expect(plan.requirements).toEqual([{ kind: "reconnect", provider: "s3", samples: ["s3"] }]);
+    expect(plan.auto).toBe(false);
+  });
+
+  it("names the remaining samples' descriptors a provider must reconnect for, and labels the button", () => {
+    const c = cp("demux", ["local", "gdrive", "presigned", "ena"]);
+    const plan = planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true });
+    const [bs, s3] = plan.requirements.filter((r): r is ReconnectRequirement => r.kind === "reconnect");
+    expect(bs).toEqual({ kind: "reconnect", provider: "basespace", samples: ["basespace"] });
+    expect(reconnectDescriptors(c, bs!).map((d) => d.name)).toEqual(["basespace_1", "basespace_2"]);
+    expect(reconnectDescriptors(c, s3!).map((d) => d.kind)).toEqual(["s3", "s3"]);
+    expect(reconnectActionLabel(bs!, plan)).toBe("Reconnect BaseSpace & Resume (4/6 done)");
+    expect(reconnectActionLabel({ kind: "reconnect", provider: "gdrive", samples: ["x"] }, plan)).toBe(
+      "Reconnect Google Drive & Resume (4/6 done)"
+    );
   });
 
   it("a deleted custom panel or prior blocks the resume", () => {

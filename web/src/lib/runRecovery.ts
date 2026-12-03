@@ -11,6 +11,7 @@ import {
   type RunCheckpoint,
 } from "./runCheckpoint";
 import { HEARTBEAT_STALE_MS } from "./runLease";
+import type { RemoteFastqFile } from "../types";
 
 export type CheckpointState =
   | "queued"
@@ -197,6 +198,26 @@ const PROVIDER_LABELS: Record<Extract<ResumeRequirement, { kind: "reconnect" }>[
   gdrive: "Google Drive",
   s3: "S3",
 };
+
+/** A reconnect provider's name on the resume card ("BaseSpace", "Google Drive", "S3"). */
+export const providerLabel = (provider: ReconnectRequirement["provider"]): string => PROVIDER_LABELS[provider];
+
+export type ReconnectRequirement = Extract<ResumeRequirement, { kind: "reconnect" }>;
+
+/** The descriptors of a reconnect requirement's samples from that provider (what reconnecting must make readable). */
+export function reconnectDescriptors(cp: RunCheckpoint, r: ReconnectRequirement): RemoteFastqFile[] {
+  if (cp.job !== "new-run") return [];
+  const samples = new Set(r.samples);
+  return cp.pairs
+    .filter((p) => samples.has(p.sample))
+    .flatMap((p) => [p.r1, p.r2])
+    .filter((d): d is RemoteFastqFile => d.kind === r.provider);
+}
+
+/** The resume card's button for a reconnect requirement: "Reconnect BaseSpace & Resume (N/M done)". */
+export function reconnectActionLabel(r: ReconnectRequirement, plan: Pick<ResumePlan, "completedCount" | "totalCount">): string {
+  return `Reconnect ${PROVIDER_LABELS[r.provider]} & Resume (${plan.completedCount}/${plan.totalCount} done)`;
+}
 
 const samplesPhrase = (n: number) => `${n} remaining sample${n === 1 ? "" : "s"}`;
 

@@ -14,7 +14,7 @@ import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type P
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
-import { createRunController, RunInputsMissingError } from "./lib/runController";
+import { createRunController, RunInputsMissingError, type ResumeBindings } from "./lib/runController";
 import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
 import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
@@ -124,13 +124,15 @@ type QueuedJob =
     }
   | {
       queueId: string;
-      /** An interrupted checkpoint that continues on its own (startup recovery). */
+      /** A checkpoint continuing in this tab (startup recovery, or the resume card). */
       kind: "resume";
       runId: string;
       runName: string;
       sampleCount: number;
       panelLabel: string;
       priorLabel: string;
+      /** What the user supplied on the resume card (reconnected providers, live inputs). */
+      bindings?: ResumeBindings;
     };
 
 function getInitialTheme(): "light" | "dark" {
@@ -741,7 +743,7 @@ export function App() {
             onProgress: (p) => setActiveRun(p),
             onPause,
             onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
-          });
+          }, job.bindings);
           if (outcome.status === "completed") {
             await finishNewRun(outcome.record);
           } else {
@@ -1233,7 +1235,7 @@ export function App() {
 
   /** Queues a checkpoint to continue in this tab (the controller verifies and plans it first). */
   const handleResumeCheckpoint = useCallback(
-    (runId: string) => {
+    (runId: string, bindings?: ResumeBindings) => {
       const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
       if (cp?.job !== "new-run") return;
       setQueue((prev) =>
@@ -1249,6 +1251,7 @@ export function App() {
                 sampleCount: cp.pairs.length,
                 panelLabel: cp.panel.label,
                 priorLabel: cp.prior ? cp.prior.name : "No prior",
+                ...(bindings ? { bindings } : {}),
               },
             ]
       );
