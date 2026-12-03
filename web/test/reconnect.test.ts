@@ -180,15 +180,22 @@ describe("BaseSpace reconnect", () => {
     expect(bs.popups).toEqual([]);
   });
 
-  it("signs in to the descriptors' region first when the tab has no session, one popup per click", async () => {
+  it("signs in to the descriptors' region and approves their projects in one popup when the tab has no session", async () => {
     const bs = fakeBaseSpace(null);
-    const target = { descriptors: [bsFile("f1", "7")] };
-    await expect(bs.provider.reconnect(target)).rejects.toThrow(/Click Reconnect BaseSpace again to approve project 7/);
-    expect(bs.popups).toEqual([{ scope: "browse global", webBase: "https://basespace.illumina.com", apiBase: US_API }]);
-    expect(bs.session()!.browseToken).toBe("tok:browse global");
+    await bs.provider.reconnect({ descriptors: [bsFile("f1", "7"), bsFile("f2", "8"), bsFile("f3", "7")] });
+    const scope = "browse global,read project 7,read project 8";
+    expect(bs.popups).toEqual([{ scope, webBase: "https://basespace.illumina.com", apiBase: US_API }]);
+    expect(bs.session()).toMatchObject({ browseToken: `tok:${scope}`, projectTokens: { "7": `tok:${scope}`, "8": `tok:${scope}` } });
+    // Nothing left to approve: the next click opens no popup.
+    await bs.provider.reconnect({ descriptors: [bsFile("f1", "7"), bsFile("f2", "8")] });
+    expect(bs.popups).toHaveLength(1);
+  });
 
-    await bs.provider.reconnect(target);
-    expect(bs.popups.map((p) => p.scope)).toEqual(["browse global", "read project 7"]);
+  it("approves every project still missing a token in one popup", async () => {
+    const bs = fakeBaseSpace(bsSession({ "7": "t7" }));
+    await bs.provider.reconnect({ descriptors: [bsFile("f1", "7"), bsFile("f2", "8"), bsFile("f3", "9")] });
+    expect(bs.popups.map((p) => p.scope)).toEqual(["read project 8,read project 9"]);
+    expect(bs.session()!.projectTokens).toEqual({ "7": "t7", "8": "tok:read project 8,read project 9", "9": "tok:read project 8,read project 9" });
   });
 
   it("leaves the session alone when the user closes the consent popup", async () => {

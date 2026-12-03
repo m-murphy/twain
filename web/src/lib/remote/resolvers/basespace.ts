@@ -132,53 +132,55 @@ function regionFor(apiBase: string): { regionId: string; webBase: string; apiBas
   return { regionId: "custom", ...custom };
 }
 
+/** BaseSpace's OAuth `scope` takes a comma-separated list, so one consent popup can grant all of them. */
+const joinScopes = (scopes: readonly string[]) => scopes.join(",");
+
 /**
- * "Reconnect BaseSpace": signs in to the descriptors' region when the tab has no session there,
- * then approves `read project <id>` for each project they name that has no token. A browser lets a
- * click open one popup, so each call opens at most one; when more approvals remain it rejects with
- * what the next click does (progress so far is kept in the session).
+ * "Reconnect BaseSpace": one consent popup (a click can open only one) that grants everything the
+ * descriptors need. With no session in their region it signs in (`browse global`) and approves
+ * `read project <id>` for each of their projects together; with one, it approves the projects that
+ * have no token yet. The single token is stored for each project it covers. No popup when the tab
+ * already holds every token.
  */
 export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): ReconnectProvider {
-  const nextStep = (descriptors: readonly BaseSpaceRemoteFastq[]) => {
-    const session = deps.loadSession();
-    const apiBase = descriptors[0]?.apiBase ?? session?.apiBase ?? BASESPACE_REGIONS[0]!.apiBase;
-    if (!session || session.apiBase.replace(/\/+$/, "") !== apiBase.replace(/\/+$/, "")) {
-      return { kind: "sign-in" as const, region: regionFor(apiBase) };
-    }
-    const projectId = [...new Set(descriptors.flatMap((d) => (d.projectId ? [d.projectId] : [])))].find((id) => !session.projectTokens[id]);
-    return projectId ? { kind: "project" as const, session, projectId } : null;
-  };
-
   return {
     label: "BaseSpace",
     async reconnect(target) {
       const descriptors = (target?.descriptors ?? []).filter((d): d is BaseSpaceRemoteFastq => d.kind === "basespace");
-      const step = nextStep(descriptors);
-      if (!step) return;
-      if (step.kind === "sign-in") {
-        const auth = await deps.authorize({ scope: "browse global", webBase: step.region.webBase, apiBase: step.region.apiBase });
+      const projectIds = [...new Set(descriptors.flatMap((d) => (d.projectId ? [d.projectId] : [])))];
+      const projectScopes = (ids: readonly string[]) => ids.map((id) => `read project ${id}`);
+      const session = deps.loadSession();
+      const apiBase = descriptors[0]?.apiBase ?? session?.apiBase ?? BASESPACE_REGIONS[0]!.apiBase;
+      const signedIn = session !== null && session.apiBase.replace(/\/+$/, "") === apiBase.replace(/\/+$/, "");
+
+      if (!signedIn) {
+        const region = regionFor(apiBase);
+        const auth = await deps.authorize({
+          scope: joinScopes(["browse global", ...projectScopes(projectIds)]),
+          webBase: region.webBase,
+          apiBase: region.apiBase,
+        });
         const user = await deps.fetchUser(auth.apiBase, auth.accessToken);
         deps.saveSession({
-          regionId: step.region.regionId,
-          webBase: step.region.webBase,
+          regionId: region.regionId,
+          webBase: region.webBase,
           apiBase: auth.apiBase,
           browseToken: auth.accessToken,
           user,
-          projectTokens: {},
+          projectTokens: Object.fromEntries(projectIds.map((id) => [id, auth.accessToken])),
           runTokens: {},
         });
-      } else {
-        const scope = `read project ${step.projectId}`;
-        const auth = await deps.authorize({ scope, webBase: step.session.webBase, apiBase: step.session.apiBase });
-        const latest = deps.loadSession() ?? step.session;
-        deps.saveSession({ ...latest, projectTokens: { ...latest.projectTokens, [step.projectId]: auth.accessToken } });
+        return;
       }
-      const after = nextStep(descriptors);
-      if (after?.kind === "project") {
-        const done = step.kind === "sign-in" ? "Signed in to BaseSpace." : `Approved BaseSpace project ${step.projectId}.`;
-        throw new Error(`${done} Click Reconnect BaseSpace again to approve project ${after.projectId}.`);
-      }
-      if (after) throw new Error("BaseSpace sign-in didn't complete. Try again.");
+
+      const missing = projectIds.filter((id) => !session.projectTokens[id]);
+      if (missing.length === 0) return;
+      const auth = await deps.authorize({ scope: joinScopes(projectScopes(missing)), webBase: session.webBase, apiBase: session.apiBase });
+      const latest = deps.loadSession() ?? session;
+      deps.saveSession({
+        ...latest,
+        projectTokens: { ...latest.projectTokens, ...Object.fromEntries(missing.map((id) => [id, auth.accessToken])) },
+      });
     },
   };
 }
