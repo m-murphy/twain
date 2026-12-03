@@ -100,6 +100,36 @@ describe("run export bundle builder", () => {
     expect(all.slice(-2)).toEqual(["evidence/S1.tpe1", "evidence/NTC1.tpe1"]);
   });
 
+  it("streams evidence one file at a time: each read loads only its sample, and the manifest re-reads nothing", async () => {
+    const run = fixtureRun();
+    const mem = memoryReader(run);
+    const entries = buildRunExportBundle(
+      { run, qc: fixtureQc(), profile },
+      { files: "compact", includeEvidence: true, includeManifest: true },
+      mem.reader
+    );
+    expect(mem.reads).toEqual([]);
+
+    const evidence = entries.filter((e) => e.relativePath.startsWith("evidence/"));
+    await evidence[0]!.read();
+    expect(mem.reads).toEqual(["evidence:S1"]);
+    await evidence[1]!.read();
+    expect(mem.reads).toEqual(["evidence:S1", "evidence:NTC1"]);
+
+    for (const e of entries.slice(0, -1)) if (!e.relativePath.startsWith("evidence/")) await e.read();
+    const readsBeforeManifest = mem.reads.length;
+    const manifest = JSON.parse(new TextDecoder().decode(await entries.at(-1)!.read())) as {
+      includesEvidence: boolean;
+      files: Array<{ path: string; bytes: number }>;
+    };
+    expect(mem.reads).toHaveLength(readsBeforeManifest);
+    expect(manifest.includesEvidence).toBe(true);
+    expect(manifest.files.filter((f) => f.path.startsWith("evidence/"))).toEqual([
+      expect.objectContaining({ path: "evidence/S1.tpe1", bytes: "tpe1:S1".length }),
+      expect.objectContaining({ path: "evidence/NTC1.tpe1", bytes: "tpe1:NTC1".length }),
+    ]);
+  });
+
   it("reads evidence from the evidence cache", async () => {
     const run = fixtureRun();
     const mem = memoryReader(run);
