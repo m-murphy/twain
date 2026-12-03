@@ -6,13 +6,13 @@
  */
 import { isOriginAllowed as deployedIsOriginAllowed } from "../csp/allowed";
 import { diagnoseS3Error, isRetryableStatus, S3Error } from "./errors";
-import { requestTarget, resolveConnection, type S3Connection } from "./profiles";
+import { requestTarget, resolveConnection, type S3Connection } from "./providers";
 import { presignUrl, type S3Credentials, type SignableMethod } from "./sigv4";
 import { parseErrorDocument, parseListBucketResult, type ListObjectsPage } from "./xml";
 
 export { S3Error } from "./errors";
 export type { FetchDiagnosisKind, S3Diagnosis } from "./errors";
-export type { S3Connection, S3ProviderId } from "./profiles";
+export type { S3Connection, S3ProviderId } from "./providers";
 export type { S3Credentials } from "./sigv4";
 export type { ListObjectsPage, S3Object } from "./xml";
 

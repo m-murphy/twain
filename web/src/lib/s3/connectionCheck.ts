@@ -10,7 +10,7 @@ import { abortError, isAbortError } from "../abort";
 import { diagnoseFetch, type FetchDiagnosis, type FetchDiagnosisCode } from "../cloud/fetchDiagnosis";
 import type { StorageProvider } from "../cloud/presignedUrl";
 import { S3Error, type S3Client } from "./client";
-import { requestTarget, resolveConnection, type S3Connection, type S3ProviderId } from "./profiles";
+import { requestTarget, resolveConnection, type S3Connection, type S3ProviderId } from "./providers";
 
 export interface S3DiagnosisContext {
   connection: S3Connection;

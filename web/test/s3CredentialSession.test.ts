@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { connectionIdFor } from "../src/lib/s3/connectionProfiles";
 import { createS3CredentialSession, CREDENTIAL_SESSION_KEY, type S3CredentialSessionDeps } from "../src/lib/s3/credentialSession";
-import type { S3Connection } from "../src/lib/s3/profiles";
+import type { S3Connection } from "../src/lib/s3/providers";
 import { memoryStorage } from "./fixtures/memoryStorage";
 
 const MINIO: S3Connection = { provider: "minio", bucket: "seq-runs", endpoint: "https://minio.lab.example:9000" };

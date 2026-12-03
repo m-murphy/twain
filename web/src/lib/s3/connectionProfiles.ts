@@ -8,7 +8,7 @@
  * fresh keys revives descriptors staged earlier.
  */
 import { containsSecret, isUrlWithQuery } from "../secrets";
-import { requestTarget, resolveConnection, type S3Connection, type S3ProviderId } from "./profiles";
+import { requestTarget, resolveConnection, type S3Connection, type S3ProviderId } from "./providers";
 
 export type S3Addressing = "virtual" | "path";
 

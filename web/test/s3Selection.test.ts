@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createS3Client } from "../src/lib/s3/client";
 import type { S3Object } from "../src/lib/s3/client";
 import { connectionIdFor } from "../src/lib/s3/connectionProfiles";
-import type { S3Connection } from "../src/lib/s3/profiles";
+import type { S3Connection } from "../src/lib/s3/providers";
 import {
   buildS3StagePairs,
   filterObjects,

@@ -6,7 +6,7 @@ import { testS3Connection } from "../../lib/s3/connectionCheck";
 import { normalizeConnection, s3ConnectionProfiles, type S3ConnectionProfile } from "../../lib/s3/connectionProfiles";
 import { s3CredentialSession } from "../../lib/s3/credentialSession";
 import { parsePrefixInput } from "../../lib/s3/prefixBrowser";
-import { DEFAULT_REGION, resolveConnection, S3ConfigError, type S3Connection, type S3ProviderId } from "../../lib/s3/profiles";
+import { DEFAULT_REGION, resolveConnection, S3ConfigError, type S3Connection, type S3ProviderId } from "../../lib/s3/providers";
 import { DiagnosisSummary } from "./DiagnosisSummary";
 
 interface ProviderOption {

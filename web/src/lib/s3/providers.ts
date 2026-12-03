@@ -1,5 +1,5 @@
 /**
- * S3-compatible provider profiles: how a non-secret connection (provider, bucket, region, endpoint)
+ * S3-compatible providers: how a non-secret connection (provider, bucket, region, endpoint)
  * turns into the origin, path and signing region of a request.
  */
 

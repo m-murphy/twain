@@ -9,7 +9,7 @@ import type { S3RemoteFastq } from "../../../types";
 import { READ_EXPIRES_SECONDS, S3Error } from "../../s3/client";
 import { credentialFailureReason } from "../../s3/errors";
 import { s3CredentialSession, type NeedsReconnectReason, type S3CredentialSession } from "../../s3/credentialSession";
-import { requestTarget, resolveConnection } from "../../s3/profiles";
+import { requestTarget, resolveConnection } from "../../s3/providers";
 import { CredentialError, type FetchPlan } from "../fetchPlan";
 import { RemoteFetchError } from "../fetchPipeline";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";

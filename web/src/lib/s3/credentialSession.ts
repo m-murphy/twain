@@ -14,7 +14,7 @@ import { isOriginAllowed as deployedIsOriginAllowed } from "../csp/allowed";
 import { DEFAULT_SOON_WITHIN_MS, expiryStatus } from "../cloud/presignedUrl";
 import { createS3Client, type S3Client } from "./client";
 import { connectionIdFor, isS3ProviderId, normalizeConnection } from "./connectionProfiles";
-import { resolveConnection, S3ConfigError, type S3Connection } from "./profiles";
+import { resolveConnection, S3ConfigError, type S3Connection } from "./providers";
 import type { S3Credentials } from "./sigv4";
 
 export const CREDENTIAL_SESSION_KEY = "twain_s3_credentials_v1";

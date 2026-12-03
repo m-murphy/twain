@@ -5,7 +5,7 @@ import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { buildResolverRegistry, resolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createS3Resolver } from "../src/lib/remote/resolvers/s3";
 import { createS3CredentialSession } from "../src/lib/s3/credentialSession";
-import type { S3Connection } from "../src/lib/s3/profiles";
+import type { S3Connection } from "../src/lib/s3/providers";
 import { buildS3StagePairs, planS3Selection, s3Descriptor } from "../src/lib/s3/selection";
 import { matchStagePayload } from "../src/sources/staging";
 import { memoryStorage } from "./fixtures/memoryStorage";

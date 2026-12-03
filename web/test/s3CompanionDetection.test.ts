@@ -5,7 +5,7 @@ import { CredentialError } from "../src/lib/remote/fetchPlan";
 import type { ListObjectsOptions, S3Object } from "../src/lib/s3/client";
 import { detectCompanionSheets, loadCompanionPreview, type CompanionDeps, type CompanionSearch } from "../src/lib/s3/companionDetection";
 import { createCompanionSheetStore } from "../src/lib/s3/companionStore";
-import type { S3Connection } from "../src/lib/s3/profiles";
+import type { S3Connection } from "../src/lib/s3/providers";
 import type { SampleSheetLayer } from "../src/lib/sampleSheetMerge";
 import { createS3CompanionProducer } from "../src/sampleSheet/producers/s3Companion";
 import { listSampleSheetProducers } from "../src/sampleSheet/registry";

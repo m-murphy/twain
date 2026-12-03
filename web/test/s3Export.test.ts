@@ -6,7 +6,7 @@ import type { QcProfile } from "../src/lib/qcThresholds";
 import { connectionIdFor } from "../src/lib/s3/connectionProfiles";
 import { createS3CredentialSession } from "../src/lib/s3/credentialSession";
 import { createS3ExportDestination, defaultExportPrefix, normalizeExportPrefix, type S3ExportChoice } from "../src/lib/s3/export";
-import type { S3Connection } from "../src/lib/s3/profiles";
+import type { S3Connection } from "../src/lib/s3/providers";
 import type { InputSourceRecord, RunRecord } from "../src/types";
 import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
 import { memoryStorage } from "./fixtures/memoryStorage";
