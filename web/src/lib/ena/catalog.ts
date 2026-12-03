@@ -7,7 +7,7 @@
  * them without a CORS preflight.
  */
 import { abortError, isAbortError, throwIfAborted } from "../abort";
-import { classifyAccessions, type EnaAccession, type EnaAccessionKind } from "./accessions";
+import { classifyAccessions, type EnaAccession } from "./accessions";
 
 export const ENA_FILEREPORT_URL = "https://www.ebi.ac.uk/ena/portal/api/filereport";
 export const ENA_FASTQ_HOST = "ftp.sra.ebi.ac.uk";
@@ -84,7 +84,7 @@ export interface EnaUnavailableRun extends EnaRunFields {
 
 export type EnaRun = EnaStageableRun | EnaUnavailableRun;
 
-export type EnaAccessionErrorReason = "invalid-accession" | "no-public-reads" | "unsupported-kind" | "network" | "http";
+export type EnaAccessionErrorReason = "invalid-accession" | "no-public-reads" | "network" | "http";
 
 export interface EnaAccessionError {
   accession: string;
@@ -92,9 +92,16 @@ export interface EnaAccessionError {
   message: string;
 }
 
+/** A recognised accession that resolved, with the runs ENA returned for it (before de-duplication). */
+export interface EnaResolvedAccession extends EnaAccession {
+  runCount: number;
+}
+
 export interface EnaCatalog {
   /** Runs across every resolved accession, de-duplicated by run accession, in input order. */
   runs: EnaRun[];
+  /** Accessions that resolved, in input order. */
+  resolved: EnaResolvedAccession[];
   /** Accessions that were recognised but could not be resolved. */
   errors: EnaAccessionError[];
   /** Tokens that aren't a supported accession, as typed. */
@@ -104,9 +111,21 @@ export interface EnaCatalog {
 export interface ResolveEnaOptions {
   fetch?: typeof fetch;
   signal?: AbortSignal;
-  /** Accession kinds to resolve. Others are reported as `unsupported-kind`. Defaults to runs only. */
-  kinds?: readonly EnaAccessionKind[];
+  /** Called after each accession settles, with how many have settled out of the total. */
+  onProgress?(done: number, total: number): void;
+  /** Per-request timeout. Defaults to 60 s; a large study's TSV can take a while to stream. */
+  timeoutMs?: number;
+  /** Back-off delay; tests inject one that returns at once. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
+
+/** `filereport` requests kept in flight at once, to stay well inside EBI's fair-use limits. */
+export const FILEREPORT_CONCURRENCY = 4;
+/** Tries per accession when ENA answers HTTP 429 or 5xx. */
+const FILEREPORT_ATTEMPTS = 3;
+const BACKOFF_BASE_MS = 1000;
+const MAX_RETRY_AFTER_S = 30;
+const DEFAULT_TIMEOUT_MS = 60_000;
 
 export function filereportUrl(accession: string): string {
   const params = new URLSearchParams({
@@ -239,27 +258,72 @@ function firstSentence(body: string): string {
 
 type FilereportResult = { ok: true; runs: EnaRun[] } | { ok: false; error: EnaAccessionError };
 
-async function fetchFilereport(
-  { accession }: EnaAccession,
-  doFetch: typeof fetch,
-  signal: AbortSignal | undefined
-): Promise<FilereportResult> {
+interface FilereportDeps {
+  fetch: typeof fetch;
+  signal: AbortSignal | undefined;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  timeoutMs: number;
+}
+
+type Attempt = { kind: "response"; res: Response; body: string } | { kind: "timeout" } | { kind: "network" };
+
+/** One GET with its own timeout. Rethrows an abort of the caller's signal as `abortError()`. */
+async function attemptFilereport(url: string, deps: FilereportDeps): Promise<Attempt> {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, deps.timeoutMs);
+  const forwardAbort = () => ctrl.abort();
+  deps.signal?.addEventListener("abort", forwardAbort, { once: true });
+  try {
+    const res = await deps.fetch(url, { signal: ctrl.signal });
+    return { kind: "response", res, body: await res.text() };
+  } catch (err) {
+    if (deps.signal?.aborted) throw abortError();
+    if (timedOut) return { kind: "timeout" };
+    if (isAbortError(err)) throw abortError();
+    return { kind: "network" };
+  } finally {
+    clearTimeout(timer);
+    deps.signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+function isTransient(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+/** Back-off before retry `attempt` (1-based): `Retry-After` seconds when given, else 1 s, 2 s, … */
+function backoffMs(attempt: number, res: Response): number {
+  const retryAfter = Number(res.headers.get("Retry-After"));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter, MAX_RETRY_AFTER_S) * 1000;
+  return BACKOFF_BASE_MS * 2 ** (attempt - 1);
+}
+
+async function fetchFilereport({ accession }: EnaAccession, deps: FilereportDeps): Promise<FilereportResult> {
   const fail = (reason: EnaAccessionErrorReason, message: string): FilereportResult => ({
     ok: false,
     error: { accession, reason, message },
   });
-  let res: Response;
-  let body: string;
-  try {
-    res = await doFetch(filereportUrl(accession), { signal });
-    body = await res.text();
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) throw abortError();
+  let attempt: Attempt;
+  for (let n = 1; ; n++) {
+    attempt = await attemptFilereport(filereportUrl(accession), deps);
+    if (attempt.kind !== "response" || !isTransient(attempt.res.status) || n >= FILEREPORT_ATTEMPTS) break;
+    await deps.sleep(backoffMs(n, attempt.res), deps.signal);
+    throwIfAborted(deps.signal);
+  }
+  if (attempt.kind === "timeout") {
+    return fail("network", `${accession}: the ENA request timed out after ${Math.round(deps.timeoutMs / 1000)} s.`);
+  }
+  if (attempt.kind === "network") {
     return fail(
       "network",
       `${accession}: couldn't reach ENA. The browser blocked the request or the network is unavailable.`
     );
   }
+  const { res, body } = attempt;
   if (res.status === 400) {
     return fail("invalid-accession", `${accession}: ENA rejected this accession. ${firstSentence(body)}`);
   }
@@ -273,41 +337,65 @@ async function fetchFilereport(
   return { ok: true, runs: rows.map(normaliseRow) };
 }
 
-const KIND_LABEL: Record<EnaAccessionKind, string> = {
-  study: "a study",
-  experiment: "an experiment",
-  sample: "a sample",
-  run: "a run",
-};
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(abortError());
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Runs `task` over `items` with at most `limit` in flight; results keep input order. */
+async function mapBounded<T, R>(items: readonly T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await task(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
 
 /** Resolves pasted accession text into a run catalog plus per-accession errors. */
 export async function resolveEnaAccessions(text: string, opts: ResolveEnaOptions = {}): Promise<EnaCatalog> {
-  const doFetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
-  const kinds = new Set<EnaAccessionKind>(opts.kinds ?? ["run"]);
+  const deps: FilereportDeps = {
+    fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
+    signal: opts.signal,
+    sleep: opts.sleep ?? defaultSleep,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  };
   const { accessions, invalid } = classifyAccessions(text);
+  let done = 0;
+  const results = await mapBounded(accessions, FILEREPORT_CONCURRENCY, async (acc) => {
+    throwIfAborted(opts.signal);
+    const result = await fetchFilereport(acc, deps);
+    opts.onProgress?.(++done, accessions.length);
+    return { acc, result };
+  });
   const runs: EnaRun[] = [];
+  const resolved: EnaResolvedAccession[] = [];
   const errors: EnaAccessionError[] = [];
   const seenRuns = new Set<string>();
-  for (const acc of accessions) {
-    throwIfAborted(opts.signal);
-    if (!kinds.has(acc.kind)) {
-      errors.push({
-        accession: acc.accession,
-        reason: "unsupported-kind",
-        message: `${acc.accession} is ${KIND_LABEL[acc.kind]} accession. Paste run accessions (SRR…, ERR…, DRR…) instead.`,
-      });
-      continue;
-    }
-    const result = await fetchFilereport(acc, doFetch, opts.signal);
+  for (const { acc, result } of results) {
     if (!result.ok) {
       errors.push(result.error);
       continue;
     }
+    resolved.push({ ...acc, runCount: result.runs.length });
     for (const run of result.runs) {
       if (seenRuns.has(run.runAccession)) continue;
       seenRuns.add(run.runAccession);
       runs.push(run);
     }
   }
-  return { runs, errors, invalid };
+  return { runs, resolved, errors, invalid };
 }
