@@ -4,11 +4,13 @@ import { registerSW } from "virtual:pwa-register";
 import { LibraryView } from "./components/LibraryView";
 import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
+import { RunPauseBanner } from "./components/RunPauseBanner";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
+import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
   BUILTIN_QC_PROFILES,
@@ -567,6 +569,12 @@ export function App() {
 
     const ac = new AbortController();
     abortRef.current = ac;
+    // Mirrors `pausedRun` inside this closure, so a cancel while paused gets its own message.
+    let pausedNow: PausedState | null = null;
+    const onPause = (p: PausedState | null) => {
+      pausedNow = p;
+      setPausedRun(p);
+    };
 
     void (async () => {
       try {
@@ -581,7 +589,7 @@ export function App() {
             options: job.options,
             signal: ac.signal,
             onProgress: (p) => setActiveRun(p),
-            onPause: setPausedRun,
+            onPause,
           });
           const nextRuns = [record, ...runsRef.current];
           setRuns(nextRuns);
@@ -626,7 +634,7 @@ export function App() {
         }
       } catch (err) {
         if (isAbortError(err)) {
-          notify(`Cancelled ${job.runName}`);
+          notify(pausedNow ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow }) : `Cancelled ${job.runName}`);
         } else {
           notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
         }
@@ -1239,17 +1247,7 @@ export function App() {
             />
           )}
 
-          {route.kind === "running" && activeRun && pausedRun && (
-            <div className="alert-banner warn" role="status" style={{ justifyContent: "space-between", gap: 12 }}>
-              <span>
-                <strong>Paused — {pausedRun.providerKind} needs you to re-authorise.</strong> {pausedRun.message} Samples
-                already in progress will finish; completed samples are kept.
-              </span>
-              <button type="button" className="btn sm" onClick={() => pausedRun.resume()}>
-                Resume
-              </button>
-            </div>
-          )}
+          {route.kind === "running" && activeRun && pausedRun && <RunPauseBanner paused={pausedRun} />}
 
           {route.kind === "running" && activeRun && (
             <RunProgressView
