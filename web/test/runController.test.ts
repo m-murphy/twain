@@ -314,6 +314,27 @@ describe("startup recovery", () => {
     expect(fs.list("twain-pwa/runs")).toEqual([]);
   });
 
+  it("Discard holds the run's lease and deletes the checkpoint before the evidence", async () => {
+    const store = createMemoryCheckpointStore();
+    await seed(store, "run_y");
+    await store.putDirHandle("run_y", fs.root);
+    const registry = memoryLockRegistry();
+    const seen: Array<{ checkpoint: boolean; handle: boolean; held: string[] }> = [];
+    const { controller } = tabOver(store, registry.tab(), new Set(), {
+      files: {
+        ...opfs,
+        deleteRunFiles: async (runId) => {
+          seen.push({ checkpoint: Boolean(await store.get(runId)), handle: Boolean(await store.getDirHandle(runId)), held: registry.heldNames() });
+          await opfs.deleteRunFiles(runId);
+        },
+      },
+    });
+    await controller.discard("run_y");
+    expect(seen).toEqual([{ checkpoint: false, handle: false, held: ["twain-run:run_y"] }]);
+    expect(registry.heldNames()).toEqual([]);
+    expect(fs.list("twain-pwa/runs")).toEqual([]);
+  });
+
   it("won't discard a run another tab is executing", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();

@@ -238,7 +238,10 @@ export interface RunController {
   recover(): Promise<ClassifiedCheckpoint[]>;
   /** Classifies the stored checkpoints without side effects (rechecks), leftovers omitted. */
   list(): Promise<ClassifiedCheckpoint[]>;
-  /** Deletes the run's OPFS directory, its checkpoint and directory handle. */
+  /**
+   * Deletes the run's checkpoint and directory handle, then its OPFS directory, under the run's
+   * lease (it throws `LeaseHeldError` when another tab holds the run).
+   */
   discard(runId: string): Promise<void>;
   /** Every checkpoint's run ID (unreadable ones included), for the orphan sweep and storage figure. */
   checkpointRunIds(): Promise<string[]>;
@@ -406,10 +409,32 @@ export function createRunController(deps: RunControllerDeps): RunController {
       .map((c) => c.runId);
   };
 
+  /** The checkpoint (and its directory handle) goes first, then the run's OPFS files. */
   const discardFiles = async (runId: string) => {
-    await files.deleteRunFiles(runId);
     await store.delete(runId);
     forget(runId);
+    await files.deleteRunFiles(runId);
+  };
+
+  /** Discards a stopped run under its lease, so no tab starts it meanwhile (`LeaseHeldError` if one has). */
+  const discardLeased = async (runId: string) => {
+    const lease = await leases.acquire(runId);
+    try {
+      await discardFiles(runId);
+    } finally {
+      await lease.release();
+    }
+  };
+
+  /** Discards each run no tab holds; one another tab has just started is left to it. */
+  const discardEach = async (runIds: readonly string[]) => {
+    for (const runId of runIds) {
+      try {
+        await discardLeased(runId);
+      } catch (err) {
+        if (!(err instanceof LeaseHeldError)) throw err;
+      }
+    }
   };
 
   // Memory only: live inputs of jobs submitted in this tab, what resume cards supplied, and this
@@ -722,7 +747,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
           ? new Error("This run is running in this tab; cancel it instead.")
           : new LeaseHeldError(runId);
       }
-      await discardFiles(runId);
+      await discardLeased(runId);
     },
 
     async checkpointRunIds() {
@@ -825,20 +850,20 @@ export function createRunController(deps: RunControllerDeps): RunController {
     async removeQueued(runId) {
       if (removeRequest(runId)) return;
       const current = (await classify()).find((c) => c.runId === runId);
-      if (current?.state === "queued") await discardFiles(runId);
+      if (current?.state === "queued") await discardLeased(runId);
     },
 
     async clearQueue() {
       front.length = 0;
-      for (const c of await classify()) if (c.state === "queued") await discardFiles(c.runId);
+      await discardEach((await classify()).filter((c) => c.state === "queued").map((c) => c.runId));
     },
 
     async dropRecallsOf(targetRunId) {
-      for (const c of await classify()) {
-        if (c.state === "queued" && c.checkpoint.job === "recall" && c.checkpoint.targetRunId === targetRunId) {
-          await discardFiles(c.runId);
-        }
-      }
+      await discardEach(
+        (await classify())
+          .filter((c) => c.state === "queued" && c.checkpoint.job === "recall" && c.checkpoint.targetRunId === targetRunId)
+          .map((c) => c.runId)
+      );
     },
 
     async renameRecallsOf(targetRunId, runName) {
