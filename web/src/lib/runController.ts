@@ -424,7 +424,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       const expected = Object.fromEntries(Object.entries(cp.completed).map(([s, d]) => [s, d.evidenceByteLength]));
       const damaged = await files.verifyRunEvidence(runId, expected);
       if (damaged.length > 0) {
-        cp = withEvidenceMissing(cp, damaged, now()) as NewRunCheckpoint;
+        cp = withEvidenceMissing(cp, damaged, now());
         await store.put(cp);
       }
       return { state: current.state, cp, lease };
@@ -598,7 +598,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
       const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
       if (skipped.length > 0 || repasted) {
-        for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now()) as NewRunCheckpoint;
+        for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now());
         // Re-pasted links: only the fresh (secret-free) link ids and redacted URLs are stored.
         if (repasted && bindings.inputs) cp = withPresignedLinks(cp, bindings.inputs, now());
         await store.put(cp);

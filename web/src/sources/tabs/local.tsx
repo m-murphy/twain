@@ -23,7 +23,7 @@ function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
     setDragging(false);
     try {
       const dropped = await readDroppedFiles(e.dataTransfer);
-      if ("handle" in dropped) stageFolder(dropped);
+      if (dropped.kind === "folder") stageFolder(dropped);
       else stage(dropped.files);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to read dropped files.");

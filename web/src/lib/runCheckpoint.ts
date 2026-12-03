@@ -139,9 +139,14 @@ export type CheckpointEntry =
   | { ok: true; runId: string; checkpoint: RunCheckpoint }
   | { ok: false; runId: string; error: string };
 
+/** The file's path inside the folder it was picked or dropped from (`webkitRelativePath`), if any. */
+export function webkitRelativePathOf(file: File): string | undefined {
+  return file.webkitRelativePath || undefined;
+}
+
 /** Fingerprints a staged local `File` (name, size, mtime and its folder-relative path when known). */
 export function fingerprintLocalFile(file: File, relativePath?: string): LocalFileFingerprint {
-  const path = relativePath ?? (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+  const path = relativePath ?? webkitRelativePathOf(file);
   return {
     kind: "local",
     name: file.name,
@@ -220,7 +225,7 @@ export function newRunCheckpoint(args: NewRunCheckpointArgs): NewRunCheckpoint {
 }
 
 /** Records a sample's durable evidence; it stops counting as failed. */
-export function withCompleted(cp: RunCheckpoint, sample: string, done: CompletedSample, now: number): RunCheckpoint {
+export function withCompleted(cp: RunCheckpoint, sample: string, done: CompletedSample, now: number): NewRunCheckpoint {
   const c = requireNewRun(cp);
   return {
     ...c,
@@ -231,7 +236,7 @@ export function withCompleted(cp: RunCheckpoint, sample: string, done: Completed
 }
 
 /** Records a sample failure (replacing an earlier one for the same sample). */
-export function withFailed(cp: RunCheckpoint, sample: string, error: string, now: number): RunCheckpoint {
+export function withFailed(cp: RunCheckpoint, sample: string, error: string, now: number): NewRunCheckpoint {
   const c = requireNewRun(cp);
   return {
     ...c,
@@ -276,7 +281,7 @@ export function withStage(cp: RunCheckpoint, stage: CheckpointStage, now: number
  * Samples whose `.tpe1` turned out missing or damaged go back to remaining, and the run drops back
  * to Pass 1 so they are processed again.
  */
-export function withEvidenceMissing(cp: RunCheckpoint, samples: readonly string[], now: number): RunCheckpoint {
+export function withEvidenceMissing(cp: RunCheckpoint, samples: readonly string[], now: number): NewRunCheckpoint {
   const c = requireNewRun(cp);
   if (samples.length === 0) return c;
   const drop = new Set(samples);

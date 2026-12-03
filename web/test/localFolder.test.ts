@@ -146,6 +146,6 @@ describe("readDroppedFiles", () => {
     expect(dropped.files).toEqual([a, b]);
     expect(dropped.relativePaths.get(a)).toBe("run1/S1_R1.fastq.gz");
     expect(dropped.relativePaths.get(b)).toBe("run1/old/S1_R1.fastq.gz");
-    expect("handle" in dropped).toBe(false);
+    expect(dropped.kind).toBe("files");
   });
 });

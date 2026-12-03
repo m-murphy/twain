@@ -380,13 +380,14 @@ describe("rebindLocal", () => {
     const result = rebindLocal(localCp({ done: ["A"] }), [], () => undefined);
     expect(result.missing.map((m) => m.sample)).toEqual(["B", "B"]);
     const none = rebindLocal(localCp({ done: ["A"], failed: ["B"] }), [], () => undefined);
-    expect(none).toEqual({ bound: new Map(), missing: [], sizeMismatch: [] });
+    expect(none).toEqual({ kind: "local", bound: new Map(), missing: [], sizeMismatch: [] });
   });
 });
 
 describe("rebindSummary", () => {
   it("says how many samples were found and lists each missing or wrong-sized file", () => {
     const result = {
+      kind: "local" as const,
       bound: new Map([["A", { r1: new File([], "a"), r2: new File([], "b") }]]),
       missing: [{ sample: "B", mate: "r2" as const, name: "B_R2.fastq.gz", size: 21 }],
       sizeMismatch: [{ sample: "C", mate: "r1" as const, name: "C_R1.fastq.gz", size: 10, actualSize: 99 }],
@@ -397,7 +398,7 @@ describe("rebindSummary", () => {
       sizeMismatch: ["C_R1.fastq.gz (sample C) is 99 B, expected 10 B."],
       complete: false,
     });
-    expect(rebindSummary({ bound: new Map(), missing: [], sizeMismatch: [] }).complete).toBe(true);
+    expect(rebindSummary({ kind: "local", bound: new Map(), missing: [], sizeMismatch: [] }).complete).toBe(true);
   });
 });
 
@@ -505,6 +506,7 @@ describe("presignedRebindSummary", () => {
     const d = { kind: "presigned" as const, name: "a", size: 1, linkId: "l", displayUrl: "https://x/a" };
     expect(
       presignedRebindSummary({
+        kind: "presigned",
         bound: new Map([["A", { r1: d, r2: d }]]),
         missing: [{ sample: "B", mate: "r2", name: "B_R2.fastq.gz" }],
         duplicates: [{ sample: "C", mate: "r1", name: "C_R1.fastq.gz", count: 2 }],

@@ -10,6 +10,7 @@ import {
   type LocalFileFingerprint,
   type NewRunCheckpoint,
   type RunCheckpoint,
+  webkitRelativePathOf,
 } from "./runCheckpoint";
 import { HEARTBEAT_STALE_MS } from "./runLease";
 import type { FastqInput, PresignedRemoteFastq, RemoteFastqFile } from "../types";
@@ -320,6 +321,7 @@ export interface SizeMismatchedLocalFile extends UnboundLocalFile {
 
 /** What `rebindLocal` matched: live inputs for remaining samples, and what it couldn't. */
 export interface LocalRebindResult {
+  kind: "local";
   /** Remaining samples whose local mates were all found (non-local mates keep their descriptor). */
   bound: Map<string, { r1: FastqInput; r2: FastqInput }>;
   missing: UnboundLocalFile[];
@@ -335,11 +337,11 @@ export interface LocalRebindResult {
 export function rebindLocal(
   cp: NewRunCheckpoint,
   files: readonly File[],
-  relativePathOf: (file: File) => string | undefined = webkitPath
+  relativePathOf: (file: File) => string | undefined = webkitRelativePathOf
 ): LocalRebindResult {
   const failed = new Set(cp.failedSamples.map((f) => f.sample));
   const used = new Set<File>();
-  const result: LocalRebindResult = { bound: new Map(), missing: [], sizeMismatch: [] };
+  const result: LocalRebindResult = { kind: "local", bound: new Map(), missing: [], sizeMismatch: [] };
   const unused = (f: File) => !used.has(f);
 
   const find = (fp: LocalFileFingerprint): File | { mismatch: number } | null => {
@@ -384,9 +386,6 @@ export function rebindLocal(
   return result;
 }
 
-const webkitPath = (file: File): string | undefined =>
-  (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
-
 /** The rebind result as the resume card shows it, before the user confirms. */
 /** A rebind result as the resume card lists it. */
 export interface RebindSummary {
@@ -427,6 +426,7 @@ export interface DuplicatePresignedLink extends UnboundPresignedLink {
 
 /** What `rebindPresigned` matched. Holds descriptors and redacted URLs only, never a signed URL. */
 export interface PresignedRebindResult {
+  kind: "presigned";
   /** Remaining samples whose presigned mates all got a link (fresh `linkId`s; other mates as stored). */
   bound: Map<string, { r1: FastqInput; r2: FastqInput }>;
   missing: UnboundPresignedLink[];
@@ -459,7 +459,7 @@ export function rebindPresigned(
     byName.set(name, [...(byName.get(name) ?? []), url]);
   }
   const failed = new Set(cp.failedSamples.map((f) => f.sample));
-  const result: PresignedRebindResult = { bound: new Map(), missing: [], duplicates: [], extra: [] };
+  const result: PresignedRebindResult = { kind: "presigned", bound: new Map(), missing: [], duplicates: [], extra: [] };
   const wanted = new Set<string>();
 
   for (const pair of cp.pairs) {
