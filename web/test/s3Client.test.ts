@@ -57,7 +57,6 @@ describe("HeadBucket", () => {
   });
 
   it.each([
-    [403, "forbidden"],
     [404, "not-found"],
     [301, "wrong-region"],
   ] as const)("maps a bodiless %i to %s", async (status, kind) => {
@@ -283,6 +282,25 @@ describe("S3 error mapping", () => {
     await c.headBucket();
     expect(requests[2]!.url.searchParams.get("X-Amz-Date")).toBe("20261203T102000Z");
     expect(new URL(await c.presignPutObject("k")).searchParams.get("X-Amz-Date")).toBe("20261203T102000Z");
+  });
+
+  it("follows a bodiless HEAD 403 with a one-key list, so a skewed clock is read from its error body and corrected", async () => {
+    const skew = errorDoc("RequestTimeTooSkewed", "<ServerTime>2026-12-03T10:20:00Z</ServerTime>");
+    const { client: c, requests } = client(AWS, [{ status: 403 }, { status: 403, body: skew }, { status: 200, body: empty }]);
+    await expect(c.headBucket()).resolves.toBeUndefined();
+    expect(requests.map((r) => r.method)).toEqual(["HEAD", "GET", "GET"]);
+    expect(requests[1]!.url.searchParams.get("list-type")).toBe("2");
+    expect(requests[1]!.url.searchParams.get("max-keys")).toBe("1");
+    expect(requests[2]!.url.searchParams.get("X-Amz-Date")).toBe("20261203T102000Z");
+    expect(c.clockOffsetMs).toBe(20 * 60 * 1000);
+  });
+
+  it("reports the list's diagnosis when a HEAD 403 is followed by a denied list", async () => {
+    const { client: c, requests } = client(AWS, [{ status: 403 }, { status: 403, body: errorDoc("AccessDenied") }]);
+    const err = (await c.headBucket().catch((e: unknown) => e)) as S3Error;
+    expect(err).toBeInstanceOf(S3Error);
+    expect(err.diagnosis).toMatchObject({ kind: "forbidden", status: 403, code: "AccessDenied" });
+    expect(requests.map((r) => r.method)).toEqual(["HEAD", "GET"]);
   });
 
   it("gives up with a clock-skew diagnosis when the retry is still skewed", async () => {

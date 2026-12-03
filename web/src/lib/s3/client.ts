@@ -46,8 +46,12 @@ export interface PresignOptions {
 }
 
 export interface S3Client {
-  /** "Test connection": a status-only HEAD on the bucket. */
-  headBucket(opts?: { signal?: AbortSignal }): Promise<void>;
+  /**
+   * "Test connection": a status-only HEAD on the bucket. A 403 is followed by a one-key list under
+   * `prefix` (keys scoped to a prefix often may not HEAD the bucket), whose XML error body tells
+   * clock skew apart from denied keys and lets the skew retry apply.
+   */
+  headBucket(opts?: { signal?: AbortSignal; prefix?: string }): Promise<void>;
   /** One `ListObjectsV2` page. */
   listObjects(opts?: ListObjectsOptions): Promise<ListObjectsPage>;
   /** Every page of a listing, following continuation tokens. */
@@ -127,7 +131,14 @@ export function createS3Client(options: S3ClientOptions): S3Client {
 
   return {
     async headBucket(opts = {}) {
-      await send("HEAD", undefined, {}, opts.signal);
+      try {
+        await send("HEAD", undefined, {}, opts.signal);
+      } catch (err) {
+        // A HEAD answer has no body, so a 403 can't say whether the clock is skewed. A one-key list
+        // gets an XML error body, which lets `send` read the server time and retry with the offset.
+        if (!(err instanceof S3Error) || err.diagnosis.status !== 403) throw err;
+        await listObjects({ prefix: opts.prefix, recursive: true, maxKeys: 1, signal: opts.signal });
+      }
     },
     listObjects,
     async *listAllPages(opts = {}) {

@@ -63,9 +63,9 @@ describe("testS3Connection", () => {
   });
 
   it("maps S3 error documents onto the shared diagnosis vocabulary", async () => {
-    // HEAD replies carry no body, so Test connection works from the status alone.
-    const forbidden = await check(MINIO, [{ status: 403 }]).result;
-    expect(forbidden).toMatchObject({ ok: false, diagnosis: { code: "forbidden", status: 403, title: "Access denied" } });
+    // A HEAD 403 has no body, so the client asks again with a one-key list for the error document.
+    const forbidden = await check(MINIO, [{ status: 403 }, { status: 403, body: "<Error><Code>AccessDenied</Code></Error>" }]).result;
+    expect(forbidden).toMatchObject({ ok: false, diagnosis: { code: "forbidden", status: 403, title: "Access denied", providerCode: "AccessDenied" } });
     noSecrets(forbidden);
 
     expect(await check(AWS, [{ status: 301 }]).result).toMatchObject({ ok: false, diagnosis: { code: "wrong-region" } });
@@ -92,10 +92,19 @@ describe("testS3Connection with a start prefix", () => {
     expect(r).toMatchObject({ ok: false, diagnosis: { code: "forbidden", providerCode: "AccessDenied" } });
   });
 
-  it("does not fall back without a prefix", async () => {
-    const { result, requests } = check(MINIO, [{ status: 403 }]);
-    expect((await result).ok).toBe(false);
-    expect(requests).toHaveLength(1);
+  it("falls back to a one-key list at the bucket root without a prefix", async () => {
+    const { result, requests } = check(MINIO, [{ status: 403 }, { status: 200, body: LIST }]);
+    expect(await result).toEqual({ ok: true });
+    expect(requests.map((r) => r.method)).toEqual(["HEAD", "GET"]);
+    expect(new URL(requests[1]!.url).searchParams.get("prefix")).toBeNull();
+  });
+
+  it("corrects a skewed clock that a bodiless HEAD 403 hid", async () => {
+    const skew = "<Error><Code>RequestTimeTooSkewed</Code><ServerTime>2030-01-01T00:00:00Z</ServerTime></Error>";
+    const { result, requests } = check(MINIO, [{ status: 403 }, { status: 403, body: skew }, { status: 200, body: LIST }]);
+    expect(await result).toEqual({ ok: true });
+    // Signed on the server's clock (to within the test's own run time).
+    expect(new URL(requests[2]!.url).searchParams.get("X-Amz-Date")).toMatch(/^20300101T0000\d\dZ$/);
   });
 });
 
