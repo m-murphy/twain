@@ -1,76 +1,152 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, Globe, Loader2, Search } from "lucide-react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { AlertTriangle, CheckCircle2, Globe, Loader2, Search, XCircle } from "lucide-react";
 import { classifyAccessions } from "../lib/ena/accessions";
-import { resolveEnaAccessions, type EnaCatalog, type EnaRun } from "../lib/ena/catalog";
-import { enaStagePayload } from "../lib/ena/staging";
+import type { EnaRun } from "../lib/ena/catalog";
+import { enaBrowserStore, type EnaBrowserStore } from "../lib/ena/browserStore";
+import {
+  catalogFacets,
+  catalogStudies,
+  displaySample,
+  isNonAmplicon,
+  isSelectable,
+  pageOf,
+  selectionWarnings,
+  summariseSelection,
+  viewCatalog,
+  type CatalogSortKey,
+} from "../lib/ena/catalogView";
 import { CHEMISTRY_HINT_LABELS } from "../lib/ena/chemistry";
-import { isAbortError } from "../lib/abort";
+import { enaStagePayload } from "../lib/ena/staging";
 import { formatBytes } from "../lib/format";
 import type { StagePayload } from "../sources/staging";
 
 interface EnaBrowserProps {
   onStage(payload: StagePayload): void;
   stagedCount: number;
+  /** Defaults to the app-wide store, so the catalog survives switching source tabs. */
+  store?: EnaBrowserStore;
 }
 
+const PAGE_SIZE = 100;
 const pillStyle = { fontSize: 10.5, padding: "1px 6px" } as const;
 
-function RunRow({ run }: { run: EnaRun }) {
-  const ok = run.availability === "ok";
-  const chemistry = run.chemistryHint ? CHEMISTRY_HINT_LABELS[run.chemistryHint] : "chemistry auto";
-  const details = [run.sampleAlias || run.sampleTitle, run.instrumentModel, chemistry, run.libraryLayout, formatBytes(run.totalBytes)]
-    .filter(Boolean)
-    .join(" · ");
+const UNAVAILABLE_LABEL: Record<Exclude<EnaRun["availability"], "ok">, string> = {
+  "single-end": "Single-end",
+  "no-public-fastq": "No public FASTQ",
+  "unexpected-files": "Unexpected files",
+};
+
+const COLUMNS: ReadonlyArray<{ key: CatalogSortKey; label: string; num?: boolean }> = [
+  { key: "run", label: "Run" },
+  { key: "sample", label: "Sample" },
+  { key: "instrument", label: "Instrument" },
+  { key: "strategy", label: "Strategy" },
+  { key: "reads", label: "Reads", num: true },
+  { key: "size", label: "Size", num: true },
+];
+
+function formatEta(seconds: number): string {
+  if (seconds < 60) return "under a minute";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `about ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  return `about ${hours} h ${minutes % 60} min`;
+}
+
+/** Free and used browser storage, when the browser reports it. */
+function useStorageEstimate(): { quota: number; usage: number } | undefined {
+  const [estimate, setEstimate] = useState<{ quota: number; usage: number }>();
+  useEffect(() => {
+    let live = true;
+    navigator.storage
+      ?.estimate?.()
+      .then((e) => {
+        if (live && e.quota !== undefined) setEstimate({ quota: e.quota, usage: e.usage ?? 0 });
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return estimate;
+}
+
+function RunRowCells({ run, checked, onToggle }: { run: EnaRun; checked: boolean; onToggle(): void }) {
+  const selectable = isSelectable(run);
+  const reason = selectable ? undefined : run.reason;
   return (
-    <div className={`bs-dataset-row ${ok ? "" : "disabled"}`} style={{ cursor: "default" }}>
-      <div className="bs-list-main">
-        <span className="bs-dataset-name">{run.runAccession}</span>
-        <span className="bs-list-sub">{details}</span>
-        {!ok && <span className="bs-list-sub">{run.reason}</span>}
-      </div>
-      {ok ? (
-        <span className="pill ok" style={pillStyle}>
-          Paired
-        </span>
-      ) : (
-        <span className="pill warn" style={pillStyle}>
-          {run.availability === "single-end"
-            ? "Single-end"
-            : run.availability === "no-public-fastq"
-              ? "No public FASTQ"
-              : "Unexpected files"}
-        </span>
-      )}
-    </div>
+    <tr className={checked ? "row-selected" : undefined} title={reason}>
+      <td>
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={!selectable}
+          onChange={onToggle}
+          aria-label={`Select ${run.runAccession}`}
+        />
+      </td>
+      <td style={{ fontFamily: "var(--f-mono)" }}>{run.runAccession}</td>
+      <td>
+        <div>{displaySample(run)}</div>
+        <div className="bs-list-sub">{run.sampleAccession}</div>
+      </td>
+      <td>
+        {run.instrumentModel}
+        <div className="bs-list-sub">
+          {run.chemistryHint ? CHEMISTRY_HINT_LABELS[run.chemistryHint] : "chemistry auto"}
+        </div>
+      </td>
+      <td>
+        {isNonAmplicon(run) ? (
+          <span className="pill warn" style={pillStyle} title="Not amplicon sequencing">
+            {run.libraryStrategy}
+          </span>
+        ) : (
+          run.libraryStrategy
+        )}
+        {run.libraryLayout && run.libraryLayout !== "PAIRED" ? (
+          <div className="bs-list-sub">{run.libraryLayout}</div>
+        ) : null}
+      </td>
+      <td className="num">{run.readCount?.toLocaleString() ?? "–"}</td>
+      <td className="num">{formatBytes(run.totalBytes)}</td>
+      <td>
+        {selectable ? (
+          <span className="pill ok" style={pillStyle}>
+            Paired
+          </span>
+        ) : (
+          <>
+            <span className="pill warn" style={pillStyle}>
+              {UNAVAILABLE_LABEL[run.availability]}
+            </span>
+            <div className="bs-list-sub">{reason}</div>
+          </>
+        )}
+      </td>
+    </tr>
   );
 }
 
-export function EnaBrowser({ onStage, stagedCount }: EnaBrowserProps) {
-  const [text, setText] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [catalog, setCatalog] = useState<EnaCatalog | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => () => abortRef.current?.abort(), []);
+export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: EnaBrowserProps) {
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const { text, status, progress, catalog, error, filter, sort, page, selected } = state;
+  const storage = useStorageEstimate();
 
   const typed = useMemo(() => classifyAccessions(text), [text]);
-  const stageable = catalog?.runs.filter((r) => r.availability === "ok") ?? [];
+  const runs: readonly EnaRun[] = useMemo(() => catalog?.runs ?? [], [catalog]);
+  const facets = useMemo(() => catalogFacets(runs), [runs]);
+  const studies = useMemo(() => catalogStudies(runs), [runs]);
+  const visible = useMemo(() => viewCatalog(runs, filter, sort), [runs, filter, sort]);
+  const shown = pageOf(visible, page, PAGE_SIZE);
+  const selectedRuns = useMemo(() => runs.filter((r) => selected.has(r.runAccession)), [runs, selected]);
+  const summary = summariseSelection(selectedRuns, { storage });
+  const warnings = useMemo(() => selectionWarnings(selectedRuns), [selectedRuns]);
+  const visibleSelectable = visible.filter(isSelectable).length;
+  const loading = status === "loading";
 
-  const lookUp = async () => {
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setLoading(true);
-    setError(null);
-    try {
-      setCatalog(await resolveEnaAccessions(text, { signal: ctrl.signal }));
-    } catch (err) {
-      if (!isAbortError(err)) setError(`ENA lookup failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      if (abortRef.current === ctrl) setLoading(false);
-    }
-  };
+  const sortBy = (key: CatalogSortKey) =>
+    store.setSort(sort.key === key ? { key, dir: sort.dir === "asc" ? "desc" : "asc" } : { key, dir: "asc" });
 
   return (
     <div className="bs-panel">
@@ -83,10 +159,10 @@ export function EnaBrowser({ onStage, stagedCount }: EnaBrowserProps) {
       </div>
 
       <div style={{ fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.5 }}>
-        Paste ENA, SRA or DDBJ run accessions (<code>SRR…</code>, <code>ERR…</code>, <code>DRR…</code>). twain looks
-        them up in the ENA Portal API and, when you start the run, downloads the public paired{" "}
-        <code>.fastq.gz</code> files from <code>ftp.sra.ebi.ac.uk</code> straight into this browser. Data only flows in;
-        nothing is uploaded.
+        Paste ENA, SRA or DDBJ accessions: studies (<code>PRJNA…</code>, <code>SRP…</code>), experiments (
+        <code>SRX…</code>), samples (<code>SAMN…</code>, <code>SRS…</code>) or runs (<code>SRR…</code>). twain looks them
+        up in the ENA Portal API and, when you start the run, downloads the public paired <code>.fastq.gz</code> files
+        from <code>ftp.sra.ebi.ac.uk</code> straight into this browser. Data only flows in; nothing is uploaded.
       </div>
 
       <textarea
@@ -94,27 +170,30 @@ export function EnaBrowser({ onStage, stagedCount }: EnaBrowserProps) {
         style={{ height: "auto", minHeight: 64, padding: "8px 10px", resize: "vertical" }}
         rows={3}
         value={text}
-        onChange={(e) => setText(e.target.value)}
-        placeholder="SRR11867614 SRR11867613"
-        aria-label="ENA run accessions"
+        onChange={(e) => store.setText(e.target.value)}
+        placeholder="PRJNA1252738"
+        aria-label="ENA accessions"
         spellCheck={false}
       />
 
       {typed.invalid.length > 0 && (
         <div className="bs-list-sub" style={{ color: "var(--warn)" }}>
-          Not an accession, skipped: {typed.invalid.join(", ")}
+          Not a supported accession, skipped: {typed.invalid.join(", ")}. Taxon IDs and submission accessions (ERA…)
+          aren't accepted because they can match millions of runs.
         </div>
       )}
 
       <div className="bs-footer" style={{ paddingTop: 0 }}>
         <span className="bs-list-sub">
-          {typed.accessions.length} accession{typed.accessions.length === 1 ? "" : "s"} recognised
+          {loading && progress
+            ? `Looked up ${progress.done} of ${progress.total} accessions…`
+            : `${typed.accessions.length} accession${typed.accessions.length === 1 ? "" : "s"} recognised`}
         </span>
         <button
           type="button"
           className="btn"
           disabled={loading || typed.accessions.length === 0}
-          onClick={() => void lookUp()}
+          onClick={() => void store.lookUp()}
         >
           {loading ? <Loader2 size={14} className="spin" /> : <Search size={14} />}
           {loading ? "Looking up…" : "Look up runs"}
@@ -123,39 +202,197 @@ export function EnaBrowser({ onStage, stagedCount }: EnaBrowserProps) {
 
       {error && <div className="alert-banner err">{error}</div>}
 
-      {catalog && catalog.errors.length > 0 && (
-        <div className="alert-banner err">
+      {catalog && (catalog.resolved.length > 0 || catalog.errors.length > 0) && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+          {catalog.resolved.map((a) => (
+            <span key={a.accession} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <CheckCircle2 size={12} style={{ color: "var(--ok)" }} />
+              <code>{a.accession}</code>
+              <span className="bs-list-sub">
+                {a.kind} · {a.runCount} run{a.runCount === 1 ? "" : "s"}
+              </span>
+            </span>
+          ))}
           {catalog.errors.map((e) => (
-            <div key={e.accession}>{e.message}</div>
+            <span key={e.accession} style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--err)" }}>
+              <XCircle size={12} />
+              {e.message}
+            </span>
           ))}
         </div>
       )}
 
-      {catalog && catalog.runs.length > 0 && (
+      {runs.length > 0 && (
         <>
-          <div className="bs-list">
-            {catalog.runs.map((r) => (
-              <RunRow key={r.runAccession} run={r} />
+          <div className="bs-subbar" style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+            {studies.map((s) => (
+              <div key={s.accession} style={{ fontSize: 12.5 }}>
+                <span style={{ fontWeight: 600 }}>{s.title || "Untitled study"}</span>{" "}
+                <a href={`https://www.ebi.ac.uk/ena/browser/view/${s.accession}`} target="_blank" rel="noreferrer">
+                  <code>{s.accession}</code>
+                </a>
+                <span className="bs-list-sub">
+                  {" "}
+                  · {s.runCount} run{s.runCount === 1 ? "" : "s"}
+                </span>
+              </div>
             ))}
           </div>
-          <div className="bs-footer">
-            <div style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
-              {stagedCount > 0 ? (
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--ok)" }}>
-                  <CheckCircle2 size={13} /> {stagedCount} paired samples staged below
+
+          <div className="bs-filter-row">
+            <div className="bs-search-wrap" style={{ flex: 1, minWidth: 180 }}>
+              <Search size={13} style={{ color: "var(--fg-3)", flexShrink: 0 }} />
+              <input
+                type="text"
+                value={filter.query}
+                onChange={(e) => store.setFilter({ query: e.target.value })}
+                placeholder={`Search ${runs.length} runs by accession, sample or title…`}
+                aria-label="Search runs"
+              />
+            </div>
+            <select
+              value={filter.instruments[0] ?? ""}
+              onChange={(e) => store.setFilter({ instruments: e.target.value ? [e.target.value] : [] })}
+              aria-label="Instrument"
+            >
+              <option value="">All instruments</option>
+              {facets.instruments.map((f) => (
+                <option key={f.value} value={f.value}>
+                  {f.value || "Unknown"} ({f.count})
+                </option>
+              ))}
+            </select>
+            <select
+              value={filter.strategies[0] ?? ""}
+              onChange={(e) => store.setFilter({ strategies: e.target.value ? [e.target.value] : [] })}
+              aria-label="Library strategy"
+            >
+              <option value="">All strategies</option>
+              {facets.strategies.map((f) => (
+                <option key={f.value} value={f.value}>
+                  {f.value || "Unknown"} ({f.count})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="bs-select-bar">
+            <span style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
+              {selected.size} of {runs.length} selected
+              {visible.length !== runs.length ? ` · ${visible.length} match the filter` : ""}
+            </span>
+            <div style={{ display: "flex", gap: 10, fontSize: 11.5 }}>
+              <button
+                type="button"
+                className="inline-link"
+                onClick={() => store.selectVisible()}
+                disabled={visibleSelectable === 0}
+              >
+                Select all {visibleSelectable}
+                {visible.length !== runs.length ? " filtered" : ""}
+              </button>
+              <button type="button" className="inline-link" onClick={() => store.clearVisible()}>
+                Clear {visible.length !== runs.length ? "filtered" : "all"}
+              </button>
+            </div>
+          </div>
+
+          <div className="table-wrap" style={{ maxHeight: 420, overflow: "auto" }}>
+            <table className="data-table compact">
+              <thead>
+                <tr>
+                  <th aria-label="Selected" />
+                  {COLUMNS.map((c) => (
+                    <th
+                      key={c.key}
+                      className={`sortable${c.num ? " num" : ""}`}
+                      onClick={() => sortBy(c.key)}
+                      aria-sort={sort.key === c.key ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
+                    >
+                      {c.label}
+                      <span className="sort-slot" style={sort.key === c.key ? { opacity: 1 } : undefined}>
+                        {sort.key === c.key && sort.dir === "desc" ? "▼" : "▲"}
+                      </span>
+                    </th>
+                  ))}
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.rows.map((r) => (
+                  <RunRowCells
+                    key={r.runAccession}
+                    run={r}
+                    checked={selected.has(r.runAccession)}
+                    onToggle={() => store.toggle(r)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {shown.pageCount > 1 && (
+            <div className="bs-select-bar" style={{ fontSize: 11.5 }}>
+              <span className="bs-list-sub">
+                Rows {shown.start + 1}–{shown.start + shown.rows.length} of {visible.length}
+              </span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={shown.page === 0}
+                  onClick={() => store.setPage(shown.page - 1)}
+                >
+                  Previous
+                </button>
+                <span className="bs-list-sub" style={{ alignSelf: "center" }}>
+                  Page {shown.page + 1} of {shown.pageCount}
                 </span>
-              ) : (
-                `${stageable.length} of ${catalog.runs.length} runs can be staged`
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={shown.page >= shown.pageCount - 1}
+                  onClick={() => store.setPage(shown.page + 1)}
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(warnings.length > 0 || summary.quotaWarning) && (
+            <div className="alert-banner warn" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {[...warnings.map((w) => w.message), ...(summary.quotaWarning ? [summary.quotaWarning] : [])].map((m) => (
+                <span key={m} style={{ display: "inline-flex", alignItems: "flex-start", gap: 6 }}>
+                  <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                  {m}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="bs-footer">
+            <div style={{ fontSize: 11.5, color: "var(--fg-2)", display: "flex", flexDirection: "column", gap: 2 }}>
+              <span>
+                {summary.runCount} run{summary.runCount === 1 ? "" : "s"} · {formatBytes(summary.totalBytes)}
+                {summary.runCount > 0 && ` · download and demux ${formatEta(summary.etaSeconds)}`}
+                {summary.runCount > 0 && ` · up to ${formatBytes(summary.peakTempBytes)} temporary storage`}
+              </span>
+              {stagedCount > 0 && (
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--ok)" }}>
+                  <CheckCircle2 size={13} /> {stagedCount} paired samples staged below. Change the selection and stage
+                  again to replace them.
+                </span>
               )}
             </div>
             <button
               type="button"
               className="btn primary"
-              disabled={stageable.length === 0}
-              onClick={() => onStage(enaStagePayload(catalog.runs))}
+              disabled={summary.runCount === 0}
+              onClick={() => onStage(enaStagePayload(selectedRuns))}
             >
               <Globe size={14} />
-              Stage {stageable.length} run{stageable.length === 1 ? "" : "s"}
+              {stagedCount > 0 ? "Restage" : "Stage"} {summary.runCount} run{summary.runCount === 1 ? "" : "s"}
             </button>
           </div>
         </>

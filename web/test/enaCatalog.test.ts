@@ -15,6 +15,10 @@ import err499391SingleEnd from "./fixtures/ena/filereport-ERR499391.tsv?raw";
 import err499386NoFastq from "./fixtures/ena/filereport-ERR499386.tsv?raw";
 import headerOnly from "./fixtures/ena/filereport-header-only.tsv?raw";
 import invalid400 from "./fixtures/ena/filereport-400.txt?raw";
+import prjna1252738 from "./fixtures/ena/filereport-PRJNA1252738.tsv?raw";
+import srp128900 from "./fixtures/ena/filereport-SRP128900.tsv?raw";
+import srx8418045 from "./fixtures/ena/filereport-SRX8418045.tsv?raw";
+import samn15037156 from "./fixtures/ena/filereport-SAMN15037156.tsv?raw";
 import { classifyAccessions } from "../src/lib/ena/accessions";
 
 type Route = string | { status: number; body: string } | "network";
@@ -150,13 +154,53 @@ describe("resolveEnaAccessions", () => {
     expect(res.errors[2]!.message).toMatch(/browser blocked the request or the network is unavailable/);
   });
 
-  it("recognises study, sample and experiment accessions but resolves only runs by default", async () => {
-    const res = await resolveEnaAccessions("PRJNA428490 SAMN15037156 SRX8418045", { fetch: fixtureFetch({}).fn });
-    expect(res.runs).toEqual([]);
-    expect(res.errors.map((e) => [e.accession, e.reason])).toEqual([
-      ["PRJNA428490", "unsupported-kind"],
-      ["SAMN15037156", "unsupported-kind"],
-      ["SRX8418045", "unsupported-kind"],
+  it("resolves study, secondary study, experiment and sample accessions to their runs", async () => {
+    const f = fixtureFetch({
+      PRJNA1252738: prjna1252738,
+      SRP128900: srp128900,
+      SRX8418045: srx8418045,
+      SAMN15037156: samn15037156,
+    });
+    const study = await resolveEnaAccessions("PRJNA1252738", { fetch: f.fn });
+    expect(study.errors).toEqual([]);
+    expect(study.runs.map((r) => r.runAccession)).toEqual([
+      "SRR33216244", "SRR33216256", "SRR33216283", "SRR33216294", "SRR33216233", "SRR33216241",
+    ]);
+    expect(study.runs[0]).toMatchObject({
+      studyAccession: "PRJNA1252738",
+      studyTitle: expect.stringMatching(/^Performance of Molecular Inversion Probe DR23K/),
+      libraryStrategy: "AMPLICON",
+    });
+    expect(study.runs[4]!.libraryStrategy).toBe("Targeted-Capture");
+
+    for (const acc of ["SRX8418045", "SAMN15037156"]) {
+      const res = await resolveEnaAccessions(acc, { fetch: f.fn });
+      expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867614"]);
+    }
+  });
+
+  it("merges a study, one of its experiments, a sample and a run into one de-duplicated catalog", async () => {
+    const f = fixtureFetch({
+      SRP128900: srp128900,
+      SRX8418045: srx8418045,
+      SAMN15037156: samn15037156,
+      SRR11867613: srr11867613,
+      PRJNA1252738: prjna1252738,
+    });
+    const res = await resolveEnaAccessions("SRX8418045 SRP128900 SAMN15037156 SRR11867613 PRJNA1252738", { fetch: f.fn });
+    expect(res.errors).toEqual([]);
+    expect(res.runs.map((r) => r.runAccession)).toEqual([
+      "SRR11867614",
+      "SRR18550801", "SRR18550804",
+      "SRR11867613",
+      "SRR33216244", "SRR33216256", "SRR33216283", "SRR33216294", "SRR33216233", "SRR33216241",
+    ]);
+    expect(res.resolved).toEqual([
+      { accession: "SRX8418045", kind: "experiment", runCount: 1 },
+      { accession: "SRP128900", kind: "study", runCount: 3 },
+      { accession: "SAMN15037156", kind: "sample", runCount: 1 },
+      { accession: "SRR11867613", kind: "run", runCount: 1 },
+      { accession: "PRJNA1252738", kind: "study", runCount: 6 },
     ]);
   });
 
@@ -176,6 +220,114 @@ describe("resolveEnaAccessions", () => {
       now: () => new Date(times[call++]!),
     });
     expect(res.runs.map((r) => r.queriedAt)).toEqual(times);
+  });
+});
+
+/** One `filereport` body per synthetic run accession, built from a real row. */
+function syntheticRun(acc: string): string {
+  const [header, row] = srr11867614.split("\n");
+  return `${header}\n${row!.split("SRR11867614").join(acc)}\n`;
+}
+
+describe("resolveEnaAccessions over many accessions", () => {
+  it("keeps at most 4 filereport requests in flight and returns runs in input order", async () => {
+    const accs = ["SRR20000001", "SRR20000002", "SRR20000003", "SRR20000004", "SRR20000005", "SRR20000006", "SRR20000007"];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const waiting: Array<() => void> = [];
+    const fn: typeof fetch = async (input) => {
+      const acc = new URL(String(input)).searchParams.get("accession")!;
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((release) => waiting.push(release));
+      inFlight--;
+      return new Response(syntheticRun(acc));
+    };
+    const pending = resolveEnaAccessions(accs.join(" "), { fetch: fn });
+    // Release the newest request first so completion order differs from input order.
+    while (waiting.length > 0 || inFlight > 0) {
+      await new Promise((r) => setTimeout(r, 0));
+      waiting.pop()?.();
+    }
+    const res = await pending;
+    expect(maxInFlight).toBe(4);
+    expect(res.runs.map((r) => r.runAccession)).toEqual(accs);
+  });
+
+  it("reports progress as each accession settles", async () => {
+    const f = fixtureFetch({ SRR11867614: srr11867614, SRR11867613: srr11867613, SRR10000003: "network" });
+    const seen: Array<[number, number]> = [];
+    await resolveEnaAccessions("SRR11867614 SRR11867613 SRR10000003", {
+      fetch: f.fn,
+      onProgress: (done, total) => seen.push([done, total]),
+    });
+    expect(seen.at(-1)).toEqual([3, 3]);
+    expect(seen.map(([d]) => d)).toEqual([1, 2, 3]);
+  });
+});
+
+describe("resolveEnaAccessions back-off", () => {
+  /** Serves each accession's responses in order; the last one repeats. */
+  function sequenceFetch(steps: Record<string, Response[]>) {
+    const calls: string[] = [];
+    const fn: typeof fetch = async (input) => {
+      const acc = new URL(String(input)).searchParams.get("accession")!;
+      calls.push(acc);
+      const queue = steps[acc]!;
+      return (queue.length > 1 ? queue.shift() : queue[0])!.clone();
+    };
+    return { fn, calls };
+  }
+
+  /** A fetch that never settles until its signal aborts. */
+  const hang: typeof fetch = (_input, init) =>
+    new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+
+  it("waits and retries after HTTP 429, honouring Retry-After", async () => {
+    const f = sequenceFetch({
+      SRR11867614: [new Response("", { status: 429, headers: { "Retry-After": "3" } }), new Response(srr11867614)],
+    });
+    const sleeps: number[] = [];
+    const res = await resolveEnaAccessions("SRR11867614", { fetch: f.fn, sleep: async (ms) => void sleeps.push(ms) });
+    expect(res.errors).toEqual([]);
+    expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867614"]);
+    expect(sleeps).toEqual([3000]);
+  });
+
+  it("backs off exponentially on 5xx and reports the accession after 3 attempts", async () => {
+    const f = sequenceFetch({ SRR11867614: [new Response("", { status: 503 })], SRR11867613: [new Response(srr11867613)] });
+    const sleeps: number[] = [];
+    const res = await resolveEnaAccessions("SRR11867614 SRR11867613", {
+      fetch: f.fn,
+      sleep: async (ms) => void sleeps.push(ms),
+    });
+    expect(f.calls.filter((c) => c === "SRR11867614")).toHaveLength(3);
+    expect(sleeps).toEqual([1000, 2000]);
+    expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867613"]);
+    expect(res.errors).toEqual([
+      { accession: "SRR11867614", reason: "http", message: expect.stringMatching(/^SRR11867614: ENA returned HTTP 503/) },
+    ]);
+  });
+
+  it("does not retry a rejected accession (HTTP 400)", async () => {
+    const f = sequenceFetch({ SRR10000001: [new Response(invalid400, { status: 400 })] });
+    const res = await resolveEnaAccessions("SRR10000001", { fetch: f.fn, sleep: async () => {} });
+    expect(f.calls).toHaveLength(1);
+    expect(res.errors[0]!.reason).toBe("invalid-accession");
+  });
+
+  it("gives up on a request that exceeds the timeout and reports it as a network error", async () => {
+    const res = await resolveEnaAccessions("SRR11867614", { fetch: hang, timeoutMs: 5 });
+    expect(res.errors).toEqual([
+      { accession: "SRR11867614", reason: "network", message: expect.stringMatching(/timed out/) },
+    ]);
+  });
+
+  it("rejects with an AbortError when the caller aborts", async () => {
+    const ctrl = new AbortController();
+    const pending = resolveEnaAccessions("SRR11867614", { fetch: hang, signal: ctrl.signal });
+    ctrl.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
 });
 
