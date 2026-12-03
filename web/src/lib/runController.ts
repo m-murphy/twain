@@ -46,6 +46,7 @@ import {
   resumeOf,
   withEvidenceMissing,
   withFailed,
+  withFailure,
   withPresignedLinks,
   type NewRunCheckpoint,
   type RecallCheckpoint,
@@ -336,13 +337,22 @@ export function createRunController(deps: RunControllerDeps): RunController {
       return outcome;
     } catch (err) {
       // Cancel: finished samples wait (paused, so nothing auto-resumes them) for the user's choice;
-      // with none there's nothing to choose. Any other failure keeps the checkpoint (interrupted).
+      // with none there's nothing to choose. Any other failure keeps the checkpoint as failed
+      // (paused with the error), so it never auto-resumes into the same failure.
       if (isAbortError(err)) {
         if ((await completedCount(runId)) > 0) await store.setStatus(runId, "paused");
         else await discardFiles(runId);
+      } else {
+        await recordFailure(runId, err);
       }
       throw err;
     }
+  };
+
+  /** Saves a failure on the run's checkpoint (paused + `lastError`); the caller rethrows `err`. */
+  const recordFailure = async (runId: string, err: unknown) => {
+    const entry = await store.get(runId);
+    if (entry?.ok) await store.put(withFailure(entry.checkpoint, err, now()));
   };
 
   const classify = async (): Promise<ClassifiedCheckpoint[]> => {
@@ -664,11 +674,11 @@ export function createRunController(deps: RunControllerDeps): RunController {
             if (outcome.status !== "needs-input") supplied.delete(runId);
             return outcome;
           } catch (err) {
-            // A queued run that fails before it starts shows as interrupted (like any failed run),
-            // so the drainer doesn't pick it again straight away.
-            const entry = await store.get(runId).catch(() => undefined);
-            if (!isAbortError(err) && entry?.ok && entry.checkpoint.status === "queued") {
-              await store.setStatus(runId, "active").catch(() => {});
+            // A queued run that fails before it starts shows as failed (like any failed run), so the
+            // drainer doesn't pick it again. Another tab holding it isn't a failure of the run.
+            if (!isAbortError(err) && !(err instanceof LeaseHeldError)) {
+              const entry = await store.get(runId);
+              if (entry?.ok && entry.checkpoint.status === "queued") await recordFailure(runId, err);
             }
             throw err;
           }

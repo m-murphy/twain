@@ -77,7 +77,9 @@ const CHIPS: Record<CheckpointState, string> = {
 export function checkpointStatusLabel(c: ClassifiedCheckpoint): { chip: string; progress: string | null } {
   if (!c.checkpoint || c.checkpoint.job !== "new-run") return { chip: CHIPS[c.state], progress: null };
   const { completed, total } = checkpointProgress(c.checkpoint);
-  return { chip: CHIPS[c.state], progress: `${completed}/${total} done` };
+  // A run that failed here is paused with its error: it waits for a retry.
+  const chip = c.state === "paused" && c.checkpoint.lastError ? "Failed" : CHIPS[c.state];
+  return { chip, progress: `${completed}/${total} done` };
 }
 
 /** Something the user must do before a checkpoint can continue. */
@@ -230,7 +232,11 @@ export function planResume(c: PlannableCheckpoint, env: ResumeEnv, facts: Checkp
     totalCount: total,
     remaining: remainingPairs.map((p) => p.sample),
     requirements,
-    auto: c.state === "interrupted" && requirements.every((r) => r.kind === "online"),
+    // With nothing left and nothing finished (every sample failed) there's nothing to continue.
+    auto:
+      c.state === "interrupted" &&
+      (remainingPairs.length > 0 || completed > 0) &&
+      requirements.every((r) => r.kind === "online"),
   };
 }
 

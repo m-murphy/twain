@@ -864,7 +864,7 @@ export function App() {
       runningRef.current = false;
       setActiveRun(null);
       setDrainTick((t) => t + 1);
-      // A failed run keeps its checkpoint and now shows as interrupted.
+      // A failed run keeps its checkpoint, paused with the error ("Failed: …" on its card).
       void refreshCheckpoints();
     }
   };

@@ -96,6 +96,7 @@ describe("checkpointStatusLabel", () => {
     expect(checkpointStatusLabel({ runId: "r", state: "running-elsewhere", checkpoint: cp }).chip).toBe("Running in another tab");
     expect(checkpointStatusLabel({ runId: "r", state: "paused", checkpoint: cp }).chip).toBe("Paused");
     expect(checkpointStatusLabel({ runId: "r", state: "queued", checkpoint: cp }).chip).toBe("Queued");
+    expect(checkpointStatusLabel({ runId: "r", state: "paused", checkpoint: { ...cp, lastError: "boom" } })).toEqual({ chip: "Failed", progress: "1/3 done" });
     expect(checkpointStatusLabel({ runId: "r", state: "unreadable", error: "x" })).toEqual({ chip: "Can't resume", progress: null });
   });
 });
@@ -149,6 +150,15 @@ describe("planResume", () => {
         auto: true,
       });
     }
+  });
+
+  it("never resumes a checkpoint on its own when nothing is left and nothing finished (every sample failed)", () => {
+    const c = cp("demux", [], ["local", "basespace", "gdrive", "s3", "presigned", "ena"]);
+    expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true))).toMatchObject({
+      remaining: [],
+      requirements: [],
+      auto: false,
+    });
   });
 
   it("never resumes a paused Pass 2 checkpoint on its own", () => {

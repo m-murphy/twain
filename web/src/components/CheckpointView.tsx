@@ -44,7 +44,9 @@ function explanation(c: ClassifiedCheckpoint): string {
     case "interrupted":
       return "The tab running this closed before it finished. Finished samples are kept on this device.";
     case "paused":
-      return "Paused. Finished samples are kept on this device.";
+      return c.checkpoint.job === "new-run" && c.checkpoint.lastError
+        ? `Failed: ${c.checkpoint.lastError}. Finished samples are kept on this device; Resume tries the rest again.`
+        : "Paused. Finished samples are kept on this device.";
     case "queued":
       return "Waiting for the runs ahead of it.";
     case "unreadable":

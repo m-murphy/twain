@@ -293,8 +293,22 @@ export function resumeOf(cp: NewRunCheckpoint): RunResume {
   return { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs };
 }
 
+/** Moves to `status`; running again (`active`) clears an earlier failure. */
 export function withStatus(cp: RunCheckpoint, status: CheckpointStatus, now: number): RunCheckpoint {
+  if (status === "active" && cp.job === "new-run" && cp.lastError !== undefined) {
+    const { lastError: _cleared, ...rest } = cp;
+    return { ...rest, status, updatedAt: now };
+  }
   return { ...cp, status, updatedAt: now };
+}
+
+/**
+ * A run that failed in this tab: `paused` with the (secret-free) error, so it waits for the user
+ * (Resume retries it) instead of auto-resuming into the same failure on every open.
+ */
+export function withFailure(cp: RunCheckpoint, error: unknown, now: number): RunCheckpoint {
+  if (cp.job !== "new-run") return { ...cp, status: "paused", updatedAt: now };
+  return { ...cp, status: "paused", lastError: checkpointErrorMessage(error), updatedAt: now };
 }
 
 function requireNewRun(cp: RunCheckpoint): NewRunCheckpoint {

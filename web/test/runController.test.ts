@@ -194,16 +194,54 @@ describe("run controller", () => {
     expect(fs.list("twain-pwa/runs")).toEqual([]);
   });
 
-  it("a run that fails keeps its checkpoint so it can be recovered", async () => {
+  it("a run that fails here keeps its checkpoint as paused with the error, so it never auto-resumes", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const { controller, runner } = tabOver(store, registry.tab());
     const done = controller.startNewRun(job("run_e"), { onProgress: () => {} });
     await tick();
-    runner.calls[0]!.fail(new Error("worker crashed"));
-    await expect(done).rejects.toThrow(/worker crashed/);
-    expect((await controller.list())[0]).toMatchObject({ runId: "run_e", state: "interrupted" });
+    runner.calls[0]!.fail(new Error("Every sample failed to download:\n https://bucket.example/x.fastq.gz?X-Amz-Signature=abc"));
+    await expect(done).rejects.toThrow(/Every sample failed/);
+    expect((await controller.list())[0]).toMatchObject({ runId: "run_e", state: "paused" });
+    expect(await stored(store, "run_e")).toMatchObject({
+      status: "paused",
+      lastError: "Every sample failed to download: https://bucket.example/x.fastq.gz",
+    });
     expect(registry.heldNames()).toEqual([]);
+
+    // After a reload it waits for the user instead of failing again on every open.
+    const reopened = tabOver(store, registry.tab());
+    await reopened.controller.recover();
+    expect(await reopened.controller.autoResumable()).toEqual([]);
+    expect(await reopened.controller.queueAutoResumes()).toEqual([]);
+  });
+
+  it("retrying a failed run clears its error once it runs again", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const enaJob = job("run_f", {
+      pairs: [
+        {
+          sample: "E1",
+          r1: { kind: "ena", name: "E1_1.fastq.gz", url: "https://ftp.sra.ebi.ac.uk/vol1/fastq/E1_1.fastq.gz", runAccession: "E1", mate: 1, size: 5 },
+          r2: { kind: "ena", name: "E1_2.fastq.gz", url: "https://ftp.sra.ebi.ac.uk/vol1/fastq/E1_2.fastq.gz", runAccession: "E1", mate: 2, size: 5 },
+          totalBytes: 10,
+          detectedRole: "sample",
+        },
+      ],
+    });
+    const { controller, runner } = tabOver(store, registry.tab());
+    const failed = controller.startNewRun(enaJob, { onProgress: () => {} });
+    await tick();
+    runner.calls[0]!.fail(new Error("calibrate failed"));
+    await expect(failed).rejects.toThrow();
+
+    const retry = controller.resume("run_f", { onProgress: () => {} });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(await stored(store, "run_f")).toMatchObject({ status: "active" });
+    expect(await stored(store, "run_f")).not.toHaveProperty("lastError");
+    await runner.calls[1]!.finish();
+    expect((await retry).status).toBe("completed");
   });
 });
 
@@ -1293,7 +1331,7 @@ describe("the persisted queue", () => {
 });
 
 describe("the persisted queue, when a job fails before it starts", () => {
-  it("shows it as interrupted instead of picking it again", async () => {
+  it("shows it as failed (paused, with the error) instead of picking it again", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const locks = registry.tab();
@@ -1316,6 +1354,7 @@ describe("the persisted queue, when a job fails before it starts", () => {
     const next = await tab.controller.next();
     await expect(next!.run({ onProgress: () => {} })).rejects.toThrow(/catalog/);
     expect(await tab.controller.next()).toBeNull();
-    expect((await tab.controller.list()).map((c) => c.state)).toEqual(["interrupted"]);
+    expect((await tab.controller.list()).map((c) => c.state)).toEqual(["paused"]);
+    expect(await stored(store, "run_bad")).toMatchObject({ lastError: "panel catalog unavailable" });
   });
 });
