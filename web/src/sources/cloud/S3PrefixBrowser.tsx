@@ -18,6 +18,8 @@ export interface S3PrefixBrowserProps {
    * passes a selectable list here.
    */
   renderObjects?: (listing: PrefixListing) => ReactNode;
+  /** Rendered just above the list (the filter and select controls in ticket 07). */
+  toolbar?: (listing: PrefixListing | null, loading: boolean) => ReactNode;
   /** Rendered under the list (selection totals and the Stage button in ticket 07). */
   footer?: (listing: PrefixListing | null, loading: boolean) => ReactNode;
 }
@@ -25,7 +27,7 @@ export interface S3PrefixBrowserProps {
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
 /** Folder-style browser for one prefix: breadcrumbs, jump-to-prefix, transparent pagination. */
-export function S3PrefixBrowser({ connectionId, bucket, prefix, onNavigate, renderObjects, footer }: S3PrefixBrowserProps) {
+export function S3PrefixBrowser({ connectionId, bucket, prefix, onNavigate, renderObjects, toolbar, footer }: S3PrefixBrowserProps) {
   const [reloadKey, setReloadKey] = useState(0);
   const [jump, setJump] = useState(prefix);
   const [jumpError, setJumpError] = useState<string | null>(null);
@@ -109,6 +111,8 @@ export function S3PrefixBrowser({ connectionId, bucket, prefix, onNavigate, rend
       </div>
 
       {diagnosis && <DiagnosisSummary items={[{ name: prefix ? `s3://${bucket}/${prefix}` : `s3://${bucket}`, diagnosis }]} access="read-only" />}
+
+      {toolbar?.(listing, loading)}
 
       {listing && (
         <div className="bs-list s3-list">

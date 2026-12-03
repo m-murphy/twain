@@ -7,6 +7,7 @@
  */
 import type { S3RemoteFastq } from "../../../types";
 import { READ_EXPIRES_SECONDS, S3Error } from "../../s3/client";
+import { credentialFailureReason } from "../../s3/errors";
 import { s3CredentialSession, type NeedsReconnectReason, type S3CredentialSession } from "../../s3/credentialSession";
 import { requestTarget, resolveConnection } from "../../s3/profiles";
 import { CredentialError, type FetchPlan } from "../fetchPlan";
@@ -17,9 +18,6 @@ export interface S3ResolverDeps {
   session: Pick<S3CredentialSession, "get" | "getClient" | "status" | "markNeedsReconnect">;
   now?: () => number;
 }
-
-/** S3 error codes meaning the keys themselves are bad (not just this object). */
-const REJECTED_CODES = new Set(["InvalidAccessKeyId", "SignatureDoesNotMatch"]);
 
 function credentialError(d: S3RemoteFastq, reason: NeedsReconnectReason, why: string): CredentialError {
   return new CredentialError(
@@ -96,14 +94,12 @@ export function createS3Resolver(deps: S3ResolverDeps): RemoteFetchResolver<"s3"
         exists = await client.objectExists(d.key, { signal: ctx.signal });
       } catch (err) {
         if (!(err instanceof S3Error)) throw err;
-        const { kind, code } = err.diagnosis;
-        if (kind === "expired") {
-          session.markNeedsReconnect(d.connectionId, "expired");
-          throw credentialError(d, "expired", "the S3 credentials have expired");
-        }
-        if (code && REJECTED_CODES.has(code)) {
-          session.markNeedsReconnect(d.connectionId, "rejected");
-          throw credentialError(d, "rejected", "the storage provider rejected the S3 keys");
+        const reason = credentialFailureReason(err);
+        if (reason) {
+          session.markNeedsReconnect(d.connectionId, reason);
+          throw reason === "expired"
+            ? credentialError(d, "expired", "the S3 credentials have expired")
+            : credentialError(d, "rejected", "the storage provider rejected the S3 keys");
         }
         throw fetchError(d, err);
       }

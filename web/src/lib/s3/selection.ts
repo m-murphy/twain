@@ -181,3 +181,16 @@ export async function listFastqsRecursive(
   }
   return { objects, complete: true };
 }
+
+/**
+ * The prefix a staging is recorded under (and named after): the browsed prefix when every selected
+ * key is below it, otherwise the deepest folder the keys share.
+ */
+export function stagePrefixFor(browsedPrefix: string, keys: readonly string[]): string {
+  if (keys.every((k) => k.startsWith(browsedPrefix))) return browsedPrefix;
+  let common = dirName(keys[0] ?? "");
+  for (const k of keys) {
+    while (common && !k.startsWith(common)) common = dirName(common.slice(0, -1));
+  }
+  return common;
+}

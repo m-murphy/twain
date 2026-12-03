@@ -9,6 +9,7 @@ import {
   listFastqsRecursive,
   planS3Selection,
   s3Descriptor,
+  stagePrefixFor,
   suggestRunName,
 } from "../src/lib/s3/selection";
 import { matchStagePayload } from "../src/sources/staging";
@@ -100,6 +101,17 @@ describe("suggestRunName", () => {
 
   it("suggests nothing at the bucket root", () => {
     expect(suggestRunName("")).toBeUndefined();
+  });
+});
+
+describe("stagePrefixFor", () => {
+  it("keeps the browsed prefix when every selected key is under it", () => {
+    expect(stagePrefixFor("d/plate-a/", ["d/plate-a/fastq/S1_R1.fq", "d/plate-a/fastq/S1_R2.fq"])).toBe("d/plate-a/");
+  });
+
+  it("falls back to the deepest folder shared by the keys when the selection spans other prefixes", () => {
+    expect(stagePrefixFor("d/plate-b/", ["d/plate-a/S1_R1.fq", "d/plate-c/x/S2_R1.fq"])).toBe("d/");
+    expect(stagePrefixFor("x/", ["a/S1_R1.fq", "b/S1_R2.fq"])).toBe("");
   });
 });
 

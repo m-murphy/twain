@@ -121,3 +121,14 @@ function regionFromErrorDocument(doc: S3ErrorDocument): string | undefined {
   const expecting = doc.message && /expecting '([a-z0-9-]+)'/.exec(doc.message)?.[1];
   return expecting && REGION.test(expecting) ? expecting : undefined;
 }
+
+/** S3 error codes meaning the keys themselves are bad, not just one bucket, prefix or object. */
+const REJECTED_KEY_CODES: ReadonlySet<string> = new Set(["InvalidAccessKeyId", "SignatureDoesNotMatch"]);
+
+/** Whether a failure means the session must reconnect: expired temporary keys, or keys the provider rejects. */
+export function credentialFailureReason(err: unknown): "expired" | "rejected" | undefined {
+  if (!(err instanceof S3Error)) return undefined;
+  if (err.diagnosis.kind === "expired") return "expired";
+  const code = err.diagnosis.code;
+  return code !== undefined && REJECTED_KEY_CODES.has(code) ? "rejected" : undefined;
+}

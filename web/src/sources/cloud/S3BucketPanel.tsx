@@ -4,7 +4,7 @@ import { describeConnection, s3ConnectionProfiles, type S3ConnectionProfile } fr
 import { s3CredentialSession, type S3SessionStatus } from "../../lib/s3/credentialSession";
 import type { FastqSourceTabProps } from "../sourceTab";
 import { S3ConnectCard } from "./S3ConnectCard";
-import { S3PrefixBrowser } from "./S3PrefixBrowser";
+import { S3SelectableBrowser } from "./S3SelectableBrowser";
 import { useS3SessionStatus } from "./useS3Session";
 import "./s3.css";
 
@@ -27,10 +27,10 @@ function reconnectNotice(status: S3SessionStatus): string | undefined {
 
 /**
  * "S3-compatible bucket" cloud storage mode: the Connect card until a connection is live, then the
- * prefix browser. Which connection is shown comes from the most recently used profile, and the
+ * prefix browser with FASTQ selection and staging. Which connection is shown comes from the most recently used profile, and the
  * keys from the credential session, so both survive switching tabs.
  */
-export function S3BucketPanel(_props: FastqSourceTabProps) {
+export function S3BucketPanel({ onStage, onError }: FastqSourceTabProps) {
   const [profile, setProfile] = useState<S3ConnectionProfile | undefined>(() => s3ConnectionProfiles.lastUsed());
   const [prefix, setPrefix] = useState(profile?.lastPrefix ?? "");
   const [changing, setChanging] = useState(false);
@@ -94,10 +94,13 @@ export function S3BucketPanel(_props: FastqSourceTabProps) {
         </div>
       )}
 
-      <S3PrefixBrowser
+      <S3SelectableBrowser
+        key={profile.id}
         connectionId={profile.id}
-        bucket={connection.bucket}
+        connection={connection}
         prefix={prefix}
+        onStage={onStage}
+        onError={onError}
         onNavigate={(next) => {
           setPrefix(next);
           s3ConnectionProfiles.setLastPrefix(profile.id, next);
