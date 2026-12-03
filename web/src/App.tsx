@@ -9,7 +9,7 @@ import { RunDetailView } from "./components/RunDetailView";
 import { RunPauseBanner } from "./components/RunPauseBanner";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
-import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
+import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type PausedState } from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
@@ -92,6 +92,8 @@ type QueuedJob =
   | {
       queueId: string;
       kind: "new-run";
+      /** Minted at submit, so the run's checkpoint and record share it. */
+      runId: string;
       runName: string;
       pairs: MatchedFastqPair[];
       panel: MergedPanelPayload;
@@ -583,6 +585,7 @@ export function App() {
       try {
         if (job.kind === "new-run") {
           const record = await executeNewRun({
+            runId: job.runId,
             runName: job.runName,
             pairs: job.pairs,
             panel: job.panel,
@@ -817,6 +820,7 @@ export function App() {
       const jobs: QueuedJob[] = submissions.map((s, idx) => ({
         queueId: `q_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         kind: "new-run",
+        runId: newRunId(),
         runName: s.runName,
         pairs: s.pairs,
         panel: s.panel,
