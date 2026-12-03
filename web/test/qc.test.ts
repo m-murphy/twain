@@ -16,7 +16,15 @@ import {
   BUILTIN_QC_PROFILES,
   normalizeQcThresholds,
 } from "../src/lib/qcThresholds";
-import type { CallSummary, DemuxSummary } from "../src/types";
+import { buildIndexContext } from "../src/lib/indexContext";
+import {
+  annotateContamSources,
+  bestPlateMatch,
+  plateIndexHighlight,
+  runIndexNote,
+  sharedIndexLabel,
+} from "../src/lib/qcIndexContext";
+import type { CallSummary, DemuxSummary, SampleMeta } from "../src/types";
 
 /**
  * Full §C9 summary that conserves pairs. `kept` pairs merge; the remainder is split between
@@ -466,5 +474,199 @@ describe("QC metrics, verdicts, pool dropouts, and flag normalization", () => {
     expect(skew).not.toBeNull();
     expect(skew!.ratio).toBe(100);
     expect(skew!.top10ReadSharePct).toBeGreaterThan(80);
+  });
+});
+
+/**
+ * A contaminated negative (NTC_bad) carrying S_src's haplotypes at every locus, plus S_other
+ * sharing half of them and carrying `matches_plate_sample(S_src, ...)` flags. Index fixtures
+ * layer i7/i5 onto the same plate map.
+ */
+function contamRun(sampleMeta: Record<string, SampleMeta>) {
+  const locusToPool: Record<string, string> = {};
+  for (let i = 1; i <= 10; i++) locusToPool[`L${i}`] = "D1.1";
+  const rows = ["sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags"];
+  for (let i = 1; i <= 10; i++) {
+    rows.push(`S_src\tL${i}\tHAP_A_${i}\t500\t0.98\t-50\t0\tNA`);
+    rows.push(`NTC_bad\tL${i}\tHAP_A_${i}\t12\t1.0\t-12\t0\tNA`);
+    const otherHap = i <= 5 ? `HAP_A_${i}` : `HAP_C_${i}`;
+    const otherFlag = i <= 6 ? "matches_plate_sample(S_src, 60% of loci)" : "NA";
+    rows.push(`S_other\tL${i}\t${otherHap}\t400\t0.97\t-40\t0\t${otherFlag}`);
+  }
+  const callsTsv = rows.join("\n") + "\n";
+  const qc = computeRunQc({
+    demuxSummaries: [
+      makeDemux("S_src", 6000, 5500),
+      makeDemux("S_other", 6000, 5000),
+      makeDemux("NTC_bad", 300, 200),
+    ],
+    callSummaries: [
+      makeCall("S_src", 5500, 10),
+      makeCall("S_other", 5000, 10),
+      { ...makeCall("NTC_bad", 200, 10), genomes: 2 },
+    ],
+    contamSummary: null,
+    contamEnabled: true,
+    callsTsv,
+    locusToPool,
+    sampleMeta,
+    negativePatterns: ["ntc"],
+  });
+  return { qc, parsed: parseCallsBySample(callsTsv) };
+}
+
+const PLATE_META: Record<string, SampleMeta> = {
+  S_src: { sample: "S_src", plate: "P1", well: "A1" },
+  S_other: { sample: "S_other", plate: "P1", well: "A2" },
+  NTC_bad: { sample: "NTC_bad", plate: "P1", well: "H12" },
+};
+
+function withIndexes(
+  indexes: Record<string, { i7?: string; i5?: string }>
+): Record<string, SampleMeta> {
+  return Object.fromEntries(
+    Object.entries(PLATE_META).map(([k, m]) => [k, { ...m, ...indexes[k] }])
+  );
+}
+
+/** S_src and NTC_bad share an i7; S_src and S_other share an i5. */
+const SHARED_INDEX_META = withIndexes({
+  S_src: { i7: "ATTACTCG", i5: "TATAGCCT" },
+  S_other: { i7: "TCCGGAGA", i5: "TATAGCCT" },
+  NTC_bad: { i7: "ATTACTCG", i5: "CCTATCCT" },
+});
+
+describe("QC index context annotations", () => {
+  it("tags contamination sources of a negative that share its i7 or i5", () => {
+    const { qc, parsed } = contamRun(SHARED_INDEX_META);
+    const sources = findContamSourcesForSample("NTC_bad", parsed, qc.samples);
+    const annotated = annotateContamSources(
+      buildIndexContext(SHARED_INDEX_META),
+      "NTC_bad",
+      sources
+    );
+
+    expect(annotated.map((a) => [a.sample, a.overlapPct, a.sharedIndex])).toEqual([
+      ["S_src", 100, { i7: "ATTACTCG" }],
+      ["S_other", 50, null],
+    ]);
+  });
+});
+
+describe("plate-match best match", () => {
+  it("picks the sample named by the most matches_plate_sample flags and tags a shared index", () => {
+    const { parsed } = contamRun(SHARED_INDEX_META);
+    const ctx = buildIndexContext(SHARED_INDEX_META);
+
+    expect(bestPlateMatch(ctx, "S_other", parsed.get("S_other") ?? [])).toEqual({
+      sample: "S_src",
+      flaggedCalls: 6,
+      pctOfLoci: 60,
+      sharedIndex: { i5: "TATAGCCT" },
+    });
+    expect(bestPlateMatch(ctx, "S_src", parsed.get("S_src") ?? [])).toBeNull();
+  });
+
+  it("prefers the most-flagged partner, then the higher loci share, and has no index without metadata", () => {
+    const tsv = [
+      "sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags",
+      "X\tL1\tA\t10\t0.1\t-5\t0\tmatches_plate_sample(Y, 90% of loci)",
+      "X\tL2\tB\t10\t0.1\t-5\t0\tmatches_plate_sample(Z, 40% of loci);stutter",
+      "X\tL3\tC\t10\t0.1\t-5\t0\tmatches_plate_sample(Z, 40% of loci)",
+      "X\tL4\tD\t10\t0.1\t-5\t0\tmatches_plate_sample(W, 95% of loci)",
+    ].join("\n");
+    const calls = parseCallsBySample(tsv).get("X") ?? [];
+    expect(bestPlateMatch(buildIndexContext({}), "X", calls)).toEqual({
+      sample: "Z",
+      flaggedCalls: 2,
+      pctOfLoci: 40,
+      sharedIndex: null,
+    });
+  });
+});
+
+describe("index metadata is context, not QC evidence", () => {
+  it("leaves QC status, verdicts, and flag counts identical with and without i7/i5", () => {
+    const without = contamRun(PLATE_META).qc;
+    const withIdx = contamRun(SHARED_INDEX_META).qc;
+
+    // The fixture exercises contamination: a failed negative and a plate-match flagged sample.
+    expect(without.samples.find((s) => s.sample === "NTC_bad")?.status).toBe("neg-fail");
+    expect(without.samples.find((s) => s.sample === "S_other")?.severeFlagCount).toBe(6);
+
+    const summary = (qc: typeof without) => ({
+      verdict: qc.verdict,
+      reasons: qc.reasons,
+      flaggedCalls: qc.flaggedCalls,
+      severeFlaggedCalls: qc.severeFlaggedCalls,
+      flagBreakdown: qc.flagBreakdown,
+      samples: qc.samples.map((s) => [s.sample, s.status, s.statusLabel, s.statusReason, s.flagCount, s.severeFlagCount]),
+    });
+    expect(summary(withIdx)).toEqual(summary(without));
+    expect(withIdx).toEqual(without);
+
+    const strict = normalizeQcThresholds(BUILTIN_QC_PROFILES[0]!.thresholds);
+    expect(reapplyQcThresholds(withIdx, strict, SHARED_INDEX_META, ["ntc"])).toEqual(
+      reapplyQcThresholds(without, strict, PLATE_META, ["ntc"])
+    );
+  });
+});
+
+describe("plate shared-index highlight", () => {
+  it("marks wells sharing an i7 or i5 with the focus well, and its physical neighbours", () => {
+    const meta = withIndexes({
+      S_src: { i7: "ATTACTCG", i5: "TATAGCCT" },
+      S_other: { i7: "TCCGGAGA", i5: "ATAGAGGC" },
+      NTC_bad: { i7: "ATTACTCG", i5: "CCTATCCT" },
+    });
+    const wells = [
+      ...Object.values(meta),
+      { sample: "B2_far", plate: "P1", well: "B02" },
+      { sample: "C1_off", plate: "P1", well: "C1" },
+      { sample: "P2_A2", plate: "P2", well: "A2" },
+    ];
+    const hl = plateIndexHighlight(buildIndexContext(meta), "S_src", wells);
+
+    expect(Object.fromEntries(hl)).toEqual({
+      NTC_bad: { sharedIndex: { i7: "ATTACTCG" }, neighbour: false },
+      S_other: { sharedIndex: null, neighbour: true },
+      B2_far: { sharedIndex: null, neighbour: true },
+    });
+    expect(plateIndexHighlight(buildIndexContext(meta), null, wells).size).toBe(0);
+  });
+});
+
+describe("shared-index wording", () => {
+  it("labels a shared index as possible index hopping", () => {
+    expect(sharedIndexLabel({ i7: "ATTACTCG" })).toBe("shares i7 ATTACTCG: possible index hopping");
+    expect(sharedIndexLabel({ i7: "ATTACTCG", i5: "TATAGCCT" })).toBe(
+      "shares i7 ATTACTCG and i5 TATAGCCT: possible index hopping"
+    );
+  });
+
+  it("adds a run-level note only when the sheet has indexes", () => {
+    expect(runIndexNote(buildIndexContext(PLATE_META))).toBeNull();
+    expect(runIndexNote(buildIndexContext(SHARED_INDEX_META))).toEqual({
+      shared: true,
+      text: "Non-unique dual indexes: 1 shared i7 group and 1 shared i5 group. Contamination between samples that share an index may be index hopping.",
+    });
+    const udi = withIndexes({
+      S_src: { i7: "ATTACTCG", i5: "TATAGCCT" },
+      S_other: { i7: "TCCGGAGA", i5: "ATAGAGGC" },
+      NTC_bad: { i7: "CGCTCATT", i5: "CCTATCCT" },
+    });
+    expect(runIndexNote(buildIndexContext(udi))).toEqual({
+      shared: false,
+      text: "Unique dual indexes: no sample shares an i7 or i5.",
+    });
+    const singleIndexed = withIndexes({
+      S_src: { i7: "ATTACTCG" },
+      S_other: { i7: "TCCGGAGA" },
+      NTC_bad: { i7: "CGCTCATT" },
+    });
+    expect(runIndexNote(buildIndexContext(singleIndexed))).toEqual({
+      shared: false,
+      text: "No sample shares an i7 or i5.",
+    });
   });
 });

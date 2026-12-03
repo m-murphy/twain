@@ -27,6 +27,7 @@ import {
 } from "../lib/qcThresholds";
 import { buildSampleDisplayMap } from "../lib/sampleNames";
 import { INDEX_EXPORT_COLUMNS, buildIndexContext, indexExportCells } from "../lib/indexContext";
+import { runIndexNote } from "../lib/qcIndexContext";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
 import {
   latestReceiptsByProvider,
@@ -595,6 +596,7 @@ export function RunDetailView({
     () => reasons.filter((r) => r.severity === "fail" || r.severity === "warn"),
     [reasons]
   );
+  const indexNote = useMemo(() => runIndexNote(buildIndexContext(run.sampleMeta)), [run.sampleMeta]);
   const keptRatePct =
     qc.funnel.input > 0 ? ((qc.funnel.kept / qc.funnel.input) * 100).toFixed(1) : null;
   const contamNegs = useMemo(
@@ -1043,6 +1045,13 @@ export function RunDetailView({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Run-level index note: context for contamination triage, never a QC verdict input */}
+      {sub === "qc" && indexNote && (
+        <div className="alert-banner info" role="note" aria-label="Index note">
+          <span>{indexNote.text}</span>
         </div>
       )}
 
