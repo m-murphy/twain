@@ -122,6 +122,23 @@ describe("legacy IndexedDB RunRecord normalization", () => {
           sheetVersion: "v3",
           sourceRef: { spreadsheetId: "abc", tabs: ["Plate 1"], headerRow: 2 },
         },
+        {
+          kind: "basespace",
+          label: "From BaseSpace: MiSeq_Run_42 / SampleSheet.csv (fetched automatically)",
+          rowsMatched: 1,
+          externalIds: ["run:777", "appsession:as1", "file:f-sheet"],
+          fetchedAt: 1796170272805,
+          sheetVersion: "v2",
+          sourceRef: {
+            projectId: "p1",
+            appSessionId: "as1",
+            runId: "777",
+            runName: "MiSeq_Run_42",
+            fileId: "f-sheet",
+            fileName: "SampleSheet.csv",
+            viaScope: "project",
+          },
+        },
       ],
     } as unknown as RunRecord;
     const stored = structuredClone(run);

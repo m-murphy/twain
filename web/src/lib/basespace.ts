@@ -141,19 +141,64 @@ export function loadBaseSpaceSession(): BaseSpaceSession | null {
 }
 
 /**
+ * Run tokens removed with `removeBaseSpaceRunToken`, keyed by run ID, stored next to the session.
+ * A save that carries the same token for that run (a copy loaded before the removal) doesn't bring it back.
+ */
+const REMOVED_RUN_TOKENS_KEY = "removedRunTokens";
+
+function readStoredSession(): { session: BaseSpaceSession; removedRunTokens: Record<string, string> } | null {
+  const session = loadBaseSpaceSession();
+  if (!session) return null;
+  let removedRunTokens: Record<string, string> = {};
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? "{}") as Record<string, unknown>;
+    const removed = raw[REMOVED_RUN_TOKENS_KEY];
+    if (removed && typeof removed === "object") removedRunTokens = removed as Record<string, string>;
+  } catch {
+    // ignore
+  }
+  return { session, removedRunTokens };
+}
+
+function writeSession(session: BaseSpaceSession, removedRunTokens: Record<string, string>): void {
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, [REMOVED_RUN_TOKENS_KEY]: removedRunTokens }));
+}
+
+/**
  * Persists the session. Run tokens are granted outside the BaseSpace browser (sample-sheet consent),
  * so a save from a copy that predates a run grant keeps the stored run tokens of the same sign-in.
+ * Tokens removed with `removeBaseSpaceRunToken` stay removed unless a new token is saved for that run.
  */
 export function saveBaseSpaceSession(session: BaseSpaceSession): void {
   try {
-    const stored = loadBaseSpaceSession();
-    const runTokens =
-      stored && stored.browseToken === session.browseToken
-        ? { ...stored.runTokens, ...session.runTokens }
-        : session.runTokens;
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, runTokens }));
+    const stored = readStoredSession();
+    if (!stored || stored.session.browseToken !== session.browseToken) {
+      writeSession(session, {});
+      return;
+    }
+    const removed = { ...stored.removedRunTokens };
+    const runTokens: Record<string, string> = { ...stored.session.runTokens };
+    for (const [runId, token] of Object.entries(session.runTokens)) {
+      if (removed[runId] === token) continue;
+      delete removed[runId];
+      runTokens[runId] = token;
+    }
+    writeSession({ ...session, runTokens }, removed);
   } catch {
     // ignore private-mode quota issues
+  }
+}
+
+/** Forgets the stored `read run <id>` token (e.g. after BaseSpace refused it), so it isn't sent again. */
+export function removeBaseSpaceRunToken(runId: string): void {
+  try {
+    const stored = readStoredSession();
+    const token = stored?.session.runTokens[runId];
+    if (!stored || token === undefined) return;
+    const { [runId]: _removed, ...runTokens } = stored.session.runTokens;
+    writeSession({ ...stored.session, runTokens }, { ...stored.removedRunTokens, [runId]: token });
+  } catch {
+    // ignore
   }
 }
 
@@ -365,9 +410,14 @@ export async function authorizeBaseSpaceRun(runId: string): Promise<void> {
     webBase: session.webBase,
     apiBase: session.apiBase,
   });
-  const updated = applyBaseSpaceGrant(loadBaseSpaceSession() ?? session, `read run ${runId}`, auth.accessToken)!;
-  saveBaseSpaceSession(updated);
+  const updated = applyBaseSpaceGrant(loadBaseSpaceSession() ?? session, `read run ${runId}`, auth.accessToken);
+  if (updated) saveBaseSpaceSession(updated);
 }
+
+/** User-facing text for a 401 from BaseSpace (expired or revoked sign-in). */
+export const BASESPACE_UNAUTHORIZED_MESSAGE = "BaseSpace session expired or unauthorized. Please reconnect.";
+/** User-facing text for a 403 from BaseSpace, or a missing per-project grant. */
+export const BASESPACE_FORBIDDEN_MESSAGE = "BaseSpace denied access to this resource. Re-authorize project access.";
 
 /** A non-2xx BaseSpace API response. `message` is the user-facing text (401/403 ask to reconnect / re-authorize). */
 export class BaseSpaceApiError extends Error {
@@ -414,10 +464,10 @@ export async function bsApiGet<T>(
       // ignore
     }
     if (res.status === 401) {
-      throw new BaseSpaceApiError(401, detail || "BaseSpace session expired or unauthorized. Please reconnect.");
+      throw new BaseSpaceApiError(401, detail || BASESPACE_UNAUTHORIZED_MESSAGE);
     }
     if (res.status === 403) {
-      throw new BaseSpaceApiError(403, detail || "BaseSpace denied access to this resource. Re-authorize project access.");
+      throw new BaseSpaceApiError(403, detail || BASESPACE_FORBIDDEN_MESSAGE);
     }
     throw new BaseSpaceApiError(res.status, detail || `BaseSpace API error (HTTP ${res.status}).`);
   }

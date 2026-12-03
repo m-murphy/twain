@@ -173,7 +173,7 @@ export function NewRunView({
       if (!p.onStaged || !p.available()) continue;
       void Promise.resolve(
         p.onStaged({
-          stagedSampleIds: pairs.map((p) => p.sample),
+          stagedSampleIds: pairs.map((pair) => pair.sample),
           pairs,
           matchSource: source,
           proposeLayer: (layer) => {

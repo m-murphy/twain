@@ -1,5 +1,6 @@
 import type { SampleIndexInfo } from "../lib/indexContext";
-import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
+import type { SampleDisplayMap } from "../lib/sampleNames";
+import { InspectSampleButton } from "./InspectSampleButton";
 
 interface SampleIndexNoteProps {
   info: SampleIndexInfo;
@@ -30,19 +31,7 @@ export function SampleIndexNote({ info, displayMap, onInspectSample }: SampleInd
                 {r.partners.map((p, i) => (
                   <span key={p}>
                     {i > 0 ? ", " : ""}
-                    {onInspectSample ? (
-                      <button
-                        type="button"
-                        className="btn ghost sm mono"
-                        style={{ padding: "0 2px", fontSize: 11.5 }}
-                        title={`Inspect ${p}`}
-                        onClick={() => onInspectSample(p)}
-                      >
-                        {shortSampleName(displayMap, p)}
-                      </button>
-                    ) : (
-                      <span className="mono">{shortSampleName(displayMap, p)}</span>
-                    )}
+                    <InspectSampleButton sample={p} displayMap={displayMap} onInspectSample={onInspectSample} />
                   </span>
                 ))}
               </div>

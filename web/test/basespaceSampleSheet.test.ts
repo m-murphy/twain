@@ -190,6 +190,20 @@ describe("BaseSpace SampleSheet discovery", () => {
     });
   });
 
+  it("asks to re-authorize with the FASTQ-staging message when the project token is missing", async () => {
+    const { impl, calls } = fakeFetch({});
+    const [o] = await discoverBaseSpaceSampleSheets({
+      session: { apiBase: API, projectTokens: {} },
+      datasets: [fastqDs("ds", "as1")],
+      fetch: impl,
+    });
+    expect(o).toMatchObject({
+      status: "error",
+      message: "BaseSpace denied access to this resource. Re-authorize project access.",
+    });
+    expect(calls).toEqual([]);
+  });
+
   it("falls back to the newest SampleSheet*.csv when there is no exact SampleSheet.csv", async () => {
     const { impl } = fakeFetch({
       "/v2/appsessions/as1": { json: appSession("as1", "BCL Convert") },
@@ -444,6 +458,18 @@ describe("BaseSpace sample sheets across several runs", () => {
     expect(proposed).toHaveLength(1);
     expect(proposed[0]!.scope).toEqual(["S1_S1_L001", "S2_S2_L001"]);
     expect(producer.getStatus()).toMatchObject({ state: "done", groups: [{ status: "found", runId: "777" }] });
+  });
+
+  it("reports per-run match counts: sheet rows matched out of rows, against the run's staged samples", async () => {
+    const pairs = [...runAPairs, pair("S2_S2_L001", "fqA3", "as3"), ...runBPairs];
+    const { producer } = await stageAll(pairs, fakeFetch(routes({ as3Sheet: true })).impl);
+    expect(producer.getStatus()).toMatchObject({
+      state: "done",
+      groups: [
+        { status: "found", runId: "777", rowsMatched: 1, rowsTotal: 1, stagedSamples: 2 },
+        { status: "found", runId: "888", rowsMatched: 1, rowsTotal: 1, stagedSamples: 1 },
+      ],
+    });
   });
 
   it("asks for each run's consent once, and not for a run whose sheet was already found", async () => {

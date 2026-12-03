@@ -18,6 +18,7 @@ import type { SampleIndexInfo } from "../lib/indexContext";
 import type { InputSourceLink } from "../lib/remote/resolver";
 import type { InputSourceRecord, LocusQcRow, SampleQcRow, SampleRole } from "../types";
 import { sampleStatusPill } from "./PlateQcCard";
+import { InspectSampleButton } from "./InspectSampleButton";
 import { SampleIndexNote } from "./SampleIndexNote";
 
 const FLAG_ABBREV: Record<string, string> = {
@@ -340,19 +341,11 @@ export function SampleInspector({
           <div className="inspector-note" aria-label="Plate match">
             <div>
               Best plate match:{" "}
-              {onInspectSample ? (
-                <button
-                  type="button"
-                  className="btn ghost sm mono"
-                  style={{ padding: "0 2px", fontSize: 11.5 }}
-                  title={`Inspect ${plateMatch.sample}`}
-                  onClick={() => onInspectSample(plateMatch.sample)}
-                >
-                  {shortSampleName(displayMap, plateMatch.sample)}
-                </button>
-              ) : (
-                <span className="mono">{shortSampleName(displayMap, plateMatch.sample)}</span>
-              )}{" "}
+              <InspectSampleButton
+                sample={plateMatch.sample}
+                displayMap={displayMap}
+                onInspectSample={onInspectSample}
+              />{" "}
               ({plateMatch.flaggedCalls} flagged call{plateMatch.flaggedCalls === 1 ? "" : "s"},{" "}
               {plateMatch.pctOfLoci}% of loci)
             </div>

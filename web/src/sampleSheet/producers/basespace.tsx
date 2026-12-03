@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { AlertTriangle, Cloud, KeyRound, Loader2, RefreshCw } from "lucide-react";
-import { authorizeBaseSpaceRun, loadBaseSpaceSession } from "../../lib/basespace";
+import { authorizeBaseSpaceRun, loadBaseSpaceSession, removeBaseSpaceRunToken } from "../../lib/basespace";
 import {
   discoverBaseSpaceSampleSheets,
   type BaseSpaceDiscoverySession,
@@ -8,14 +8,23 @@ import {
   type BaseSpaceSheetOutcome,
   type StagedBaseSpaceDataset,
 } from "../../lib/basespaceSampleSheet";
-import { illuminaSampleSheetLayer } from "../../lib/illuminaSampleSheet";
-import type { SampleSheetLayer } from "../../lib/sampleSheetMerge";
+import { illuminaSampleSheetLayer, parseIlluminaSampleSheet } from "../../lib/illuminaSampleSheet";
+import { mergeLayers, type SampleSheetLayer } from "../../lib/sampleSheetMerge";
 import { isRemoteFastq, type MatchedFastqPair } from "../../types";
 import type { SampleSheetProducer, SampleSheetStagingContext } from "../types";
 
 /** What the panel shows for one group of staged datasets after discovery. */
 export type BaseSpaceSheetGroupStatus =
-  | (BaseSpaceSheetGroup & { status: "found"; label: string; layerId: string; sampleCount: number })
+  | (BaseSpaceSheetGroup & {
+      status: "found";
+      label: string;
+      layerId: string;
+      /** Sheet rows (excluding `Undetermined*`) that matched one of this run's staged samples, out of `rowsTotal`. */
+      rowsMatched: number;
+      rowsTotal: number;
+      /** This run's staged samples (the layer's scope). */
+      stagedSamples: number;
+    })
   | Exclude<BaseSpaceSheetOutcome, { status: "found" }>;
 
 export type BaseSpaceSheetStatus =
@@ -31,12 +40,14 @@ export interface BaseSpaceSheetProducerDeps {
   getSession: () => BaseSpaceDiscoverySession | null;
   /** Asks for `read run <id>` and stores the token in the session; rejects when declined. Defaults to the consent popup. */
   authorizeRun?: (runId: string) => Promise<void>;
+  /** Forgets a stored run token BaseSpace refused. Defaults to removing it from the session. */
+  forgetRunToken?: (runId: string) => void;
   fetch?: typeof fetch;
   now?: () => number;
 }
 
 /** Staged BaseSpace datasets (dataset, project, app session) read off the staged pairs' remote descriptors. */
-export function stagedBaseSpaceDatasets(pairs: readonly MatchedFastqPair[]): StagedBaseSpaceDataset[] {
+function stagedBaseSpaceDatasets(pairs: readonly MatchedFastqPair[]): StagedBaseSpaceDataset[] {
   const out = new Map<string, StagedBaseSpaceDataset>();
   for (const pair of pairs) {
     for (const f of [pair.r1, pair.r2]) {
@@ -50,7 +61,7 @@ export function stagedBaseSpaceDatasets(pairs: readonly MatchedFastqPair[]): Sta
 }
 
 /** Staged sample IDs whose FASTQs come from any of `datasetIds`, in staging order (a BaseSpace layer's `scope`). */
-export function stagedSamplesForDatasets(pairs: readonly MatchedFastqPair[], datasetIds: readonly string[]): string[] {
+function stagedSamplesForDatasets(pairs: readonly MatchedFastqPair[], datasetIds: readonly string[]): string[] {
   const wanted = new Set(datasetIds);
   const fromDataset = (f: MatchedFastqPair["r1"]) =>
     isRemoteFastq(f) && f.kind === "basespace" && !!f.datasetId && wanted.has(f.datasetId);
@@ -66,7 +77,7 @@ const runKey = (g: BaseSpaceSheetGroup) =>
  * prompt for that run), and an unreachable run is asked about once. Groups without a run stay per
  * app session. Each folded outcome's `datasetIds` is the union over the run.
  */
-export function groupOutcomesByRun(outcomes: readonly BaseSpaceSheetOutcome[]): BaseSpaceSheetOutcome[] {
+function groupOutcomesByRun(outcomes: readonly BaseSpaceSheetOutcome[]): BaseSpaceSheetOutcome[] {
   const byRun = new Map<string, BaseSpaceSheetOutcome[]>();
   for (const o of outcomes) {
     const key = runKey(o);
@@ -86,18 +97,15 @@ export function groupOutcomesByRun(outcomes: readonly BaseSpaceSheetOutcome[]): 
  * SampleSheet.csv (fetched automatically)", whose source descriptor names the run, app session and file.
  */
 function foundToLayer(o: Extract<BaseSpaceSheetOutcome, { status: "found" }>, scope: string[]): SampleSheetLayer {
-  const { layer, sheet } = illuminaSampleSheetLayer(o.text, {
-    // Stable per run (else per app session), so "Re-fetch" replaces the earlier proposal instead of stacking a copy.
-    id: o.runId ? `basespace:run:${o.runId}` : `basespace:${o.projectId}:${o.appSessionId}`,
-    label: "",
-    fetchedAt: o.fetchedAt,
-    tiedToStaging: true,
-  });
+  const sheet = parseIlluminaSampleSheet(o.text);
   const runName = o.runName ?? sheet.runName;
   const name = runName ?? o.appSessionName ?? `app session ${o.appSessionId}`;
-  return {
-    ...layer,
+  return illuminaSampleSheetLayer(sheet, {
+    // Stable per run (else per app session), so "Re-fetch" replaces the earlier proposal instead of stacking a copy.
+    id: o.runId ? `basespace:run:${o.runId}` : `basespace:${o.projectId}:${o.appSessionId}`,
     label: `From BaseSpace: ${name} / ${o.sheet.fileName} (fetched automatically)`,
+    fetchedAt: o.fetchedAt,
+    tiedToStaging: true,
     // Only this run's staged samples, so a matching sample ID in another run's sheet can't claim them.
     scope,
     externalIds: [...(o.runId ? [`run:${o.runId}`] : []), `appsession:${o.appSessionId}`, `file:${o.sheet.fileId}`],
@@ -111,7 +119,7 @@ function foundToLayer(o: Extract<BaseSpaceSheetOutcome, { status: "found" }>, sc
       fileName: o.sheet.fileName,
       viaScope: o.sheet.viaScope,
     },
-  };
+  }).layer;
 }
 
 export type BaseSpaceSheetProducer = SampleSheetProducer &
@@ -150,6 +158,7 @@ export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): 
     notify();
   };
   const authorizeRun = deps.authorizeRun ?? authorizeBaseSpaceRun;
+  const forgetRunToken = deps.forgetRunToken ?? removeBaseSpaceRunToken;
 
   const run = async (ctx: SampleSheetStagingContext) => {
     const gen = ++generation;
@@ -181,6 +190,10 @@ export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): 
       return;
     }
     if (!current()) return;
+    for (const o of outcomes) {
+      // A stored run token that BaseSpace refused comes back as needs-run-consent with a message.
+      if (o.status === "needs-run-consent" && o.message) forgetRunToken(o.runId);
+    }
     const groups: BaseSpaceSheetGroupStatus[] = groupOutcomesByRun(outcomes).map((o) => {
       if (o.status !== "found") return o;
       const { status: _s, sheet: _f, text: _t, fetchedAt: _at, ...group } = o;
@@ -188,7 +201,16 @@ export function createBaseSpaceSheetProducer(deps: BaseSpaceSheetProducerDeps): 
         const scope = stagedSamplesForDatasets(ctx.pairs, o.datasetIds);
         const layer = foundToLayer(o, scope);
         ctx.proposeLayer(layer);
-        return { ...group, status: "found", label: layer.label, layerId: layer.id, sampleCount: scope.length };
+        const { matched, total } = mergeLayers([layer], scope).matchCounts[layer.id]!;
+        return {
+          ...group,
+          status: "found",
+          label: layer.label,
+          layerId: layer.id,
+          rowsMatched: matched,
+          rowsTotal: total,
+          stagedSamples: scope.length,
+        };
       } catch (err) {
         return {
           ...group,
@@ -267,7 +289,7 @@ const groupName = (g: BaseSpaceSheetGroup) =>
 function groupMessage(g: BaseSpaceSheetGroupStatus): string {
   switch (g.status) {
     case "found":
-      return `Found the run's sample sheet for ${g.sampleCount} staged sample${g.sampleCount === 1 ? "" : "s"}. Review the proposed layer below.`;
+      return `Found the run's sample sheet: ${g.rowsMatched} of ${g.rowsTotal} sheet row${g.rowsTotal === 1 ? "" : "s"} match this run's ${g.stagedSamples} staged sample${g.stagedSamples === 1 ? "" : "s"}. Review the proposed layer below.`;
     case "needs-run-consent":
       return (
         g.message ??

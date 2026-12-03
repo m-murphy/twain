@@ -80,14 +80,12 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
     const { accessToken, apiBase, scope } = redirectPayload.result;
     const matchedRegion = BASESPACE_REGIONS.find((r) => r.apiBase === apiBase);
     const webBase = matchedRegion?.webBase ?? apiBase.replace("://api.", "://");
-    if (/^read (project|run) \d+$/i.test(scope.trim())) {
-      // Incremental per-project or per-run grant: add it to the existing sign-in.
-      const existing = loadBaseSpaceSession();
-      const updated = existing && applyBaseSpaceGrant(existing, scope, accessToken);
-      if (updated) {
-        saveBaseSpaceSession(updated);
-        setSession(updated);
-      }
+    // Incremental per-project or per-run grant: add it to the existing sign-in.
+    const existing = loadBaseSpaceSession();
+    const updated = existing && applyBaseSpaceGrant(existing, scope, accessToken);
+    if (updated) {
+      saveBaseSpaceSession(updated);
+      setSession(updated);
       return;
     }
     setConnecting(true);
