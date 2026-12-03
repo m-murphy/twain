@@ -42,6 +42,7 @@ import type {
   DemuxMateResult,
   PlanRequestMessage,
   PwaWorkerPayload,
+  WorkerProgressMessage,
   SerializedWorkerError,
   WorkerControlMessage,
 } from "./worker";
@@ -50,14 +51,12 @@ export type { PausedState } from "./remoteDispatch";
 
 const WORKER_RECYCLE_BYTES = 160 * 1024 * 1024; // recycle worker if WASM memory > 160 MB
 
-interface WorkerReply {
+/** A worker's final reply to one request (`ok`, or an error), with request-specific fields. */
+interface WorkerResultReply {
   id: number;
+  planRequest?: undefined;
+  progress?: undefined;
   ok?: boolean;
-  progress?: boolean;
-  planRequest?: boolean;
-  requestId?: number;
-  index?: number;
-  bytesRead?: number;
   error?: string;
   errorInfo?: SerializedWorkerError;
   wasmMemoryBytes?: number;
@@ -65,13 +64,16 @@ interface WorkerReply {
   [key: string]: unknown;
 }
 
+/** Everything a worker posts back: byte progress, a fresh-plan request, or the final reply. */
+type WorkerReplyMessage = WorkerProgressMessage | PlanRequestMessage | WorkerResultReply;
+
 class ManagedWorker {
   private worker: Worker;
   private nextId = 1;
   private pending = new Map<
     number,
     {
-      resolve: (r: WorkerReply) => void;
+      resolve: (r: WorkerResultReply) => void;
       reject: (e: Error) => void;
       onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void;
       remote?: RemoteSendOptions;
@@ -84,23 +86,21 @@ class ManagedWorker {
 
   private spawn(): Worker {
     const w = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = (ev: MessageEvent<WorkerReply>) => {
-      const p = this.pending.get(ev.data.id);
+    w.onmessage = (ev: MessageEvent<WorkerReplyMessage>) => {
+      const msg = ev.data;
+      const p = this.pending.get(msg.id);
       if (!p) return;
-      if (ev.data.planRequest) {
-        this.answerPlanRequest(w, ev.data as unknown as PlanRequestMessage, p.remote);
+      if (msg.planRequest === true) {
+        this.answerPlanRequest(w, msg, p.remote);
         return;
       }
-      if (ev.data.progress) {
-        p.onProgress?.(
-          Number(ev.data.bytesRead ?? 0),
-          typeof ev.data.wasmMemoryBytes === "number" ? ev.data.wasmMemoryBytes : undefined
-        );
+      if (msg.progress === true) {
+        p.onProgress?.(Number(msg.bytesRead ?? 0), typeof msg.wasmMemoryBytes === "number" ? msg.wasmMemoryBytes : undefined);
         return;
       }
-      this.pending.delete(ev.data.id);
-      if (ev.data.ok) p.resolve(ev.data);
-      else p.reject(workerError(ev.data));
+      this.pending.delete(msg.id);
+      if (msg.ok) p.resolve(msg);
+      else p.reject(workerError(msg));
     };
     w.onerror = (err) => {
       for (const p of this.pending.values()) {
@@ -130,7 +130,7 @@ class ManagedWorker {
     req: PwaWorkerPayload,
     onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void,
     remote?: RemoteSendOptions
-  ): Promise<WorkerReply> {
+  ): Promise<WorkerResultReply> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       this.pending.set(id, { resolve, reject, onProgress, remote });
@@ -174,7 +174,7 @@ function serializeForWorker(err: unknown): SerializedWorkerError {
 }
 
 /** Rebuilds a worker error, keeping the types the dispatch loop cares about. */
-function workerError(reply: WorkerReply): Error {
+function workerError(reply: WorkerResultReply): Error {
   const info = reply.errorInfo;
   const message = info?.message ?? reply.error ?? "Worker failed";
   if (info?.errorName === "CredentialError" && info.credentialKind && info.credentialReason) {
@@ -211,7 +211,7 @@ class Pool {
     allowRecycle = false,
     onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void,
     remote?: RemoteSendOptions
-  ): Promise<WorkerReply> {
+  ): Promise<WorkerResultReply> {
     const mw = this.workers[index % this.workers.length]!;
     const reply = await mw.send(
       req,
@@ -582,8 +582,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${workerCount} workers…`, null, 0, true);
 
     const demuxByOrigIdx = new Array<DemuxSummary | undefined>(pairs.length);
-    // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample.
-    // Input-source provenance (shared-foundation ticket 05) records these on the run.
+    // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample,
+    // recorded on the run as input-source provenance.
     const mateVerification: Record<string, DemuxMateResult[]> = {};
     const registry = args.resolvers ?? resolverRegistry;
     const demuxResults = await dispatchWithResolvers({
@@ -596,27 +596,50 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       isSampleFailure: isRemoteFetchFailure,
       inputsOf: ({ pair }) => [pair.r1, pair.r2],
       run: async ({ pair, origIdx }, ctx) => {
-      const wi = ctx.slot;
-      telemetry.startDemux(pair.sample, wi);
-      try {
-      const reply = await pool.runOn(
-        wi,
-        {
-          type: "demux",
-          runId,
-          sample: pair.sample,
-          r1: ctx.inputs[0]!,
-          r2: ctx.inputs[1]!,
-          ampliconInfo: panel.ampliconInfo,
-          referenceFasta: panel.referenceFasta,
-          optionsJson: demuxOptsJson,
-        },
-        true, // recycle worker if WASM linear memory exceeded 160 MB
-        (bytesRead, memBytes) => {
-          inFlightBytes[wi] = Math.min(pair.totalBytes, bytesRead);
-          telemetry.progressDemux(pair.sample, wi, bytesRead, memBytes);
-          const nowMs = Date.now();
-          if (nowMs - lastProgressEmitMs < 150) return;
+        const wi = ctx.slot;
+        telemetry.startDemux(pair.sample, wi);
+        try {
+          const reply = await pool.runOn(
+            wi,
+            {
+              type: "demux",
+              runId,
+              sample: pair.sample,
+              r1: ctx.inputs[0]!,
+              r2: ctx.inputs[1]!,
+              ampliconInfo: panel.ampliconInfo,
+              referenceFasta: panel.referenceFasta,
+              optionsJson: demuxOptsJson,
+            },
+            true, // recycle worker if WASM linear memory exceeded 160 MB
+            (bytesRead, memBytes) => {
+              inFlightBytes[wi] = Math.min(pair.totalBytes, bytesRead);
+              telemetry.progressDemux(pair.sample, wi, bytesRead, memBytes);
+              const nowMs = Date.now();
+              if (nowMs - lastProgressEmitMs < 150) return;
+              const snap = eta.updateDemux({
+                bytesReadTotal: completedBytes + sumInFlight(),
+                samplesDone: demuxDone,
+                evidenceBytesSoFar,
+              });
+              emit(
+                "demux",
+                demuxDone,
+                pairs.length,
+                snap.percent,
+                `Streaming & merging (${demuxDone} / ${pairs.length} done · ${workerCount} workers)`,
+                snap.etaSeconds,
+                snap.demuxRateMBps
+              );
+            },
+            { freshPlan: ctx.freshPlan, signal: ctx.signal }
+          );
+          const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
+          inFlightBytes[wi] = 0;
+          completedBytes += pair.totalBytes;
+          evidenceBytesSoFar += parsed.evidence_bytes;
+          demuxDone += 1;
+          telemetry.finishDemux(pair.sample, wi, parsed, Number(reply.wasmMemoryBytes ?? 0));
           const snap = eta.updateDemux({
             bytesReadTotal: completedBytes + sumInFlight(),
             samplesDone: demuxDone,
@@ -629,39 +652,16 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
             snap.percent,
             `Streaming & merging (${demuxDone} / ${pairs.length} done · ${workerCount} workers)`,
             snap.etaSeconds,
-            snap.demuxRateMBps
+            snap.demuxRateMBps,
+            demuxDone === pairs.length
           );
-        },
-        { freshPlan: ctx.freshPlan, signal: ctx.signal }
-      );
-      const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
-      inFlightBytes[wi] = 0;
-      completedBytes += pair.totalBytes;
-      evidenceBytesSoFar += parsed.evidence_bytes;
-      demuxDone += 1;
-      telemetry.finishDemux(pair.sample, wi, parsed, Number(reply.wasmMemoryBytes ?? 0));
-      const snap = eta.updateDemux({
-        bytesReadTotal: completedBytes + sumInFlight(),
-        samplesDone: demuxDone,
-        evidenceBytesSoFar,
-      });
-      emit(
-        "demux",
-        demuxDone,
-        pairs.length,
-        snap.percent,
-        `Streaming & merging (${demuxDone} / ${pairs.length} done · ${workerCount} workers)`,
-        snap.etaSeconds,
-        snap.demuxRateMBps,
-        demuxDone === pairs.length
-      );
-      demuxByOrigIdx[origIdx] = parsed;
-      if (Array.isArray(reply.mates)) mateVerification[pair.sample] = reply.mates as DemuxMateResult[];
-      } catch (err) {
-        inFlightBytes[wi] = 0;
-        telemetry.failDemux(pair.sample, wi);
-        throw err;
-      }
+          demuxByOrigIdx[origIdx] = parsed;
+          if (Array.isArray(reply.mates)) mateVerification[pair.sample] = reply.mates as DemuxMateResult[];
+        } catch (err) {
+          inFlightBytes[wi] = 0;
+          telemetry.failDemux(pair.sample, wi);
+          throw err;
+        }
       },
     });
     const failedSamples = indexedScheduled.flatMap(({ pair }, i) => {
