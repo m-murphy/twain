@@ -8,11 +8,16 @@ import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
 import { RunPauseBanner } from "./components/RunPauseBanner";
 import { RunProgressView } from "./components/RunProgressView";
+import { CheckpointView } from "./components/CheckpointView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type PausedState } from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
+import { createRunController } from "./lib/runController";
+import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
+import type { ClassifiedCheckpoint } from "./lib/runRecovery";
+import { idbCheckpointStore } from "./storage/idbCheckpointStore";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
   BUILTIN_QC_PROFILES,
@@ -57,6 +62,7 @@ import {
   deleteRunRecord,
   listCustomPanels,
   listPriors,
+  listRunIds,
   listRuns,
   saveCustomPanelRecord,
   savePriorRecord,
@@ -67,7 +73,9 @@ import {
   deletePriorSnapshot,
   deleteRunEvidence,
   deleteRunFiles,
+  deleteRunTempFastqs,
   inspectTwainStorage,
+  listRunDirIds,
   readRunOutputText,
   requestPersistentStorage,
   sweepOrphanedTwainStorage,
@@ -223,6 +231,7 @@ export function App() {
     outputsBytes: 0,
     evidenceBytes: 0,
     priorsBytes: 0,
+    checkpointBytes: 0,
     orphanedBytes: 0,
     twainTotalBytes: 0,
     originUsageBytes: 0,
@@ -243,6 +252,23 @@ export function App() {
     online: typeof navigator !== "undefined" ? navigator.onLine : true,
     standalone: isStandalonePwa(),
   }));
+
+  /** Owns this tab's run lifecycle: checkpoints, run leases and startup recovery. */
+  const controller = useMemo(
+    () =>
+      createRunController({
+        store: idbCheckpointStore,
+        leases: createRunLeases({ locks: browserLockManager(), heartbeat: (id) => idbCheckpointStore.touch(id) }),
+        runNewRun: executeNewRun,
+        files: { deleteRunFiles, deleteRunEvidence, deleteRunTempFastqs, listRunDirIds },
+        savedRunIds: async () => new Set(await listRunIds()),
+      }),
+    []
+  );
+  /** Stored run checkpoints (paused, interrupted, running elsewhere, unreadable). */
+  const [checkpoints, setCheckpoints] = useState<ClassifiedCheckpoint[]>([]);
+  /** False until startup recovery has listed the checkpoints. */
+  const [checkpointsReady, setCheckpointsReady] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   /** Set while the active run waits for the user to re-authorise a remote provider. */
@@ -346,12 +372,21 @@ export function App() {
       const pList = explicitPriors ?? priorsRef.current;
       const info = await inspectTwainStorage(
         rList.map((r) => r.id),
-        pList.map((p) => p.contentHash)
+        pList.map((p) => p.contentHash),
+        await controller.checkpointRunIds().catch(() => [])
       );
       setStorageInfo(info);
     },
-    []
+    [controller]
   );
+
+  const refreshCheckpoints = useCallback(async () => {
+    try {
+      setCheckpoints(await controller.list());
+    } catch {
+      // IndexedDB unavailable; nothing to show
+    }
+  }, [controller]);
 
   const checkForUpdates = useCallback(
     async (manual = false) => {
@@ -458,7 +493,12 @@ export function App() {
         setRuns(r);
         setPriors(p);
         setCustomPanels(cp);
+        // Finish post-save cleanups, drop temp FASTQs no tab holds, and list what's left.
+        const recovered = await controller.recover().catch(() => [] as ClassifiedCheckpoint[]);
+        setCheckpoints(recovered);
+        setCheckpointsReady(true);
         const current = parseAppLocation(window.location.hash, window.history.state);
+        const latest: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
         if (!current.hasExplicitHash) {
           const defaultRoute: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
           navigateRoute(defaultRoute, "replace");
@@ -471,6 +511,11 @@ export function App() {
         } else if (current.state.route.kind === "running" && !runningRef.current) {
           const fallback: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
           navigateRoute(fallback, "replace");
+        } else if (
+          current.state.route.kind === "checkpoint" &&
+          !recovered.some((c) => c.runId === (current.state.route as { kind: "checkpoint"; runId: string }).runId)
+        ) {
+          navigateRoute(latest, "replace");
         } else {
           // Ensure initial history entry has canonical depth/state
           syncBrowserHistory(current.state, "replace", current.depth);
@@ -548,7 +593,32 @@ export function App() {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [notify, refreshStorage, navigateRoute, checkForUpdates]);
+  }, [notify, refreshStorage, navigateRoute, checkForUpdates, controller]);
+
+  // The open resume card's checkpoint went away (discarded or finished in another tab).
+  useEffect(() => {
+    if (!checkpointsReady || route.kind !== "checkpoint") return;
+    if (checkpoints.some((c) => c.runId === route.runId)) return;
+    navigateRoute(runs[0] ? { kind: "run", runId: runs[0].id } : { kind: "new-run" }, "replace");
+  }, [checkpointsReady, checkpoints, route, runs, navigateRoute]);
+
+  // A run held by another tab: recheck on focus, on visibility and every 15 s, so it's offered for
+  // recovery soon after that tab closes. Never auto-resumed.
+  const watchingElsewhere = checkpoints.some((c) => c.state === "running-elsewhere");
+  useEffect(() => {
+    if (!watchingElsewhere) return;
+    const recheck = () => {
+      if (document.visibilityState === "visible") void refreshCheckpoints();
+    };
+    const id = window.setInterval(recheck, LEASE_RECHECK_MS);
+    document.addEventListener("visibilitychange", recheck);
+    window.addEventListener("focus", recheck);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", recheck);
+      window.removeEventListener("focus", recheck);
+    };
+  }, [watchingElsewhere, refreshCheckpoints]);
 
   const resolvePanelForRun = useCallback(
     (run: RunRecord): MergedPanelPayload => {
@@ -584,19 +654,19 @@ export function App() {
     void (async () => {
       try {
         if (job.kind === "new-run") {
-          const record = await executeNewRun({
-            runId: job.runId,
-            runName: job.runName,
-            pairs: job.pairs,
-            panel: job.panel,
-            prior: job.prior,
-            sampleMeta: job.sampleMeta,
-            sampleSheetSources: job.sampleSheetSources,
-            options: job.options,
-            signal: ac.signal,
-            onProgress: (p) => setActiveRun(p),
-            onPause,
-          });
+          const record = await controller.startNewRun(
+            {
+              runId: job.runId,
+              runName: job.runName,
+              pairs: job.pairs,
+              panel: job.panel,
+              prior: job.prior,
+              sampleMeta: job.sampleMeta,
+              sampleSheetSources: job.sampleSheetSources,
+              options: job.options,
+            },
+            { signal: ac.signal, onProgress: (p) => setActiveRun(p), onPause }
+          );
           const nextRuns = [record, ...runsRef.current];
           setRuns(nextRuns);
           await refreshStorage(nextRuns);
@@ -650,9 +720,11 @@ export function App() {
         runningRef.current = false;
         setActiveRun(null);
         setDrainTick((t) => t + 1);
+        // A failed run keeps its checkpoint and now shows as interrupted.
+        void refreshCheckpoints();
       }
     })();
-  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, notify, commitNav]);
+  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, refreshCheckpoints, notify, commitNav, controller]);
 
   // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
   useEffect(() => {
@@ -1039,13 +1111,26 @@ export function App() {
   }, [runs, notify, refreshStorage]);
 
   const handleSweepOrphans = useCallback(async () => {
+    // Checkpointed runs aren't orphans: their evidence is what resume needs.
     const freed = await sweepOrphanedTwainStorage(
       runsRef.current.map((r) => r.id),
-      priorsRef.current.map((p) => p.contentHash)
+      priorsRef.current.map((p) => p.contentHash),
+      await controller.checkpointRunIds()
     );
     await refreshStorage();
     notify(`Cleaned ${(freed / (1024 * 1024)).toFixed(1)} MB of orphaned scratch files`);
-  }, [notify, refreshStorage, navigateRoute]);
+  }, [notify, refreshStorage, navigateRoute, controller]);
+
+  const handleDiscardCheckpoint = useCallback(
+    async (runId: string) => {
+      const name = checkpoints.find((c) => c.runId === runId)?.checkpoint?.runName ?? runId;
+      await controller.discard(runId);
+      await refreshCheckpoints();
+      await refreshStorage();
+      notify(`Discarded ${name}`);
+    },
+    [checkpoints, controller, refreshCheckpoints, refreshStorage, notify]
+  );
 
   const handleRunImported = useCallback(
     async (run: RunRecord) => {
@@ -1088,6 +1173,7 @@ export function App() {
     setPriors([]);
     setCustomPanels([]);
     setQueue([]);
+    setCheckpoints([]);
     navigateRoute({ kind: "new-run" }, "replace");
     await refreshStorage([], []);
     notify("Cleared all local twain runs, priors, and caches");
@@ -1166,6 +1252,8 @@ export function App() {
   }, [activeQcProfile.name, notify]);
 
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
+  const selectedCheckpoint =
+    route.kind === "checkpoint" ? checkpoints.find((c) => c.runId === route.runId) ?? null : null;
   const pageWidth =
     route.kind === "run" || route.kind === "running"
       ? "wide"
@@ -1201,6 +1289,7 @@ export function App() {
         runs={evaluatedRuns}
         activeRun={activeRun}
         queuedRuns={queuedSummaries}
+        checkpoints={checkpoints}
         storageUsageBytes={storageInfo.twainTotalBytes}
         theme={theme}
         updateAvailable={updateState.updateAvailable}
@@ -1261,7 +1350,9 @@ export function App() {
           )}
 
           <ViewErrorBoundary
-            resetKey={route.kind === "run" ? `run:${route.runId}` : route.kind}
+            resetKey={
+              route.kind === "run" ? `run:${route.runId}` : route.kind === "checkpoint" ? `checkpoint:${route.runId}` : route.kind
+            }
             onResetToNewRun={() => navigateRoute({ kind: "new-run" }, "replace")}
           >
             {route.kind === "new-run" && (
@@ -1288,6 +1379,14 @@ export function App() {
               onCancel={() => abortRef.current?.abort()}
               onRemoveQueued={handleRemoveQueued}
               onClearQueue={handleClearQueue}
+            />
+          )}
+
+          {route.kind === "checkpoint" && selectedCheckpoint && (
+            <CheckpointView
+              key={selectedCheckpoint.runId}
+              checkpoint={selectedCheckpoint}
+              onDiscard={handleDiscardCheckpoint}
             />
           )}
 

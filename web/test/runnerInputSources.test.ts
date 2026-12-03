@@ -16,6 +16,8 @@ import {
   type MatchedFastqPair,
   type RunRecord,
 } from "../src/types";
+import { newRunCheckpoint, type CheckpointEntry } from "../src/lib/runCheckpoint";
+import type { CheckpointStore } from "../src/storage/checkpointStore";
 
 const outputs = new Map<string, string>();
 
@@ -29,6 +31,7 @@ vi.mock("../src/storage/opfs", () => ({
 vi.mock("../src/storage/db", async (orig) => ({ ...(await orig<object>()), saveRun: vi.fn(async () => {}) }));
 
 const { executeNewRun, executeRecallRun } = await import("../src/engine/runner");
+const { checkpointSink, createMemoryCheckpointStore } = await import("../src/storage/checkpointStore");
 const opfs = await import("../src/storage/opfs");
 const db = await import("../src/storage/db");
 
@@ -97,6 +100,9 @@ function reply(msg: Msg): Record<string, unknown> {
   }
 }
 
+/** Worker message types and checkpoint/storage calls, interleaved in the order they happened. */
+let eventLog: string[] = [];
+
 /** Optional async stand-in for demux replies (a reply, or a worker error payload). */
 let demuxOverride: ((msg: Msg) => Promise<Record<string, unknown>>) | null = null;
 
@@ -106,6 +112,7 @@ class FakeWorker {
   postMessage(msg: Msg) {
     if (msg.type === "cancel" || msg.type === "plan_reply") return;
     workerMessages.push(msg);
+    eventLog.push(`worker:${msg.type}`);
     if (msg.type === "demux" && demuxOverride) {
       void demuxOverride(msg).then((data) => this.onmessage?.({ data: { id: msg.id, ...data } }));
       return;
@@ -190,6 +197,7 @@ beforeEach(() => {
   demuxOverride = null;
   provenanceMessages = [];
   workerMessages = [];
+  eventLog = [];
   outputs.clear();
   vi.clearAllMocks();
 });
@@ -414,5 +422,113 @@ describe("run ID and evidence retention", () => {
     vi.mocked(db.saveRun).mockRejectedValueOnce(new Error("quota exceeded"));
     await expect(runWith(false)).rejects.toThrow(/quota exceeded/);
     expect(vi.mocked(opfs.deleteRunEvidence)).not.toHaveBeenCalled();
+  });
+});
+
+describe("run checkpoint", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 500,
+  });
+  const accs = ["SRR1", "SRR2", "SRR3"];
+  const pairs = accs.map((a) => pair(a, ena(a, 1), ena(a, 2)));
+  const mates = [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false }));
+
+  async function startRun(store: CheckpointStore, keepEvidence = true) {
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_cp", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options: { ...options, keepEvidence }, sampleMeta: {},
+      })
+    );
+    const sink = checkpointSink(store, "run_cp");
+    const logged = {
+      patchCompleted: async (s: string, d: Parameters<typeof sink.patchCompleted>[1]) => {
+        eventLog.push(`checkpoint:completed:${s}`);
+        await sink.patchCompleted(s, d);
+      },
+      patchFailed: async (s: string, e: string) => {
+        eventLog.push(`checkpoint:failed:${s}`);
+        await sink.patchFailed(s, e);
+      },
+      setStage: async (stage: "demux" | "pass2") => {
+        eventLog.push(`checkpoint:stage:${stage}`);
+        await sink.setStage(stage);
+      },
+      remove: async () => {
+        eventLog.push("checkpoint:remove");
+        await sink.remove();
+      },
+    };
+    return executeNewRun({
+      runId: "run_cp", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, keepEvidence, workers: 3 }, onProgress: () => {},
+      resolvers: buildResolverRegistry([createEnaResolver()]),
+      checkpoint: logged,
+    });
+  }
+
+  it("records each finished sample with its summary, evidence length and mates, and each failure", async () => {
+    const store = createMemoryCheckpointStore();
+    let seen: CheckpointEntry | undefined;
+    demuxOverride = async (msg) => {
+      if (msg.sample === "SRR2") {
+        const message = "SRR2_1.fastq.gz: HTTP 404";
+        return { ok: false, error: message, errorInfo: { message, errorName: "RemoteFetchError" } };
+      }
+      if (msg.sample === "SRR3") seen = await store.get("run_cp");
+      return { ok: true, summaryJson: JSON.stringify({ ...SUMMARY, input_pairs: 42 }), evidenceByteLength: 4321, mates };
+    };
+    // Snapshot the checkpoint as Pass 2 starts, before it's deleted.
+    let atCalibrate: CheckpointEntry | undefined;
+    const origPatch = store.setStage.bind(store);
+    store.setStage = async (id, stage) => {
+      await origPatch(id, stage);
+      atCalibrate = await store.get(id);
+    };
+    const record = await startRun(store);
+    expect(record.sampleNames).toEqual(["SRR1", "SRR3"]);
+    expect(seen?.ok && seen.checkpoint.job === "new-run" && seen.checkpoint.status).toBe("active");
+    if (!atCalibrate?.ok || atCalibrate.checkpoint.job !== "new-run") throw new Error("no checkpoint at Pass 2");
+    const cp = atCalibrate.checkpoint;
+    expect(cp.stage).toBe("pass2");
+    expect(Object.keys(cp.completed).sort()).toEqual(["SRR1", "SRR3"]);
+    expect(cp.completed.SRR1).toEqual({
+      demux: expect.objectContaining({ sample: "SRR1", input_pairs: 42 }),
+      evidenceByteLength: 4321,
+      mates,
+    });
+    expect(cp.failedSamples).toEqual([{ sample: "SRR2", error: expect.stringContaining("HTTP 404") }]);
+    expect(eventLog.filter((e) => e === "checkpoint:completed:SRR1")).toHaveLength(1);
+  });
+
+  it("flips the stage to pass2 before calibrate", async () => {
+    await startRun(createMemoryCheckpointStore());
+    expect(eventLog.indexOf("checkpoint:stage:pass2")).toBeGreaterThan(-1);
+    expect(eventLog.indexOf("checkpoint:stage:pass2")).toBeLessThan(eventLog.indexOf("worker:calibrate"));
+  });
+
+  it("saves the record, then deletes the checkpoint, then the evidence", async () => {
+    vi.mocked(db.saveRun).mockImplementationOnce(async () => void eventLog.push("saveRun"));
+    vi.mocked(opfs.deleteRunEvidence).mockImplementationOnce(async () => void eventLog.push("deleteRunEvidence"));
+    const store = createMemoryCheckpointStore();
+    await startRun(store, false);
+    const tail = eventLog.filter((e) => ["saveRun", "checkpoint:remove", "deleteRunEvidence"].includes(e));
+    expect(tail).toEqual(["saveRun", "checkpoint:remove", "deleteRunEvidence"]);
+    expect(await store.get("run_cp")).toBeUndefined();
+  });
+
+  it("fails the run with a clear message when progress can't be saved", async () => {
+    const store = createMemoryCheckpointStore();
+    store.patchCompleted = async () => {
+      throw new Error("QuotaExceededError");
+    };
+    await expect(startRun(store)).rejects.toThrow(/Couldn't save progress: QuotaExceededError/);
+    expect(vi.mocked(db.saveRun)).not.toHaveBeenCalled();
   });
 });

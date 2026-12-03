@@ -102,6 +102,7 @@ function sameParams(a?: Readonly<Record<string, string>>, b?: Readonly<Record<st
 export function routeEquals(a: AppRoute, b: AppRoute): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "run" && b.kind === "run") return a.runId === b.runId;
+  if (a.kind === "checkpoint" && b.kind === "checkpoint") return a.runId === b.runId;
   if (a.kind === "new-run" && b.kind === "new-run") return sameParams(a.params, b.params);
   return true;
 }
@@ -137,6 +138,7 @@ export function serializeAppHash(state: AppUrlState): string {
   }
   if (route.kind === "running") return "#/running";
   if (route.kind === "library") return "#/library";
+  if (route.kind === "checkpoint") return `#/checkpoint/${encodeURIComponent(route.runId)}`;
 
   const base = `#/run/${encodeURIComponent(route.runId)}`;
   const params = new URLSearchParams();
@@ -212,6 +214,21 @@ export function parseAppLocation(
   if (path === "/library") {
     return {
       state: { route: { kind: "library" }, runView: { ...DEFAULT_RUN_VIEW } },
+      hasExplicitHash: true,
+      depth,
+    };
+  }
+
+  const checkpointMatch = /^\/checkpoint\/([^/]+)$/.exec(path);
+  if (checkpointMatch) {
+    let runId = checkpointMatch[1]!;
+    try {
+      runId = decodeURIComponent(runId);
+    } catch {
+      // keep raw
+    }
+    return {
+      state: { route: { kind: "checkpoint", runId }, runView: { ...DEFAULT_RUN_VIEW } },
       hasExplicitHash: true,
       depth,
     };

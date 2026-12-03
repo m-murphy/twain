@@ -1,6 +1,6 @@
 /** Pass-1 `.tpe1` evidence durability in OPFS, against an in-memory directory-handle fake. */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readEvidenceBlob, sweepOrphanedTwainStorage, verifyRunEvidence, writeEvidenceBlob } from "../src/storage/opfs";
+import { inspectTwainStorage, readEvidenceBlob, sweepOrphanedTwainStorage, verifyRunEvidence, writeEvidenceBlob } from "../src/storage/opfs";
 import { memoryOpfs, type MemoryOpfsOptions } from "./fixtures/memoryOpfs";
 
 const EVIDENCE = "twain-pwa/runs/run_1/evidence";
@@ -96,5 +96,24 @@ describe("sweepOrphanedTwainStorage", () => {
     const freed = await sweepOrphanedTwainStorage(["run_saved"], [], ["run_checkpointed"]);
     expect(freed).toBe(30);
     expect(fs.list("twain-pwa/runs")).toEqual(["run_checkpointed", "run_saved"]);
+  });
+});
+
+describe("inspectTwainStorage", () => {
+  it("counts checkpointed runs as paused & interrupted, not orphaned", async () => {
+    const fs = useOpfs();
+    fs.put("twain-pwa/runs/run_saved/outputs/calls.tsv.gz", bytes(10));
+    fs.put("twain-pwa/runs/run_saved/evidence/S1.tpe1", bytes(20));
+    fs.put("twain-pwa/runs/run_cp/evidence/S1.tpe1", bytes(300));
+    fs.put("twain-pwa/runs/run_cp/temp-fastq/S2_R1.fastq.gz", bytes(5));
+    fs.put("twain-pwa/runs/run_gone/evidence/S1.tpe1", bytes(7));
+    const info = await inspectTwainStorage(["run_saved"], [], ["run_cp"]);
+    expect(info).toMatchObject({
+      outputsBytes: 10,
+      evidenceBytes: 20,
+      checkpointBytes: 305,
+      orphanedBytes: 7,
+      twainTotalBytes: 342,
+    });
   });
 });

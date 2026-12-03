@@ -244,6 +244,8 @@ export interface TwainStorageBreakdown {
   outputsBytes: number;
   evidenceBytes: number;
   priorsBytes: number;
+  /** Whole run directories of paused and interrupted (checkpointed, unsaved) runs. */
+  checkpointBytes: number;
   orphanedBytes: number;
   twainTotalBytes: number;
   originUsageBytes: number;
@@ -275,15 +277,18 @@ async function sumDirectoryBytes(dir: FileSystemDirectoryHandle): Promise<number
  */
 export async function inspectTwainStorage(
   knownRunIds: string[],
-  knownPriorHashes: string[]
+  knownPriorHashes: string[],
+  checkpointRunIds: string[] = []
 ): Promise<TwainStorageBreakdown> {
   const base = await getStorageInfo();
   const knownRuns = new Set(knownRunIds);
+  const checkpointRuns = new Set(checkpointRunIds);
   const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
 
   let outputsBytes = 0;
   let evidenceBytes = 0;
   let priorsBytes = 0;
+  let checkpointBytes = 0;
   let orphanedBytes = 0;
 
   try {
@@ -299,6 +304,10 @@ export async function inspectTwainStorage(
           continue;
         }
         const runDir = entry as FileSystemDirectoryHandle;
+        if (!knownRuns.has(runDir.name) && checkpointRuns.has(runDir.name)) {
+          checkpointBytes += await sumDirectoryBytes(runDir);
+          continue;
+        }
         if (!knownRuns.has(runDir.name)) {
           orphanedBytes += await sumDirectoryBytes(runDir);
           continue;
@@ -341,11 +350,12 @@ export async function inspectTwainStorage(
     // twain-pwa root doesn't exist yet -> 0 bytes
   }
 
-  const twainTotalBytes = outputsBytes + evidenceBytes + priorsBytes + orphanedBytes;
+  const twainTotalBytes = outputsBytes + evidenceBytes + priorsBytes + checkpointBytes + orphanedBytes;
   return {
     outputsBytes,
     evidenceBytes,
     priorsBytes,
+    checkpointBytes,
     orphanedBytes,
     twainTotalBytes,
     originUsageBytes: base.usageBytes,
@@ -476,6 +486,21 @@ export async function deleteTempFastq(runId: string, sample: string, mate: 1 | 2
   } catch {
     // already removed
   }
+}
+
+/** Names of the run directories under `runs/` (saved, checkpointed or orphaned). */
+export async function listRunDirIds(): Promise<string[]> {
+  const ids: string[] = [];
+  try {
+    const runsDir = await getDir(["runs"], false);
+    // @ts-expect-error values() async iterator
+    for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
+      if (entry.kind === "directory") ids.push(entry.name);
+    }
+  } catch {
+    // no runs yet
+  }
+  return ids;
 }
 
 export async function deleteRunTempFastqs(runId: string): Promise<void> {
