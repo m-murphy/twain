@@ -1,14 +1,18 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Menu } from "lucide-react";
 import { registerSW } from "virtual:pwa-register";
+import { DriveImportDialog } from "./components/google/DriveImportDialog";
 import { LibraryView } from "./components/LibraryView";
+import { isGoogleConfigured } from "./lib/google/config";
 import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
+import { RunPauseBanner } from "./components/RunPauseBanner";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
+import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
   BUILTIN_QC_PROFILES,
@@ -224,6 +228,7 @@ export function App() {
     persisted: false,
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [driveImportOpen, setDriveImportOpen] = useState(false);
   const [updateState, setUpdateState] = useState<AppUpdateState>(() => ({
     offlineReady: false,
     swActive: typeof navigator !== "undefined" && Boolean(navigator.serviceWorker?.controller),
@@ -567,6 +572,12 @@ export function App() {
 
     const ac = new AbortController();
     abortRef.current = ac;
+    // Mirrors `pausedRun` inside this closure, so a cancel while paused gets its own message.
+    let pausedNow: PausedState | null = null;
+    const onPause = (p: PausedState | null) => {
+      pausedNow = p;
+      setPausedRun(p);
+    };
 
     void (async () => {
       try {
@@ -581,7 +592,7 @@ export function App() {
             options: job.options,
             signal: ac.signal,
             onProgress: (p) => setActiveRun(p),
-            onPause: setPausedRun,
+            onPause,
           });
           const nextRuns = [record, ...runsRef.current];
           setRuns(nextRuns);
@@ -626,7 +637,7 @@ export function App() {
         }
       } catch (err) {
         if (isAbortError(err)) {
-          notify(`Cancelled ${job.runName}`);
+          notify(pausedNow ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow }) : `Cancelled ${job.runName}`);
         } else {
           notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
         }
@@ -1032,6 +1043,30 @@ export function App() {
     notify(`Cleaned ${(freed / (1024 * 1024)).toFixed(1)} MB of orphaned scratch files`);
   }, [notify, refreshStorage, navigateRoute]);
 
+  const handleRunImported = useCallback(
+    async (run: RunRecord) => {
+      setDriveImportOpen(false);
+      const nextRuns = [run, ...runsRef.current];
+      setRuns(nextRuns);
+      navigateRoute({ kind: "run", runId: run.id });
+      notify(
+        run.hasEvidenceCache
+          ? `Imported ${run.name} with Pass-1 evidence — re-call is available`
+          : `Imported ${run.name} (read-only: the export has no Pass-1 evidence)`
+      );
+      await refreshStorage(nextRuns);
+    },
+    [navigateRoute, notify, refreshStorage]
+  );
+
+  const handleOpenImportedRun = useCallback(
+    (run: RunRecord) => {
+      setDriveImportOpen(false);
+      navigateRoute({ kind: "run", runId: run.id });
+    },
+    [navigateRoute]
+  );
+
   const handleRequestPersist = useCallback(async () => {
     const granted = await requestPersistentStorage();
     await refreshStorage();
@@ -1239,17 +1274,7 @@ export function App() {
             />
           )}
 
-          {route.kind === "running" && activeRun && pausedRun && (
-            <div className="alert-banner warn" role="status" style={{ justifyContent: "space-between", gap: 12 }}>
-              <span>
-                <strong>Paused — {pausedRun.providerKind} needs you to re-authorise.</strong> {pausedRun.message} Samples
-                already in progress will finish; completed samples are kept.
-              </span>
-              <button type="button" className="btn sm" onClick={() => pausedRun.resume()}>
-                Resume
-              </button>
-            </div>
-          )}
+          {route.kind === "running" && activeRun && pausedRun && <RunPauseBanner paused={pausedRun} />}
 
           {route.kind === "running" && activeRun && (
             <RunProgressView
@@ -1313,6 +1338,15 @@ export function App() {
               onSweepOrphans={handleSweepOrphans}
               onRequestPersist={handleRequestPersist}
               onClearAllData={handleClearAllData}
+              onImportFromDrive={isGoogleConfigured() ? () => setDriveImportOpen(true) : undefined}
+            />
+          )}
+          {driveImportOpen && (
+            <DriveImportDialog
+              existingRuns={runs}
+              onImported={(run) => void handleRunImported(run)}
+              onOpenExisting={handleOpenImportedRun}
+              onClose={() => setDriveImportOpen(false)}
             />
           )}
           </ViewErrorBoundary>

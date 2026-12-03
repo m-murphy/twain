@@ -14,6 +14,15 @@ interface TwainBuildInfo {
 
 declare const __TWAIN_BUILD__: TwainBuildInfo;
 
+interface ImportMetaEnv {
+  /** Google OAuth client id. Google features are hidden unless all three `VITE_GOOGLE_*` are set. */
+  readonly VITE_GOOGLE_CLIENT_ID?: string;
+  /** Google browser API key (HTTP-referrer-restricted), used only by the Picker. */
+  readonly VITE_GOOGLE_API_KEY?: string;
+  /** Google Cloud project number (Picker `appId`). */
+  readonly VITE_GOOGLE_PROJECT_NUMBER?: string;
+}
+
 declare module "virtual:twain-csp" {
   /** The deployed CSP `connect-src` sources (registry plus `VITE_EXTRA_CONNECT_ORIGINS`). */
   export const connectSrc: readonly string[];

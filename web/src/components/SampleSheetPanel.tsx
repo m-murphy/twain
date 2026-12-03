@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Download, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Download, RefreshCw, X } from "lucide-react";
 import { isWellBeyond96 } from "../lib/sampleSheet";
 import type { SampleSheetField, SampleSheetLayer, SampleSheetMergeResult } from "../lib/sampleSheetMerge";
 import { listSampleSheetProducers } from "../sampleSheet/registry";
@@ -10,6 +10,8 @@ interface SampleSheetPanelProps {
   stagedSampleIds: string[];
   onAddLayers: (layers: SampleSheetLayer[]) => void;
   onRemoveLayer: (id: string) => void;
+  /** Replaces a layer in place with a producer's refreshed layers. Without it, no Refresh buttons. */
+  onReplaceLayer?: (id: string, layers: SampleSheetLayer[]) => void;
   onAcceptLayer: (id: string) => void;
   onDownloadTemplate?: () => void;
   onError: (message: string) => void;
@@ -61,12 +63,36 @@ export function SampleSheetPanel({
   stagedSampleIds,
   onAddLayers,
   onRemoveLayer,
+  onReplaceLayer,
   onAcceptLayer,
   onDownloadTemplate,
   onError,
 }: SampleSheetPanelProps) {
-  const producers = useMemo(() => listSampleSheetProducers().filter((p) => p.available() && p.addAction), []);
+  const allProducers = useMemo(() => listSampleSheetProducers().filter((p) => p.available()), []);
+  const producers = allProducers.filter((p) => p.addAction);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState<ReadonlySet<string>>(new Set());
+
+  const refresherFor = (layer: SampleSheetLayer) =>
+    onReplaceLayer ? allProducers.find((p) => p.kind === layer.kind)?.refresh : undefined;
+
+  const handleRefresh = async (layer: SampleSheetLayer) => {
+    const refresh = refresherFor(layer);
+    if (!refresh || !onReplaceLayer) return;
+    setRefreshing((prev) => new Set(prev).add(layer.id));
+    try {
+      const replacements = await refresh(layer, { stagedSampleIds });
+      onReplaceLayer(layer.id, replacements);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : `Couldn't refresh ${layer.label}.`);
+    } finally {
+      setRefreshing((prev) => {
+        const next = new Set(prev);
+        next.delete(layer.id);
+        return next;
+      });
+    }
+  };
 
   const active = layers.filter((l) => !l.proposed);
   const proposed = layers.filter((l) => l.proposed);
@@ -146,6 +172,18 @@ export function SampleSheetPanel({
                 <span className={`pill ${low ? "warn" : "ok"}`}>
                   {counts.matched}/{counts.total} rows matched
                 </span>
+                {refresherFor(l) && (
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    aria-label={`Refresh ${l.label}`}
+                    title="Re-read this layer from its source"
+                    disabled={refreshing.has(l.id)}
+                    onClick={() => void handleRefresh(l)}
+                  >
+                    <RefreshCw size={12} className={refreshing.has(l.id) ? "spin" : undefined} /> Refresh
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn sm ghost"

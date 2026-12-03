@@ -3214,3 +3214,56 @@ tr:focus-within .row-copy-btn,
 .sheet-preview { max-height: 320px; overflow: auto; }
 .sheet-preview td, .sheet-preview th { padding: 5px 8px; font-size: 11.5px; }
 .sheet-preview td.sheet-conflict { color: var(--warn); background: var(--warn-soft); }
+
+/* Destination export: options dialog and transfer progress (Run Detail) */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.32);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.modal-card {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  background: var(--bg-card);
+  border: 1px solid var(--bd);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lg);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--fg);
+}
+.xfer-panel { flex-direction: column; align-items: stretch; }
+.xfer-panel:has(> a) { flex-direction: row; align-items: center; }
+.xfer-head { display: flex; align-items: center; gap: 8px; }
+.xfer-detail { flex: 1; min-width: 0; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.xfer-bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-sub);
+  overflow: hidden;
+}
+.xfer-bar.small { height: 4px; }
+.xfer-bar-fill { display: block; height: 100%; background: var(--brand); transition: width 0.2s ease; }
+.xfer-bar-fill.err { background: var(--err); }
+.xfer-files { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; }
+.xfer-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.xfer-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xfer-file-state { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.xfer-file-state.done { color: var(--ok); }
+.xfer-file-state.failed { color: var(--err); }

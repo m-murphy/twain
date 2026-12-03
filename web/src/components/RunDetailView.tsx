@@ -32,9 +32,9 @@ import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState
 import {
   latestReceiptsByProvider,
   listExportDestinations,
-  runExportDestination,
   type ExportDestinationPlugin,
 } from "../lib/export/destinationRegistry";
+import { listRunActions, type RunActionPlugin } from "../lib/export/runActionRegistry";
 import { opfsRunBundleReader, readRunOutputBytes, readRunOutputText } from "../storage/opfs";
 import type {
   ExportReceipt,
@@ -48,9 +48,11 @@ import type {
   SampleQcRow,
   SampleRole,
 } from "../types";
+import { useDestinationExport } from "./ExportProgressPanel";
 import { FunnelCard } from "./FunnelCard";
 import { SourcesCard } from "./SourcesCard";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
+import { importProviderLabel, recallUnavailableReason } from "../lib/import/importRun";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
@@ -84,12 +86,16 @@ interface RunDetailViewProps {
   onNotify: (msg: string) => void;
 }
 
+/** The Export menu item under the pointer or keyboard focus, for the description footer. */
+type ExportMenuItem =
+  | { kind: "rerun" }
+  | { kind: "clean" }
+  | { kind: "destination"; id: string }
+  | { kind: "action"; id: string }
+  | { kind: "output"; fileName: string };
+
 function describeOutputFile(fileName: string): string {
   switch (fileName) {
-    case "__rerun__":
-      return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
-    case "__clean__":
-      return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
     case "calls.tsv":
       return "Final per-sample, per-locus haplotype calls with read counts, shares, log10_tail evidence, prior odds, and flags.";
     case "allele_data.txt":
@@ -143,7 +149,7 @@ export function RunDetailView({
   onNotify,
 }: RunDetailViewProps) {
   const [openPop, setOpenPop] = useState<"recall" | "export" | "rules" | "issues" | null>(null);
-  const [hoveredExport, setHoveredExport] = useState<string | null>(null);
+  const [hoveredExport, setHoveredExport] = useState<ExportMenuItem | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(run.name);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -158,6 +164,27 @@ export function RunDetailView({
     [run]
   );
   const latestExports = useMemo(() => latestReceiptsByProvider(run.exports), [run.exports]);
+  const runActions = useMemo(() => listRunActions().filter((a) => a.available(run)), [run]);
+  const [activeRunAction, setActiveRunAction] = useState<RunActionPlugin | null>(null);
+
+  const describeExportMenuItem = (item: ExportMenuItem): string | undefined => {
+    switch (item.kind) {
+      case "rerun":
+        return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
+      case "clean":
+        return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
+      case "destination":
+        return exportDestinations.find((d) => d.id === item.id)?.description;
+      case "action":
+        return runActions.find((a) => a.id === item.id)?.description;
+      case "output":
+        return describeOutputFile(item.fileName);
+      default: {
+        const _exhaustive: never = item;
+        return _exhaustive;
+      }
+    }
+  };
 
   const otherEligibleRuns = useMemo(
     () => allRuns.filter((r) => r.id !== run.id && canRunBeUsedAsPrior(r)),
@@ -505,20 +532,19 @@ export function RunDetailView({
     }
   };
 
-  const handleExportTo = async (destination: ExportDestinationPlugin<unknown>) => {
+  const destinationExport = useDestinationExport({
+    request: {
+      source: { run, qc, profile: activeQcProfile },
+      reader: opfsRunBundleReader(run.id),
+      notify: onNotify,
+      download: triggerDownload,
+    },
+    onReceipt: (receipt) => onRecordExport(run.id, receipt),
+  });
+
+  const handleExportTo = (destination: ExportDestinationPlugin<unknown>) => {
     setOpenPop(null);
-    setExporting(true);
-    try {
-      const receipt = await runExportDestination(destination, {
-        source: { run, qc, profile: activeQcProfile },
-        reader: opfsRunBundleReader(run.id),
-        notify: onNotify,
-        download: triggerDownload,
-      });
-      if (receipt) onRecordExport(run.id, receipt);
-    } finally {
-      setExporting(false);
-    }
+    destinationExport.start(destination);
   };
 
   const handleApplyRecall = async () => {
@@ -756,11 +782,8 @@ export function RunDetailView({
               className="btn"
               disabled={!run.hasEvidenceCache}
               title={
-                run.hasEvidenceCache
-                  ? busy
-                    ? "Queue a Pass-2 re-call after the active run finishes"
-                    : "Re-call instantly from cached Pass-1 evidence"
-                  : "Pass-1 cache was pruned for this run"
+                recallUnavailableReason(run) ??
+                (busy ? "Queue a Pass-2 re-call after the active run finishes" : "Re-call instantly from cached Pass-1 evidence")
               }
               onClick={() => setOpenPop((p) => (p === "recall" ? null : "recall"))}
             >
@@ -770,7 +793,7 @@ export function RunDetailView({
             <button
               type="button"
               className="btn primary"
-              disabled={exporting}
+              disabled={exporting || destinationExport.busy}
               onClick={() => setOpenPop((p) => (p === "export" ? null : "export"))}
             >
               <Download size={13} /> Export <ChevronDown size={13} />
@@ -914,8 +937,8 @@ export function RunDetailView({
                   <button
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport("__rerun__")}
-                    onFocus={() => setHoveredExport("__rerun__")}
+                    onMouseEnter={() => setHoveredExport({ kind: "rerun" })}
+                    onFocus={() => setHoveredExport({ kind: "rerun" })}
                     onClick={() => exportRerunListTsv(rerunSummary.rows)}
                   >
                     <strong>Re-run Pick List (.tsv)</strong>
@@ -926,8 +949,8 @@ export function RunDetailView({
                   type="button"
                   className="pop-item"
                   disabled={displayPassed === 0}
-                  onMouseEnter={() => setHoveredExport("__clean__")}
-                  onFocus={() => setHoveredExport("__clean__")}
+                  onMouseEnter={() => setHoveredExport({ kind: "clean" })}
+                  onFocus={() => setHoveredExport({ kind: "clean" })}
                   onClick={() => void handleDownloadCleanCalls()}
                 >
                   <strong>Clean Allele Calls (.tsv)</strong>
@@ -938,12 +961,27 @@ export function RunDetailView({
                     key={d.id}
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport(`__dest__:${d.id}`)}
-                    onFocus={() => setHoveredExport(`__dest__:${d.id}`)}
-                    onClick={() => void handleExportTo(d)}
+                    onMouseEnter={() => setHoveredExport({ kind: "destination", id: d.id })}
+                    onFocus={() => setHoveredExport({ kind: "destination", id: d.id })}
+                    onClick={() => handleExportTo(d)}
                   >
                     <span>{d.label}</span>
                     {d.id === "zip" && <small>{formatBytes(totalRawBytes)}</small>}
+                  </button>
+                ))}
+                {runActions.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className="pop-item"
+                    onMouseEnter={() => setHoveredExport({ kind: "action", id: a.id })}
+                    onFocus={() => setHoveredExport({ kind: "action", id: a.id })}
+                    onClick={() => {
+                      setOpenPop(null);
+                      setActiveRunAction(a);
+                    }}
+                  >
+                    <span>{a.label}</span>
                   </button>
                 ))}
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
@@ -952,8 +990,8 @@ export function RunDetailView({
                     key={o.fileName}
                     type="button"
                     className="pop-item"
-                    onMouseEnter={() => setHoveredExport(o.fileName)}
-                    onFocus={() => setHoveredExport(o.fileName)}
+                    onMouseEnter={() => setHoveredExport({ kind: "output", fileName: o.fileName })}
+                    onFocus={() => setHoveredExport({ kind: "output", fileName: o.fileName })}
                     onClick={() => void handleDownloadSingle(o.fileName, o.opfsKey)}
                   >
                     <span>{o.fileName}</span>
@@ -972,11 +1010,7 @@ export function RunDetailView({
                     minHeight: 44,
                   }}
                 >
-                  {hoveredExport
-                    ? hoveredExport.startsWith("__dest__:")
-                      ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
-                      : describeOutputFile(hoveredExport)
-                    : "Hover any export to see what it contains."}
+                  {hoveredExport ? describeExportMenuItem(hoveredExport) : "Hover any export to see what it contains."}
                 </div>
               </div>
             )}
@@ -984,14 +1018,27 @@ export function RunDetailView({
         </div>
       </div>
 
+      {destinationExport.ui}
+
+      {activeRunAction && (
+        <activeRunAction.component
+          run={run}
+          qc={qc}
+          profile={activeQcProfile}
+          notify={onNotify}
+          onClose={() => setActiveRunAction(null)}
+        />
+      )}
+
       {/* Latest export per destination provider (ZIP downloads aren't shown) and import origin */}
       {(latestExports.length > 0 || run.importedFrom) && (
         <div className="alert-banner info" style={{ flexWrap: "wrap", gap: "4px 16px", fontSize: 12 }}>
           {run.importedFrom && (
             <span>
-              Imported from {run.importedFrom.provider} · exported{" "}
+              Imported from {importProviderLabel(run.importedFrom.provider)} · exported{" "}
               {formatRelativeTime(Date.parse(run.importedFrom.exportedAt))} by twain v
               {run.importedFrom.sourceAppVersion}
+              {!run.hasEvidenceCache && " · read-only: no Pass-1 evidence, so re-call is off"}
             </span>
           )}
           {latestExports.map((r) => (
