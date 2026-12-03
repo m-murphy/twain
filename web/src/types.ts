@@ -355,7 +355,7 @@ export interface RunRecord {
   /** Final snapshot of the live telemetry dashboard, preserved so the Dashboard tab stays available after completion. */
   telemetry?: LiveRunTelemetry;
   /** Samples left out because their remote FASTQs couldn't be fetched (sanitised messages). */
-  failedSamples?: { sample: string; error: string }[];
+  failedSamples?: { sample: string; error: string; retryable?: boolean }[];
   /** Receipts of exports to destinations, oldest first. Absent on runs never exported. */
   exports?: ExportReceipt[];
   /** Set when this run was reconstructed from another device's `twain_run.json`. */

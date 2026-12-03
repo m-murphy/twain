@@ -94,21 +94,21 @@ describe("s3 resolver", () => {
     expect(plan.expected).toBeUndefined();
   });
 
-  it("fails the sample as expired, without a request, once the user-entered expiry has passed", async () => {
+  it("pauses the run for a reconnect, without a request, once the user-entered expiry has passed", async () => {
     const { resolver, d, requests, setNow } = setup([], { expiresAt: T0 + 60_000 });
     setNow(T0 + 120_000);
     const err = await failure(resolver.resolve(d, { purpose: "download" }));
     expect(err).toBeInstanceOf(CredentialError);
-    expect(err).toMatchObject({ kind: "s3", reason: "expired" });
-    expect((err as Error).message).toMatch(/S1_R1\.fastq\.gz.*reconnect/i);
+    expect(err).toMatchObject({ kind: "s3", reason: "needs-user-gesture" });
+    expect((err as Error).message).toMatch(/S1_R1\.fastq\.gz.*expired.*reconnect/i);
     expect(requests).toHaveLength(0);
-    await expect(resolver.refreshBeforeDispatch!([d], {})).rejects.toMatchObject({ reason: "expired" });
+    await expect(resolver.refreshBeforeDispatch!([d], {})).rejects.toMatchObject({ reason: "needs-user-gesture" });
   });
 
-  it("turns an ExpiredToken reply mid-run into a per-sample expired error and asks the user to reconnect", async () => {
+  it("turns an ExpiredToken reply mid-run into a pause that asks the user to reconnect", async () => {
     const { resolver, session, d, connectionId } = setup([{ status: 400, body: errorDoc("ExpiredToken") }]);
     const err = await failure(resolver.resolve(d, { purpose: "download" }));
-    expect(err).toMatchObject({ name: "CredentialError", kind: "s3", reason: "expired" });
+    expect(err).toMatchObject({ name: "CredentialError", kind: "s3", reason: "needs-user-gesture" });
     expect((err as Error).message).toContain("S1_R1.fastq.gz");
     expect((err as Error).message).toContain("seq-runs");
     expect((err as Error).message).toMatch(/reconnect/i);
@@ -118,7 +118,7 @@ describe("s3 resolver", () => {
 
   it.each(["InvalidAccessKeyId", "SignatureDoesNotMatch"])("treats %s as rejected keys", async (code) => {
     const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorDoc(code) }]);
-    await expect(resolver.resolve(d, { purpose: "download" })).rejects.toMatchObject({ kind: "s3", reason: "rejected" });
+    await expect(resolver.resolve(d, { purpose: "download" })).rejects.toMatchObject({ kind: "s3", reason: "needs-user-gesture" });
     expect(session.status(connectionId)).toEqual({ state: "needs-reconnect", reason: "rejected" });
   });
 
@@ -126,7 +126,7 @@ describe("s3 resolver", () => {
     const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorDoc("AccessDenied") }]);
     const err = await failure(resolver.resolve(d, { purpose: "download" }));
     expect(err).toBeInstanceOf(CredentialError);
-    expect(err).toMatchObject({ kind: "s3", reason: "rejected" });
+    expect(err).toMatchObject({ kind: "s3", reason: "needs-user-gesture" });
     expect((err as Error).message).toMatch(/S1_R1\.fastq\.gz.*no longer allowed.*seq-runs.*reconnect/i);
     expect((err as Error).message).not.toContain(CREDS.accessKeyId);
     expect(session.status(connectionId)).toEqual({ state: "needs-reconnect", reason: "rejected" });
@@ -140,14 +140,14 @@ describe("s3 resolver", () => {
     expect(plan.expiry).toBe(T0 + 20 * 60_000 + 15 * 60_000);
   });
 
-  it("fails as rejected once the session already needs a reconnect, and when the page lost the keys", async () => {
+  it("pauses for a reconnect once the session already needs one, and when the page lost the keys", async () => {
     const a = setup();
     a.session.markNeedsReconnect(a.connectionId, "rejected");
-    await expect(a.resolver.resolve(a.d, { purpose: "download" })).rejects.toMatchObject({ reason: "rejected" });
+    await expect(a.resolver.resolve(a.d, { purpose: "download" })).rejects.toMatchObject({ reason: "needs-user-gesture" });
 
     const b = setup([], { connect: false });
     const err = await failure(b.resolver.resolve(b.d, { purpose: "download" }));
-    expect(err).toMatchObject({ kind: "s3", reason: "rejected" });
+    expect(err).toMatchObject({ kind: "s3", reason: "needs-user-gesture" });
     expect((err as Error).message).toMatch(/S1_R1\.fastq\.gz.*reconnect/i);
   });
 

@@ -87,8 +87,9 @@ export function normalizeFailedSamples(raw: unknown): NonNullable<RunRecord["fai
   if (!Array.isArray(raw)) return undefined;
   return raw.flatMap((f) => {
     if (!f || typeof f !== "object") return [];
-    const { sample, error } = f as Record<string, unknown>;
-    return typeof sample === "string" && typeof error === "string" ? [{ sample, error }] : [];
+    const { sample, error, retryable } = f as Record<string, unknown>;
+    if (typeof sample !== "string" || typeof error !== "string") return [];
+    return [retryable === true ? { sample, error, retryable: true } : { sample, error }];
   });
 }
 

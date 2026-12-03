@@ -42,6 +42,8 @@ export interface PauseBannerCopy {
 }
 
 export function pauseBanner(paused: Pick<PausedState, "providerKind">, lookup: ReconnectLookup = getReconnect): PauseBannerCopy {
+  // Expired presigned links can't be renewed here: the user pauses and pastes fresh ones on the card.
+  if (paused.providerKind === "presigned") return { title: "Presigned links expired.", action: "Try again" };
   const provider = lookup(paused.providerKind);
   if (!provider) return { title: `Paused — ${paused.providerKind} needs you to re-authorise.`, action: "Resume" };
   return { title: `Reconnect ${provider.label} to continue`, action: `Reconnect ${provider.label}` };

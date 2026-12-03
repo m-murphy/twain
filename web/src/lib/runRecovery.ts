@@ -5,6 +5,7 @@
  */
 import {
   checkpointProgress,
+  finalFailures,
   type CheckpointEntry,
   type CheckpointInput,
   type LocalFileFingerprint,
@@ -202,7 +203,7 @@ export function planResume(c: PlannableCheckpoint, env: ResumeEnv, facts: Checkp
     return { completedCount: 0, totalCount: 0, remaining: [], requirements: [], auto: false };
   }
   const { completed, total } = checkpointProgress(cp);
-  const failed = new Set(cp.failedSamples.map((f) => f.sample));
+  const failed = finalFailures(cp);
   const remainingPairs = cp.pairs.filter((p) => !cp.completed[p.sample] && !failed.has(p.sample));
   const requirements: ResumeRequirement[] = [];
   if (facts.blocked) requirements.push({ kind: "blocked", reason: facts.blocked });
@@ -339,7 +340,7 @@ export function rebindLocal(
   files: readonly File[],
   relativePathOf: (file: File) => string | undefined = webkitRelativePathOf
 ): LocalRebindResult {
-  const failed = new Set(cp.failedSamples.map((f) => f.sample));
+  const failed = finalFailures(cp);
   const used = new Set<File>();
   const result: LocalRebindResult = { kind: "local", bound: new Map(), missing: [], sizeMismatch: [] };
   const unused = (f: File) => !used.has(f);
@@ -458,7 +459,7 @@ export function rebindPresigned(
     if (!name) continue;
     byName.set(name, [...(byName.get(name) ?? []), url]);
   }
-  const failed = new Set(cp.failedSamples.map((f) => f.sample));
+  const failed = finalFailures(cp);
   const result: PresignedRebindResult = { kind: "presigned", bound: new Map(), missing: [], duplicates: [], extra: [] };
   const wanted = new Set<string>();
 

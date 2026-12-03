@@ -408,6 +408,24 @@ describe("run checkpoint normaliser", () => {
     expect(cp.failedSamples).toEqual([{ sample: "S2", error: "boom" }]);
   });
 
+  it("keeps a credential failure's retryable flag, and reads older failures (no flag) as final", () => {
+    const cp = normalizeRunCheckpoint(
+      base([pairOf(local)], {
+        failedSamples: [
+          { sample: "S2", error: "BaseSpace session expired", retryable: true },
+          { sample: "S3", error: "boom" },
+          { sample: "S4", error: "odd", retryable: "yes" },
+        ],
+      })
+    );
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.failedSamples).toEqual([
+      { sample: "S2", error: "BaseSpace session expired", retryable: true },
+      { sample: "S3", error: "boom" },
+      { sample: "S4", error: "odd" },
+    ]);
+  });
+
   it("keeps only the declared sample metadata fields", () => {
     const sampleMeta = {
       S1: { sample: "S1", well: "A1", role: "neg", density: 3, token: "tok", nested: { x: 1 } },

@@ -46,10 +46,12 @@ export function createPresignedResolver(deps: PresignedResolverDeps): RemoteFetc
       const url = signedUrlFor(deps.store, d);
       const { expiry } = inspectPresignedUrl(url);
       if (expiry !== undefined && expiry <= now()) {
+        // Pauses the run (the remaining samples keep their place): the user pauses it and pastes
+        // fresh links on its resume card. A probe, which can't pause, just skips the file.
         throw new CredentialError(
           "presigned",
-          "expired",
-          `The presigned link for ${d.name} has expired. Ask your provider for a fresh link, paste it again and re-run this sample.`
+          "needs-user-gesture",
+          `The presigned link for ${d.name} has expired. Pause the run, get fresh links from your provider and paste them on the run's card to continue.`
         );
       }
       const plan: FetchPlan = { url, displayName: d.name };

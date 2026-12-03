@@ -52,7 +52,7 @@ export const idbCheckpointStore: CheckpointStore = {
     await Promise.all([txDone(tx.objectStore(CHECKPOINTS_STORE).delete(runId)), txDone(tx.objectStore(DIR_HANDLES_STORE).delete(runId))]);
   },
   patchCompleted: (runId, sample, done) => patchCheckpointTx(runId, patches.completed(sample, done)),
-  patchFailed: (runId, sample, error) => patchCheckpointTx(runId, patches.failed(sample, error)),
+  patchFailed: (runId, sample, error, retryable) => patchCheckpointTx(runId, patches.failed(sample, error, retryable)),
   setStage: (runId, stage, demuxElapsedMs) => patchCheckpointTx(runId, patches.stage(stage, demuxElapsedMs)),
   setStatus: (runId, status) => patchCheckpointTx(runId, patches.status(status)),
   touch: (runId) => patchCheckpointTx(runId, patches.touch()),

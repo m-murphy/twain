@@ -1176,3 +1176,244 @@ describe("hard cancel while a worker request is in flight", () => {
     }
   });
 });
+
+describe("credentials that expire mid-run", () => {
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+  const okDemux = () => ({
+    ok: true,
+    summaryJson: JSON.stringify(SUMMARY),
+    evidenceByteLength: 100,
+    mates: [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false })),
+  });
+  async function checkpointOf(store: CheckpointStore, runId: string): Promise<NewRunCheckpoint> {
+    const e = await store.get(runId);
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    return e.checkpoint;
+  }
+  async function freshStore(runId: string, pairs: MatchedFastqPair[]) {
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId, runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    return store;
+  }
+
+  async function s3Setup() {
+    const { createS3Resolver } = await import("../src/lib/remote/resolvers/s3");
+    const { createS3CredentialSession } = await import("../src/lib/s3/credentialSession");
+    const { s3Descriptor } = await import("../src/lib/s3/selection");
+    const { memoryStorage } = await import("./fixtures/memoryStorage");
+    const T0 = Date.UTC(2026, 11, 3, 10, 0, 0);
+    let now = T0;
+    const fetch = (async (input: RequestInfo | URL) => {
+      const key = new URL(String(input)).searchParams.get("prefix") ?? "";
+      return new Response(
+        `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>${key}</Key><Size>500</Size></Contents></ListBucketResult>`,
+        { status: 200 }
+      );
+    }) as typeof globalThis.fetch;
+    const session = createS3CredentialSession({
+      sessionStorage: () => memoryStorage(),
+      fetch: () => fetch,
+      now: () => now,
+      isOriginAllowed: () => true,
+    });
+    const connection = { provider: "minio" as const, bucket: "seq-runs", endpoint: "https://minio.lab.example:9000" };
+    const creds = { accessKeyId: "AKIDEXAMPLE0001", secretAccessKey: "s3cr3tSECRETvalue" };
+    const { connectionId } = session.connect({ connection, credentials: creds, expiresAt: T0 + 60_000 });
+    const desc = (key: string) =>
+      s3Descriptor({ connectionId, connection, prefix: "plate/" }, { key: `plate/${key}`, size: 500 });
+    const pairs = ["S1", "S2", "S3"].map((s) => pair(s, desc(`${s}_R1.fastq.gz`), desc(`${s}_R2.fastq.gz`)));
+    const registry = buildResolverRegistry([createS3Resolver({ session })]);
+    return {
+      pairs,
+      registry,
+      session,
+      expire: () => (now = T0 + 120_000),
+      reconnect: () => session.connect({ connection, credentials: creds, expiresAt: now + 3_600_000 }),
+    };
+  }
+
+  it("S3 keys expiring mid-run pause the run (no sample fails); reconnecting continues it to a full record", async () => {
+    const s3 = await s3Setup();
+    const store = await freshStore("run_s3", s3.pairs);
+    let n = 0;
+    demuxOverride = async () => {
+      // The keys expire while the first sample is being demuxed.
+      if (++n === 1) s3.expire();
+      return okDemux();
+    };
+    const pauses: Array<string | null> = [];
+    const record = await runToRecord({
+      runId: "run_s3", runName: "R", pairs: s3.pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: s3.registry, checkpoint: checkpointSink(store, "run_s3"),
+      onPause: (state) => {
+        pauses.push(state ? state.providerKind : null);
+        if (!state) return;
+        // While paused nothing failed: the remaining samples wait.
+        void checkpointOf(store, "run_s3").then((cp) => {
+          expect(cp.failedSamples).toEqual([]);
+          // The pause banner's Reconnect S3: fresh keys for the same bucket, then resume.
+          s3.reconnect();
+          state.resume();
+        });
+      },
+    });
+    expect(pauses).toEqual(["s3", null]);
+    expect(record.sampleNames).toEqual(["S1", "S2", "S3"]);
+    expect(record.failedSamples).toBeUndefined();
+  });
+
+  it("S3 keys expiring mid-run, then Pause: the checkpoint keeps the rest remaining, and a resume after reconnecting finishes them", async () => {
+    const { planResume } = await import("../src/lib/runRecovery");
+    const s3 = await s3Setup();
+    const store = await freshStore("run_s3b", s3.pairs);
+    const stop = new AbortController();
+    let n = 0;
+    demuxOverride = async () => {
+      if (++n === 1) s3.expire();
+      return okDemux();
+    };
+    const outcome = await executeNewRun({
+      runId: "run_s3b", runName: "R", pairs: s3.pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: s3.registry, checkpoint: checkpointSink(store, "run_s3b"),
+      stopSignal: stop.signal,
+      onPause: (state) => {
+        if (state) stop.abort(); // the user presses Pause instead of reconnecting
+      },
+    });
+    expect(outcome).toEqual({ status: "paused" });
+    const cp = await checkpointOf(store, "run_s3b");
+    expect(Object.keys(cp.completed)).toEqual(["S1"]);
+    expect(cp.failedSamples).toEqual([]);
+    const plan = planResume(
+      { runId: cp.runId, state: "paused", checkpoint: cp },
+      { online: true, directoryHandles: false, reconnectable: new Set(["s3"]) }
+    );
+    expect(plan.remaining).toEqual(["S2", "S3"]);
+    expect(plan.requirements).toEqual([{ kind: "reconnect", provider: "s3", samples: ["S2", "S3"] }]);
+
+    s3.reconnect();
+    workerMessages = [];
+    const record = await runToRecord({
+      runId: cp.runId, runName: cp.runName, pairs: cp.pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: s3.registry, checkpoint: checkpointSink(store, cp.runId), resume: resumeOf(cp),
+    });
+    expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample)).toEqual(["S2", "S3"]);
+    expect(record.sampleNames).toEqual(["S1", "S2", "S3"]);
+    expect(record.failedSamples).toBeUndefined();
+  });
+
+  it("presigned links expiring mid-run pause it; after Pause, re-pasted links resume the remaining samples", async () => {
+    const { createPresignedLinkStore } = await import("../src/lib/remote/presignedLinkStore");
+    const { createPresignedResolver } = await import("../src/lib/remote/resolvers/presigned");
+    const { presignedDescriptor } = await import("../src/lib/cloud/presignedDescriptors");
+    const { planResume, rebindPresigned } = await import("../src/lib/runRecovery");
+    const T0 = Date.UTC(2026, 11, 3, 10, 0, 0);
+    let now = T0 + 60_000;
+    const links = createPresignedLinkStore();
+    const signed = (name: string, date: string) =>
+      `https://b.s3.us-west-2.amazonaws.com/run/${name}?X-Amz-Date=${date}&X-Amz-Expires=3600&X-Amz-Signature=sekrit`;
+    const desc = (name: string) => presignedDescriptor(links, { url: signed(name, "20261203T100000Z"), fileName: name, size: 500 });
+    const pairs = ["S1", "S2", "S3"].map((s) => pair(s, desc(`${s}_R1.fastq.gz`), desc(`${s}_R2.fastq.gz`)));
+    const registry = buildResolverRegistry([createPresignedResolver({ store: links, now: () => now })]);
+    const store = await freshStore("run_ps", pairs);
+    const stop = new AbortController();
+    let n = 0;
+    demuxOverride = async () => {
+      if (++n === 1) now = T0 + 2 * 3_600_000; // the links run out while S1 downloads
+      return okDemux();
+    };
+    let pausedMessage = "";
+    const outcome = await executeNewRun({
+      runId: "run_ps", runName: "R", pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: registry, checkpoint: checkpointSink(store, "run_ps"),
+      stopSignal: stop.signal,
+      onPause: (state) => {
+        if (!state) return;
+        pausedMessage = state.message;
+        stop.abort();
+      },
+    });
+    expect(outcome).toEqual({ status: "paused" });
+    expect(pausedMessage).toMatch(/expired.*paste/i);
+    expect(pausedMessage).not.toMatch(/sekrit|X-Amz/);
+    const cp = await checkpointOf(store, "run_ps");
+    expect(Object.keys(cp.completed)).toEqual(["S1"]);
+    expect(cp.failedSamples).toEqual([]);
+    const plan = planResume({ runId: cp.runId, state: "paused", checkpoint: cp }, { online: true, directoryHandles: false, reconnectable: new Set() });
+    expect(plan.requirements).toEqual([{ kind: "presigned-repaste", samples: ["S2", "S3"] }]);
+
+    // The card's re-paste: fresh links for the remaining files.
+    const fresh = ["S2", "S3"].flatMap((s) => [`${s}_R1.fastq.gz`, `${s}_R2.fastq.gz`]).map((f) => signed(f, "20261203T120000Z"));
+    const rebound = rebindPresigned(cp, fresh, links);
+    expect([...rebound.bound.keys()]).toEqual(["S2", "S3"]);
+    const resumedPairs: ResumablePair[] = cp.pairs.map((p) => {
+      const live = rebound.bound.get(p.sample);
+      return live ? { ...p, r1: live.r1, r2: live.r2 } : p;
+    });
+    workerMessages = [];
+    const record = await runToRecord({
+      runId: cp.runId, runName: cp.runName, pairs: resumedPairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: registry, checkpoint: checkpointSink(store, cp.runId), resume: resumeOf(cp),
+    });
+    expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample)).toEqual(["S2", "S3"]);
+    expect(record.sampleNames).toEqual(["S1", "S2", "S3"]);
+    expect(record.failedSamples).toBeUndefined();
+  });
+
+  it("a credential failure is recorded as retryable, so a resume treats the sample as remaining and retries it", async () => {
+    const { planResume } = await import("../src/lib/runRecovery");
+    const { checkpointProgress } = await import("../src/lib/runCheckpoint");
+    let revoked = new Set(["bs_S2_1"]);
+    const registry = buildResolverRegistry([
+      createBaseSpaceResolver({
+        getSession: () => ({
+          regionId: "us", webBase: "https://basespace.illumina.com", apiBase: "https://api.basespace.illumina.com",
+          browseToken: "browse", user: { id: "u", name: "U", email: "", isWorkgroup: false },
+          projectTokens: { P1: "secret-project-token" }, runTokens: {},
+        }),
+        fetch: (async (url: string) =>
+          [...revoked].some((id) => String(url).includes(`/files/${id}/`))
+            ? new Response("", { status: 401 })
+            : new Response(JSON.stringify({ HrefContent: "https://s3.example/k?X-Amz-Signature=SIG" }))) as typeof fetch,
+      }),
+    ]);
+    const pairs = ["S1", "S2", "S3"].map((s) => pair(s, bs(`bs_${s}_1`, `${s}_R1.fastq.gz`), bs(`bs_${s}_2`, `${s}_R2.fastq.gz`)));
+    const store = await freshStore("run_bs", pairs);
+    const stop = new AbortController();
+    let n = 0;
+    demuxOverride = async () => {
+      // Pause once S3 is in: S2 already failed on its expired session.
+      if (++n === 2) stop.abort();
+      return okDemux();
+    };
+    const outcome = await executeNewRun({
+      runId: "run_bs", runName: "R", pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: registry, checkpoint: checkpointSink(store, "run_bs"), stopSignal: stop.signal,
+    });
+    expect(outcome).toEqual({ status: "paused" });
+    const cp = await checkpointOf(store, "run_bs");
+    expect(cp.failedSamples).toEqual([{ sample: "S2", error: expect.stringMatching(/expired/), retryable: true }]);
+    expect(checkpointProgress(cp)).toMatchObject({ completed: 2, failed: 0 });
+    const plan = planResume({ runId: cp.runId, state: "paused", checkpoint: cp }, { online: true, directoryHandles: false, reconnectable: new Set(["basespace"]) });
+    expect(plan.remaining).toEqual(["S2"]);
+    expect(plan.requirements).toEqual([{ kind: "reconnect", provider: "basespace", samples: ["S2"] }]);
+
+    // Reconnected: the resume retries S2 and the record has no failures.
+    revoked = new Set();
+    workerMessages = [];
+    const record = await runToRecord({
+      runId: cp.runId, runName: cp.runName, pairs: cp.pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: registry, checkpoint: checkpointSink(store, cp.runId), resume: resumeOf(cp),
+    });
+    expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample)).toEqual(["S2"]);
+    expect(record.sampleNames).toEqual(["S1", "S2", "S3"]);
+    expect(record.failedSamples).toBeUndefined();
+  });
+});

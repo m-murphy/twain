@@ -40,7 +40,7 @@ import type {
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
 import { chemistrySourceLabel } from "../lib/ena/chemistry";
-import { CredentialError } from "../lib/remote/fetchPlan";
+import { CredentialError, isCredentialError } from "../lib/remote/fetchPlan";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
 import { DOWNLOAD_ORIGIN_LIMITS, cappedConcurrency, knownOriginOf } from "./originLimiter";
 import type {
@@ -586,7 +586,13 @@ async function saveProgress(write: (() => Promise<void>) | undefined): Promise<v
 export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutcome> {
   const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress, checkpoint, resume, stopSignal } = args;
   const allPairs = args.pairs.map(normalizePairInputs);
-  const carriedFailures = new Map((resume?.failedSamples ?? []).map((f) => [f.sample, f.error]));
+  // A credential failure (`retryable`) is tried again; any other earlier failure stays failed.
+  // Call completed samples now dispatches nothing, so there every earlier failure carries over.
+  const carriedFailures = new Map(
+    (resume?.failedSamples ?? [])
+      .filter((f) => !f.retryable || args.subset === "completed-only")
+      .map((f) => [f.sample, f.error])
+  );
   const carriedDone = (sample: string) => !carriedFailures.has(sample) && Boolean(resume?.completed[sample]);
   if (args.subset === "completed-only") {
     for (const p of allPairs) {
@@ -750,8 +756,9 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       stopSignal,
       onPause: args.onPause,
       isSampleFailure: isRemoteFetchFailure,
+      // Credentials that expired or were revoked mid-run aren't the sample's fault: a resume retries it.
       onItemFailed: ({ pair }, error) =>
-        saveProgress(checkpoint && (() => checkpoint.patchFailed(pair.sample, error.message))),
+        saveProgress(checkpoint && (() => checkpoint.patchFailed(pair.sample, error.message, isCredentialError(error)))),
       inputsOf: ({ pair }) => [pair.r1, pair.r2],
       run: async ({ pair, origIdx }, ctx) => {
         const wi = ctx.slot;

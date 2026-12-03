@@ -54,13 +54,14 @@ describe("presigned resolver", () => {
     expect(plan.expected).toBeUndefined();
   });
 
-  it("fails the sample with a credential error when the link expired", async () => {
+  it("pauses the run (needs the user to paste a fresh link) when the link expired", async () => {
     const store = createPresignedLinkStore();
     const resolver = createPresignedResolver({ store, now: () => NOW + 3600_000 });
     const d = presignedDescriptor(store, { url: URL_SIGNED, fileName: "S1_R1.fastq.gz", size: 1 });
     const err = await resolver.resolve(d, { purpose: "download" }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(CredentialError);
-    expect(err).toMatchObject({ kind: "presigned", reason: "expired" });
+    expect(err).toMatchObject({ kind: "presigned", reason: "needs-user-gesture" });
+    expect((err as Error).message).toMatch(/paste/i);
     expect((err as Error).message).toContain("S1_R1.fastq.gz");
     expect((err as Error).message).not.toMatch(/sekrit|X-Amz/);
   });

@@ -77,6 +77,16 @@ export interface CheckpointPriorRef {
 export interface FailedSample {
   sample: string;
   error: string;
+  /**
+   * The failure came from credentials (expired, revoked, a link that ran out), not from the sample:
+   * a resume treats the sample as remaining and tries it again once the user reconnects.
+   */
+  retryable?: boolean;
+}
+
+/** Samples that failed for good: a resume never dispatches them again (retryable failures are remaining). */
+export function finalFailures(cp: Pick<NewRunCheckpoint, "failedSamples">): Set<string> {
+  return new Set(cp.failedSamples.filter((f) => !f.retryable).map((f) => f.sample));
 }
 
 /** What a resumed run carries over from earlier sessions (the runner's `resume` option). */
@@ -236,11 +246,14 @@ export function withCompleted(cp: RunCheckpoint, sample: string, done: Completed
 }
 
 /** Records a sample failure (replacing an earlier one for the same sample). */
-export function withFailed(cp: RunCheckpoint, sample: string, error: string, now: number): NewRunCheckpoint {
+export function withFailed(cp: RunCheckpoint, sample: string, error: string, now: number, retryable = false): NewRunCheckpoint {
   const c = requireNewRun(cp);
   return {
     ...c,
-    failedSamples: [...c.failedSamples.filter((f) => f.sample !== sample), { sample, error }],
+    failedSamples: [
+      ...c.failedSamples.filter((f) => f.sample !== sample),
+      { sample, error, ...(retryable ? { retryable: true } : {}) },
+    ],
     updatedAt: now,
   };
 }
@@ -256,7 +269,7 @@ export function withPresignedLinks(
   now: number
 ): NewRunCheckpoint {
   const c = requireNewRun(cp);
-  const failed = new Set(c.failedSamples.map((f) => f.sample));
+  const failed = finalFailures(c);
   const swap = (stored: CheckpointInput, live: FastqInput | undefined): CheckpointInput =>
     stored.kind === "presigned" && live && isRemoteFastq(live) && live.kind === "presigned"
       ? { ...stored, linkId: live.linkId, displayUrl: redactUrlForDisplay(live.displayUrl) }
@@ -327,7 +340,7 @@ export function checkpointProgress(cp: RunCheckpoint): { completed: number; fail
   const samples = new Set(cp.pairs.map((p) => p.sample));
   return {
     completed: Object.keys(cp.completed).filter((s) => samples.has(s)).length,
-    failed: cp.failedSamples.filter((f) => samples.has(f.sample)).length,
+    failed: [...finalFailures(cp)].filter((s) => samples.has(s)).length,
     total: cp.pairs.length,
   };
 }

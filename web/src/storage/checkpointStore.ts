@@ -26,7 +26,7 @@ export interface CheckpointStore {
   /** Deletes the checkpoint and its stored directory handle. */
   delete(runId: string): Promise<void>;
   patchCompleted(runId: string, sample: string, done: CompletedSample): Promise<void>;
-  patchFailed(runId: string, sample: string, error: string): Promise<void>;
+  patchFailed(runId: string, sample: string, error: string, retryable?: boolean): Promise<void>;
   /** `demuxElapsedMs` (summed across sessions) is recorded alongside, when given. */
   setStage(runId: string, stage: CheckpointStage, demuxElapsedMs?: number): Promise<void>;
   setStatus(runId: string, status: CheckpointStatus): Promise<void>;
@@ -65,7 +65,8 @@ export function applyPatch(runId: string, raw: unknown, patch: CheckpointPatch, 
 
 export const patches = {
   completed: (sample: string, done: CompletedSample): CheckpointPatch => (cp, now) => withCompleted(cp, sample, done, now),
-  failed: (sample: string, error: string): CheckpointPatch => (cp, now) => withFailed(cp, sample, error, now),
+  failed: (sample: string, error: string, retryable?: boolean): CheckpointPatch => (cp, now) =>
+    withFailed(cp, sample, error, now, retryable),
   stage: (stage: CheckpointStage, demuxElapsedMs?: number): CheckpointPatch => (cp, now) =>
     withStage(cp, stage, now, demuxElapsedMs),
   status: (status: CheckpointStatus): CheckpointPatch => (cp, now) => withStatus(cp, status, now),
@@ -103,7 +104,7 @@ export function createMemoryCheckpointStore(opts: { now?: () => number } = {}): 
       handles.delete(runId);
     },
     patchCompleted: (runId, sample, done) => patch(runId, patches.completed(sample, done)),
-    patchFailed: (runId, sample, error) => patch(runId, patches.failed(sample, error)),
+    patchFailed: (runId, sample, error, retryable) => patch(runId, patches.failed(sample, error, retryable)),
     setStage: (runId, stage, demuxElapsedMs) => patch(runId, patches.stage(stage, demuxElapsedMs)),
     setStatus: (runId, status) => patch(runId, patches.status(status)),
     touch: (runId) => patch(runId, patches.touch()),
@@ -122,7 +123,8 @@ export function createMemoryCheckpointStore(opts: { now?: () => number } = {}): 
 /** The checkpoint store bound to one run, as the runner sees it. */
 export interface RunCheckpointSink {
   patchCompleted(sample: string, done: CompletedSample): Promise<void>;
-  patchFailed(sample: string, error: string): Promise<void>;
+  /** `retryable`: a credential failure, which a resume tries again (see `FailedSample.retryable`). */
+  patchFailed(sample: string, error: string, retryable?: boolean): Promise<void>;
   setStage(stage: CheckpointStage, demuxElapsedMs?: number): Promise<void>;
   /** Called once the run record is saved and before evidence is dropped. */
   remove(): Promise<void>;
@@ -131,7 +133,7 @@ export interface RunCheckpointSink {
 export function checkpointSink(store: CheckpointStore, runId: string): RunCheckpointSink {
   return {
     patchCompleted: (sample, done) => store.patchCompleted(runId, sample, done),
-    patchFailed: (sample, error) => store.patchFailed(runId, sample, error),
+    patchFailed: (sample, error, retryable) => store.patchFailed(runId, sample, error, retryable),
     setStage: (stage, demuxElapsedMs) => store.setStage(runId, stage, demuxElapsedMs),
     remove: () => store.delete(runId),
   };

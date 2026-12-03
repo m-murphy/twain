@@ -38,6 +38,7 @@ describe("pause banner", () => {
   it("falls back to a generic Resume when no reconnect is registered", () => {
     const { paused } = pausedFor("s3");
     expect(pauseBanner(paused, () => undefined)).toEqual({ title: "Paused — s3 needs you to re-authorise.", action: "Resume" });
+    expect(pauseBanner({ providerKind: "presigned" }, () => undefined)).toEqual({ title: "Presigned links expired.", action: "Try again" });
   });
 });
 
