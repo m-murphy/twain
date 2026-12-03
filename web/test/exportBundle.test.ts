@@ -70,6 +70,19 @@ describe("run export bundle builder", () => {
     expect(mem.reads).toEqual(["output:calls.tsv.gz"]);
   });
 
+  it("writes the same qc_summary.tsv bytes for the Drive (compact) and ZIP (all) selections", async () => {
+    const run = fixtureRun();
+    const qcBytes = async (files: RunExportOptions["files"]) => {
+      const entry = build(run, { files, includeManifest: true }, memoryReader(run).reader).find(
+        (e) => e.relativePath === "qc_summary.tsv"
+      )!;
+      return [...(await entry.read())];
+    };
+    const drive = await qcBytes("compact");
+    expect(drive).toEqual([...new TextEncoder().encode(buildQcSummaryTsv(fixtureQc(), run.demuxSummaries))]);
+    expect(drive).toEqual(await qcBytes("all"));
+  });
+
   it("adds calibration.tsv and per-sample evidence only when requested and cached", () => {
     const run = fixtureRun();
     const paths = (r: RunRecord, o: Partial<RunExportOptions>) =>
