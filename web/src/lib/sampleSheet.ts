@@ -200,15 +200,45 @@ function findHeaderRow(rows: string[][]): number {
   return rows.length > 0 && aliasCount(rows[0]!) >= 1 ? 0 : -1;
 }
 
-function parseLongFormat(cells: string[][]): SampleSheetRow[] {
-  const rows = cells.filter((r) => r.some((c) => c.trim().length > 0));
-  if (rows.length === 0) return [];
+const isNonEmptyRow = (r: string[]) => r.some((c) => c.trim().length > 0);
+
+/** Header row (index into the non-empty rows, or -1), its normalised cells, and the sample column. */
+function locateLongHeader(rows: string[][]): { headerIdx: number; head: string[]; iSample: number } {
   const headerIdx = findHeaderRow(rows);
+  const head = headerIdx >= 0 ? rows[headerIdx]!.map(normHeader) : [];
+  const iSample = head.findIndex((c) => SAMPLE_NAMES.has(c));
+  // Headerless sheets and headers without a sample alias both read sample IDs from column 0.
+  return { headerIdx, head, iSample: iSample >= 0 ? iSample : 0 };
+}
+
+export interface SheetLayout {
+  layout: "long" | "grid";
+  /** Raw row index in the cells (title and blank rows included) of a long sheet's header. */
+  headerRowIndex?: number;
+  /** Column holding sample IDs in a long sheet. */
+  sampleColumnIndex?: number;
+}
+
+/**
+ * Describes how `parseSampleSheetRows` reads these cells: a grid plate map, or a long sheet with
+ * its header row (raw index) and sample column.
+ */
+export function describeSheetLayout(cells: string[][]): SheetLayout {
+  if (findGridBlocks(cells).length > 0) return { layout: "grid" };
+  const rows = cells.filter(isNonEmptyRow);
+  if (rows.length === 0) return { layout: "long" };
+  const { headerIdx, iSample } = locateLongHeader(rows);
+  if (headerIdx < 0) return { layout: "long", sampleColumnIndex: iSample };
+  return { layout: "long", headerRowIndex: cells.indexOf(rows[headerIdx]!), sampleColumnIndex: iSample };
+}
+
+function parseLongFormat(cells: string[][]): SampleSheetRow[] {
+  const rows = cells.filter(isNonEmptyRow);
+  if (rows.length === 0) return [];
+  const { headerIdx, head, iSample } = locateLongHeader(rows);
   const hasHeader = headerIdx >= 0;
-  const head = hasHeader ? rows[headerIdx]!.map(normHeader) : [];
   const col = (names: Set<string>) => head.findIndex((c) => names.has(c));
 
-  let iSample = col(SAMPLE_NAMES);
   let iWell = col(WELL_NAMES);
   const iPlate = col(PLATE_NAMES);
   const iRole = col(ROLE_NAMES);
@@ -221,12 +251,9 @@ function parseLongFormat(cells: string[][]): SampleSheetRow[] {
 
   if (!hasHeader) {
     // twain's headerless 2-column `sample<TAB>density` (or `sample<TAB>well`)
-    iSample = 0;
     const second = rows[0]![1];
     if (Number.isFinite(Number(second))) iDensity = 1;
     else if (normalizeWell(second)) iWell = 1;
-  } else if (iSample < 0) {
-    iSample = 0;
   }
 
   const text = (cols: string[], i: number) => (i >= 0 ? cols[i]?.trim() || undefined : undefined);
