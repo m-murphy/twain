@@ -1046,3 +1046,275 @@ describe("cancelling runs", () => {
     expect(await store.get("run_gone")).toBeUndefined();
   });
 });
+
+describe("the persisted queue", () => {
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 5,
+  });
+  const enaPair = (sample: string): MatchedFastqPair => ({ sample, r1: ena(sample, 1), r2: ena(sample, 2), totalBytes: 10, detectedRole: "sample" });
+  const enaJob = (runId: string) => job(runId, { pairs: [enaPair("E1"), enaPair("E2")] });
+
+  /** Takes the next startable job and runs it to completion; returns its run ID, or null when none. */
+  async function drainOne(tab: ReturnType<typeof tabOver>): Promise<string | null> {
+    const next = await tab.controller.next();
+    if (!next) return null;
+    const outcome = next.run({ onProgress: () => {} });
+    await tick();
+    await tick();
+    await tab.runner.calls.at(-1)?.finish();
+    await outcome;
+    return next.runId;
+  }
+
+  it("submitting writes queued checkpoints in order, and a reloaded tab runs them in that order", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const tab1 = tabOver(store, locks);
+    const ids = await tab1.controller.submit([enaJob("run_1"), enaJob("run_2"), enaJob("run_3")]);
+    expect(ids).toEqual(["run_1", "run_2", "run_3"]);
+    expect((await store.list()).map((e) => e.ok && [e.runId, e.checkpoint.status])).toEqual([
+      ["run_1", "queued"],
+      ["run_2", "queued"],
+      ["run_3", "queued"],
+    ]);
+    locks.kill(); // reload before anything started
+
+    const tab2 = tabOver(store, registry.tab());
+    await tab2.controller.recover();
+    expect((await tab2.controller.queue()).map((q) => q.runId)).toEqual(["run_1", "run_2", "run_3"]);
+    const order: Array<string | null> = [];
+    for (let i = 0; i < 4; i++) order.push(await drainOne(tab2));
+    expect(order).toEqual(["run_1", "run_2", "run_3", null]);
+    expect(tab2.runner.calls.map((c) => c.args.resume)).toEqual([undefined, undefined, undefined]);
+    expect(await store.list()).toEqual([]);
+    expect(registry.heldNames()).toEqual([]);
+  });
+
+  it("mints run IDs when the submission has none", async () => {
+    const store = createMemoryCheckpointStore();
+    const tab = tabOver(store, memoryLockRegistry().tab());
+    const { runId: _drop, ...noId } = enaJob("x");
+    const [id] = await tab.controller.submit([noId]);
+    expect(id).toMatch(/^run_\d+_[a-z0-9]+$/);
+    expect(await stored(store, id!)).toMatchObject({ status: "queued", runName: "Run x" });
+  });
+
+  it("runs a job submitted in this tab with its live local files, not a resume", async () => {
+    const store = createMemoryCheckpointStore();
+    const tab = tabOver(store, memoryLockRegistry().tab());
+    const submitted = job("run_live");
+    await tab.controller.submit([submitted]);
+    const next = await tab.controller.next();
+    expect(next).toMatchObject({ runId: "run_live", kind: "new-run" });
+    void next!.run({ onProgress: () => {} });
+    await tick();
+    const args = tab.runner.calls[0]!.args;
+    expect(args.pairs[0]!.r1).toBe(submitted.pairs[0]!.r1);
+    expect(args.panel).toBe(panel);
+    expect(args.resume).toBeUndefined();
+    expect(await stored(store, "run_live")).toMatchObject({ status: "active" });
+  });
+
+  it("two tabs sharing locks never both start the same queued checkpoint", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locksA = registry.tab();
+    const a = tabOver(store, locksA);
+    const b = tabOver(store, registry.tab());
+    await a.controller.submit([enaJob("run_1"), enaJob("run_2")]);
+
+    const [na, nb] = await Promise.all([a.controller.next(), b.controller.next()]);
+    const taken = [na, nb].filter(Boolean);
+    expect(taken.map((t) => t!.runId)).toEqual(["run_1"]);
+    expect(nb).toBeNull();
+    void na!.run({ onProgress: () => {} });
+    await tick();
+    // While A drains, B never takes anything.
+    expect(await b.controller.next()).toBeNull();
+    expect(b.runner.calls).toEqual([]);
+
+    // A's tab closes mid-run: B drains what's still queued, never the run A had started.
+    locksA.kill();
+    expect(await drainOne(b)).toBe("run_2");
+    expect(await b.controller.next()).toBeNull();
+    expect(b.runner.calls.map((c) => c.args.runId)).toEqual(["run_2"]);
+    expect((await b.controller.list()).map((c) => [c.runId, c.state])).toEqual([["run_1", "interrupted"]]);
+  });
+
+  it("after a reload a queued local job waits for the local resume requirement, and the jobs behind it continue", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    await tabOver(store, locks).controller.submit([job("run_local"), enaJob("run_ena")]);
+    locks.kill();
+
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.recover();
+    expect(await drainOne(tab)).toBe("run_ena");
+    expect(await tab.controller.next()).toBeNull();
+    expect(await tab.controller.queue()).toEqual([
+      expect.objectContaining({ runId: "run_local", needsInput: true }),
+    ]);
+    expect(await tab.controller.plan("run_local")).toMatchObject({
+      requirements: [{ kind: "local-reselect", samples: ["S1", "S2"] }],
+    });
+
+    // Re-selecting the files on its card lets it start, still from the queue.
+    const reselected = job("run_local").pairs;
+    const inputs = new Map(reselected.map((p) => [p.sample, { r1: p.r1, r2: p.r2 }]));
+    await tab.controller.requestResume("run_local", { inputs });
+    expect(await tab.controller.queue()).toEqual([expect.objectContaining({ runId: "run_local", needsInput: false })]);
+    const next = await tab.controller.next();
+    expect(next).toMatchObject({ runId: "run_local" });
+    void next!.run({ onProgress: () => {} });
+    await tick();
+    await tick();
+    expect(tab.runner.calls[1]!.args.pairs[0]!.r1).toBe(reselected[0]!.r1);
+    expect(tab.runner.calls[1]!.args.resume).toBeUndefined();
+  });
+
+  it("removing or clearing queued runs deletes their checkpoints", async () => {
+    const store = createMemoryCheckpointStore();
+    const tab = tabOver(store, memoryLockRegistry().tab());
+    await tab.controller.submit([enaJob("run_1"), enaJob("run_2"), enaJob("run_3")]);
+    await tab.controller.removeQueued("run_2");
+    expect((await store.list()).map((e) => e.runId)).toEqual(["run_1", "run_3"]);
+    await tab.controller.clearQueue();
+    expect(await store.list()).toEqual([]);
+    expect(await tab.controller.next()).toBeNull();
+  });
+
+  it("a queued re-call survives a reload and runs; one whose target run was deleted is dropped", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const tab1 = tabOver(store, locks);
+    const kept = await tab1.controller.submitRecall({ targetRunId: "run_old", runName: "Old run", priorId: "prior_1", options: DEFAULT_RUN_OPTIONS });
+    const gone = await tab1.controller.submitRecall({ targetRunId: "run_gone", runName: "Gone run", priorId: null, options: DEFAULT_RUN_OPTIONS });
+    locks.kill();
+
+    const recalled: string[] = [];
+    const tab2 = tabOver(store, registry.tab(), new Set(), {
+      runRecall: async (cp) => {
+        if (cp.targetRunId === "run_gone") throw new RunInputsMissingError("target-run-missing", "gone");
+        recalled.push(`${cp.targetRunId}:${cp.priorId}`);
+        return record(cp.targetRunId);
+      },
+    });
+    await tab2.controller.recover();
+    expect((await tab2.controller.queue()).map((q) => [q.runId, q.checkpoint.job])).toEqual([
+      [kept, "recall"],
+      [gone, "recall"],
+    ]);
+    const first = await tab2.controller.next();
+    expect(first).toMatchObject({ runId: kept, kind: "recall", runName: "Old run" });
+    expect(await first!.run({ onProgress: () => {} })).toEqual({ status: "completed", record: record("run_old") });
+    const second = await tab2.controller.next();
+    expect(await second!.run({ onProgress: () => {} })).toEqual({ status: "skipped", reason: "target-run-missing" });
+    expect(recalled).toEqual(["run_old:prior_1"]);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("interrupted runs are handled before queued ones after a reload", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const tab1 = tabOver(store, locks);
+    await tab1.controller.submit([enaJob("run_first"), enaJob("run_queued")]);
+    const started = await tab1.controller.next();
+    void started!.run({ onProgress: () => {} });
+    await tick();
+    locks.kill();
+
+    const tab2 = tabOver(store, registry.tab());
+    await tab2.controller.recover();
+    expect(await tab2.controller.queueAutoResumes()).toEqual(["run_first"]);
+    expect((await tab2.controller.queue()).map((q) => [q.runId, q.request ?? null])).toEqual([
+      ["run_first", "resume"],
+      ["run_queued", null],
+    ]);
+    expect([await drainOne(tab2), await drainOne(tab2), await drainOne(tab2)]).toEqual(["run_first", "run_queued", null]);
+    expect(tab2.runner.calls.map((c) => c.args.runId)).toEqual(["run_first", "run_queued"]);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("resuming a paused run queues it at the back, and it stays queued across a reload", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const tab1 = tabOver(store, locks);
+    await tab1.controller.submit([enaJob("run_p"), enaJob("run_q")]);
+    const first = await tab1.controller.next();
+    const stopped = first!.run({ onProgress: () => {} });
+    await tick();
+    tab1.runner.calls[0]!.pause();
+    expect(await stopped).toEqual({ status: "paused" });
+
+    await tab1.controller.requestResume("run_p");
+    expect((await store.list()).map((e) => e.ok && [e.runId, e.checkpoint.status])).toEqual([
+      ["run_q", "queued"],
+      ["run_p", "queued"],
+    ]);
+    locks.kill();
+
+    const tab2 = tabOver(store, registry.tab());
+    await tab2.controller.recover();
+    expect([await drainOne(tab2), await drainOne(tab2)]).toEqual(["run_q", "run_p"]);
+  });
+
+  it("Call completed samples now goes ahead of queued jobs", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.submit([job("run_c"), enaJob("run_next")]);
+    const first = await tab.controller.next();
+    const cancelled = first!.run({ onProgress: () => {} });
+    await tick();
+    fs.put("twain-pwa/runs/run_c/evidence/S1.tpe1", new Uint8Array(9));
+    await tab.runner.calls[0]!.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    tab.runner.calls[0]!.fail(abortError());
+    await expect(cancelled).rejects.toThrow();
+
+    tab.controller.requestCallCompleted("run_c");
+    const next = await tab.controller.next();
+    expect(next).toMatchObject({ runId: "run_c", kind: "call-completed" });
+    void next!.run({ onProgress: () => {} });
+    await tick();
+    await tick();
+    expect(tab.runner.calls[1]!.args).toMatchObject({ runId: "run_c", subset: "completed-only" });
+  });
+});
+
+describe("the persisted queue, when a job fails before it starts", () => {
+  it("shows it as interrupted instead of picking it again", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const enaPair = (s: string): MatchedFastqPair => ({
+      sample: s,
+      r1: { kind: "ena", name: `${s}_1.fastq.gz`, url: `https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/${s}/${s}_1.fastq.gz`, runAccession: s, mate: 1, size: 5 },
+      r2: { kind: "ena", name: `${s}_2.fastq.gz`, url: `https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR000/${s}/${s}_2.fastq.gz`, runAccession: s, mate: 2, size: 5 },
+      totalBytes: 10,
+      detectedRole: "sample",
+    });
+    await tabOver(store, locks).controller.submit([job("run_bad", { pairs: [enaPair("E1"), enaPair("E2")] })]);
+    locks.kill();
+    let calls = 0;
+    const tab = tabOver(store, registry.tab(), new Set(), {
+      resolveRun: async () => {
+        if (calls++ > 0) throw new Error("panel catalog unavailable");
+        return { panel, prior: null };
+      },
+    });
+    const next = await tab.controller.next();
+    await expect(next!.run({ onProgress: () => {} })).rejects.toThrow(/catalog/);
+    expect(await tab.controller.next()).toBeNull();
+    expect((await tab.controller.list()).map((c) => c.state)).toEqual(["interrupted"]);
+  });
+});

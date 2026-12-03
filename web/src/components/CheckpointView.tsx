@@ -75,7 +75,10 @@ export function CheckpointView({
   const cp = c.checkpoint;
   const progress = cp ? checkpointProgress(cp) : null;
   const canDiscard = c.state !== "running-elsewhere";
-  const resumable = c.state === "interrupted" || c.state === "paused";
+  // A queued run's card shows what it needs before it can start (after a reload its local files are
+  // gone, credentials died with the tab); it keeps its place in the queue meanwhile.
+  const queued = c.state === "queued";
+  const resumable = c.state === "interrupted" || c.state === "paused" || (queued && cp?.job === "new-run");
 
   useEffect(() => {
     const bump = () => setNetworkTick((t) => t + 1);
@@ -106,7 +109,7 @@ export function CheckpointView({
   const waitingForNetwork = Boolean(plan?.requirements.some((r) => r.kind === "online"));
   const userSteps = plan?.requirements.filter((r) => r.kind !== "online" && r.kind !== "blocked") ?? [];
   const canAct = Boolean(onResume) && resumable && plan !== null && !blocked;
-  const canResume = canAct && userSteps.length === 0;
+  const canResume = canAct && userSteps.length === 0 && !queued;
   const unmet = plan && !blocked ? unmetSteps(plan, card) : [];
   const reconnects = canAct ? userSteps.filter((r): r is ReconnectRequirement => r.kind === "reconnect") : [];
   const localStep = canAct
@@ -197,7 +200,11 @@ export function CheckpointView({
           </div>
         )}
         {cp?.job === "recall" && <div style={{ fontSize: 13 }}>Re-call of a saved run.</div>}
-        <div style={{ fontSize: 13, color: "var(--fg-2)" }}>{explanation(c)}</div>
+        <div style={{ fontSize: 13, color: "var(--fg-2)" }}>
+          {queued && userSteps.length > 0
+            ? "Queued. It can't start until you do the steps below; the runs behind it go first."
+            : explanation(c)}
+        </div>
         {blocked && blocked.kind === "blocked" && cp && (
           <div className="alert-banner err">Can't resume: {blockedMessage(blocked.reason, cp)}. You can only discard it.</div>
         )}

@@ -157,7 +157,10 @@ export function Sidebar({
               key={q.queueId}
               className="nav-item"
               style={{ cursor: "pointer" }}
-              onClick={() => onNavigate({ kind: "running" })}
+              title={q.needsInput ? `${q.runName} (Queued, needs you to resume it)` : `${q.runName} (Queued)`}
+              onClick={() =>
+                onNavigate(q.needsInput && q.runId ? { kind: "checkpoint", runId: q.runId } : { kind: "running" })
+              }
             >
               <span className="nav-item-main">
                 <Clock size={12} style={{ color: "var(--fg-3)", flexShrink: 0 }} />
@@ -166,7 +169,7 @@ export function Sidebar({
                 </span>
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                <span className="nav-meta">queued</span>
+                <span className="nav-meta">{q.needsInput ? "Queued · needs you" : "Queued"}</span>
                 <button
                   type="button"
                   className="btn ghost sm"

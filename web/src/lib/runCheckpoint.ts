@@ -22,6 +22,11 @@ import { redactUrlForDisplay } from "./remote/presignedLinkStore";
 
 export const CHECKPOINT_VERSION = 1;
 
+/** A fresh run ID. Minted when a job is submitted, so its checkpoint and its run record share it. */
+export function newRunId(): string {
+  return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 export type CheckpointStatus = "queued" | "active" | "paused";
 export type CheckpointStage = "demux" | "pass2";
 

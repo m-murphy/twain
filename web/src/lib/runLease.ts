@@ -5,7 +5,7 @@
  */
 
 export const RUN_LEASE_PREFIX = "twain-run:";
-/** Held by the tab that drains persisted queued checkpoints (ticket 11). */
+/** Held by the tab that drains persisted queued checkpoints, so two tabs never drain the same queue. */
 export const QUEUE_OWNER_LOCK = "twain-queue-owner";
 export const HEARTBEAT_INTERVAL_MS = 10_000;
 export const HEARTBEAT_STALE_MS = 45_000;
@@ -43,6 +43,11 @@ export interface RunLeases {
   heldHere(): ReadonlySet<string>;
   /** Run IDs held by any tab, this one included; `null` without Web Locks (use heartbeats). */
   heldAnywhere(): Promise<ReadonlySet<string> | null>;
+  /**
+   * Takes `twain-queue-owner` and returns its release, or `null` when another tab holds it. Without
+   * Web Locks every tab owns its queue (run leases' heartbeats still keep two tabs off one run).
+   */
+  acquireQueueOwner(): Promise<(() => void) | null>;
 }
 
 export interface RunLeasesDeps {
@@ -66,18 +71,24 @@ export function createRunLeases(deps: RunLeasesDeps): RunLeases {
   const clearIv = deps.clearInterval ?? ((id) => globalThis.clearInterval(id as ReturnType<typeof setInterval>));
   const locks = deps.locks;
 
-  const acquireLock = async (runId: string): Promise<() => void> => {
+  /** Holds the Web Lock `name` until the returned function is called; `null` when it's taken. */
+  const tryLock = async (name: string): Promise<(() => void) | null> => {
     let unlock!: () => void;
     const holding = new Promise<void>((r) => (unlock = r));
     const granted = await new Promise<boolean>((resolve, reject) => {
       locks!
-        .request(RUN_LEASE_PREFIX + runId, { mode: "exclusive", ifAvailable: true }, async (lock) => {
+        .request(name, { mode: "exclusive", ifAvailable: true }, async (lock) => {
           resolve(lock !== null);
           if (lock) await holding;
         })
         .catch(reject);
     });
-    if (!granted) throw new LeaseHeldError(runId);
+    return granted ? unlock : null;
+  };
+
+  const acquireLock = async (runId: string): Promise<() => void> => {
+    const unlock = await tryLock(RUN_LEASE_PREFIX + runId);
+    if (!unlock) throw new LeaseHeldError(runId);
     return unlock;
   };
 
@@ -113,5 +124,6 @@ export function createRunLeases(deps: RunLeasesDeps): RunLeases {
       }
       return ids;
     },
+    acquireQueueOwner: () => (locks ? tryLock(QUEUE_OWNER_LOCK) : Promise.resolve(() => {})),
   };
 }

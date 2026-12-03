@@ -619,6 +619,10 @@ export interface MatchedFastqPair {
 
 export interface QueuedRunSummary {
   queueId: string;
+  /** The queued checkpoint's run ID (its resume card's route). */
+  runId?: string;
+  /** It waits for the user on its resume card; the runs behind it go first. */
+  needsInput?: boolean;
   kind: "new-run" | "recall";
   runName: string;
   sampleCount: number;

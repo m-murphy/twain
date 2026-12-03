@@ -493,10 +493,7 @@ function canonicalDensities(meta: Record<string, SampleMeta>): string | null {
   return rows.length > 0 ? rows.join("\n") + "\n" : null;
 }
 
-/** A fresh run ID. The app mints it when a job is submitted so a checkpoint and its run record share it. */
-export function newRunId(): string {
-  return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-}
+export { newRunId } from "../lib/runCheckpoint";
 
 export interface ExecuteNewRunArgs {
   /** Minted by the caller (`newRunId()`); the saved record and every OPFS path use it. */

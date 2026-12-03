@@ -11,12 +11,18 @@ import { RunProgressView } from "./components/RunProgressView";
 import { CheckpointView } from "./components/CheckpointView";
 import { CancelChoice } from "./components/CancelChoice";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
-import { compilePriorFromRuns, executeNewRun, executeRecallRun, newRunId, type PausedState } from "./engine/runner";
+import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
 import { calledCompletedMessage, cancelledMessage, type CancelChoice as CancelChoiceKind } from "./lib/runCancel";
-import { createRunController, RunInputsMissingError, type ResumeBindings } from "./lib/runController";
+import {
+  createRunController,
+  RunInputsMissingError,
+  type QueuedRun,
+  type QueueEntry,
+  type ResumeBindings,
+} from "./lib/runController";
 import type { LocalFolderSelection } from "./lib/localFolder";
 import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
 import { installLeaveGuard } from "./lib/runPause";
@@ -100,48 +106,6 @@ import type {
   SampleRole,
   SampleSheetSourceRef,
 } from "./types";
-
-type QueuedJob =
-  | {
-      queueId: string;
-      kind: "new-run";
-      /** Minted at submit, so the run's checkpoint and record share it. */
-      runId: string;
-      runName: string;
-      pairs: MatchedFastqPair[];
-      panel: MergedPanelPayload;
-      prior: PriorDbRecord | null;
-      sampleMeta: Record<string, SampleMeta>;
-      sampleSheetSources?: SampleSheetSourceRef[];
-      options: RunOptions;
-      /** Memory only: the staged folder's handle, stored with the checkpoint when the run starts. */
-      localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
-    }
-  | {
-      queueId: string;
-      kind: "recall";
-      runId: string;
-      runName: string;
-      sampleCount: number;
-      panelLabel: string;
-      priorId: string | null;
-      priorLabel: string;
-      options: RunOptions;
-    }
-  | {
-      queueId: string;
-      /** A checkpoint continuing in this tab (startup recovery, or the resume card). */
-      kind: "resume";
-      runId: string;
-      runName: string;
-      sampleCount: number;
-      panelLabel: string;
-      priorLabel: string;
-      /** What the user supplied on the resume card (reconnected providers, live inputs). */
-      bindings?: ResumeBindings;
-      /** Cancel -> Call completed samples now: Pass 2 over the finished samples only. */
-      callCompleted?: true;
-    };
 
 function getInitialTheme(): "light" | "dark" {
   const saved = localStorage.getItem("twain-theme");
@@ -246,7 +210,8 @@ export function App() {
   const runView = navState.runView;
 
   const [activeRun, setActiveRun] = useState<ActiveRunProgress | null>(null);
-  const [queue, setQueue] = useState<QueuedJob[]>([]);
+  /** Jobs waiting their turn (queued checkpoints and this session's requests), in order. */
+  const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [drainTick, setDrainTick] = useState(0);
   const [storageInfo, setStorageInfo] = useState<TwainStorageBreakdown>({
     outputsBytes: 0,
@@ -304,6 +269,20 @@ export function App() {
           if (!prior) throw new RunInputsMissingError("prior-missing", `Prior '${ref.name}' is no longer in local storage.`);
           return { panel, prior };
         },
+        runRecall: async (cp, hooks) => {
+          const run = runsRef.current.find((r) => r.id === cp.targetRunId);
+          if (!run) throw new RunInputsMissingError("target-run-missing", `Run '${cp.runName}' was deleted.`);
+          let panel: MergedPanelPayload;
+          if (run.panel.isCustom) {
+            const found = customPanelsRef.current.find((c) => c.id === run.panel.id);
+            if (!found) throw new Error(`Custom panel '${run.panel.label}' is no longer in local storage.`);
+            panel = buildCustomPanelPayload(found);
+          } else {
+            panel = resolvePresetPanel(run.panel.id);
+          }
+          const prior = cp.priorId ? priorsRef.current.find((p) => p.id === cp.priorId) ?? null : null;
+          return executeRecallRun({ run, panel, prior, options: cp.options, signal: hooks.signal, onProgress: hooks.onProgress });
+        },
       }),
     []
   );
@@ -335,7 +314,10 @@ export function App() {
   const routeRef = useRef<AppRoute>(route);
   const navStateRef = useRef<AppUrlState>(navState);
   const historyDepthRef = useRef<number>(historyDepth);
+  /** Jobs in the queue that can start (the ones waiting for the user don't count). */
   const queueLenRef = useRef(0);
+  /** False until startup recovery has run, so nothing drains before interrupted runs are handled. */
+  const drainReadyRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
   const updateSWRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
@@ -347,7 +329,7 @@ export function App() {
   routeRef.current = route;
   navStateRef.current = navState;
   historyDepthRef.current = historyDepth;
-  queueLenRef.current = queue.length;
+  queueLenRef.current = queue.filter((e) => !e.needsInput).length;
 
   const commitNav = useCallback(
     (next: AppUrlState, mode: "push" | "replace" | "none" = "push") => {
@@ -438,7 +420,9 @@ export function App() {
 
   const refreshCheckpoints = useCallback(async () => {
     try {
-      setCheckpoints(await controller.list());
+      const [listed, queued] = await Promise.all([controller.list(), controller.queue()]);
+      setCheckpoints(listed);
+      setQueue(queued);
     } catch {
       // IndexedDB unavailable; nothing to show
     }
@@ -555,35 +539,29 @@ export function App() {
         setCheckpoints(recovered);
         setCheckpointsReady(true);
         // Interrupted runs that need nothing from the user continue one at a time, oldest first,
-        // ahead of anything queued since.
-        const autoIds = await controller.autoResumable().catch(() => [] as string[]);
-        const resumeJobs = autoIds.flatMap((runId, idx): QueuedJob[] => {
-          const cp = recovered.find((c) => c.runId === runId)?.checkpoint;
-          if (cp?.job !== "new-run") return [];
-          return [
-            {
-              queueId: `resume_${Date.now()}_${idx}`,
-              kind: "resume",
-              runId,
-              runName: cp.runName,
-              sampleCount: cp.pairs.length,
-              panelLabel: cp.panel.label,
-              priorLabel: cp.prior ? cp.prior.name : "No prior",
-            },
-          ];
-        });
-        if (resumeJobs.length > 0) {
-          setQueue((prev) => [...resumeJobs, ...prev]);
+        // ahead of the queued runs; then the queue drains in its saved order.
+        const autoIds = await controller.queueAutoResumes().catch(() => [] as string[]);
+        if (autoIds.length > 0) {
+          const name = recovered.find((c) => c.runId === autoIds[0])?.checkpoint?.runName ?? autoIds[0];
           notify(
-            resumeJobs.length === 1
-              ? `Resuming ${resumeJobs[0]!.runName}, which was interrupted`
-              : `Resuming ${resumeJobs.length} interrupted runs, one at a time`
+            autoIds.length === 1
+              ? `Resuming ${name}, which was interrupted`
+              : `Resuming ${autoIds.length} interrupted runs, one at a time`
           );
         }
+        const queued = await controller.queue().catch(() => [] as QueueEntry[]);
+        setQueue(queued);
+        const startsNow = queued.some((e) => !e.needsInput);
+        drainReadyRef.current = true;
+        setDrainTick((t) => t + 1);
         const current = parseAppLocation(window.location.hash, window.history.state);
         const latest: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
-        if (resumeJobs.length > 0 && (!current.hasExplicitHash || current.state.route.kind === "running")) {
+        const waitingFirst = queued.find((e) => e.needsInput);
+        if (startsNow && (!current.hasExplicitHash || current.state.route.kind === "running")) {
           navigateRoute({ kind: "running" }, "replace");
+        } else if (waitingFirst && (!current.hasExplicitHash || current.state.route.kind === "running")) {
+          // Nothing can start until the user acts: open the first queued run that needs them.
+          navigateRoute({ kind: "checkpoint", runId: waitingFirst.runId }, "replace");
         } else if (!current.hasExplicitHash) {
           const defaultRoute: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
           navigateRoute(defaultRoute, "replace");
@@ -608,6 +586,8 @@ export function App() {
         await refreshStorage(r, p);
       } catch (err) {
         notify(err instanceof Error ? err.message : "Failed to initialize local storage");
+        drainReadyRef.current = true;
+        setDrainTick((t) => t + 1);
       }
     })();
 
@@ -705,6 +685,24 @@ export function App() {
     };
   }, [watchingElsewhere, refreshCheckpoints]);
 
+  // Queued runs this tab isn't draining (another tab owns the queue, or held it when we looked):
+  // look again on focus, on visibility and every 15 s, so the queue moves on when that tab closes.
+  const queueIdle = !activeRun && queue.some((e) => !e.needsInput);
+  useEffect(() => {
+    if (!queueIdle) return;
+    const recheck = () => {
+      if (document.visibilityState === "visible" && !runningRef.current) setDrainTick((t) => t + 1);
+    };
+    const id = window.setInterval(recheck, LEASE_RECHECK_MS);
+    document.addEventListener("visibilitychange", recheck);
+    window.addEventListener("focus", recheck);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", recheck);
+      window.removeEventListener("focus", recheck);
+    };
+  }, [queueIdle]);
+
   const resolvePanelForRun = useCallback(
     (run: RunRecord): MergedPanelPayload => {
       if (run.panel.isCustom) {
@@ -719,19 +717,37 @@ export function App() {
     [customPanels]
   );
 
-  // FIFO Queue Drainer: executes exactly one worker pool at a time so peak WASM RAM stays flat.
+  // FIFO Queue Drainer: executes exactly one worker pool at a time so peak WASM RAM stays flat. The
+  // controller picks the job (under the `twain-queue-owner` lock, skipping ones that wait for the
+  // user); this effect wires it to the UI.
   useEffect(() => {
-    if (runningRef.current || queue.length === 0) return;
-
-    const job = queue[0]!;
+    if (!drainReadyRef.current || runningRef.current) return;
     runningRef.current = true;
-    setQueue((prev) => prev.slice(1));
+    void (async () => {
+      let job: QueuedRun | null = null;
+      try {
+        job = await controller.next();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Couldn't read the run queue");
+      }
+      if (!job) {
+        runningRef.current = false;
+        void refreshCheckpoints();
+        return;
+      }
+      await runQueuedJob(job);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drainTick, controller]);
 
+  const runQueuedJob = async (job: QueuedRun) => {
+    void refreshCheckpoints();
     const ac = new AbortController();
     abortRef.current = ac;
     const stop = new AbortController();
-    if (job.kind !== "recall") currentJobRef.current = { runId: job.runId, runName: job.runName };
-    if (job.kind === "new-run" || (job.kind === "resume" && !job.callCompleted)) {
+    const checkpointed = job.kind !== "recall";
+    if (checkpointed) currentJobRef.current = { runId: job.runId, runName: job.runName };
+    if (job.kind === "new-run" || job.kind === "resume") {
       stopRef.current = stop;
       setPausable(true);
     }
@@ -748,16 +764,14 @@ export function App() {
       setPausedRun(p);
     };
 
-    const finishNewRun = async (record: RunRecord, message?: string) => {
-      const nextRuns = [record, ...runsRef.current.filter((r) => r.id !== record.id)];
+    const finishRun = async (record: RunRecord, message: string) => {
+      // A re-call keeps the run's place in the list; a new run goes first.
+      const nextRuns = runsRef.current.some((r) => r.id === record.id) && job.kind === "recall"
+        ? runsRef.current.map((r) => (r.id === record.id ? record : r))
+        : [record, ...runsRef.current.filter((r) => r.id !== record.id)];
       setRuns(nextRuns);
       await refreshStorage(nextRuns);
-      const failed = record.failedSamples?.length ?? 0;
-      notify(
-        message ?? (failed > 0
-          ? `${record.name} complete (${record.sampleNames.length} samples; ${failed} failed to download: ${record.failedSamples![0]!.error})`
-          : `${record.name} complete (${record.sampleNames.length} samples)`)
-      );
+      notify(message);
       if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
         commitNav(
           { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
@@ -765,138 +779,95 @@ export function App() {
         );
       }
     };
+    const completeMessage = (record: RunRecord) => {
+      const failed = record.failedSamples?.length ?? 0;
+      return failed > 0
+        ? `${record.name} complete (${record.sampleNames.length} samples; ${failed} failed to download: ${record.failedSamples![0]!.error})`
+        : `${record.name} complete (${record.sampleNames.length} samples)`;
+    };
 
-    void (async () => {
-      try {
-        if (job.kind === "resume" && job.callCompleted) {
-          const outcome = await controller.callCompleted(job.runId, {
-            signal: ac.signal,
-            onProgress: (p) => setActiveRun(p),
-          });
-          if (outcome.status === "completed") await finishNewRun(outcome.record, calledCompletedMessage(outcome.record));
-          else notify(`Discarded ${job.runName}: none of its finished samples' evidence was left on this device.`);
-        } else if (job.kind === "resume") {
-          const outcome = await controller.resume(
-            job.runId,
-            {
-              signal: ac.signal,
-              stopSignal: stop.signal,
-              onProgress: (p) => setActiveRun(p),
-              onPause,
-              onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
-            },
-            job.bindings
-          );
-          if (outcome.status === "completed") {
-            await finishNewRun(outcome.record);
-          } else if (outcome.status === "paused") {
-            onPaused();
+    try {
+      const outcome = await job.run({
+        signal: ac.signal,
+        stopSignal: stop.signal,
+        onProgress: (p) => setActiveRun(p),
+        onPause,
+        onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
+      });
+      switch (outcome.status) {
+        case "completed":
+          if (job.kind === "recall") {
+            const prior = outcome.record.prior;
+            await finishRun(outcome.record, `Re-called ${outcome.record.name} (${prior ? prior.name : "neutral prior"})`);
           } else {
-            const first = outcome.unmet[0];
-            const cp = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
-            notify(
-              first?.kind === "blocked" && cp
-                ? `${job.runName}: Can't resume: ${blockedMessage(first.reason, cp)}`
-                : `${job.runName} needs you to resume it: ${first ? requirementMessage(first) : "open it from the sidebar"}`
+            await finishRun(
+              outcome.record,
+              job.kind === "call-completed" ? calledCompletedMessage(outcome.record) : completeMessage(outcome.record)
             );
-            if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
-              navigateRoute({ kind: "checkpoint", runId: job.runId }, "replace");
-            }
           }
-        } else if (job.kind === "new-run") {
-          const outcome = await controller.startNewRun(
-            {
-              runId: job.runId,
-              runName: job.runName,
-              pairs: job.pairs,
-              panel: job.panel,
-              prior: job.prior,
-              sampleMeta: job.sampleMeta,
-              sampleSheetSources: job.sampleSheetSources,
-              options: job.options,
-              localFolder: job.localFolder,
-            },
-            { signal: ac.signal, stopSignal: stop.signal, onProgress: (p) => setActiveRun(p), onPause }
-          );
-          if (outcome.status === "completed") await finishNewRun(outcome.record);
-          else onPaused();
-        } else {
-          const targetRun = runsRef.current.find((r) => r.id === job.runId);
-          if (!targetRun) {
-            notify(`Skipped queued re-call — run '${job.runName}' was deleted`);
-            return;
-          }
-          const panel = resolvePanelForRun(targetRun);
-          const prior = job.priorId ? priorsRef.current.find((p) => p.id === job.priorId) ?? null : null;
-          const updated = await executeRecallRun({
-            run: targetRun,
-            panel,
-            prior,
-            options: job.options,
-            signal: ac.signal,
-            onProgress: (p) => setActiveRun(p),
-          });
-          setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          break;
+        case "paused":
+          onPaused();
+          break;
+        case "discarded":
+          notify(`Discarded ${job.runName}: none of its finished samples' evidence was left on this device.`);
           await refreshStorage();
-          notify(`Re-called ${updated.name} (${prior ? prior.name : "neutral prior"})`);
-          if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
-            commitNav(
-              { route: { kind: "run", runId: updated.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
-              "replace"
-            );
-          }
-        }
-      } catch (err) {
-        if (isAbortError(err) && job.kind === "recall") {
-          notify(`Cancelled ${job.runName}`);
-        } else if (isAbortError(err)) {
-          // Finished samples wait in a paused checkpoint for the choice; with none, nothing is asked.
-          const choice = cancelChoicesRef.current.get(job.runId) ?? "discard";
-          const completed = await controller.completedCount(job.runId).catch(() => 0);
-          if (choice === "call-completed" && completed > 0) {
-            setQueue((prev) => [
-              {
-                queueId: `call_${Date.now()}`,
-                kind: "resume",
-                runId: job.runId,
-                runName: job.runName,
-                sampleCount: completed,
-                panelLabel: job.kind === "new-run" ? job.panel.selection.label : job.panelLabel,
-                priorLabel: job.kind === "new-run" ? (job.prior ? job.prior.name : "No prior") : job.priorLabel,
-                callCompleted: true,
-              },
-              ...prev,
-            ]);
-          } else {
-            await controller.discard(job.runId).catch(() => {});
-            await refreshStorage();
-          }
+          break;
+        case "skipped":
+          if (outcome.reason === "target-run-missing") notify(`Skipped queued re-call — run '${job.runName}' was deleted`);
+          break;
+        case "needs-input": {
+          const first = outcome.unmet[0];
+          const cp = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
           notify(
-            pausedNow
-              ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow, choice, completed })
-              : cancelledMessage({ runName: job.runName, choice, completed })
+            first?.kind === "blocked" && cp
+              ? `${job.runName}: Can't resume: ${blockedMessage(first.reason, cp)}`
+              : `${job.runName} needs you to resume it: ${first ? requirementMessage(first) : "open it from the sidebar"}`
           );
-        } else {
-          notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
+          if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+            navigateRoute({ kind: "checkpoint", runId: job.runId }, "replace");
+          }
+          break;
         }
-      } finally {
-        if (job.kind !== "recall") cancelChoicesRef.current.delete(job.runId);
-        currentJobRef.current = null;
-        setCancelPrompt(null);
-        abortRef.current = null;
-        stopRef.current = null;
-        setPausable(false);
-        setPausing(false);
-        setPausedRun(null);
-        setWaitingRun(null);
-        runningRef.current = false;
-        setActiveRun(null);
-        setDrainTick((t) => t + 1);
-        // A failed run keeps its checkpoint and now shows as interrupted.
-        void refreshCheckpoints();
       }
-    })();
-  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, refreshCheckpoints, notify, commitNav, navigateRoute, controller]);
+    } catch (err) {
+      if (isAbortError(err) && !checkpointed) {
+        notify(`Cancelled ${job.runName}`);
+      } else if (isAbortError(err)) {
+        // Finished samples wait in a paused checkpoint for the choice; with none, nothing is asked.
+        const choice = cancelChoicesRef.current.get(job.runId) ?? "discard";
+        const completed = await controller.completedCount(job.runId).catch(() => 0);
+        if (choice === "call-completed" && completed > 0) {
+          controller.requestCallCompleted(job.runId);
+        } else {
+          await controller.discard(job.runId).catch(() => {});
+          await refreshStorage();
+        }
+        notify(
+          pausedNow
+            ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow, choice, completed })
+            : cancelledMessage({ runName: job.runName, choice, completed })
+        );
+      } else {
+        notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
+      }
+    } finally {
+      if (checkpointed) cancelChoicesRef.current.delete(job.runId);
+      currentJobRef.current = null;
+      setCancelPrompt(null);
+      abortRef.current = null;
+      stopRef.current = null;
+      setPausable(false);
+      setPausing(false);
+      setPausedRun(null);
+      setWaitingRun(null);
+      runningRef.current = false;
+      setActiveRun(null);
+      setDrainTick((t) => t + 1);
+      // A failed run keeps its checkpoint and now shows as interrupted.
+      void refreshCheckpoints();
+    }
+  };
 
   /** Cancel: asks first when the executing run has finished samples, otherwise cancels at once. */
   const handleCancelRun = useCallback(async () => {
@@ -926,44 +897,44 @@ export function App() {
   const executingHere = activeRun !== null;
   useEffect(() => (executingHere ? installLeaveGuard(window) : undefined), [executingHere]);
 
+  const startableCount = queue.filter((e) => !e.needsInput).length;
   // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
   useEffect(() => {
-    if (route.kind === "running" && !activeRun && queue.length === 0 && !runningRef.current) {
+    if (route.kind === "running" && !activeRun && startableCount === 0 && !runningRef.current) {
       navigateRoute(runs[0] ? { kind: "run", runId: runs[0].id } : { kind: "new-run" }, "replace");
     }
-  }, [route.kind, activeRun, queue.length, runs, navigateRoute]);
+  }, [route.kind, activeRun, startableCount, runs, navigateRoute]);
 
   const queuedSummaries: QueuedRunSummary[] = useMemo(
     () =>
-      queue.map((j) =>
-        j.kind === "new-run"
-          ? {
-              queueId: j.queueId,
-              kind: "new-run",
-              runName: j.runName,
-              sampleCount: j.pairs.length,
-              panelLabel: j.panel.selection.label,
-              priorLabel: j.prior ? j.prior.name : "No prior",
-            }
-          : j.kind === "resume"
-          ? {
-              queueId: j.queueId,
-              kind: "new-run",
-              runName: `${j.runName} (${j.callCompleted ? "call completed samples" : "resume"})`,
-              sampleCount: j.sampleCount,
-              panelLabel: j.panelLabel,
-              priorLabel: j.priorLabel,
-            }
-          : {
-              queueId: j.queueId,
-              kind: "recall",
-              runName: j.runName,
-              sampleCount: j.sampleCount,
-              panelLabel: j.panelLabel,
-              priorLabel: j.priorLabel,
-            }
-      ),
-    [queue]
+      queue.map((e): QueuedRunSummary => {
+        const cp = e.checkpoint;
+        if (cp.job === "recall") {
+          const target = runs.find((r) => r.id === cp.targetRunId);
+          return {
+            queueId: e.runId,
+            runId: e.runId,
+            kind: "recall",
+            runName: cp.runName,
+            sampleCount: target?.sampleNames.length ?? 0,
+            panelLabel: target?.panel.label ?? "",
+            priorLabel: cp.priorId ? priors.find((p) => p.id === cp.priorId)?.name ?? "Prior" : "No prior",
+            needsInput: e.needsInput,
+          };
+        }
+        const suffix = e.request === "call-completed" ? " (call completed samples)" : e.request === "resume" ? " (resume)" : "";
+        return {
+          queueId: e.runId,
+          runId: e.runId,
+          kind: "new-run",
+          runName: `${cp.runName}${suffix}`,
+          sampleCount: e.request === "call-completed" ? Object.keys(cp.completed).length : cp.pairs.length,
+          panelLabel: cp.panel.label,
+          priorLabel: cp.prior ? cp.prior.name : "No prior",
+          needsInput: e.needsInput,
+        };
+      }),
+    [queue, runs, priors]
   );
 
   const handleUploadPrior = useCallback(
@@ -1094,24 +1065,36 @@ export function App() {
     [notify]
   );
 
+  /** After the queue changed: list it again, then let the drainer look for a job to start. */
+  const kickQueue = useCallback(async () => {
+    await refreshCheckpoints();
+    setDrainTick((t) => t + 1);
+  }, [refreshCheckpoints]);
+
   const handleEnqueueRuns = useCallback(
-    (submissions: RunSubmission[]) => {
+    async (submissions: RunSubmission[]) => {
       if (submissions.length === 0) return;
       const willQueue = Boolean(activeRun || runningRef.current);
-      const jobs: QueuedJob[] = submissions.map((s, idx) => ({
-        queueId: `q_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-        kind: "new-run",
-        runId: newRunId(),
-        runName: s.runName,
-        pairs: s.pairs,
-        panel: s.panel,
-        prior: s.prior,
-        sampleMeta: s.sampleMeta,
-        sampleSheetSources: s.sampleSheetSources,
-        options: s.options,
-        ...(s.localFolder ? { localFolder: s.localFolder } : {}),
-      }));
-      setQueue((prev) => [...prev, ...jobs]);
+      try {
+        // Each run is saved as a queued checkpoint (in order) before anything starts, so the batch
+        // survives a reload; the staged files stay in this tab's memory.
+        await controller.submit(
+          submissions.map((s) => ({
+            runName: s.runName,
+            pairs: s.pairs,
+            panel: s.panel,
+            prior: s.prior,
+            sampleMeta: s.sampleMeta,
+            sampleSheetSources: s.sampleSheetSources,
+            options: s.options,
+            ...(s.localFolder ? { localFolder: s.localFolder } : {}),
+          }))
+        );
+      } catch (err) {
+        notify(err instanceof Error ? `Couldn't queue the run: ${err.message}` : "Couldn't queue the run");
+        return;
+      }
+      await kickQueue();
       if (willQueue) {
         notify(
           submissions.length === 1
@@ -1125,46 +1108,44 @@ export function App() {
         navigateRoute({ kind: "running" }, "push");
       }
     },
-    [activeRun, notify, navigateRoute]
+    [activeRun, notify, navigateRoute, controller, kickQueue]
   );
 
   const handleEnqueueRecall = useCallback(
-    (run: RunRecord, priorId: string | null, options: RunOptions) => {
+    async (run: RunRecord, priorId: string | null, options: RunOptions) => {
       const willQueue = Boolean(activeRun || runningRef.current);
-      const priorName = priorId ? priorsRef.current.find((p) => p.id === priorId)?.name ?? "Prior" : "No prior";
-      const job: QueuedJob = {
-        queueId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        kind: "recall",
-        runId: run.id,
-        runName: run.name,
-        sampleCount: run.sampleNames.length,
-        panelLabel: run.panel.label,
-        priorId,
-        priorLabel: priorName,
-        options,
-      };
-      setQueue((prev) => [...prev, job]);
+      try {
+        await controller.submitRecall({ targetRunId: run.id, runName: run.name, priorId, options });
+      } catch (err) {
+        notify(err instanceof Error ? `Couldn't queue the re-call: ${err.message}` : "Couldn't queue the re-call");
+        return;
+      }
+      await kickQueue();
       if (willQueue) {
         notify(`Queued re-call for ${run.name}`);
       } else {
         navigateRoute({ kind: "running" }, "push");
       }
     },
-    [activeRun, priors, notify, navigateRoute]
+    [activeRun, notify, navigateRoute, controller, kickQueue]
   );
 
   const handleRemoveQueued = useCallback(
-    (queueId: string) => {
-      setQueue((prev) => prev.filter((j) => j.queueId !== queueId));
+    async (queueId: string) => {
+      await controller.removeQueued(queueId).catch(() => {});
+      await refreshCheckpoints();
+      await refreshStorage();
       notify("Removed from queue");
     },
-    [notify]
+    [notify, controller, refreshCheckpoints, refreshStorage]
   );
 
-  const handleClearQueue = useCallback(() => {
-    setQueue([]);
+  const handleClearQueue = useCallback(async () => {
+    await controller.clearQueue().catch(() => {});
+    await refreshCheckpoints();
+    await refreshStorage();
     notify("Cleared queued runs");
-  }, [notify]);
+  }, [notify, controller, refreshCheckpoints, refreshStorage]);
 
   const handleAttachPlateMap = useCallback(
     async (run: RunRecord, file: File) => {
@@ -1253,9 +1234,8 @@ export function App() {
       const updated: RunRecord = { ...target, name };
       await saveRun(updated);
       setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
-      setQueue((prev) =>
-        prev.map((j) => (j.kind === "recall" && j.runId === runId ? { ...j, runName: name } : j))
-      );
+      await controller.renameRecallsOf(runId, name).catch(() => {});
+      void refreshCheckpoints();
       notify(`Renamed run to ${name}`);
     },
     [notify]
@@ -1273,7 +1253,8 @@ export function App() {
     async (runId: string) => {
       await deleteRunRecord(runId);
       await deleteRunFiles(runId);
-      setQueue((prev) => prev.filter((j) => j.kind !== "recall" || j.runId !== runId));
+      await controller.dropRecallsOf(runId).catch(() => {});
+      void refreshCheckpoints();
       const nextRuns = runsRef.current.filter((r) => r.id !== runId);
       setRuns(nextRuns);
       if (route.kind === "run" && route.runId === runId) {
@@ -1342,58 +1323,31 @@ export function App() {
     [checkpoints, controller, refreshCheckpoints, refreshStorage, notify]
   );
 
-  /** Queues a checkpoint to continue in this tab (the controller verifies and plans it first). */
+  /**
+   * The resume card's action: a paused or interrupted checkpoint joins the back of the queue; a
+   * queued one keeps its place and can now start. The controller verifies and plans it first.
+   */
   const handleResumeCheckpoint = useCallback(
-    (runId: string, bindings?: ResumeBindings) => {
+    async (runId: string, bindings?: ResumeBindings) => {
       const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
       if (cp?.job !== "new-run") return;
-      setQueue((prev) =>
-        prev.some((j) => j.kind === "resume" && j.runId === runId)
-          ? prev
-          : [
-              ...prev,
-              {
-                queueId: `resume_${Date.now()}`,
-                kind: "resume",
-                runId,
-                runName: cp.runName,
-                sampleCount: cp.pairs.length,
-                panelLabel: cp.panel.label,
-                priorLabel: cp.prior ? cp.prior.name : "No prior",
-                ...(bindings ? { bindings } : {}),
-              },
-            ]
-      );
+      await controller.requestResume(runId, bindings).catch((err) => notify(err instanceof Error ? err.message : String(err)));
+      await kickQueue();
       navigateRoute({ kind: "running" });
     },
-    [checkpoints, navigateRoute]
+    [checkpoints, controller, kickQueue, navigateRoute, notify]
   );
 
-  /** Cancel on a paused or interrupted card -> Call completed samples now: queued like a resume. */
+  /** Cancel on a paused or interrupted card -> Call completed samples now, ahead of the queue. */
   const handleCallCompletedCheckpoint = useCallback(
-    (runId: string) => {
+    async (runId: string) => {
       const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
       if (cp?.job !== "new-run") return;
-      setQueue((prev) =>
-        prev.some((j) => j.kind === "resume" && j.runId === runId)
-          ? prev
-          : [
-              ...prev,
-              {
-                queueId: `call_${Date.now()}`,
-                kind: "resume",
-                runId,
-                runName: cp.runName,
-                sampleCount: Object.keys(cp.completed).length,
-                panelLabel: cp.panel.label,
-                priorLabel: cp.prior ? cp.prior.name : "No prior",
-                callCompleted: true,
-              },
-            ]
-      );
+      controller.requestCallCompleted(runId);
+      await kickQueue();
       navigateRoute({ kind: "running" });
     },
-    [checkpoints, navigateRoute]
+    [checkpoints, controller, kickQueue, navigateRoute]
   );
 
   const handleRunImported = useCallback(
@@ -1431,6 +1385,7 @@ export function App() {
   }, [notify, refreshStorage, navigateRoute]);
 
   const handleClearAllData = useCallback(async () => {
+    await controller.clearQueue().catch(() => {});
     await clearAllTwainOpfs();
     await clearAllTwainDb();
     setRuns([]);
@@ -1441,7 +1396,7 @@ export function App() {
     navigateRoute({ kind: "new-run" }, "replace");
     await refreshStorage([], []);
     notify("Cleared all local twain runs, priors, and caches");
-  }, [notify, refreshStorage, navigateRoute]);
+  }, [notify, refreshStorage, navigateRoute, controller]);
 
   const handleSelectQcProfile = useCallback(
     (profileId: string) => {
@@ -1516,10 +1471,10 @@ export function App() {
   }, [activeQcProfile.name, notify]);
 
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
-  // A checkpoint waiting to auto-resume is listed with the queue, not as interrupted.
+  // Queued checkpoints, and ones waiting to auto-resume, are listed with the queue, not as interrupted.
   const sidebarCheckpoints = useMemo(() => {
-    const resuming = new Set(queue.flatMap((j) => (j.kind === "resume" ? [j.runId] : [])));
-    return resuming.size === 0 ? checkpoints : checkpoints.filter((c) => !resuming.has(c.runId));
+    const inQueue = new Set(queue.map((e) => e.runId));
+    return checkpoints.filter((c) => c.state !== "queued" && !inQueue.has(c.runId));
   }, [checkpoints, queue]);
   const selectedCheckpoint =
     route.kind === "checkpoint" ? checkpoints.find((c) => c.runId === route.runId) ?? null : null;
