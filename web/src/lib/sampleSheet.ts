@@ -4,7 +4,10 @@ import { DEFAULT_PLATE, mergeLayers, type SampleSheetLayer } from "./sampleSheet
 export { DEFAULT_PLATE };
 
 /** One sheet row before matching: the sheet's own sample ID plus whatever metadata the row carries. */
-export type SampleSheetRow = { sample: string } & Partial<Omit<SampleMeta, "sample" | "sheetSampleId">>;
+export type SampleSheetRow = { sample: string } & Partial<Omit<SampleMeta, "sample" | "sheetSampleId">> & {
+  /** Other IDs the row may be known by in FASTQ names (e.g. Illumina `Sample_Name`), tried when `sample` matches nothing. */
+  sampleAliases?: string[];
+};
 
 const PLATE_ROWS = "ABCDEFGHIJKLMNOP";
 
@@ -34,7 +37,8 @@ export function parseDensity(raw: string | undefined): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-function parseRole(raw: string | undefined): { role?: SampleRole; strain?: string } {
+/** Role classifier for an explicit role/control cell (`NTC`, `blank`, `pos`, `3D7` …). */
+export function parseRole(raw: string | undefined): { role?: SampleRole; strain?: string } {
   if (!raw) return {};
   const v = raw.trim();
   const low = v.toLowerCase();
