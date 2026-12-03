@@ -426,3 +426,62 @@ export async function uploadResumable(deps: GoogleRestDeps, args: DriveResumable
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// 11: list children of a twain-created folder + download (run import)
+// ---------------------------------------------------------------------------------------------
+
+/** Drive's `files.list` page-size ceiling. */
+const LIST_PAGE_SIZE = 1000;
+
+/**
+ * Every non-trashed child of a folder (all pages), in My Drive or a shared drive. Under the
+ * `drive.file` scope this sees folders twain created or the user picked, and files twain created.
+ */
+export async function listFolderChildren(
+  deps: GoogleRestDeps,
+  args: { folderId: string; signal?: AbortSignal }
+): Promise<DriveFile[]> {
+  const what = "list the files in the Drive folder";
+  const files: DriveFile[] = [];
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams({
+      q: `'${args.folderId.replace(/['\\]/g, "\\$&")}' in parents and trashed = false`,
+      fields: `nextPageToken,files(${DRIVE_FILE_FIELDS})`,
+      pageSize: String(LIST_PAGE_SIZE),
+      supportsAllDrives: "true",
+      includeItemsFromAllDrives: "true",
+    });
+    if (pageToken) params.set("pageToken", pageToken);
+    const res = await createGoogleFetch(deps)(`${DRIVE_API}/files?${params}`, { what, signal: args.signal });
+    const json = await readGoogleJson(res, what);
+    const get = (key: string): unknown => (typeof json === "object" && json !== null ? Reflect.get(json, key) : undefined);
+    const page = get("files");
+    if (Array.isArray(page)) {
+      for (const raw of page) {
+        const file = parseDriveFile(raw);
+        if (file) files.push(file);
+      }
+    }
+    const next = get("nextPageToken");
+    pageToken = typeof next === "string" && next ? next : undefined;
+  } while (pageToken);
+  return files;
+}
+
+/** Downloads a file's bytes (`alt=media`), retrying transient failures. */
+export async function downloadDriveFile(
+  deps: GoogleRestDeps,
+  ref: DriveFileRef & { name?: string; signal?: AbortSignal }
+): Promise<Uint8Array> {
+  const what = `download ${ref.name ?? "the Drive file"}`;
+  const url = `${DRIVE_API}/files/${encodeURIComponent(ref.fileId)}?alt=media&supportsAllDrives=true`;
+  const res = await createGoogleFetch(deps)(url, { what, headers: resourceKeyHeader(ref), signal: ref.signal });
+  try {
+    return new Uint8Array(await res.arrayBuffer());
+  } catch (err) {
+    if (ref.signal?.aborted || isAbortError(err)) throw abortError();
+    throw googleNetworkError(what);
+  }
+}
