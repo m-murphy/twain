@@ -264,3 +264,41 @@ describe("RunRecord input sources", () => {
     expect(normalizeRunRecord(structuredClone(run)).inputSources).toEqual(inputSources);
   });
 });
+
+describe("RunRecord failed samples", () => {
+  const base = {
+    id: "run_1",
+    name: "Run",
+    createdAt: 1,
+    updatedAt: 1,
+    status: "completed",
+    demuxSummaries: [],
+    qc: { funnel: normalizeFunnelTotals({}) },
+    sampleMeta: {},
+  };
+
+  it("leaves failedSamples absent on legacy records", () => {
+    const legacy = structuredClone(base) as unknown as RunRecord;
+    expect("failedSamples" in normalizeRunRecord(legacy)).toBe(false);
+  });
+
+  it("round-trips failedSamples and drops malformed entries", () => {
+    const failedSamples = [
+      { sample: "S1", error: "S1_R1.fq: HTTP 404" },
+      { sample: "S2" },
+      null,
+      { sample: 3, error: "x" },
+      { sample: "S4", error: "gave up after 3 attempts", extra: "dropped" },
+    ];
+    const run = { ...structuredClone(base), failedSamples } as unknown as RunRecord;
+    expect(normalizeRunRecord(run).failedSamples).toEqual([
+      { sample: "S1", error: "S1_R1.fq: HTTP 404" },
+      { sample: "S4", error: "gave up after 3 attempts" },
+    ]);
+  });
+
+  it("drops a failedSamples value that isn't a list", () => {
+    const run = { ...structuredClone(base), failedSamples: "oops" } as unknown as RunRecord;
+    expect("failedSamples" in normalizeRunRecord(run)).toBe(false);
+  });
+});

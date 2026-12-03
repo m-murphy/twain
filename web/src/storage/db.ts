@@ -118,6 +118,16 @@ export function normalizeExportReceipt(raw: unknown): ExportReceipt | null {
   return receipt;
 }
 
+/** Keeps well-formed `{ sample, error }` entries; anything that isn't a list becomes absent. */
+function normalizeFailedSamples(raw: unknown): NonNullable<RunRecord["failedSamples"]> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((f) => {
+    if (!f || typeof f !== "object") return [];
+    const { sample, error } = f as Record<string, unknown>;
+    return typeof sample === "string" && typeof error === "string" ? [{ sample, error }] : [];
+  });
+}
+
 /** Migrates legacy IndexedDB `RunRecord` objects safely on read. */
 export function normalizeRunRecord(run: RunRecord): RunRecord {
   const demuxSummaries = Array.isArray(run.demuxSummaries)
@@ -143,6 +153,11 @@ export function normalizeRunRecord(run: RunRecord): RunRecord {
     normalized.exports = Array.isArray(run.exports)
       ? run.exports.map(normalizeExportReceipt).filter((r): r is ExportReceipt => r !== null)
       : [];
+  }
+  if (run.failedSamples !== undefined) {
+    const failedSamples = normalizeFailedSamples(run.failedSamples);
+    if (failedSamples) normalized.failedSamples = failedSamples;
+    else delete normalized.failedSamples;
   }
   if (run.inputSources !== undefined) {
     const inputSources = normalizeInputSources(run.inputSources);
