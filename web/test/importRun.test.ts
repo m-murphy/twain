@@ -1,0 +1,265 @@
+import { describe, expect, it } from "vitest";
+import { canRunBeUsedAsPrior } from "../src/engine/runner";
+import { buildRunExportBundle } from "../src/lib/export/bundle";
+import type { QcProfile } from "../src/lib/qcThresholds";
+import {
+  findDuplicateImport,
+  importRun,
+  RunImportError,
+  type DuplicateChoice,
+  type RunImportSource,
+  type RunImportStore,
+} from "../src/lib/import/importRun";
+import type { RunRecord } from "../src/types";
+import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
+
+const profile = { id: "default", name: "Default", thresholds: {} } as unknown as QcProfile;
+const EXPORTED_AT = "2026-11-30T12:00:00.000Z";
+const SOURCE_RUN_ID = "run_1700000000000_abcde";
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+
+/** The fixture run's export as `path → bytes`, the way it would sit in a Drive folder. */
+async function exportFiles(includeEvidence = true): Promise<Map<string, Uint8Array>> {
+  const run = fixtureRun();
+  const entries = buildRunExportBundle(
+    { run, qc: fixtureQc(), profile },
+    { files: "compact", includeEvidence, includeManifest: true },
+    memoryReader(run).reader,
+    { now: () => new Date(EXPORTED_AT), build: { appVersion: "0.9.0", engineVersion: "0.4.0", commit: "abc" } }
+  );
+  const files = new Map<string, Uint8Array>();
+  for (const e of entries) files.set(e.relativePath, await e.read());
+  return files;
+}
+
+function memorySource(files: Map<string, Uint8Array>) {
+  const reads: string[] = [];
+  const source: RunImportSource = {
+    provider: "gdrive",
+    locator: "folder123",
+    paths: new Set(files.keys()),
+    async read(path) {
+      reads.push(path);
+      const bytes = files.get(path);
+      if (!bytes) throw new Error(`no ${path}`);
+      return bytes;
+    },
+  };
+  return { source, reads };
+}
+
+/** In-memory OPFS + IndexedDB: `files` is `runId → (key → bytes)`. */
+function memoryStore(opts: { failSave?: boolean } = {}) {
+  const files = new Map<string, Map<string, Uint8Array>>();
+  const saved: RunRecord[] = [];
+  const put = (runId: string, key: string, bytes: Uint8Array) => {
+    if (!files.has(runId)) files.set(runId, new Map());
+    files.get(runId)!.set(key, bytes);
+  };
+  const store: RunImportStore = {
+    async writeOutput(runId, fileName, bytes) {
+      put(runId, `outputs/${fileName}`, bytes);
+      return { compressedBytes: 7 };
+    },
+    async writeEvidence(runId, sample, bytes) {
+      put(runId, `evidence/${sample}`, bytes);
+    },
+    async deleteRunFiles(runId) {
+      files.delete(runId);
+    },
+    async saveRun(run) {
+      if (opts.failSave) throw new Error("IndexedDB is full");
+      saved.push(run);
+    },
+  };
+  return { store, files, saved };
+}
+
+const never = async (): Promise<DuplicateChoice> => {
+  throw new Error("unexpected duplicate prompt");
+};
+
+function options(store: RunImportStore, patch: Partial<Parameters<typeof importRun>[1]> = {}) {
+  return { store, existingRuns: [], onDuplicate: never, newRunId: () => "run_new", now: () => 1800000000000, ...patch };
+}
+
+async function rejection(p: Promise<unknown>): Promise<RunImportError> {
+  const err = await p.then(
+    () => null,
+    (e: unknown) => e
+  );
+  expect(err).toBeInstanceOf(RunImportError);
+  return err as RunImportError;
+}
+
+describe("importing a run export", () => {
+  it("saves a re-callable run with outputs and evidence in local storage", async () => {
+    const mem = memoryStore();
+    const res = await importRun(memorySource(await exportFiles(true)).source, options(mem.store));
+
+    expect(res.kind).toBe("imported");
+    const run = mem.saved[0]!;
+    expect(res).toEqual({ kind: "imported", run });
+    expect(run.id).toBe("run_new");
+    expect(run.name).toBe("Plate7");
+    expect(run.importedFrom).toEqual({
+      provider: "gdrive",
+      locator: "folder123",
+      exportedAt: EXPORTED_AT,
+      sourceAppVersion: "0.9.0",
+      sourceRunId: SOURCE_RUN_ID,
+    });
+    expect(run.hasEvidenceCache).toBe(true);
+    expect(run.qc).toEqual(JSON.parse(JSON.stringify(fixtureQc())));
+    expect(run.outputs.map((o) => o.fileName).sort()).toEqual(
+      ["allele_data.txt", "allele_data_collapsed.txt", "calibration.tsv", "calls.tsv", "db_bundle.tsv", "provenance.json"].sort()
+    );
+    expect(run.outputs.every((o) => o.compressedBytes === 7)).toBe(true);
+
+    const stored = mem.files.get("run_new")!;
+    expect(dec.decode(stored.get("outputs/calls.tsv"))).toBe("calls.tsv");
+    expect(dec.decode(stored.get("outputs/calibration.tsv"))).toBe("calibration.tsv");
+    expect(dec.decode(stored.get("evidence/S1"))).toBe("tpe1:S1");
+    expect(dec.decode(stored.get("evidence/NTC1"))).toBe("tpe1:NTC1");
+    expect(stored.has("outputs/qc_summary.tsv")).toBe(false);
+    expect(canRunBeUsedAsPrior(run)).toBe(true);
+  });
+
+  it("imports an export without evidence as a run that can't re-call", async () => {
+    const mem = memoryStore();
+    await importRun(memorySource(await exportFiles(false)).source, options(mem.store));
+    const run = mem.saved[0]!;
+    expect(run.hasEvidenceCache).toBe(false);
+    expect([...mem.files.get("run_new")!.keys()].some((k) => k.startsWith("evidence/"))).toBe(false);
+    expect(canRunBeUsedAsPrior(run)).toBe(true);
+  });
+
+  it("reports progress per file", async () => {
+    const mem = memoryStore();
+    const seen: string[] = [];
+    await importRun(
+      memorySource(await exportFiles(false)).source,
+      options(mem.store, { onProgress: (p) => seen.push(`${p.done}/${p.total}`) })
+    );
+    // Six compact files; the manifest itself isn't counted.
+    expect(seen).toEqual(["0/6", "1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]);
+  });
+});
+
+describe("rejected imports leave nothing behind", () => {
+  it("rejects a folder without twain_run.json", async () => {
+    const files = await exportFiles(false);
+    files.delete("twain_run.json");
+    const mem = memoryStore();
+    const err = await rejection(importRun(memorySource(files).source, options(mem.store)));
+    expect(err.message).toMatch(/no twain_run\.json/);
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+
+  it("rejects an unknown schema version before downloading anything else", async () => {
+    const files = await exportFiles(false);
+    const manifest = JSON.parse(dec.decode(files.get("twain_run.json"))) as Record<string, unknown>;
+    files.set("twain_run.json", enc.encode(JSON.stringify({ ...manifest, schemaVersion: 2 })));
+    const mem = memoryStore();
+    const src = memorySource(files);
+    const err = await rejection(importRun(src.source, options(mem.store)));
+    expect(err.errors).toEqual(["Unsupported twain_run.json schema version 2 (this version of twain reads version 1)."]);
+    expect(src.reads).toEqual(["twain_run.json"]);
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+
+  it("rejects a missing required file before downloading anything else", async () => {
+    const files = await exportFiles(true);
+    files.delete("evidence/S1.tpe1");
+    const mem = memoryStore();
+    const src = memorySource(files);
+    const err = await rejection(importRun(src.source, options(mem.store)));
+    expect(err.errors).toEqual(["Missing file listed in twain_run.json: evidence/S1.tpe1"]);
+    expect(src.reads).toEqual(["twain_run.json"]);
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+
+  it("rejects a hash mismatch and deletes what it already wrote", async () => {
+    const files = await exportFiles(true);
+    files.set("calls.tsv", enc.encode("CALLS.TSV"));
+    const mem = memoryStore();
+    const err = await rejection(importRun(memorySource(files).source, options(mem.store)));
+    expect(err.errors).toEqual(["calls.tsv: SHA-256 does not match twain_run.json (file changed or corrupted)."]);
+    expect(err.message).toMatch(/calls\.tsv: SHA-256 does not match/);
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+
+  it("deletes written files when a download fails midway", async () => {
+    const files = await exportFiles(true);
+    const src = memorySource(files);
+    const failing: RunImportSource = {
+      ...src.source,
+      read: (path) => (path === "db_bundle.tsv" ? Promise.reject(new Error("network down")) : src.source.read(path)),
+    };
+    const mem = memoryStore();
+    await expect(importRun(failing, options(mem.store))).rejects.toThrow(/network down/);
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+
+  it("deletes written files when saving the record fails", async () => {
+    const mem = memoryStore({ failSave: true });
+    await expect(importRun(memorySource(await exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
+    expect(mem.files.size).toBe(0);
+  });
+});
+
+describe("duplicate imports", () => {
+  const imported = (patch: Partial<RunRecord> = {}) =>
+    fixtureRun({
+      id: "run_local",
+      importedFrom: { provider: "gdrive", locator: "other", exportedAt: EXPORTED_AT, sourceAppVersion: "0.9.0", sourceRunId: SOURCE_RUN_ID },
+      ...patch,
+    });
+
+  it("matches on source run ID and export time, not on the folder", () => {
+    const manifest = { sourceRunId: SOURCE_RUN_ID, exportedAt: EXPORTED_AT };
+    const dup = imported();
+    expect(findDuplicateImport([fixtureRun(), dup], manifest)).toBe(dup);
+    expect(findDuplicateImport([dup], { ...manifest, exportedAt: "2026-12-01T00:00:00.000Z" })).toBeUndefined();
+    expect(findDuplicateImport([dup], { ...manifest, sourceRunId: "run_other" })).toBeUndefined();
+    // The original run on the exporting device isn't an import.
+    expect(findDuplicateImport([fixtureRun()], manifest)).toBeUndefined();
+  });
+
+  it("opens the existing run without downloading the export", async () => {
+    const existing = imported();
+    const mem = memoryStore();
+    const src = memorySource(await exportFiles(true));
+    const asked: RunRecord[] = [];
+    const res = await importRun(
+      src.source,
+      options(mem.store, { existingRuns: [existing], onDuplicate: async (r) => (asked.push(r), "open") })
+    );
+    expect(asked).toEqual([existing]);
+    expect(res).toEqual({ kind: "opened", run: existing });
+    expect(src.reads).toEqual(["twain_run.json"]);
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+
+  it("imports as a distinct copy when asked", async () => {
+    const mem = memoryStore();
+    const res = await importRun(
+      memorySource(await exportFiles(true)).source,
+      options(mem.store, { existingRuns: [imported()], onDuplicate: async () => "copy" })
+    );
+    expect(res.kind).toBe("imported");
+    expect(mem.saved[0]!.id).toBe("run_new");
+    expect(mem.saved[0]!.name).toBe("Plate7 (copy)");
+  });
+
+  it("does nothing when the prompt is dismissed", async () => {
+    const mem = memoryStore();
+    const res = await importRun(
+      memorySource(await exportFiles(true)).source,
+      options(mem.store, { existingRuns: [imported()], onDuplicate: async () => "cancel" })
+    );
+    expect(res).toEqual({ kind: "cancelled" });
+    expect(mem.files.size + mem.saved.length).toBe(0);
+  });
+});
