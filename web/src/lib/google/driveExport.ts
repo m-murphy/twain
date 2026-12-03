@@ -10,7 +10,14 @@ import type { ExportContext, ExportFileProgress } from "../export/destinationReg
 import type { RunExportEntry } from "../export/bundle";
 import type { ExportReceipt } from "../../types";
 import { describeGoogleError, GoogleApiError } from "./errors";
-import { createFolder, uploadMultipart, type DriveFile, type GoogleRestDeps } from "./rest/drive";
+import {
+  createFolder,
+  MULTIPART_MAX_BYTES,
+  uploadMultipart,
+  uploadResumable,
+  type DriveFile,
+  type GoogleRestDeps,
+} from "./rest/drive";
 
 export const DRIVE_EXPORT_CONCURRENCY = 3;
 
@@ -57,6 +64,12 @@ async function createExportFolder(deps: DriveExportDeps, choice: DriveExportChoi
   }
 }
 
+/** `evidence/S1.tpe1` → `{ dir: "evidence", name: "S1.tpe1" }`; a bare name has `dir: ""`. */
+function splitPath(relativePath: string): { dir: string; name: string } {
+  const slash = relativePath.lastIndexOf("/");
+  return slash < 0 ? { dir: "", name: relativePath } : { dir: relativePath.slice(0, slash), name: relativePath.slice(slash + 1) };
+}
+
 /** Runs `task` over `items` with at most `limit` in flight; the first rejection stops new work. */
 async function forEachLimited<T>(items: readonly T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
@@ -85,6 +98,20 @@ export async function uploadBundleToDrive(
   }));
   const errors: string[] = [];
   let current = "";
+
+  // Subfolders (`evidence/`) are created once, when their first file starts.
+  const subfolders = new Map<string, Promise<DriveFile>>();
+  const subfolder = (dir: string): Promise<DriveFile> => {
+    let made = subfolders.get(dir);
+    if (!made) {
+      const { dir: parentDir, name } = splitPath(dir);
+      made = (parentDir ? subfolder(parentDir) : Promise.resolve(folder)).then((parent) =>
+        createFolder(deps.rest, { name, parentId: parent.id }, { signal })
+      );
+      subfolders.set(dir, made);
+    }
+    return made;
+  };
   const emit = () => {
     const done = files.filter((f) => f.state === "done" || f.state === "failed").length;
     ctx.onProgress({
@@ -105,12 +132,16 @@ export async function uploadBundleToDrive(
     file.state = "active";
     emit();
     try {
+      const { dir, name } = splitPath(entry.relativePath);
+      const parentId = dir ? (await subfolder(dir)).id : folder.id;
+      // One file's bytes at a time per worker; evidence is never concatenated.
       const bytes = await entry.read();
       file.bytesTotal = bytes.byteLength;
       emit();
-      await uploadMultipart(deps.rest, {
-        name: entry.relativePath,
-        parentId: folder.id,
+      const upload = bytes.byteLength >= MULTIPART_MAX_BYTES ? uploadResumable : uploadMultipart;
+      await upload(deps.rest, {
+        name,
+        parentId,
         contentType: entry.contentType,
         bytes,
         signal,

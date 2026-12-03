@@ -5,6 +5,7 @@ import {
   driveExportFolderName,
   type DriveExportChoice,
 } from "../src/lib/export/destinations/gdrive";
+import { sha256Hex } from "../src/lib/export/manifest";
 import type { QcProfile } from "../src/lib/qcThresholds";
 import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
 
@@ -15,30 +16,96 @@ interface Upload {
   name: string;
   parents: string[];
   body: string;
+  bytes: Uint8Array;
+  via: "multipart" | "resumable";
   startedAt: number;
   finishedAt: number;
 }
 
+interface Session {
+  name: string;
+  parents: string[];
+  total: number;
+  parts: Uint8Array[];
+  received: number;
+  startedAt: number;
+}
+
+function concat(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.byteLength;
+  }
+  return out;
+}
+
 /**
- * A fake Drive: folder creates answer immediately; uploads finish a few ticks later so that
- * concurrency shows. `fail` maps a file name (or "folder") to an HTTP status.
+ * A fake Drive: folder creates answer immediately; multipart uploads finish a few ticks later so
+ * that concurrency shows; resumable sessions store what each chunk PUT sends. `fail` maps a file
+ * name (or "folder") to an HTTP status, and `chunk:<name>` to a status for that file's first
+ * resumable chunk only.
  */
 function fakeDrive(fail: Record<string, number> = {}) {
   let clock = 0;
   let inFlight = 0;
   let maxInFlight = 0;
-  const folders: Array<{ name: string; parents: string[]; url: string }> = [];
+  const folders: Array<{ id: string; name: string; parents: string[]; url: string }> = [];
   const uploads: Upload[] = [];
+  const sessions = new Map<string, Session>();
+  const chunkRanges: string[] = [];
   const authHeaders = new Set<string>();
+  const failedChunks = new Set<string>();
+
+  const putChunk = (session: Session, headers: Headers, chunk: Uint8Array): Response => {
+    const range = headers.get("Content-Range")!;
+    chunkRanges.push(`${session.name} ${range}`);
+    const failStatus = fail[`chunk:${session.name}`];
+    if (failStatus && !failedChunks.has(session.name)) {
+      failedChunks.add(session.name);
+      return new Response("{}", { status: failStatus });
+    }
+    if (!range.startsWith("bytes */")) {
+      session.parts.push(chunk.slice());
+      session.received += chunk.byteLength;
+    }
+    if (session.received < session.total) {
+      const ranged: Record<string, string> = session.received > 0 ? { Range: `bytes=0-${session.received - 1}` } : {};
+      return new Response(null, { status: 308, headers: ranged });
+    }
+    const bytes = concat(session.parts);
+    uploads.push({
+      name: session.name,
+      parents: session.parents,
+      bytes,
+      body: new TextDecoder().decode(bytes),
+      via: "resumable",
+      startedAt: session.startedAt,
+      finishedAt: ++clock,
+    });
+    return Response.json({ id: `file-${session.name}`, name: session.name });
+  };
 
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    authHeaders.add(new Headers(init?.headers).get("Authorization") ?? "");
+    const headers = new Headers(init?.headers);
+    authHeaders.add(headers.get("Authorization") ?? "");
     if (url.startsWith("https://www.googleapis.com/drive/v3/files")) {
       const meta = JSON.parse(String(init?.body)) as { name: string; parents: string[] };
-      folders.push({ ...meta, url });
+      const id = `folder-${folders.length + 1}`;
+      folders.push({ id, ...meta, url });
       if (fail.folder) return new Response("{}", { status: fail.folder });
-      return Response.json({ id: `folder-${folders.length}`, name: meta.name, mimeType: "application/vnd.google-apps.folder" });
+      return Response.json({ id, name: meta.name, mimeType: "application/vnd.google-apps.folder" });
+    }
+    const session = sessions.get(url);
+    if (session) return putChunk(session, headers, init?.body as Uint8Array);
+    if (new URL(url).searchParams.get("uploadType") === "resumable") {
+      const meta = JSON.parse(String(init?.body)) as { name: string; parents: string[] };
+      const location = `https://upload.example/session-${sessions.size + 1}`;
+      const total = Number(headers.get("X-Upload-Content-Length"));
+      sessions.set(location, { ...meta, total, parts: [], received: 0, startedAt: ++clock });
+      return new Response(null, { status: 200, headers: { Location: location } });
     }
     const raw = new TextDecoder().decode(init?.body as Uint8Array);
     const meta = JSON.parse(raw.split("\r\n\r\n")[1]!.split("\r\n")[0]!) as { name: string; parents: string[] };
@@ -48,7 +115,7 @@ function fakeDrive(fail: Record<string, number> = {}) {
     maxInFlight = Math.max(maxInFlight, inFlight);
     await new Promise((r) => setTimeout(r, 2));
     inFlight--;
-    uploads.push({ ...meta, body, startedAt, finishedAt: ++clock });
+    uploads.push({ ...meta, body, bytes: new TextEncoder().encode(body), via: "multipart", startedAt, finishedAt: ++clock });
     const status = fail[meta.name];
     if (status) return new Response("{}", { status });
     return Response.json({ id: `file-${meta.name}`, name: meta.name });
@@ -57,6 +124,7 @@ function fakeDrive(fail: Record<string, number> = {}) {
     fetch: fetch as typeof globalThis.fetch,
     folders,
     uploads,
+    chunkRanges,
     authHeaders,
     maxInFlight: () => maxInFlight,
   };
@@ -80,13 +148,17 @@ const choice = (patch: Partial<DriveExportChoice> = {}): DriveExportChoice => ({
   ...patch,
 });
 
-async function exportRun(plugin: ReturnType<typeof setup>["plugin"], destination: DriveExportChoice) {
+async function exportRun(
+  plugin: ReturnType<typeof setup>["plugin"],
+  destination: DriveExportChoice,
+  mem: ReturnType<typeof memoryReader> = memoryReader(fixtureRun())
+) {
   const run = fixtureRun();
   const notes: string[] = [];
   const progress: ExportProgress[] = [];
   const receipt = await runExportDestination(plugin, {
     source: { run, qc: fixtureQc(), profile },
-    reader: memoryReader(run).reader,
+    reader: mem.reader,
     notify: (m) => notes.push(m),
     download: () => {
       throw new Error("Drive export must not download");
@@ -219,6 +291,70 @@ describe("Google Drive export destination", () => {
     const { receipt, notes } = await exportRun(plugin, choice());
     expect(receipt).toBeNull();
     expect(notes.at(-1)).toMatch(/^Couldn't upload/);
+  });
+
+  it("with evidence, puts each .tpe1 in an evidence/ subfolder and a manifest whose hashes match the uploads", async () => {
+    const { drive, plugin } = setup();
+    const { receipt } = await exportRun(plugin, choice({ includeEvidence: true }));
+
+    expect(drive.folders.map((f) => [f.name, f.parents[0]])).toEqual([
+      ["Plate7_twain_20261203-0905", "team-folder"],
+      ["evidence", "folder-1"],
+    ]);
+    const where = Object.fromEntries(drive.uploads.map((u) => [`${u.parents[0]}/${u.name}`, u]));
+    expect(Object.keys(where).sort()).toEqual(
+      [
+        "folder-1/calls.tsv",
+        "folder-1/allele_data.txt",
+        "folder-1/allele_data_collapsed.txt",
+        "folder-1/qc_summary.tsv",
+        "folder-1/provenance.json",
+        "folder-1/db_bundle.tsv",
+        "folder-1/calibration.tsv",
+        "folder-2/S1.tpe1",
+        "folder-2/NTC1.tpe1",
+        "folder-1/twain_run.json",
+      ].sort()
+    );
+    expect(where["folder-2/S1.tpe1"]!.body).toBe("tpe1:S1");
+
+    const manifest = JSON.parse(where["folder-1/twain_run.json"]!.body) as {
+      includesEvidence: boolean;
+      files: Array<{ path: string; bytes: number; sha256: string }>;
+    };
+    expect(manifest.includesEvidence).toBe(true);
+    const uploadFor = (path: string) =>
+      path.startsWith("evidence/") ? where[`folder-2/${path.slice("evidence/".length)}`]! : where[`folder-1/${path}`]!;
+    for (const f of manifest.files) {
+      expect(f.bytes).toBe(uploadFor(f.path).bytes.byteLength);
+      expect(f.sha256).toBe(await sha256Hex(uploadFor(f.path).bytes));
+    }
+    expect(manifest.files.map((f) => f.path)).toEqual(expect.arrayContaining(["evidence/S1.tpe1", "evidence/NTC1.tpe1", "calibration.tsv"]));
+
+    expect(receipt).toMatchObject({ includedEvidence: true, partial: false });
+    expect(receipt!.files.map((f) => f.path)).toContain("evidence/S1.tpe1");
+  });
+
+  it("uploads files of 5 MB or more through a resumable session that survives a 503", async () => {
+    const { drive, plugin } = setup({ "chunk:S1.tpe1": 503 });
+    const mem = memoryReader(fixtureRun());
+    const big = new Uint8Array(9 * 1024 * 1024 + 17).map((_, i) => i % 253);
+    mem.evidence.set("S1", big);
+    const { receipt } = await exportRun(plugin, choice({ includeEvidence: true }), mem);
+
+    const s1 = drive.uploads.find((u) => u.name === "S1.tpe1")!;
+    expect(s1.via).toBe("resumable");
+    expect(s1.bytes.byteLength).toBe(big.byteLength);
+    expect(await sha256Hex(s1.bytes)).toBe(await sha256Hex(big));
+    expect(drive.uploads.filter((u) => u.name !== "S1.tpe1").every((u) => u.via === "multipart")).toBe(true);
+    const total = big.byteLength;
+    expect(drive.chunkRanges).toEqual([
+      `S1.tpe1 bytes 0-8388607/${total}`,
+      `S1.tpe1 bytes */${total}`,
+      `S1.tpe1 bytes 0-8388607/${total}`,
+      `S1.tpe1 bytes 8388608-${total - 1}/${total}`,
+    ]);
+    expect(receipt!.files.find((f) => f.path === "evidence/S1.tpe1")).toEqual({ path: "evidence/S1.tpe1", bytes: total, ok: true });
   });
 
   it("stops without a receipt when cancelled", async () => {
