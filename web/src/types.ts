@@ -329,6 +329,38 @@ export interface RunRecord {
   recallCount: number;
   /** Final snapshot of the live telemetry dashboard, preserved so the Dashboard tab stays available after completion. */
   telemetry?: LiveRunTelemetry;
+  /** Receipts of exports to destinations, oldest first. Absent on runs never exported. */
+  exports?: ExportReceipt[];
+  /** Set when this run was reconstructed from another device's `twain_run.json`. */
+  importedFrom?: RunImportOrigin;
+}
+
+/** Export destination providers. Feature branches add destination plug-ins for the non-ZIP kinds. */
+export type ExportProvider = "zip" | "gdrive" | "s3" | "presigned";
+
+/** What a run remembers about one export. Never holds tokens, credentials or presigned query strings. */
+export interface ExportReceipt {
+  provider: ExportProvider;
+  destinationId: string;
+  destinationLabel: string;
+  /** Secret-free link to open the exported files (for example a Drive folder). */
+  webUrl?: string;
+  /** ISO 8601 timestamp. */
+  exportedAt: string;
+  includedEvidence: boolean;
+  files: Array<{ path: string; bytes: number; ok: boolean }>;
+  partial: boolean;
+}
+
+/** Where an imported run came from. */
+export interface RunImportOrigin {
+  provider: ExportProvider;
+  /** Provider-specific, secret-free locator (for example a Drive folder ID or `s3://bucket/prefix/`). */
+  locator: string;
+  /** `exportedAt` of the source manifest. */
+  exportedAt: string;
+  sourceAppVersion: string;
+  sourceRunId: string;
 }
 
 export type LiveSampleStage = "queued" | "demuxing" | "demuxed" | "calling" | "called";

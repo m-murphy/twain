@@ -1,3 +1,4 @@
+import type { RunBundleReader } from "../lib/export/bundle";
 const ROOT_DIR = "twain-pwa";
 
 function toBlobPart(input: Uint8Array): BlobPart {
@@ -461,5 +462,13 @@ export async function getStorageInfo(): Promise<{
     usageBytes: est.usage ?? 0,
     quotaBytes: est.quota ?? 0,
     persisted: Boolean(persisted),
+  };
+}
+
+/** Reads a run's saved outputs and evidence cache for the run export bundle builder. */
+export function opfsRunBundleReader(runId: string): RunBundleReader {
+  return {
+    readOutput: (opfsKey) => readRunOutputBytes(runId, opfsKey),
+    readEvidence: (sample) => readEvidenceBlob(runId, sample),
   };
 }

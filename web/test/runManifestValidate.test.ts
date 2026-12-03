@@ -1,0 +1,128 @@
+import { describe, expect, it } from "vitest";
+import { buildRunExportBundle } from "../src/lib/export/bundle";
+import {
+  reconstructRunFromManifest,
+  validateRunManifest,
+  type RunManifest,
+} from "../src/lib/export/manifest";
+import type { QcProfile } from "../src/lib/qcThresholds";
+import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
+
+const profile = { id: "default", name: "Default", thresholds: {} } as unknown as QcProfile;
+
+/** Exports the fixture run and returns the parsed manifest plus every file's bytes. */
+async function exported(includeEvidence = true) {
+  const run = fixtureRun();
+  const entries = buildRunExportBundle(
+    { run, qc: fixtureQc(), profile },
+    { files: "all", includeEvidence, includeManifest: true },
+    memoryReader(run).reader,
+    { now: () => new Date("2026-11-30T12:00:00.000Z"), build: { appVersion: "0.9.0", engineVersion: "0.4.0", commit: "abc" } }
+  );
+  const files = new Map<string, Uint8Array>();
+  for (const e of entries) files.set(e.relativePath, await e.read());
+  const manifest = JSON.parse(new TextDecoder().decode(files.get("twain_run.json")!)) as RunManifest;
+  files.delete("twain_run.json");
+  return { manifest, files };
+}
+
+describe("run manifest validator", () => {
+  it("accepts an untouched export", async () => {
+    const { manifest, files } = await exported();
+    expect(await validateRunManifest(manifest, files)).toEqual({ ok: true, manifest, errors: [] });
+  });
+
+  it("accepts precomputed sizes and hashes instead of bytes", async () => {
+    const { manifest } = await exported();
+    const hashes = new Map(manifest.files.map((f) => [f.path, { bytes: f.bytes, sha256: f.sha256 }]));
+    expect((await validateRunManifest(manifest, hashes)).ok).toBe(true);
+  });
+
+  it("rejects an unknown schema version", async () => {
+    const { manifest, files } = await exported();
+    const res = await validateRunManifest({ ...manifest, schemaVersion: 2 }, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(["Unsupported twain_run.json schema version 2 (this version of twain reads version 1)."]);
+  });
+
+  it("rejects something that isn't a run manifest", async () => {
+    const res = await validateRunManifest({ hello: "world" }, new Map());
+    expect(res.ok).toBe(false);
+    expect(res.errors[0]).toMatch(/not a twain run manifest/);
+  });
+
+  it("rejects a missing required file", async () => {
+    const { manifest, files } = await exported();
+    files.delete("calls.tsv");
+    files.delete("evidence/S1.tpe1");
+    const res = await validateRunManifest(manifest, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual([
+      "Missing file listed in twain_run.json: calls.tsv",
+      "Missing file listed in twain_run.json: evidence/S1.tpe1",
+    ]);
+  });
+
+  it("rejects a size mismatch", async () => {
+    const { manifest, files } = await exported();
+    files.set("calls.tsv", new TextEncoder().encode("calls.tsv\nextra"));
+    const res = await validateRunManifest(manifest, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(["calls.tsv: expected 9 bytes, found 15."]);
+  });
+
+  it("rejects a hash mismatch", async () => {
+    const { manifest, files } = await exported();
+    files.set("calls.tsv", new TextEncoder().encode("CALLS.TSV"));
+    const res = await validateRunManifest(manifest, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(["calls.tsv: SHA-256 does not match twain_run.json (file changed or corrupted)."]);
+  });
+});
+
+describe("manifest → run record reconstruction", () => {
+  it("rebuilds a run with a fresh local ID, importedFrom and an output index", async () => {
+    const { manifest } = await exported(true);
+    const run = reconstructRunFromManifest(
+      manifest,
+      { provider: "gdrive", locator: "folder123" },
+      { newRunId: () => "run_new", now: () => 1800000000000 }
+    );
+    expect(run.id).toBe("run_new");
+    expect(run.name).toBe("Plate7");
+    expect(run.createdAt).toBe(1700000000000);
+    expect(run.updatedAt).toBe(1800000000000);
+    expect(run.sampleNames).toEqual(["S1", "NTC1"]);
+    expect(run.importedFrom).toEqual({
+      provider: "gdrive",
+      locator: "folder123",
+      exportedAt: "2026-11-30T12:00:00.000Z",
+      sourceAppVersion: "0.9.0",
+      sourceRunId: "run_1700000000000_abcde",
+    });
+    expect(run.outputs.map((o) => o.fileName)).toEqual([
+      "calibration.tsv",
+      "samples.tsv",
+      "calls.tsv",
+      "allele_data.txt",
+      "allele_data_collapsed.txt",
+      "provenance.json",
+      "db_bundle.tsv",
+    ]);
+    expect(run.outputs[2]).toEqual({ fileName: "calls.tsv", opfsKey: "calls.tsv.gz", rawBytes: 9, compressedBytes: 0 });
+    expect(run.hasEvidenceCache).toBe(true);
+    expect(run.evidenceBytes).toBe("tpe1:S1".length + "tpe1:NTC1".length);
+    expect(run.exports).toBeUndefined();
+    expect(run.telemetry).toBeUndefined();
+  });
+
+  it("generates distinct IDs by default and marks evidence-free imports as such", async () => {
+    const { manifest } = await exported(false);
+    const a = reconstructRunFromManifest(manifest, { provider: "s3", locator: "s3://b/p/" });
+    const b = reconstructRunFromManifest(manifest, { provider: "s3", locator: "s3://b/p/" });
+    expect(a.id).not.toBe(b.id);
+    expect(a.id).not.toBe("run_1700000000000_abcde");
+    expect(a.hasEvidenceCache).toBe(false);
+    expect(a.evidenceBytes).toBe(0);
+  });
+});
