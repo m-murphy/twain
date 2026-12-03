@@ -5,6 +5,12 @@ import { formatBytes, triggerDownload } from "../../lib/format";
 import { isAbortError } from "../../lib/abort";
 import { checkLinks, type LinkCheckResult } from "../../lib/cloud/linkCheck";
 import {
+  linksExpiringBeforeReach,
+  REACH_FLOOR_MS,
+  REACH_THROUGHPUT_BYTES_PER_SEC,
+  type ReachWarning,
+} from "../../lib/cloud/linkReach";
+import {
   DELIVERY_MANIFEST_TEMPLATE_NAME,
   buildDeliveryManifestTemplate,
   parseDeliveryManifest,
@@ -49,14 +55,24 @@ function originOf(uri: string): string {
   }
 }
 
+/** "40 min", "3 h", "2 d". */
+function formatSpan(ms: number): string {
+  const mins = Math.round(ms / 60_000);
+  if (mins < 90) return `${mins} min`;
+  const hours = mins / 60;
+  if (hours < 48) return `${Math.round(hours)} h`;
+  return `${Math.round(hours / 24)} d`;
+}
+
 function formatExpiry(r: CheckResult, now: number): string | null {
   if (r.expiry === undefined) return null;
-  const mins = Math.round((r.expiry - now) / 60_000);
-  if (mins <= 0) return "expired";
-  if (mins < 90) return `expires in ${mins} min`;
-  const hours = mins / 60;
-  if (hours < 48) return `expires in ${Math.round(hours)} h`;
-  return `expires in ${Math.round(hours / 24)} d`;
+  return r.expiry <= now ? "expired" : `expires in ${formatSpan(r.expiry - now)}`;
+}
+
+const REACH_ASSUMPTION = `${formatBytes(REACH_THROUGHPUT_BYTES_PER_SEC)}/s after ${formatSpan(REACH_FLOOR_MS)} to start`;
+
+function reachWarningText(w: ReachWarning, now: number): string {
+  return `${w.name}: expires in ${formatSpan(w.expiry - now)}, reached in about ${formatSpan(w.reachMs)}`;
 }
 
 function skippedSummary(list: UrlListParseResult): string | null {
@@ -113,12 +129,23 @@ function SheetStatus({ manifest, sheet }: { manifest: DeliveryManifest; sheet: S
   return null; // Failures are listed with the link diagnoses.
 }
 
-function MateStatus({ name, result, now }: { name: string; result: CheckResult | undefined; now: number }) {
+function MateStatus({
+  name,
+  result,
+  now,
+  expiresFirst,
+}: {
+  name: string;
+  result: CheckResult | undefined;
+  now: number;
+  /** The link expires before the run is estimated to reach it. */
+  expiresFirst: boolean;
+}) {
   const expiry = result ? formatExpiry(result, now) : null;
   let pill: { cls: string; text: string };
   if (!result) pill = { cls: "", text: "checking…" };
   else if (result.diagnosis) pill = { cls: "err", text: result.diagnosis.title };
-  else if (result.expiryStatus === "soon") pill = { cls: "warn", text: "expires soon" };
+  else if (expiresFirst) pill = { cls: "warn", text: "may expire first" };
   else pill = { cls: "ok", text: "ok" };
   return (
     <div className="cloud-mate">
@@ -226,15 +253,19 @@ export function PresignedLinksPanel({ onStage, onError, stagedCount }: FastqSour
     if (sheet?.status === "failed" && parsed.sampleSheet) {
       failures.push({ name: parsed.sampleSheet.fileName, diagnosis: sheet.diagnosis });
     }
-    const soon = pairs
-      .flatMap((p) => [p.r1, p.r2])
-      .filter((l) => {
-        const r = results.get(l.url);
-        return r && !r.diagnosis && r.expiryStatus === "soon";
-      })
-      .map((l) => l.fileName);
-    return { ready, knownBytes, unknownSizes, failures, soon };
-  }, [parsed, results, sheet]);
+    // Only pairs that will stage are queued, in staging order.
+    const reachWarnings = linksExpiringBeforeReach(
+      ready.map((p) =>
+        [p.r1, p.r2].map((l) => {
+          const r = results.get(l.url);
+          return { name: l.fileName, bytes: r?.size ?? null, ...(r?.expiry !== undefined ? { expiry: r.expiry } : {}) };
+        })
+      ),
+      checkedAt
+    );
+    const expiresFirst = new Set(reachWarnings.map((w) => (w.mate === 0 ? ready[w.pair]?.r1.url : ready[w.pair]?.r2.url)));
+    return { ready, knownBytes, unknownSizes, failures, reachWarnings, expiresFirst };
+  }, [parsed, results, sheet, checkedAt]);
 
   const stage = () => {
     if (!parsed) return;
@@ -409,19 +440,37 @@ export function PresignedLinksPanel({ onStage, onError, stagedCount }: FastqSour
           {parsed.pairs.map((p) => (
             <div key={p.sample} className="cloud-pair">
               <div className="bs-list-title">{p.sample}</div>
-              <MateStatus name={p.r1.fileName} result={results.get(p.r1.url)} now={checkedAt} />
-              <MateStatus name={p.r2.fileName} result={results.get(p.r2.url)} now={checkedAt} />
+              <MateStatus
+                name={p.r1.fileName}
+                result={results.get(p.r1.url)}
+                now={checkedAt}
+                expiresFirst={summary?.expiresFirst.has(p.r1.url) ?? false}
+              />
+              <MateStatus
+                name={p.r2.fileName}
+                result={results.get(p.r2.url)}
+                now={checkedAt}
+                expiresFirst={summary?.expiresFirst.has(p.r2.url) ?? false}
+              />
             </div>
           ))}
         </div>
       )}
 
-      {summary && summary.soon.length > 0 && (
+      {summary && summary.reachWarnings.length > 0 && (
         <div className="alert-banner warn">
           <div>
-            <b>{plural(summary.soon.length, "link")} expire within 2 hours.</b> A long run may not reach them before they stop
-            working. Request fresh links or stage a smaller batch first:{" "}
-            <span className="cloud-mono">{summary.soon.join(", ")}</span>
+            <b>
+              {plural(summary.reachWarnings.length, "link")} may expire before the run reaches{" "}
+              {summary.reachWarnings.length === 1 ? "it" : "them"}.
+            </b>{" "}
+            twain estimates when each pair is reached from the data queued ahead of it, at a conservative {REACH_ASSUMPTION}.
+            Request fresh links or stage a smaller batch first:
+            <ul className="cloud-problems">
+              {summary.reachWarnings.map((w) => (
+                <li key={`${w.pair}:${w.mate}`}>{reachWarningText(w, checkedAt)}</li>
+              ))}
+            </ul>
           </div>
         </div>
       )}
