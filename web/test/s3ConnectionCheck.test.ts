@@ -23,11 +23,11 @@ function fakeFetch(cors: Reply[], noCors: "opaque" | "throw" = "throw") {
   return { fetch, requests };
 }
 
-function check(connection: S3Connection, cors: Reply[], opts: { noCors?: "opaque" | "throw"; allowed?: boolean } = {}) {
+function check(connection: S3Connection, cors: Reply[], opts: { noCors?: "opaque" | "throw"; allowed?: boolean; prefix?: string } = {}) {
   const f = fakeFetch(cors, opts.noCors);
   const isOriginAllowed = () => opts.allowed ?? true;
   const client = createS3Client({ connection, credentials: CREDS, fetch: f.fetch, isOriginAllowed });
-  return { result: testS3Connection({ client, connection, fetch: f.fetch }), requests: f.requests };
+  return { result: testS3Connection({ client, connection, fetch: f.fetch, prefix: opts.prefix }), requests: f.requests };
 }
 
 const noSecrets = (value: unknown) => expect(JSON.stringify(value)).not.toMatch(/AKIDEXAMPLE|s3cr3t|SESSIONtoken|X-Amz-Signature/);
@@ -72,6 +72,30 @@ describe("testS3Connection", () => {
 
     const head404 = await check(MINIO, [{ status: 404 }]).result;
     expect(head404).toMatchObject({ ok: false, diagnosis: { code: "not-found", title: "Not found" } });
+  });
+});
+
+describe("testS3Connection with a start prefix", () => {
+  const LIST = `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`;
+
+  it("falls back to a one-key list under the prefix when prefix-scoped keys can't HEAD the bucket", async () => {
+    const { result, requests } = check(MINIO, [{ status: 403 }, { status: 200, body: LIST }], { prefix: "runs/plate-7/" });
+    expect(await result).toEqual({ ok: true });
+    const list = new URL(requests[1]!.url);
+    expect(list.searchParams.get("prefix")).toBe("runs/plate-7/");
+    expect(list.searchParams.get("max-keys")).toBe("1");
+  });
+
+  it("reports the list failure when the fallback is denied too", async () => {
+    const denied = `<Error><Code>AccessDenied</Code></Error>`;
+    const r = await check(MINIO, [{ status: 403 }, { status: 403, body: denied }], { prefix: "runs/" }).result;
+    expect(r).toMatchObject({ ok: false, diagnosis: { code: "forbidden", providerCode: "AccessDenied" } });
+  });
+
+  it("does not fall back without a prefix", async () => {
+    const { result, requests } = check(MINIO, [{ status: 403 }]);
+    expect((await result).ok).toBe(false);
+    expect(requests).toHaveLength(1);
   });
 });
 

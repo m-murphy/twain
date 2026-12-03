@@ -41,10 +41,18 @@ const TITLES: Record<FetchDiagnosisCode, string> = {
   "http-error": "Storage error",
 };
 
-/** `HeadBucket` through the client; on failure, a diagnosis. */
-export async function testS3Connection(ctx: S3DiagnosisContext & { client: S3Client }): Promise<ConnectionTestResult> {
+/**
+ * `HeadBucket` through the client; on failure, a diagnosis. Keys scoped to a prefix often may not
+ * HEAD the bucket, so with a start `prefix` a denied HEAD falls back to a one-key list under it.
+ */
+export async function testS3Connection(ctx: S3DiagnosisContext & { client: S3Client; prefix?: string }): Promise<ConnectionTestResult> {
   try {
-    await ctx.client.headBucket({ signal: ctx.signal });
+    try {
+      await ctx.client.headBucket({ signal: ctx.signal });
+    } catch (err) {
+      if (!ctx.prefix || !(err instanceof S3Error) || err.diagnosis.kind !== "forbidden") throw err;
+      await ctx.client.listObjects({ prefix: ctx.prefix, maxKeys: 1, signal: ctx.signal });
+    }
     return { ok: true };
   } catch (err) {
     if (isAbortError(err) || ctx.signal?.aborted) throw err;
