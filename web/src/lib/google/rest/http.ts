@@ -10,7 +10,7 @@ import { GoogleApiError, googleNetworkError, mapGoogleHttpError } from "../error
 /** What every REST function takes: an injected `fetch` and token getter. */
 export interface GoogleRestDeps {
   fetch: typeof fetch;
-  /** Usually `() => googleSession.getAccessToken({ minValiditySeconds: 60 })`. */
+  /** In the app, from `googleRestDeps` in `../restDeps.ts`. */
   getToken(): Promise<string>;
   /** Backoff hooks; tests pass a no-op sleep. */
   retry?: Omit<RetryDeps, "signal">;

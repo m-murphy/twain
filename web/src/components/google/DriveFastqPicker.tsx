@@ -8,6 +8,7 @@ import { CheckCircle2, FolderOpen, Loader2, Plus, X } from "lucide-react";
 import { describeGoogleError } from "../../lib/google/errors";
 import { pick } from "../../lib/google/picker";
 import { getDriveFile } from "../../lib/google/rest/drive";
+import { googleAccessToken, googleRestDeps, REQUEST_TOKEN_VALIDITY_SECONDS } from "../../lib/google/restDeps";
 import { googleSession } from "../../lib/google/session";
 import { isCredentialError } from "../../lib/remote/fetchPlan";
 import { GDRIVE_MIN_TOKEN_VALIDITY_SECONDS } from "../../lib/remote/resolvers/gdrive";
@@ -19,11 +20,11 @@ import { formatBytes } from "../../lib/format";
 /** A token for the Picker, reconnecting inside the click when the session needs it. */
 async function pickerToken(): Promise<string> {
   try {
-    return await googleSession.getAccessToken({ minValiditySeconds: GDRIVE_MIN_TOKEN_VALIDITY_SECONDS });
+    return await googleAccessToken(GDRIVE_MIN_TOKEN_VALIDITY_SECONDS);
   } catch (err) {
     if (!isCredentialError(err)) throw err;
     await googleSession.connect();
-    return googleSession.getAccessToken({ minValiditySeconds: GDRIVE_MIN_TOKEN_VALIDITY_SECONDS });
+    return googleAccessToken(GDRIVE_MIN_TOKEN_VALIDITY_SECONDS);
   }
 }
 
@@ -35,13 +36,7 @@ async function folderNameOf(selection: readonly GDriveRemoteFastq[]): Promise<st
   const parentId = commonDriveParent(selection);
   if (!parentId) return undefined;
   try {
-    const folder = await getDriveFile(
-      {
-        fetch: globalThis.fetch.bind(globalThis),
-        getToken: () => googleSession.getAccessToken({ minValiditySeconds: 60 }),
-      },
-      { fileId: parentId }
-    );
+    const folder = await getDriveFile(googleRestDeps(REQUEST_TOKEN_VALIDITY_SECONDS), { fileId: parentId });
     return folder.name;
   } catch {
     return undefined;

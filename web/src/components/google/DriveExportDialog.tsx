@@ -8,7 +8,7 @@ import type { ExportDialogProps } from "../../lib/export/destinationRegistry";
 import { describeGoogleError } from "../../lib/google/errors";
 import { driveEvidenceOption, driveExportFolderName, type DriveExportChoice } from "../../lib/google/driveExport";
 import { pick, type PickedItem } from "../../lib/google/picker";
-import { googleSession } from "../../lib/google/session";
+import { googleAccessToken, TRANSFER_TOKEN_VALIDITY_SECONDS } from "../../lib/google/restDeps";
 import { GoogleConnect } from "./GoogleConnect";
 
 export function DriveExportDialog({ run, onDone }: ExportDialogProps<DriveExportChoice>) {
@@ -23,7 +23,7 @@ export function DriveExportDialog({ run, onDone }: ExportDialogProps<DriveExport
     setPicking(true);
     setError(null);
     try {
-      const token = await googleSession.getAccessToken({ minValiditySeconds: 300 });
+      const token = await googleAccessToken(TRANSFER_TOKEN_VALIDITY_SECONDS);
       const picked = await pick("folder", { token });
       if (picked?.[0]) setFolder(picked[0]);
     } catch (err) {

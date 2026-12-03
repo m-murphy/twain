@@ -3,7 +3,7 @@ import { isGoogleConfigured } from "../../google/config";
 import { uploadBundleToDrive, type DriveExportChoice } from "../../google/driveExport";
 import { pick, type PickedItem } from "../../google/picker";
 import type { GoogleRestDeps } from "../../google/rest/drive";
-import { googleSession } from "../../google/session";
+import { googleAccessToken, googleRestDeps, TRANSFER_TOKEN_VALIDITY_SECONDS } from "../../google/restDeps";
 import type { ExportDestinationPlugin } from "../destinationRegistry";
 
 export {
@@ -40,12 +40,10 @@ export function createGDriveDestination(deps: GDriveDestinationDeps): ExportDest
   };
 }
 
-/** Token for the Drive REST calls; long enough for a large upload to finish. */
-const getDriveToken = () => googleSession.getAccessToken({ minValiditySeconds: 300 });
-
 const gdriveDestination = createGDriveDestination({
-  rest: () => ({ fetch: (input, init) => fetch(input, init), getToken: getDriveToken }),
-  pickFolder: async () => (await pick("folder", { token: await getDriveToken() }))?.[0] ?? null,
+  rest: () => googleRestDeps(TRANSFER_TOKEN_VALIDITY_SECONDS),
+  pickFolder: async () =>
+    (await pick("folder", { token: await googleAccessToken(TRANSFER_TOKEN_VALIDITY_SECONDS) }))?.[0] ?? null,
 });
 
 export default gdriveDestination;

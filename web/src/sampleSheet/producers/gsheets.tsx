@@ -3,7 +3,8 @@ import { FileSpreadsheet, Loader2, X } from "lucide-react";
 import { isGoogleConfigured } from "../../lib/google/config";
 import { describeGoogleError } from "../../lib/google/errors";
 import { pick } from "../../lib/google/picker";
-import { getSpreadsheet, type GoogleRestDeps, type SheetTab, type SpreadsheetMeta } from "../../lib/google/rest/sheets";
+import { getSpreadsheet, type SheetTab, type SpreadsheetMeta } from "../../lib/google/rest/sheets";
+import { googleAccessToken, googleRestDeps, REQUEST_TOKEN_VALIDITY_SECONDS } from "../../lib/google/restDeps";
 import { googleSession } from "../../lib/google/session";
 import { useOnline } from "../../components/google/useGoogleSession";
 import { importSheetTabs, refreshSheetLayer } from "../gsheetsLayers";
@@ -12,15 +13,10 @@ import type { SampleSheetAddActionProps, SampleSheetProducer } from "../types";
 /** Signs in first when there's no connected account. Call only from a click handler. */
 async function tokenFromClick(): Promise<string> {
   if (!googleSession.profile()) await googleSession.connect();
-  return googleSession.getAccessToken({ minValiditySeconds: 60 });
+  return googleAccessToken(REQUEST_TOKEN_VALIDITY_SECONDS);
 }
 
-function sheetsDeps(): GoogleRestDeps {
-  return {
-    fetch: (input, init) => fetch(input, init),
-    getToken: () => googleSession.getAccessToken({ minValiditySeconds: 60 }),
-  };
-}
+const sheetsDeps = () => googleRestDeps(REQUEST_TOKEN_VALIDITY_SECONDS);
 
 /** Tabs ticked when the tab list opens: the first tab, per the spec. */
 export function defaultSelectedTabs(sheets: readonly SheetTab[]): ReadonlySet<number> {

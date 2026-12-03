@@ -9,8 +9,7 @@ import { isAbortError } from "../../lib/abort";
 import { driveFolderImportSource, drivePickedImportSource } from "../../lib/google/driveImport";
 import { describeGoogleError } from "../../lib/google/errors";
 import { pick, type PickMode } from "../../lib/google/picker";
-import type { GoogleRestDeps } from "../../lib/google/rest/drive";
-import { googleSession } from "../../lib/google/session";
+import { googleAccessToken, googleRestDeps, TRANSFER_TOKEN_VALIDITY_SECONDS } from "../../lib/google/restDeps";
 import { browserRunImportStore } from "../../lib/import/browserStore";
 import { importRun, RunImportError, type DuplicateChoice, type ImportProgress } from "../../lib/import/importRun";
 import type { RunRecord } from "../../types";
@@ -24,8 +23,8 @@ export interface DriveImportDialogProps {
 }
 
 /** Long enough for a large evidence download to finish. */
-const getDriveToken = () => googleSession.getAccessToken({ minValiditySeconds: 300 });
-const rest: GoogleRestDeps = { fetch: (input, init) => fetch(input, init), getToken: getDriveToken };
+const getDriveToken = () => googleAccessToken(TRANSFER_TOKEN_VALIDITY_SECONDS);
+const rest = googleRestDeps(TRANSFER_TOKEN_VALIDITY_SECONDS);
 
 interface PendingDuplicate {
   existing: RunRecord;

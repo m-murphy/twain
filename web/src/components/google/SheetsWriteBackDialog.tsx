@@ -6,19 +6,13 @@ import { useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import type { RunActionProps } from "../../lib/export/runActionRegistry";
 import { describeGoogleError } from "../../lib/google/errors";
-import type { GoogleRestDeps } from "../../lib/google/rest/sheets";
 import { prepareRunWriteBack, type SpreadsheetWriteBack } from "../../lib/google/runWriteBack";
-import { googleSession } from "../../lib/google/session";
+import { googleRestDeps, REQUEST_TOKEN_VALIDITY_SECONDS } from "../../lib/google/restDeps";
 import { describeGridResize, TWAIN_QC_TAB } from "../../lib/google/writeBack";
 import { applySheetWriteBack, type WriteBackResult } from "../../lib/google/writeBackApply";
 import { GoogleConnect } from "./GoogleConnect";
 
-function sheetsDeps(): GoogleRestDeps {
-  return {
-    fetch: (input, init) => fetch(input, init),
-    getToken: () => googleSession.getAccessToken({ minValiditySeconds: 60 }),
-  };
-}
+const sheetsDeps = () => googleRestDeps(REQUEST_TOKEN_VALIDITY_SECONDS);
 
 type Phase =
   | { kind: "loading" }
