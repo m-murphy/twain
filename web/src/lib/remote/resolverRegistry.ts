@@ -2,6 +2,7 @@
  * Discovers remote fetch resolver plug-ins from `./resolvers/*.ts` at build time. Adding a provider
  * means adding one file there; nothing else lists resolvers.
  */
+import { assertUniquePluginIds, discoverPlugins } from "../discoverPlugins";
 import type { InputSourceRecord, RemoteFastqFile, RemoteFastqKind } from "../../types";
 import type { FetchPlan } from "./fetchPlan";
 import type {
@@ -27,11 +28,8 @@ export interface ResolverRegistry {
 }
 
 export function buildResolverRegistry(resolvers: readonly AnyRemoteFetchResolver[]): ResolverRegistry {
-  const byKind = new Map<string, AnyRemoteFetchResolver>();
-  for (const r of resolvers) {
-    if (byKind.has(r.kind)) throw new Error(`Duplicate remote fetch resolver for \`${r.kind}\``);
-    byKind.set(r.kind, r);
-  }
+  assertUniquePluginIds(resolvers, (r) => r.kind, "remote fetch resolver");
+  const byKind = new Map<string, AnyRemoteFetchResolver>(resolvers.map((r) => [r.kind, r]));
   const get = (kind: string): AnyRemoteFetchResolver => {
     const r = byKind.get(kind);
     if (!r) {
@@ -67,5 +65,5 @@ export function buildResolverRegistry(resolvers: readonly AnyRemoteFetchResolver
 const modules = import.meta.glob<{ default?: AnyRemoteFetchResolver }>("./resolvers/*.ts", { eager: true });
 
 export const resolverRegistry: ResolverRegistry = buildResolverRegistry(
-  Object.values(modules).flatMap((m) => (m.default ? [m.default] : []))
+  discoverPlugins(modules, (r) => r.kind, "remote fetch resolver")
 );

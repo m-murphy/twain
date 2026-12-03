@@ -20,8 +20,8 @@ export interface SampleSheetStagingContext {
 }
 
 /**
- * A sample-sheet layer producer plug-in. Each module in `src/sampleSheet/producers/` exports
- * `producer: SampleSheetProducer`; the panel discovers them with `import.meta.glob`.
+ * A sample-sheet layer producer plug-in. Each module in `src/sampleSheet/producers/` default-exports
+ * a `SampleSheetProducer`; the panel discovers them with `import.meta.glob`.
  */
 export interface SampleSheetProducer {
   kind: SampleSheetLayerKind;
@@ -45,7 +45,7 @@ export interface SniffedSampleSheet {
 
 /**
  * File-sniffing hook for the manual-upload producer. Each module in `src/sampleSheet/sniffers/`
- * exports `sniffer: SampleSheetSniffer`; the first sniffer (by `order`) that returns non-null wins,
+ * default-exports a `SampleSheetSniffer`; the first sniffer (by `order`) that returns non-null wins,
  * otherwise the generic TSV/CSV/grid parser runs.
  */
 export interface SampleSheetSniffer {

@@ -45,10 +45,12 @@ function ManualUploadAction({ addLayers, onError }: SampleSheetAddActionProps) {
   );
 }
 
-export const producer: SampleSheetProducer = {
+const producer: SampleSheetProducer = {
   kind: "manual-upload",
   label: "Local file",
   order: 0,
   available: () => true,
   addAction: ManualUploadAction,
 };
+
+export default producer;

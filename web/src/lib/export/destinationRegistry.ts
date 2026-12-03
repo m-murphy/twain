@@ -1,3 +1,4 @@
+import { discoverPlugins } from "../discoverPlugins";
 import type { ExportReceipt, RunRecord } from "../../types";
 import {
   buildRunExportBundle,
@@ -44,12 +45,11 @@ export interface ExportDestinationPlugin<D = unknown> {
   export(bundle: RunExportEntry[], destination: D, ctx: ExportContext): Promise<ExportReceipt>;
 }
 
-type PluginModule = { default: ExportDestinationPlugin<any> };
+const modules = import.meta.glob<{ default?: ExportDestinationPlugin<unknown> }>("./destinations/*.ts", {
+  eager: true,
+});
 
-const modules = import.meta.glob<PluginModule>("./destinations/*.ts", { eager: true });
-
-const DESTINATIONS: ExportDestinationPlugin<unknown>[] = Object.values(modules)
-  .map((m) => m.default)
+const DESTINATIONS: ExportDestinationPlugin<unknown>[] = discoverPlugins(modules, (d) => d.id, "export destination")
   .sort((a, b) => a.order - b.order || a.label.localeCompare(b.label));
 
 /** Every registered destination, in menu order. */
