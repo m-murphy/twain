@@ -76,4 +76,68 @@ describe("legacy IndexedDB RunRecord normalization", () => {
     expect(norm.qc.funnel.noPrimer).toBe(30);
     expect(norm.demuxSummaries[0]!.pairs_merged).toBe(420);
   });
+
+  it("normalises runs saved before layered sample sheets and index fields", () => {
+    const legacyRun = {
+      id: "run_old",
+      name: "Old",
+      sampleMeta: { S1: { sample: "S1", well: "A1", plate: "P1", density: 12 } },
+      demuxSummaries: [],
+      qc: { funnel: {} },
+    } as unknown as RunRecord;
+    const norm = normalizeRunRecord(legacyRun);
+    expect(norm.sampleSheetSources).toBeUndefined();
+    expect(norm.sampleMeta).toEqual({ S1: { sample: "S1", well: "A1", plate: "P1", density: 12 } });
+
+    const noMeta = normalizeRunRecord({ ...legacyRun, sampleMeta: undefined } as unknown as RunRecord);
+    expect(noMeta.sampleMeta).toEqual({});
+  });
+
+  it("round-trips sampleSheetSources and the new SampleMeta fields", () => {
+    const run = {
+      id: "run_new",
+      name: "New",
+      demuxSummaries: [],
+      qc: { funnel: normalizeFunnelTotals({}) },
+      sampleMeta: {
+        ZNZ_101_S1_L001: {
+          sample: "ZNZ_101_S1_L001",
+          sheetSampleId: "ZNZ 101",
+          well: "A1",
+          i7: "ACGTACGT",
+          i5: "TTGGCCAA",
+          i7Id: "D701",
+          i5Id: "D501",
+          project: "ZNZ",
+        },
+      },
+      sampleSheetSources: [
+        { kind: "manual-upload", label: "plate.csv", rowsMatched: 96 },
+        {
+          kind: "gsheets",
+          label: "qPCR",
+          rowsMatched: 90,
+          externalIds: ["sheet-1"],
+          fetchedAt: 1796170272805,
+          sheetVersion: "v3",
+          sourceRef: { spreadsheetId: "abc", tabs: ["Plate 1"], headerRow: 2 },
+        },
+      ],
+    } as unknown as RunRecord;
+    const stored = structuredClone(run);
+    expect(normalizeRunRecord(stored).sampleMeta).toEqual(run.sampleMeta);
+    expect(normalizeRunRecord(stored).sampleSheetSources).toEqual(run.sampleSheetSources);
+  });
+
+  it("drops malformed sampleSheetSources entries", () => {
+    const run = {
+      id: "r",
+      demuxSummaries: [],
+      qc: { funnel: {} },
+      sampleMeta: {},
+      sampleSheetSources: [{ kind: "manual-upload", label: "ok", rowsMatched: 3 }, null, { label: "no kind" }],
+    } as unknown as RunRecord;
+    expect(normalizeRunRecord(run).sampleSheetSources).toEqual([{ kind: "manual-upload", label: "ok", rowsMatched: 3 }]);
+    expect(normalizeRunRecord({ ...run, sampleSheetSources: "bad" } as unknown as RunRecord).sampleSheetSources).toBeUndefined();
+  });
 });

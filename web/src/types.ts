@@ -78,6 +78,29 @@ export interface SampleMeta {
   role?: SampleRole;
   strain?: string;
   density?: number;
+  /** i7 index sequence, uppercased. */
+  i7?: string;
+  /** i5 index sequence, uppercased and as written in the sheet (never reverse-complemented). */
+  i5?: string;
+  i7Id?: string;
+  i5Id?: string;
+  project?: string;
+  /** The sheet's own sample ID before fuzzy matching to the FASTQ sample ID. */
+  sheetSampleId?: string;
+}
+
+/** JSON-serialisable value (provider-specific references stored on run records). */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+/** A sample-sheet layer that supplied metadata to a run (per-field provenance is not persisted). */
+export interface SampleSheetSourceRef {
+  kind: string;
+  label: string;
+  externalIds?: string[];
+  fetchedAt?: number;
+  rowsMatched: number;
+  sheetVersion?: string;
+  sourceRef?: JsonValue;
 }
 
 export interface RunOptions {
@@ -327,6 +350,8 @@ export interface RunRecord {
   };
   peakWasmMemoryBytes: number;
   recallCount: number;
+  /** Sample-sheet layers that supplied `sampleMeta`. Absent on runs created before layered sheets. */
+  sampleSheetSources?: SampleSheetSourceRef[];
   /** Final snapshot of the live telemetry dashboard, preserved so the Dashboard tab stays available after completion. */
   telemetry?: LiveRunTelemetry;
 }

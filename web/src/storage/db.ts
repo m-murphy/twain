@@ -1,4 +1,11 @@
-import type { CustomPanelRecord, DemuxSummary, FunnelTotals, PriorDbRecord, RunRecord } from "../types";
+import type {
+  CustomPanelRecord,
+  DemuxSummary,
+  FunnelTotals,
+  PriorDbRecord,
+  RunRecord,
+  SampleSheetSourceRef,
+} from "../types";
 
 function finiteNum(v: unknown, fallback = 0): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
@@ -66,6 +73,17 @@ export function normalizeDemuxSummary(raw: unknown): DemuxSummary {
   };
 }
 
+function normalizeSampleSheetSources(raw: unknown): SampleSheetSourceRef[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter(
+    (s): s is SampleSheetSourceRef =>
+      Boolean(s) &&
+      typeof s === "object" &&
+      typeof (s as SampleSheetSourceRef).kind === "string" &&
+      typeof (s as SampleSheetSourceRef).label === "string"
+  ).map((s) => ({ ...s, rowsMatched: finiteNum(s.rowsMatched) }));
+}
+
 /** Migrates legacy IndexedDB `RunRecord` objects safely on read. */
 export function normalizeRunRecord(run: RunRecord): RunRecord {
   const demuxSummaries = Array.isArray(run.demuxSummaries)
@@ -77,10 +95,15 @@ export function normalizeRunRecord(run: RunRecord): RunRecord {
         funnel: normalizeFunnelTotals(run.qc.funnel),
       }
     : run.qc;
+  const sampleMeta = run.sampleMeta && typeof run.sampleMeta === "object" ? run.sampleMeta : {};
+  const sampleSheetSources = normalizeSampleSheetSources(run.sampleSheetSources);
+  const { sampleSheetSources: _raw, ...rest } = run;
   return {
-    ...run,
+    ...rest,
+    sampleMeta,
     demuxSummaries,
     qc,
+    ...(sampleSheetSources ? { sampleSheetSources } : {}),
   };
 }
 
