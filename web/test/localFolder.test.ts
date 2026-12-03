@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { directoryPicker, readDirectory, rebindFromDirectoryHandle } from "../src/lib/localFolder";
+import { directoryPicker, readDirectory, readDroppedFiles, rebindFromDirectoryHandle } from "../src/lib/localFolder";
 import { newRunCheckpoint, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import { DEFAULT_RUN_OPTIONS, type MatchedFastqPair } from "../src/types";
 import { memoryFolder } from "./fixtures/memoryFolder";
@@ -114,5 +114,38 @@ describe("directoryPicker", () => {
     vi.stubGlobal("window", { showDirectoryPicker: async (opts: unknown) => (calls.push(opts), folder.handle) });
     expect(await directoryPicker()!({ mode: "read" })).toBe(folder.handle);
     expect(calls).toEqual([{ mode: "read" }]);
+  });
+});
+
+describe("readDroppedFiles", () => {
+  /** A folder dropped in a browser without directory handles (Safari, Firefox): entries only. */
+  function droppedFolder(name: string, files: Record<string, File>) {
+    const fileEntry = (path: string, f: File): FileSystemEntry =>
+      ({ isFile: true, isDirectory: false, fullPath: `/${name}/${path}`, file: (ok: (f: File) => void) => ok(f) }) as unknown as FileSystemEntry;
+    const dir = {
+      isFile: false,
+      isDirectory: true,
+      fullPath: `/${name}`,
+      createReader: () => {
+        let done = false;
+        return {
+          readEntries: (ok: (e: FileSystemEntry[]) => void) => {
+            ok(done ? [] : Object.entries(files).map(([p, f]) => fileEntry(p, f)));
+            done = true;
+          },
+        };
+      },
+    } as unknown as FileSystemEntry;
+    return { items: [{ webkitGetAsEntry: () => dir }], files: [] } as unknown as DataTransfer;
+  }
+
+  it("keeps each file's path under the dropped folder, so a re-selection matches by path", async () => {
+    const a = new File([new Uint8Array(3)], "S1_R1.fastq.gz");
+    const b = new File([new Uint8Array(4)], "S1_R1.fastq.gz");
+    const dropped = await readDroppedFiles(droppedFolder("run1", { "S1_R1.fastq.gz": a, "old/S1_R1.fastq.gz": b }));
+    expect(dropped.files).toEqual([a, b]);
+    expect(dropped.relativePaths.get(a)).toBe("run1/S1_R1.fastq.gz");
+    expect(dropped.relativePaths.get(b)).toBe("run1/old/S1_R1.fastq.gz");
+    expect("handle" in dropped).toBe(false);
   });
 });

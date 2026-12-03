@@ -9,6 +9,7 @@ import { createRunController, RunInputsMissingError, type NewRunJob, type RunCon
 import { checkpointProgress, type RunCheckpoint } from "../src/lib/runCheckpoint";
 import { readDirectory, rebindFromDirectoryHandle } from "../src/lib/localFolder";
 import { createRunLeases } from "../src/lib/runLease";
+import { rebindLocal } from "../src/lib/runRecovery";
 import type { MergedPanelPayload } from "../src/panels/catalog";
 import { createMemoryCheckpointStore, type MemoryCheckpointStore } from "../src/storage/checkpointStore";
 import * as opfs from "../src/storage/opfs";
@@ -781,6 +782,83 @@ describe("pausing runs", () => {
     expect(await again).toEqual({ status: "paused" });
     expect(await stored(store, "run_again")).toMatchObject({ status: "paused" });
     expect(registry.heldNames()).toEqual([]);
+  });
+});
+
+describe("re-selecting local files to resume", () => {
+  /** A drag-and-drop run of S1–S4 interrupted after S1 finished (no directory handle). */
+  async function interruptedDragAndDrop(store: MemoryCheckpointStore, registry: ReturnType<typeof memoryLockRegistry>) {
+    const locks = registry.tab();
+    const tab = tabOver(store, locks);
+    const pairs = ["S1", "S2", "S3", "S4"].map(localPair);
+    void tab.controller.startNewRun(job("run_dd", { pairs }), { onProgress: () => {} });
+    await tick();
+    fs.put("twain-pwa/runs/run_dd/evidence/S1.tpe1", new Uint8Array(9));
+    await tab.runner.calls[0]!.args.checkpoint!.patchCompleted("S1", { demux: demux("S1"), evidenceByteLength: 9 });
+    locks.kill();
+  }
+
+  /** What the user re-selects: S1's FASTQs deleted, S3_R1 renamed, S4_R2 a different size. */
+  const reselected = () => [
+    new File([new Uint8Array(3)], "S2_R1.fastq.gz"),
+    new File([new Uint8Array(4)], "S2_R2.fastq.gz"),
+    new File([new Uint8Array(3)], "S3_R1_renamed.fastq.gz"),
+    new File([new Uint8Array(4)], "S3_R2.fastq.gz"),
+    new File([new Uint8Array(3)], "S4_R1.fastq.gz"),
+    new File([new Uint8Array(40)], "S4_R2.fastq.gz"),
+  ];
+
+  it("asks to re-select the 3 remaining samples of an interrupted drag-and-drop run", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptedDragAndDrop(store, registry);
+    const { controller } = tabOver(store, registry.tab());
+    expect((await controller.plan("run_dd"))?.requirements).toEqual([{ kind: "local-reselect", samples: ["S2", "S3", "S4"] }]);
+  });
+
+  it("won't resume with unbound samples left, and records them as failed when the user resumes without them", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptedDragAndDrop(store, registry);
+    const { controller, runner } = tabOver(store, registry.tab());
+    const cp = (await stored(store, "run_dd"))!;
+    if (cp.job !== "new-run") throw new Error("fixture");
+    const files = reselected();
+    const { bound } = rebindLocal(cp, files);
+    expect([...bound.keys()]).toEqual(["S2"]);
+
+    const refused = await controller.resume("run_dd", { onProgress: () => {} }, { inputs: bound });
+    expect(refused).toMatchObject({ status: "needs-input", unmet: [{ kind: "local-reselect", samples: ["S3", "S4"] }] });
+    expect(runner.calls).toHaveLength(0);
+    expect((await stored(store, "run_dd")) as unknown).toMatchObject({ failedSamples: [] });
+
+    const done = controller.resume("run_dd", { onProgress: () => {} }, { inputs: bound, skip: ["S3", "S4"] });
+    for (let i = 0; i < 5; i++) await tick();
+    const args = runner.calls[0]!.args;
+    expect(args.pairs.find((p) => p.sample === "S2")!.r1).toBe(files[0]);
+    expect(Object.keys(args.resume!.completed)).toEqual(["S1"]);
+    const notFound = "FASTQ not found when resuming";
+    expect(args.resume!.failedSamples).toEqual([
+      { sample: "S3", error: notFound },
+      { sample: "S4", error: notFound },
+    ]);
+    expect(await stored(store, "run_dd")).toMatchObject({ failedSamples: [{ sample: "S3" }, { sample: "S4" }] });
+    await runner.calls[0]!.finish();
+    expect((await done).status).toBe("completed");
+  });
+
+  it("ignores a skip for a sample that's bound or already done", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptedDragAndDrop(store, registry);
+    const { controller, runner } = tabOver(store, registry.tab());
+    const cp = (await stored(store, "run_dd"))!;
+    if (cp.job !== "new-run") throw new Error("fixture");
+    const { bound } = rebindLocal(cp, reselected());
+    void controller.resume("run_dd", { onProgress: () => {} }, { inputs: bound, skip: ["S1", "S2", "S3", "S4"] });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(Object.keys(runner.calls[0]!.args.resume!.completed)).toEqual(["S1"]);
+    expect(runner.calls[0]!.args.resume!.failedSamples.map((f) => f.sample)).toEqual(["S3", "S4"]);
   });
 });
 

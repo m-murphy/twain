@@ -16,8 +16,9 @@ import {
   type MatchedFastqPair,
   type RunRecord,
 } from "../src/types";
-import { newRunCheckpoint, resumeOf, type CheckpointEntry, type CheckpointPair, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
+import { newRunCheckpoint, resumeOf, type CheckpointEntry, type CheckpointPair, type NewRunCheckpoint, type ResumablePair } from "../src/lib/runCheckpoint";
 import type { CheckpointStore } from "../src/storage/checkpointStore";
+import { rebindLocal } from "../src/lib/runRecovery";
 
 const outputs = new Map<string, string>();
 
@@ -836,6 +837,57 @@ describe("resuming a checkpoint in Pass 1", () => {
       { sample: "SRR6", error: "Not processed (run cancelled before this sample finished)" },
     ]);
     expect(await store.get("run_p1")).toBeUndefined();
+  });
+});
+
+describe("resuming a local run from re-selected files", () => {
+  const f = (name: string, n: number) => new File([new Uint8Array(n)], name);
+  const staged = () => [
+    pair("S1", f("S1_R1.fastq.gz", 3), f("S1_R2.fastq.gz", 4)),
+    pair("S2", f("S2_R1.fastq.gz", 5), f("S2_R2.fastq.gz", 6)),
+    pair("S3", f("S3_R1.fastq.gz", 7), f("S3_R2.fastq.gz", 8)),
+  ];
+  const runWith = (pairs: Parameters<typeof executeNewRun>[0]["pairs"], extra: Partial<Parameters<typeof executeNewRun>[0]> = {}) =>
+    runToRecord({
+      runId: "run_local", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 3 }, onProgress: () => {}, ...extra,
+    });
+
+  it("produces the same input sources as an uninterrupted run, with the finished sample's FASTQs gone", async () => {
+    const uninterrupted = await runWith(staged());
+
+    // The tab dies with S1 finished and S2, S3 in flight.
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_local", runName: "R", status: "active", queueOrder: 1, now: 1, pairs: staged(),
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    demuxOverride = async (msg) => (msg.sample === "S1" ? { ok: true, ...reply(msg) } : new Promise(() => {}));
+    void runWith(staged(), { checkpoint: checkpointSink(store, "run_local") }).catch(() => {});
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    const e = await store.get("run_local");
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    const cp = e.checkpoint;
+    expect(Object.keys(cp.completed)).toEqual(["S1"]);
+
+    // The user re-selects the folder after deleting S1's FASTQs.
+    const { bound, missing } = rebindLocal(cp, staged().slice(1).flatMap((p) => [p.r1 as File, p.r2 as File]));
+    expect(missing).toEqual([]);
+    workerMessages = [];
+    demuxOverride = null;
+    const resumed = await runWith(
+      cp.pairs.map((p): ResumablePair => {
+        const live = bound.get(p.sample);
+        return live ? { ...p, r1: live.r1, r2: live.r2 } : p;
+      }),
+      { resume: { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: 0 } }
+    );
+
+    expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample).sort()).toEqual(["S2", "S3"]);
+    expect(resumed.inputSources).toEqual(uninterrupted.inputSources);
+    expect(resumed.sampleNames).toEqual(["S1", "S2", "S3"]);
   });
 });
 

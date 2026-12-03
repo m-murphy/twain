@@ -85,3 +85,50 @@ export async function rebindFromDirectoryHandle(
   }
   return { status: "read", result: rebindLocal(cp, folder.files, (f) => folder.relativePaths.get(f)) };
 }
+
+type HandleItem = DataTransferItem & { getAsFileSystemHandle?(): Promise<FileSystemHandle | null> };
+
+/**
+ * What a drop yields: a directory handle when the browser gives one for a single dropped folder
+ * (Chrome, Edge), otherwise the files from walking the dropped entries, with each file's path
+ * under the dropped folder when the browser reports one (Safari, Firefox). Call it from the drop
+ * handler before awaiting anything: the items go dead after the event.
+ */
+export async function readDroppedFiles(
+  dataTransfer: DataTransfer
+): Promise<LocalFolderSelection | { files: File[]; relativePaths: ReadonlyMap<File, string> }> {
+  const items = Array.from(dataTransfer.items ?? []);
+  // Both calls must happen synchronously inside the drop event.
+  const handles = items.map((i) => (i as HandleItem).getAsFileSystemHandle?.());
+  const entries = items.map((i) => i.webkitGetAsEntry?.()).filter((e): e is FileSystemEntry => Boolean(e));
+  const looseFiles = Array.from(dataTransfer.files);
+
+  if (handles.length === 1 && handles[0]) {
+    const handle = await handles[0].catch(() => null);
+    if (handle?.kind === "directory") return readDirectory(handle as FileSystemDirectoryHandle);
+  }
+
+  const files: File[] = [];
+  const relativePaths = new Map<File, string>();
+  const walkEntry = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.isFile) {
+      const f = await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject));
+      files.push(f);
+      // `fullPath` is "/<dropped folder>/<path>"; a dropped loose file has no folder.
+      if (entry.fullPath.lastIndexOf("/") > 0) relativePaths.set(f, entry.fullPath.replace(/^\//, ""));
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      let batch: FileSystemEntry[] = [];
+      do {
+        batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+        for (const child of batch) await walkEntry(child);
+      } while (batch.length > 0);
+    }
+  };
+
+  if (entries.length > 0) {
+    for (const e of entries) await walkEntry(e);
+    return { files, relativePaths };
+  }
+  return { files: looseFiles, relativePaths };
+}

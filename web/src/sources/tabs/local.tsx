@@ -1,54 +1,8 @@
 import { useRef, useState } from "react";
 import { FolderOpen, Upload } from "lucide-react";
 import { isAbortError } from "../../lib/abort";
-import { directoryPicker, readDirectory, type LocalFolderSelection } from "../../lib/localFolder";
+import { directoryPicker, readDirectory, readDroppedFiles, type LocalFolderSelection } from "../../lib/localFolder";
 import type { FastqSourceTab, FastqSourceTabProps } from "../sourceTab";
-
-type HandleItem = DataTransferItem & { getAsFileSystemHandle?(): Promise<FileSystemHandle | null> };
-
-/**
- * What a drop yields: a directory handle when the browser gives one for a single dropped folder
- * (Chrome, Edge), otherwise the files from walking the dropped entries.
- */
-async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[] | LocalFolderSelection> {
-  const items = Array.from(dataTransfer.items ?? []);
-  // Both calls must happen synchronously inside the drop event; the items go dead after it.
-  const handles = items.map((i) => (i as HandleItem).getAsFileSystemHandle?.());
-  const entries = items
-    .map((i) => i.webkitGetAsEntry?.())
-    .filter((e): e is FileSystemEntry => Boolean(e));
-  const looseFiles = Array.from(dataTransfer.files);
-
-  if (handles.length === 1 && handles[0]) {
-    const handle = await handles[0].catch(() => null);
-    if (handle?.kind === "directory") return readDirectory(handle as FileSystemDirectoryHandle);
-  }
-
-  const files: File[] = [];
-  async function walkEntry(entry: FileSystemEntry): Promise<void> {
-    if (entry.isFile) {
-      const f = await new Promise<File>((resolve, reject) =>
-        (entry as FileSystemFileEntry).file(resolve, reject)
-      );
-      files.push(f);
-    } else if (entry.isDirectory) {
-      const reader = (entry as FileSystemDirectoryEntry).createReader();
-      let batch: FileSystemEntry[] = [];
-      do {
-        batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        for (const child of batch) await walkEntry(child);
-      } while (batch.length > 0);
-    }
-  }
-
-  if (entries.length > 0) {
-    for (const e of entries) await walkEntry(e);
-    return files;
-  }
-  return looseFiles;
-}
 
 function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -69,8 +23,8 @@ function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
     setDragging(false);
     try {
       const dropped = await readDroppedFiles(e.dataTransfer);
-      if (Array.isArray(dropped)) stage(dropped);
-      else stageFolder(dropped);
+      if ("handle" in dropped) stageFolder(dropped);
+      else stage(dropped.files);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to read dropped files.");
     }
