@@ -41,6 +41,8 @@ export interface SheetValueUpdate {
 
 export interface SheetBatchUpdateResult {
   totalUpdatedCells: number;
+  /** Per requested range, in request order: the range Sheets reports updating, or null. */
+  updatedRanges: (string | null)[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -139,4 +141,62 @@ export async function batchGetValues(
       values: rows.map((row) => (Array.isArray(row) ? row.map(cellText) : [])),
     };
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values batchUpdate (RAW) + structural batchUpdate (`addSheet`, `appendDimension`) (08)
+// ---------------------------------------------------------------------------------------------
+
+/** The structural requests write-back sends; Sheets accepts many more. */
+export type SpreadsheetRequest =
+  | { addSheet: { properties: { title: string; gridProperties: { rowCount: number; columnCount: number } } } }
+  | { appendDimension: { sheetId: number; dimension: "ROWS" | "COLUMNS"; length: number } };
+
+const jsonPost = (body: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+/** `spreadsheets.batchUpdate`: applies the requests atomically (all or none). */
+export async function batchUpdateSpreadsheet(
+  deps: GoogleRestDeps,
+  spreadsheetId: string,
+  requests: readonly SpreadsheetRequest[],
+  opts: SheetsRequestOptions = {}
+): Promise<void> {
+  const what = "prepare the sheet for writing";
+  const res = await createGoogleFetch(deps)(spreadsheetUrl(spreadsheetId, ":batchUpdate"), {
+    what,
+    signal: opts.signal,
+    ...jsonPost({ requests }),
+  });
+  await readGoogleJson(res, what);
+}
+
+/**
+ * `values.batchUpdate` with `valueInputOption=RAW` (strings are never parsed as formulas or
+ * dates). Sheets applies it atomically: one rejected range fails the whole request.
+ */
+export async function batchUpdateValues(
+  deps: GoogleRestDeps,
+  spreadsheetId: string,
+  data: readonly SheetValueUpdate[],
+  opts: SheetsRequestOptions = {}
+): Promise<SheetBatchUpdateResult> {
+  const what = "write to the sheet";
+  const res = await createGoogleFetch(deps)(spreadsheetUrl(spreadsheetId, "/values:batchUpdate"), {
+    what,
+    signal: opts.signal,
+    ...jsonPost({ valueInputOption: "RAW", data }),
+  });
+  const body = await readGoogleJson(res, what);
+  if (!isRecord(body)) throw unreadable(what);
+  const responses: unknown[] = Array.isArray(body.responses) ? body.responses : [];
+  const updatedRanges = data.map((_, i) => {
+    const r = responses[i];
+    return isRecord(r) && typeof r.updatedRange === "string" ? r.updatedRange : null;
+  });
+  const totalUpdatedCells = typeof body.totalUpdatedCells === "number" ? body.totalUpdatedCells : 0;
+  return { totalUpdatedCells, updatedRanges };
 }

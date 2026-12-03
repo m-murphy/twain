@@ -66,7 +66,7 @@ describe("write-back planner: long layout", () => {
       { a1Range: "'Plate map'!AB2:AG2", sample: "S01", values: [["pass", "", "20/24", 310, "Zanzibar run 4", UPDATED]] },
       { a1Range: "'Plate map'!AB3:AG3", sample: "S02", values: [["fail", "low depth", "3/24", 12, "Zanzibar run 4", UPDATED]] },
     ]);
-    expect(plan.gridResizes).toEqual([{ sheetId: 3, dimension: "COLUMNS", length: 33 }]);
+    expect(plan.gridResizes).toEqual([{ sheetId: 3, dimension: "COLUMNS", length: 6 }]);
     expect(plan.unmatchedRunSamples).toEqual([]);
     expect(plan.unmatchedSheetRows).toEqual([]);
   });
@@ -189,6 +189,6 @@ describe("write-back planner: grid layout → twain_qc", () => {
       ["'twain_qc'!A4:G4", "S01"],
       ["'twain_qc'!A3:G3", "S02"],
     ]);
-    expect(plan.gridResizes).toEqual([{ sheetId: 9, dimension: "ROWS", length: 4 }]);
+    expect(plan.gridResizes).toEqual([{ sheetId: 9, dimension: "ROWS", length: 1 }]);
   });
 });

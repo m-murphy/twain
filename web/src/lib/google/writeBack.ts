@@ -71,7 +71,7 @@ export interface CellUpdate {
 export interface GridResize {
   sheetId: number;
   dimension: "ROWS" | "COLUMNS";
-  /** New total size. */
+  /** Rows or columns to append (Sheets `appendDimension.length`). */
   length: number;
 }
 
@@ -232,7 +232,7 @@ function planLongTab(tab: WriteBackTab, input: WriteBackInput, byId: Map<string,
 
   const neededColumns = Math.max(...columns.values()) + 1;
   if (neededColumns > tab.grid.columnCount) {
-    plan.gridResizes.push({ sheetId: tab.sheetId, dimension: "COLUMNS", length: neededColumns });
+    plan.gridResizes.push({ sheetId: tab.sheetId, dimension: "COLUMNS", length: neededColumns - tab.grid.columnCount });
   }
   return plan;
 }
@@ -276,8 +276,8 @@ function planQcTab(
   }
   const gridResizes: GridResize[] = [];
   const { sheetId, grid } = input.qcTab;
-  if (neededRows > grid.rowCount) gridResizes.push({ sheetId, dimension: "ROWS", length: neededRows });
-  if (neededColumns > grid.columnCount) gridResizes.push({ sheetId, dimension: "COLUMNS", length: neededColumns });
+  if (neededRows > grid.rowCount) gridResizes.push({ sheetId, dimension: "ROWS", length: neededRows - grid.rowCount });
+  if (neededColumns > grid.columnCount) gridResizes.push({ sheetId, dimension: "COLUMNS", length: neededColumns - grid.columnCount });
   return { cellUpdates, gridResizes, addQcTab: null };
 }
 
