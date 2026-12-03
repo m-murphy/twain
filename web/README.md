@@ -87,6 +87,27 @@ VITE_EXTRA_CONNECT_ORIGINS="https://minio.lab.example.org:9000 https://*.s3.exam
 
 Separate values with commas or whitespace. Each value must be `https://host[:port]` (a leading `*.` wildcard is allowed) with no path. Anything else, including `http:` origins, fails the build. A source without a port matches only port 443, so list non-default ports explicitly.
 
+### Google Drive and Sheets configuration
+
+Google features (the "Google Drive" FASTQ source and later Sheets and Drive export) appear only when all three of these build-time values are set. If any is missing, every Google entry point is hidden.
+
+| Variable | Value |
+| --- | --- |
+| `VITE_GOOGLE_CLIENT_ID` | OAuth 2.0 client ID (type "Web application"). Add each site origin, for example `https://twain.eppi.center` and `http://localhost:5173`, under **Authorized JavaScript origins**. |
+| `VITE_GOOGLE_API_KEY` | Browser API key restricted to the Google Picker API and to your site's HTTP referrers. |
+| `VITE_GOOGLE_PROJECT_NUMBER` | The Google Cloud project number. The Picker uses it as `appId` so `drive.file` grants apply to picked files. |
+
+```sh
+VITE_GOOGLE_CLIENT_ID=123-abc.apps.googleusercontent.com \
+VITE_GOOGLE_API_KEY=AIza... \
+VITE_GOOGLE_PROJECT_NUMBER=123456789012 \
+pnpm build
+```
+
+The GitHub Pages workflow reads the same names from repository variables (**Settings → Secrets and variables → Actions → Variables**). None of them is a secret: they ship in the page.
+
+twain requests only `openid email profile https://www.googleapis.com/auth/drive.file`, so it sees only files you pick or that twain creates. The access token and profile live in memory and `sessionStorage` for the current tab. They're never written to IndexedDB, OPFS, run records, exports or provenance. **Disconnect** revokes the token. Identity Services loads only when you open a Google feature.
+
 ### GitHub Pages caveat: worker fetches
 
 GitHub Pages ignores `_headers`, so on GitHub Pages the CSP comes only from the `<meta>` tag. A `<meta>` CSP covers the document only. Dedicated Web Workers take their CSP from their script's response headers, which GitHub Pages can't set, so fetches made inside workers (for example, FASTQ downloads) are not CSP-restricted there. A header-capable host such as Cloudflare Pages or Netlify serves `_headers` and enforces the policy for both the page and its workers.
