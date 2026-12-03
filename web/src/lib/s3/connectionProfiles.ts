@@ -35,6 +35,10 @@ export const PROFILES_STORAGE_KEY = "twain_s3_connection_profiles_v1";
 const MAX_PROFILES = 20;
 const PROVIDERS: readonly S3ProviderId[] = ["aws", "r2", "gcs", "minio", "custom"];
 
+export function isS3ProviderId(v: unknown): v is S3ProviderId {
+  return PROVIDERS.some((p) => p === v);
+}
+
 /** Keeps only the fields the provider uses, trimmed. Never copies unknown (possibly secret) fields. */
 export function normalizeConnection(conn: S3Connection): S3Connection {
   const out: S3Connection = { provider: conn.provider, bucket: conn.bucket.trim() };
@@ -179,10 +183,9 @@ const optionalString = (v: unknown): string | undefined => (typeof v === "string
 function sanitizeProfile(entry: unknown): S3ConnectionProfile | undefined {
   if (!isRecord(entry) || !isRecord(entry.connection)) return undefined;
   const c = entry.connection;
-  const provider = PROVIDERS.find((p) => p === c.provider);
   const bucket = optionalString(c.bucket);
-  if (!provider || !bucket) return undefined;
-  const raw: S3Connection = { provider, bucket };
+  if (!isS3ProviderId(c.provider) || !bucket) return undefined;
+  const raw: S3Connection = { provider: c.provider, bucket };
   const region = optionalString(c.region);
   const endpoint = optionalString(c.endpoint);
   const accountId = optionalString(c.accountId);
