@@ -3,6 +3,7 @@ import { FileText, ListChecks, Loader2, X } from "lucide-react";
 import { isAbortError } from "../../lib/abort";
 import { formatBytes } from "../../lib/format";
 import type { S3Connection, S3Object } from "../../lib/s3/client";
+import { companionSheetStore } from "../../lib/s3/companionStore";
 import { s3CredentialSession } from "../../lib/s3/credentialSession";
 import { credentialFailureReason } from "../../lib/s3/errors";
 import { isFastqKey, prefixLabel, type PrefixListing } from "../../lib/s3/prefixBrowser";
@@ -109,6 +110,13 @@ export function S3SelectableBrowser({ connectionId, connection, prefix, onNaviga
     try {
       const pairs = buildS3StagePairs(plan, { connectionId, connection, prefix: stagePrefix });
       onError(null);
+      // The s3-companion producer looks for a sample sheet next to these FASTQs once they are staged.
+      companionSheetStore.prepare({
+        connectionId,
+        connection,
+        stagePrefix,
+        stagedSampleIds: pairs.map((p) => p.sample),
+      });
       onStage({
         pairs,
         sourceLabel: CLOUD_SOURCE_LABEL,
