@@ -1348,28 +1348,119 @@ describe("the persisted queue", () => {
     expect(await store.list()).toEqual([]);
   });
 
-  it("resuming a paused run queues it at the back, and it stays queued across a reload", async () => {
+  it("a card's Resume runs in this tab ahead of the queued runs, and stays paused until it starts", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.submit([job("run_p"), enaJob("run_q"), enaJob("run_r")]);
+    const first = await tab.controller.next();
+    const stopped = first!.run({ onProgress: () => {} });
+    await tick();
+    tab.runner.calls[0]!.pause();
+    expect(await stopped).toEqual({ status: "paused" });
+
+    const reselected = new Map(job("run_p").pairs.map((p) => [p.sample, { r1: p.r1, r2: p.r2 }]));
+    await tab.controller.requestResume("run_p", { inputs: reselected });
+    // Nothing is persisted as queued: the bindings live in this tab only.
+    expect(await stored(store, "run_p")).toMatchObject({ status: "paused" });
+    expect((await tab.controller.queue()).map((q) => [q.runId, q.kind])).toEqual([
+      ["run_p", "resume"],
+      ["run_q", "new-run"],
+      ["run_r", "new-run"],
+    ]);
+    const next = await tab.controller.next();
+    expect(next).toMatchObject({ runId: "run_p", kind: "resume" });
+    void next!.run({ onProgress: () => {} });
+    await tick();
+    await tick();
+    expect(tab.runner.calls[1]!.args.pairs[0]!.r1).toBe(reselected.get("S1")!.r1);
+    expect(await stored(store, "run_p")).toMatchObject({ status: "active" });
+  });
+
+  it("another tab that owns the queue never takes a run this tab's card resumed", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const owner = tabOver(store, registry.tab());
+    const here = tabOver(store, registry.tab());
+    await owner.controller.submit([enaJob("run_q")]);
+    expect(await owner.controller.next()).toMatchObject({ runId: "run_q" });
+
+    // A paused local run: this tab re-selects its files and resumes it.
+    void here.controller.startNewRun(job("run_p"), { onProgress: () => {} });
+    await tick();
+    here.runner.calls[0]!.pause();
+    await tick();
+    const files = new Map(job("run_p").pairs.map((p) => [p.sample, { r1: p.r1, r2: p.r2 }]));
+    await here.controller.requestResume("run_p", { inputs: files });
+    expect((await owner.controller.queue()).map((q) => q.runId)).toEqual(["run_q"]);
+    // This tab runs it although the other tab owns the queue.
+    expect(await here.controller.next()).toMatchObject({ runId: "run_p", kind: "resume" });
+  });
+
+  it("a user Pause holds this tab's queue until the user acts again; a reload drains it", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const locks = registry.tab();
-    const tab1 = tabOver(store, locks);
-    await tab1.controller.submit([enaJob("run_p"), enaJob("run_q")]);
-    const first = await tab1.controller.next();
-    const stopped = first!.run({ onProgress: () => {} });
+    const tab = tabOver(store, locks);
+    await tab.controller.submit([enaJob("run_1"), enaJob("run_2"), enaJob("run_3")]);
+    const first = await tab.controller.next();
+    const stopped = first!.run({ onProgress: () => {}, stopSignal: new AbortController().signal });
     await tick();
-    tab1.runner.calls[0]!.pause();
-    expect(await stopped).toEqual({ status: "paused" });
+    tab.runner.calls[0]!.pause();
+    await stopped;
 
-    await tab1.controller.requestResume("run_p");
-    expect((await store.list()).map((e) => e.ok && [e.runId, e.checkpoint.status])).toEqual([
-      ["run_q", "queued"],
-      ["run_p", "queued"],
-    ]);
+    expect(tab.controller.queueHeld()).toBe(true);
+    expect(await tab.controller.next()).toBeNull();
+    expect((await tab.controller.queue()).map((q) => q.runId)).toEqual(["run_2", "run_3"]);
+    expect(tab.runner.calls).toHaveLength(1);
+
+    tab.controller.releaseQueue();
+    expect(tab.controller.queueHeld()).toBe(false);
+    expect(await drainOne(tab)).toBe("run_2");
+
+    // Submitting new runs is a run action too.
+    const again = await tab.controller.next();
+    const pausedAgain = again!.run({ onProgress: () => {} });
+    await tick();
+    tab.runner.calls.at(-1)!.pause();
+    await pausedAgain;
+    expect(await tab.controller.next()).toBeNull();
+    await tab.controller.submit([enaJob("run_4")]);
+    expect(tab.controller.queueHeld()).toBe(false);
+
+    // The hold is memory only: after a reload the queued runs drain.
+    tab.controller.holdQueue();
     locks.kill();
+    const reloaded = tabOver(store, registry.tab());
+    await reloaded.controller.recover();
+    expect(await drainOne(reloaded)).toBe("run_4");
+  });
 
-    const tab2 = tabOver(store, registry.tab());
-    await tab2.controller.recover();
-    expect([await drainOne(tab2), await drainOne(tab2)]).toEqual(["run_q", "run_p"]);
+  it("after a reload, names the interrupted run that needs the user first, else the first queued one", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    // A queued local run (its files die with the tab), a paused one and an interrupted one.
+    const queuedTab = registry.tab();
+    await tabOver(store, queuedTab).controller.submit([job("run_queued")]);
+    queuedTab.kill();
+    const pausedTab = tabOver(store, registry.tab());
+    const paused = pausedTab.controller.startNewRun(job("run_paused"), { onProgress: () => {} });
+    await tick();
+    pausedTab.runner.calls[0]!.pause();
+    await paused;
+    const crashedTab = registry.tab();
+    void tabOver(store, crashedTab).controller.startNewRun(job("run_crashed"), { onProgress: () => {} });
+    await tick();
+    crashedTab.kill();
+
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.recover();
+    expect(await tab.controller.firstNeedingInput()).toBe("run_crashed");
+    await tab.controller.discard("run_crashed");
+    // A paused run waits for the user by choice; the queued local run needs its files again.
+    expect(await tab.controller.firstNeedingInput()).toBe("run_queued");
+    await tab.controller.discard("run_queued");
+    expect(await tab.controller.firstNeedingInput()).toBeNull();
   });
 
   it("Call completed samples now goes ahead of queued jobs", async () => {

@@ -176,6 +176,8 @@ export interface QueueEntry {
   checkpoint: RunCheckpoint;
   /** A request this session made for a stopped checkpoint (not itself a queued checkpoint). */
   request?: "resume" | "call-completed";
+  /** How it runs when it starts (see `QueuedRun.kind`). */
+  kind: QueuedRun["kind"];
   /** It can't start until the user meets `unmet` on its card; the jobs behind it go first. */
   needsInput: boolean;
   unmet: ResumeRequirement[];
@@ -282,11 +284,26 @@ export interface RunController {
   next(): Promise<QueuedRun | null>;
   /**
    * The resume card's action: a queued checkpoint remembers `bindings` (it keeps its place); a
-   * paused or interrupted one is queued at the back with them.
+   * paused or interrupted one runs next in this tab (ahead of the queued checkpoints, behind only
+   * the run executing now) with them, and keeps its status until it starts. Releases a held queue.
    */
   requestResume(runId: string, bindings?: ResumeBindings): Promise<void>;
-  /** Cancel -> Call completed samples now for a stopped checkpoint, ahead of the queue. */
+  /** Cancel -> Call completed samples now for a stopped checkpoint, ahead of the queue. Releases a held queue. */
   requestCallCompleted(runId: string): void;
+  /**
+   * Whether a user Pause is holding this tab's queue: `next()` starts nothing until the user's next
+   * run action (a resume, a submission, Call completed samples now, or `releaseQueue()`). Memory only.
+   */
+  queueHeld(): boolean;
+  /** Holds the queue (a Pause does this itself). */
+  holdQueue(): void;
+  /** "Start queue": lets `next()` drain again. */
+  releaseQueue(): void;
+  /**
+   * Where startup sends the user: the oldest interrupted run that needs their input (network
+   * aside), else the first queued run that does; `null` when none does.
+   */
+  firstNeedingInput(): Promise<string | null>;
   /** Startup: interrupted runs that need nothing from the user go ahead of the queue (oldest first). */
   queueAutoResumes(): Promise<string[]>;
   /** Remove: drops a request, or discards a queued checkpoint. */
@@ -336,7 +353,10 @@ export function createRunController(deps: RunControllerDeps): RunController {
   const runWithCheckpoint = async (runId: string, args: Omit<ExecuteNewRunArgs, "checkpoint">) => {
     try {
       const outcome = await deps.runNewRun({ ...args, checkpoint: checkpointSink(store, runId) });
-      if (outcome.status === "paused") await store.setStatus(runId, "paused");
+      if (outcome.status === "paused") {
+        await store.setStatus(runId, "paused");
+        held = true;
+      }
       return outcome;
     } catch (err) {
       // Cancel: finished samples wait (paused, so nothing auto-resumes them) for the user's choice;
@@ -457,8 +477,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
   // session's requests that go ahead of the queued checkpoints.
   const live = new Map<string, NewRunJob>();
   const supplied = new Map<string, ResumeBindings>();
-  const front: Array<{ runId: string; request: "resume" | "call-completed" }> = [];
+  // `user` requests (a card's Resume, Call completed samples now) run in this tab whoever owns the
+  // queue; startup auto-resumes are queue work and need the `twain-queue-owner` lock.
+  const front: Array<{ runId: string; request: "resume" | "call-completed"; by: "user" | "startup" }> = [];
   let releaseOwner: (() => void) | null = null;
+  // A user Pause holds this tab's queue (memory only) until the user's next run action.
+  let held = false;
   const mintRunId = deps.mintRunId ?? newRunId;
 
   const forget = (runId: string) => {
@@ -561,6 +585,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         if (hooks.signal?.aborted) throw abortError();
         if (hooks.stopSignal?.aborted) {
           await store.setStatus(runId, "paused");
+          held = true;
           return { status: "paused" };
         }
         plan = await planFor(c);
@@ -679,13 +704,19 @@ export function createRunController(deps: RunControllerDeps): RunController {
         continue;
       }
       const unmet = f.request === "call-completed" ? [] : await unmetFor(c);
-      entries.push({ runId: c.runId, checkpoint: c.checkpoint, request: f.request, ...waiting(unmet) });
+      entries.push({
+        runId: c.runId,
+        checkpoint: c.checkpoint,
+        request: f.request,
+        kind: jobKind(c.checkpoint, f.request),
+        ...waiting(unmet),
+      });
     }
     for (const c of classified) {
       if (c.state !== "queued" || front.some((f) => f.runId === c.runId)) continue;
       const fresh = c.checkpoint.job === "new-run" && isFresh(c.checkpoint) && live.has(c.runId);
       const unmet = c.checkpoint.job === "recall" || fresh ? [] : await unmetFor(c);
-      entries.push({ runId: c.runId, checkpoint: c.checkpoint, ...waiting(unmet) });
+      entries.push({ runId: c.runId, checkpoint: c.checkpoint, kind: jobKind(c.checkpoint), ...waiting(unmet) });
     }
     return entries;
   };
@@ -694,15 +725,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     unmetRequirements((await planFor(c)).requirements, bindingsFor(c.runId));
 
   const takeJob = (e: QueueEntry): QueuedRun => {
-    const { runId, checkpoint: cp } = e;
-    const kind: QueuedRun["kind"] =
-      e.request === "call-completed"
-        ? "call-completed"
-        : cp.job === "recall"
-          ? "recall"
-          : !e.request && isFresh(cp)
-            ? "new-run"
-            : "resume";
+    const { runId, checkpoint: cp, kind } = e;
     return {
       runId,
       runName: cp.runName,
@@ -789,6 +812,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     callCompleted: (runId, hooks) => exclusive(() => callCompletedRun(runId, hooks)),
 
     async submit(jobs) {
+      held = false;
       const first = await nextQueueOrder();
       const ids: string[] = [];
       for (const [i, submitted] of jobs.entries()) {
@@ -801,6 +825,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     },
 
     async submitRecall(job) {
+      held = false;
       const runId = mintRunId();
       const t = now();
       await store.put({
@@ -822,35 +847,63 @@ export function createRunController(deps: RunControllerDeps): RunController {
     queue: () => queueEntries(),
 
     async next() {
-      if (!releaseOwner) {
-        releaseOwner = await leases.acquireQueueOwner();
-        if (!releaseOwner) return null;
+      if (held) return null;
+      for (const e of await queueEntries()) {
+        if (e.needsInput) continue;
+        const at = front.findIndex((f) => f.runId === e.runId);
+        // The user's own requests run here even while another tab drains the queue.
+        if (at < 0 || front[at]!.by !== "user") {
+          if (!releaseOwner) releaseOwner = await leases.acquireQueueOwner();
+          if (!releaseOwner) continue;
+        }
+        if (at >= 0) front.splice(at, 1);
+        return takeJob(e);
       }
-      const pick = (await queueEntries()).find((e) => !e.needsInput);
-      if (!pick) {
-        releaseOwner();
-        releaseOwner = null;
-        return null;
-      }
-      const at = front.findIndex((f) => f.runId === pick.runId);
-      if (at >= 0) front.splice(at, 1);
-      return takeJob(pick);
+      releaseOwner?.();
+      releaseOwner = null;
+      return null;
     },
 
     async requestResume(runId, bindings) {
+      held = false;
       if (bindings) supplied.set(runId, mergeBindings(supplied.get(runId), bindings));
       const current = (await classify()).find((c) => c.runId === runId);
       if (!current?.checkpoint) return;
+      // A stopped run resumes in this tab, next: its bindings never leave the tab, and its status
+      // stays paused or interrupted until it starts.
       if (current.state === "paused" || current.state === "interrupted") {
-        await store.put({ ...current.checkpoint, status: "queued", queueOrder: await nextQueueOrder(), updatedAt: now() });
+        removeRequest(runId);
+        front.unshift({ runId, request: "resume", by: "user" });
       }
     },
 
     requestCallCompleted(runId) {
+      held = false;
       if (!front.some((f) => f.runId === runId && f.request === "call-completed")) {
         removeRequest(runId);
-        front.unshift({ runId, request: "call-completed" });
+        front.unshift({ runId, request: "call-completed", by: "user" });
       }
+    },
+
+    queueHeld: () => held,
+
+    holdQueue() {
+      held = true;
+    },
+
+    releaseQueue() {
+      held = false;
+    },
+
+    async firstNeedingInput() {
+      const classified = await classify();
+      const interrupted = classified
+        .filter((c): c is PlannableCheckpoint => c.state === "interrupted" && c.checkpoint.job === "new-run")
+        .sort((a, b) => a.checkpoint.createdAt - b.checkpoint.createdAt);
+      for (const c of interrupted) {
+        if ((await unmetFor(c)).some((r) => r.kind !== "online")) return c.runId;
+      }
+      return (await queueEntries()).find((e) => e.needsInput && !e.request)?.runId ?? null;
     },
 
     async queueAutoResumes() {
@@ -859,7 +912,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         if (c.state === "interrupted" && c.checkpoint.job === "recall") await store.setStatus(c.runId, "queued");
       }
       const ids = (await autoResumable()).filter((id) => !front.some((f) => f.runId === id));
-      for (const runId of ids) front.push({ runId, request: "resume" });
+      for (const runId of ids) front.push({ runId, request: "resume", by: "startup" });
       return ids;
     },
 
@@ -895,6 +948,13 @@ export function createRunController(deps: RunControllerDeps): RunController {
 /** A new-run checkpoint that never started: nothing completed or failed, still in Pass 1. */
 function isFresh(cp: RunCheckpoint): boolean {
   return cp.job === "new-run" && cp.stage === "demux" && Object.keys(cp.completed).length === 0 && cp.failedSamples.length === 0;
+}
+
+/** How a queue entry runs: a request as asked, a re-call, a queued run that never started, or a resume. */
+function jobKind(cp: RunCheckpoint, request?: QueueEntry["request"]): QueuedRun["kind"] {
+  if (request === "call-completed") return "call-completed";
+  if (cp.job === "recall") return "recall";
+  return !request && isFresh(cp) ? "new-run" : "resume";
 }
 
 function waiting(unmet: ResumeRequirement[]): Pick<QueueEntry, "needsInput" | "unmet"> {
