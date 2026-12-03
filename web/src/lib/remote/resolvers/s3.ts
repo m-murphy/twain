@@ -3,9 +3,12 @@
  * probe, demux and retry this resolver checks the object with a one-key list (which also proves the
  * keys still work) and presigns a fresh 15-minute GET, so a long queue never dispatches a stale
  * signature. Expired or rejected keys fail only the sample, with a message that names it and asks
- * the user to reconnect, and mark the session so the Connect card asks too.
+ * the user to reconnect, and mark the session so the Connect card asks too. The object was listed
+ * with these keys at staging, so `AccessDenied` on the check means they were revoked or narrowed
+ * since, and is treated as rejected keys too.
  */
 import type { S3RemoteFastq } from "../../../types";
+import { inspectPresignedUrl } from "../../cloud/presignedUrl";
 import { READ_EXPIRES_SECONDS, S3Error } from "../../s3/client";
 import { credentialFailureReason } from "../../s3/errors";
 import { s3CredentialSession, type NeedsReconnectReason, type S3CredentialSession } from "../../s3/credentialSession";
@@ -16,7 +19,6 @@ import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
 export interface S3ResolverDeps {
   session: Pick<S3CredentialSession, "get" | "getClient" | "status" | "markNeedsReconnect">;
-  now?: () => number;
 }
 
 function credentialError(d: S3RemoteFastq, reason: NeedsReconnectReason, why: string): CredentialError {
@@ -58,7 +60,6 @@ function objectUrl(session: S3ResolverDeps["session"], d: S3RemoteFastq): string
 }
 
 export function createS3Resolver(deps: S3ResolverDeps): RemoteFetchResolver<"s3"> {
-  const now = deps.now ?? Date.now;
   const { session } = deps;
 
   function fetchError(d: S3RemoteFastq, err: S3Error): RemoteFetchError {
@@ -101,6 +102,10 @@ export function createS3Resolver(deps: S3ResolverDeps): RemoteFetchResolver<"s3"
             ? credentialError(d, "expired", "the S3 credentials have expired")
             : credentialError(d, "rejected", "the storage provider rejected the S3 keys");
         }
+        if (err.diagnosis.code === "AccessDenied") {
+          session.markNeedsReconnect(d.connectionId, "rejected");
+          throw credentialError(d, "rejected", "the S3 keys are no longer allowed to list this object (they may have been revoked since staging)");
+        }
         throw fetchError(d, err);
       }
       if (!exists) {
@@ -113,7 +118,6 @@ export function createS3Resolver(deps: S3ResolverDeps): RemoteFetchResolver<"s3"
         });
       }
 
-      const signedAt = now();
       let url: string;
       try {
         url = await client.presignGetObject(d.key, { expiresSeconds: READ_EXPIRES_SECONDS });
@@ -121,7 +125,10 @@ export function createS3Resolver(deps: S3ResolverDeps): RemoteFetchResolver<"s3"
         if (err instanceof S3Error) throw fetchError(d, err);
         throw err;
       }
-      const plan: FetchPlan = { url, displayName: d.name, expiry: signedAt + READ_EXPIRES_SECONDS * 1000 };
+      const plan: FetchPlan = { url, displayName: d.name };
+      // What the URL encodes: signed on the client's skew-corrected clock, like the signature.
+      const { expiry } = inspectPresignedUrl(url);
+      if (expiry !== undefined) plan.expiry = expiry;
       if (typeof d.size === "number" && d.size > 0) plan.expected = { bytes: d.size };
       return plan;
     },

@@ -40,7 +40,7 @@ function setup(replies: Reply[] = [], opts: { expiresAt?: number; connect?: bool
     opts.connect === false
       ? "s3c_missing"
       : session.connect({ connection: MINIO, credentials: CREDS, expiresAt: opts.expiresAt }).connectionId;
-  const resolver = createS3Resolver({ session, now: () => now });
+  const resolver = createS3Resolver({ session });
   const d = s3Descriptor({ connectionId, connection: MINIO, prefix: "deliveries/plate-a/" }, { key: KEY, size: 1234 });
   return { resolver, session, d, connectionId, requests, setNow: (t: number) => (now = t) };
 }
@@ -122,6 +122,24 @@ describe("s3 resolver", () => {
     expect(session.status(connectionId)).toEqual({ state: "needs-reconnect", reason: "rejected" });
   });
 
+  it("treats AccessDenied on the existence check as keys revoked since staging, and asks the user to reconnect", async () => {
+    const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorDoc("AccessDenied") }]);
+    const err = await failure(resolver.resolve(d, { purpose: "download" }));
+    expect(err).toBeInstanceOf(CredentialError);
+    expect(err).toMatchObject({ kind: "s3", reason: "rejected" });
+    expect((err as Error).message).toMatch(/S1_R1\.fastq\.gz.*no longer allowed.*seq-runs.*reconnect/i);
+    expect((err as Error).message).not.toContain(CREDS.accessKeyId);
+    expect(session.status(connectionId)).toEqual({ state: "needs-reconnect", reason: "rejected" });
+  });
+
+  it("dates the plan's expiry on the skew-corrected clock the URL was signed with", async () => {
+    const skew = "<Error><Code>RequestTimeTooSkewed</Code><ServerTime>2026-12-03T10:20:00Z</ServerTime></Error>";
+    const { resolver, d } = setup([{ status: 403, body: skew }]);
+    const plan = await resolver.resolve(d, { purpose: "download" });
+    expect(new URL(plan.url).searchParams.get("X-Amz-Date")).toBe("20261203T102000Z");
+    expect(plan.expiry).toBe(T0 + 20 * 60_000 + 15 * 60_000);
+  });
+
   it("fails as rejected once the session already needs a reconnect, and when the page lost the keys", async () => {
     const a = setup();
     a.session.markNeedsReconnect(a.connectionId, "rejected");
@@ -143,14 +161,12 @@ describe("s3 resolver", () => {
     }
   });
 
-  it("reports a deleted object or a denied listing as a non-retryable fetch error", async () => {
-    for (const reply of [{ status: 200, body: listing(null) }, { status: 403, body: errorDoc("AccessDenied") }]) {
-      const { resolver, session, d, connectionId } = setup([reply]);
-      const err = await failure(resolver.resolve(d, { purpose: "download" }));
-      expect(err).toBeInstanceOf(RemoteFetchError);
-      expect(err).toMatchObject({ retryable: false });
-      expect(session.status(connectionId).state).toBe("connected");
-    }
+  it("reports a deleted object as a non-retryable fetch error and leaves the session connected", async () => {
+    const { resolver, session, d, connectionId } = setup([{ status: 200, body: listing(null) }]);
+    const err = await failure(resolver.resolve(d, { purpose: "download" }));
+    expect(err).toBeInstanceOf(RemoteFetchError);
+    expect(err).toMatchObject({ retryable: false, status: 404 });
+    expect(session.status(connectionId).state).toBe("connected");
   });
 
   it("records the object as s3://bucket/key with endpoint_host and prefix, never a signature", () => {
