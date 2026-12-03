@@ -228,3 +228,148 @@ export async function uploadMultipart(deps: GoogleRestDeps, args: DriveUploadArg
   args.onProgress?.(args.bytes.byteLength);
   return file;
 }
+
+// ---------------------------------------------------------------------------------------------
+// 10: resumable upload (files of MULTIPART_MAX_BYTES and up)
+// (imports kept inside this block so parallel tickets' blocks merge cleanly)
+// ---------------------------------------------------------------------------------------------
+import { abortError, isAbortError } from "../../abort";
+import { backoffMs, defaultSleep } from "../../remote/fetchPipeline";
+import { googleNetworkError, mapGoogleHttpError } from "../errors";
+
+/** Drive requires resumable chunks to be multiples of this. */
+const RESUMABLE_CHUNK_UNIT = 256 * 1024;
+/** Failed requests in a row (with no new bytes reaching Drive) before a resumable upload gives up. */
+export const RESUMABLE_MAX_STALLS = 6;
+
+export interface DriveResumableArgs extends DriveUploadArgs {
+  /** Chunk size; a multiple of 256 KiB. Defaults to `RESUMABLE_CHUNK_BYTES`. */
+  chunkBytes?: number;
+}
+
+/** What one PUT to a session URI told us. */
+type SessionAnswer =
+  | { kind: "done"; file: DriveFile }
+  | { kind: "incomplete"; received: number }
+  | { kind: "transient"; status: number | null }
+  | { kind: "expired" };
+
+/** `Range: bytes=0-N` → N+1; absent → 0. */
+function receivedFromRange(range: string | null): number {
+  const match = /^bytes=0-(\d+)$/.exec(range?.trim() ?? "");
+  return match ? Number(match[1]) + 1 : 0;
+}
+
+async function putToSession(
+  deps: GoogleRestDeps,
+  sessionUrl: string,
+  contentRange: string,
+  body: Uint8Array,
+  what: string,
+  signal: AbortSignal | undefined
+): Promise<SessionAnswer> {
+  const token = await deps.getToken();
+  let res: Response;
+  try {
+    res = await deps.fetch(sessionUrl, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, "Content-Range": contentRange },
+      body: body as Uint8Array<ArrayBuffer>,
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) throw abortError();
+    return { kind: "transient", status: null };
+  }
+  if (res.status === 200 || res.status === 201) {
+    return { kind: "done", file: parseCreatedFile(await readGoogleJson(res, what), what) };
+  }
+  await res.body?.cancel().catch(() => {});
+  if (res.status === 308) return { kind: "incomplete", received: receivedFromRange(res.headers.get("Range")) };
+  if (res.status === 404 || res.status === 410) return { kind: "expired" };
+  if (res.status === 429 || res.status >= 500) return { kind: "transient", status: res.status };
+  throw mapGoogleHttpError(res.status, what);
+}
+
+/** Starts a resumable session and returns its URI. The POST creates no file, so retrying it is safe. */
+async function openResumableSession(deps: GoogleRestDeps, args: DriveUploadArgs, what: string): Promise<string> {
+  const url = `${DRIVE_UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true&fields=${encodeURIComponent(CREATED_FIELDS)}`;
+  const res = await createGoogleFetch(deps)(url, {
+    what,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": args.contentType,
+      "X-Upload-Content-Length": String(args.bytes.byteLength),
+    },
+    body: JSON.stringify({ name: args.name, parents: [args.parentId], mimeType: args.contentType }),
+    signal: args.signal,
+  });
+  await res.body?.cancel().catch(() => {});
+  const location = res.headers.get("Location");
+  if (!location) {
+    throw new GoogleApiError({ kind: "server", status: res.status, message: `Couldn't ${what}: Google didn't start an upload session.` });
+  }
+  return location;
+}
+
+/**
+ * Uploads one file through a Drive resumable session in `chunkBytes` pieces. After a network
+ * failure, 429 or 5xx it asks the session how much arrived (`Content-Range: bytes *` + `/total`)
+ * and carries on from there instead of starting over; an expired session starts a new one.
+ * Chunks are views into `bytes`, so nothing is copied.
+ */
+export async function uploadResumable(deps: GoogleRestDeps, args: DriveResumableArgs): Promise<DriveFile> {
+  const chunk = args.chunkBytes ?? RESUMABLE_CHUNK_BYTES;
+  if (chunk <= 0 || chunk % RESUMABLE_CHUNK_UNIT !== 0) {
+    throw new RangeError(`Resumable chunk size must be a positive multiple of 256 KiB (got ${chunk}).`);
+  }
+  const what = `upload ${args.name}`;
+  const total = args.bytes.byteLength;
+  const sleep = deps.retry?.sleep ?? defaultSleep;
+  const random = deps.retry?.random ?? Math.random;
+
+  let sessionUrl = await openResumableSession(deps, args, what);
+  let offset = 0;
+  let stalls = 0;
+  let lastStatus: number | null = null;
+  // Set after a failure: ask the session what it has before sending more.
+  let probe = false;
+  args.onProgress?.(0);
+
+  for (;;) {
+    if (args.signal?.aborted) throw abortError();
+    const end = Math.min(offset + chunk, total);
+    const answer: SessionAnswer = probe
+      ? await putToSession(deps, sessionUrl, `bytes */${total}`, new Uint8Array(0), what, args.signal)
+      : await putToSession(deps, sessionUrl, `bytes ${offset}-${end - 1}/${total}`, args.bytes.subarray(offset, end), what, args.signal);
+
+    if (answer.kind === "done") {
+      args.onProgress?.(total);
+      return answer.file;
+    }
+    if (answer.kind === "incomplete" && (probe || answer.received > offset)) {
+      if (answer.received > offset) stalls = 0;
+      offset = answer.received;
+      probe = false;
+      args.onProgress?.(offset);
+      continue;
+    }
+
+    // No progress: a failed request, an expired session, or a 308 that didn't move the offset.
+    stalls++;
+    if (answer.kind === "transient") lastStatus = answer.status;
+    if (stalls >= RESUMABLE_MAX_STALLS) {
+      throw lastStatus === null ? googleNetworkError(what) : mapGoogleHttpError(lastStatus, what);
+    }
+    await sleep(backoffMs(stalls, random), args.signal);
+    if (answer.kind === "expired") {
+      sessionUrl = await openResumableSession(deps, args, what);
+      offset = 0;
+      probe = false;
+      args.onProgress?.(0);
+    } else {
+      probe = answer.kind === "transient";
+    }
+  }
+}
