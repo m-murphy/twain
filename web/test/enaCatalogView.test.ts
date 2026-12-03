@@ -81,6 +81,39 @@ describe("viewCatalog", () => {
   });
 });
 
+describe("viewCatalog sorting by the remaining columns", () => {
+  it("sorts by sample accession", async () => {
+    const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA428490");
+    expect(accs(viewCatalog(runs, noFilter, { key: "sampleAccession", dir: "asc" }))).toEqual([
+      "SRR11867614", "SRR18550801", "SRR18550804",
+    ]);
+    expect(accs(viewCatalog(runs, noFilter, { key: "sampleAccession", dir: "desc" }))).toEqual([
+      "SRR18550804", "SRR18550801", "SRR11867614",
+    ]);
+  });
+
+  it("sorts by chemistry, runs without a hint last", async () => {
+    const runs = (await catalog()).map((r) =>
+      r.runAccession === "SRR18550804" ? { ...r, instrumentModel: "NextSeq 500", chemistryHint: "2colour" as const } : r
+    );
+    const asc = accs(viewCatalog(runs, noFilter, { key: "chemistry", dir: "asc" }));
+    expect(asc[0]).toBe("SRR18550804");
+    expect(asc.slice(-2)).toEqual(["ERR499391", "ERR499386"]);
+    const desc = accs(viewCatalog(runs, noFilter, { key: "chemistry", dir: "desc" }));
+    expect(desc.at(-3)).toBe("SRR18550804");
+    expect(desc.slice(-2)).toEqual(["ERR499391", "ERR499386"]);
+  });
+
+  it("sorts by layout and by status", async () => {
+    const runs = await catalog();
+    expect(accs(viewCatalog(runs, noFilter, { key: "layout", dir: "desc" })).slice(0, 2)).toEqual(["ERR499391", "ERR499386"]);
+    const byStatus = accs(viewCatalog(runs, noFilter, { key: "status", dir: "asc" }));
+    // Stageable runs first, then the unavailable ones by reason.
+    expect(byStatus.slice(-2)).toEqual(["ERR499386", "ERR499391"]);
+    expect(accs(viewCatalog(runs, noFilter, { key: "status", dir: "desc" })).slice(0, 2)).toEqual(["ERR499391", "ERR499386"]);
+  });
+});
+
 describe("catalogFacets and catalogStudies", () => {
   it("lists instruments and strategies with counts", async () => {
     const facets = catalogFacets(await catalog());

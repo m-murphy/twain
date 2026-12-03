@@ -18,7 +18,18 @@ export interface CatalogFilter {
 }
 
 /** `input` keeps catalog order (accession order, then ENA's row order). */
-export type CatalogSortKey = "input" | "run" | "sample" | "instrument" | "strategy" | "reads" | "size";
+export type CatalogSortKey =
+  | "input"
+  | "run"
+  | "sample"
+  | "sampleAccession"
+  | "instrument"
+  | "chemistry"
+  | "strategy"
+  | "layout"
+  | "reads"
+  | "size"
+  | "status";
 
 export interface CatalogSort {
   key: CatalogSortKey;
@@ -57,10 +68,15 @@ type SortValue = string | number | null;
 const SORT_VALUE: Record<Exclude<CatalogSortKey, "input">, (run: EnaRun) => SortValue> = {
   run: (r) => r.runAccession,
   sample: displaySample,
+  sampleAccession: (r) => r.sampleAccession || null,
   instrument: (r) => r.instrumentModel,
+  chemistry: (r) => r.chemistryHint ?? null,
   strategy: (r) => r.libraryStrategy,
+  layout: (r) => r.libraryLayout || null,
   reads: (r) => r.readCount,
   size: (r) => r.totalBytes,
+  // Stageable runs sort before every unavailable reason.
+  status: (r) => (r.availability === "ok" ? "" : r.availability),
 };
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });

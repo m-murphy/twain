@@ -42,13 +42,20 @@ const UNAVAILABLE_LABEL: Record<Exclude<EnaRun["availability"], "ok">, string> =
   "unexpected-files": "Unexpected files",
 };
 
-const COLUMNS: ReadonlyArray<{ key: CatalogSortKey; label: string; num?: boolean }> = [
+/** Table columns; `sub` sorts by the second line a column shows under its main value. */
+const COLUMNS: ReadonlyArray<{
+  key: CatalogSortKey;
+  label: string;
+  num?: boolean;
+  sub?: { key: CatalogSortKey; label: string };
+}> = [
   { key: "run", label: "Run" },
-  { key: "sample", label: "Sample" },
-  { key: "instrument", label: "Instrument" },
-  { key: "strategy", label: "Strategy" },
+  { key: "sample", label: "Sample", sub: { key: "sampleAccession", label: "accession" } },
+  { key: "instrument", label: "Instrument", sub: { key: "chemistry", label: "chemistry" } },
+  { key: "strategy", label: "Strategy", sub: { key: "layout", label: "layout" } },
   { key: "reads", label: "Reads", num: true },
   { key: "size", label: "Size", num: true },
+  { key: "status", label: "Status" },
 ];
 
 function formatEta(seconds: number): string {
@@ -344,20 +351,40 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
               <thead>
                 <tr>
                   <th aria-label="Selected" />
-                  {COLUMNS.map((c) => (
+                  {COLUMNS.map(({ key, label, num, sub }) => (
                     <th
-                      key={c.key}
-                      className={`sortable${c.num ? " num" : ""}`}
-                      onClick={() => sortBy(c.key)}
-                      aria-sort={sort.key === c.key ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
+                      key={key}
+                      className={`sortable${num ? " num" : ""}`}
+                      onClick={() => sortBy(key)}
+                      aria-sort={
+                        sort.key === key || sort.key === sub?.key
+                          ? sort.dir === "asc"
+                            ? "ascending"
+                            : "descending"
+                          : undefined
+                      }
                     >
-                      {c.label}
-                      <span className="sort-slot" style={sort.key === c.key ? { opacity: 1 } : undefined}>
-                        {sort.key === c.key && sort.dir === "desc" ? "▼" : "▲"}
+                      {label}
+                      <span className="sort-slot" style={sort.key === key ? { opacity: 1 } : undefined}>
+                        {sort.key === key && sort.dir === "desc" ? "▼" : "▲"}
                       </span>
+                      {sub && (
+                        <div className="bs-list-sub">
+                          <button
+                            type="button"
+                            className="inline-link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              sortBy(sub.key);
+                            }}
+                          >
+                            by {sub.label}
+                            {sort.key === sub.key ? (sort.dir === "desc" ? " ▼" : " ▲") : ""}
+                          </button>
+                        </div>
+                      )}
                     </th>
                   ))}
-                  <th>Status</th>
                 </tr>
               </thead>
               <tbody>
