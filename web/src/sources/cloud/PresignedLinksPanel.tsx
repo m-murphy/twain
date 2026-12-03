@@ -176,8 +176,8 @@ export function PresignedLinksPanel({ onStage, onError, stagedCount }: FastqSour
           }
         ).then((r) => {
           if (ctl.signal.aborted) return;
-          if (r.ok) setSheet({ status: "ok", text: r.text });
-          else if (r.tooLarge) setSheet({ status: "too-large" });
+          if (r.kind === "ok") setSheet({ status: "ok", text: r.text });
+          else if (r.kind === "too-large") setSheet({ status: "too-large" });
           else setSheet({ status: "failed", diagnosis: r.diagnosis });
         })
       : Promise.resolve();

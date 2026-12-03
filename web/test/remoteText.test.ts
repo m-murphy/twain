@@ -21,7 +21,7 @@ describe("fetchRemoteText", () => {
   it("returns the body of a readable link", async () => {
     const f = fakeFetch(() => new Response("sample\twell\nS1\tA1\n"));
     const r = await fetchRemoteText(target, deps(f.fn));
-    expect(r).toEqual({ ok: true, text: "sample\twell\nS1\tA1\n" });
+    expect(r).toEqual({ kind: "ok", text: "sample\twell\nS1\tA1\n" });
     expect(f.calls).toEqual([{ url: target.url, mode: "cors" }]);
   });
 
@@ -29,20 +29,20 @@ describe("fetchRemoteText", () => {
     const f = fakeFetch(() => new Response("x"));
     const r = await fetchRemoteText(target, deps(f.fn, { isAllowed: () => false }));
     expect(f.calls).toEqual([]);
-    expect(r).toMatchObject({ ok: false, diagnosis: { code: "csp-blocked" } });
+    expect(r).toMatchObject({ kind: "failed", diagnosis: { code: "csp-blocked" } });
   });
 
   it("diagnoses an expired link without sending a request", async () => {
     const f = fakeFetch(() => new Response("x"));
     const r = await fetchRemoteText({ ...target, url: signed("sheet.tsv", 60) }, deps(f.fn));
     expect(f.calls).toEqual([]);
-    expect(r).toMatchObject({ ok: false, diagnosis: { code: "expired" } });
+    expect(r).toMatchObject({ kind: "failed", diagnosis: { code: "expired" } });
   });
 
   it("diagnoses an HTTP error from its body", async () => {
     const f = fakeFetch(() => new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 }));
     const r = await fetchRemoteText(target, deps(f.fn));
-    expect(r).toMatchObject({ ok: false, diagnosis: { code: "not-found", status: 404 } });
+    expect(r).toMatchObject({ kind: "failed", diagnosis: { code: "not-found", status: 404 } });
   });
 
   it("tells CORS from network failure with a no-cors follow-up", async () => {
@@ -52,13 +52,13 @@ describe("fetchRemoteText", () => {
     });
     const r = await fetchRemoteText(target, deps(f.fn));
     expect(f.calls.map((c) => c.mode)).toEqual(["cors", "no-cors"]);
-    expect(r).toMatchObject({ ok: false, diagnosis: { code: "cors-blocked" } });
-    if (!r.ok) expect(JSON.stringify(r.diagnosis)).not.toContain("sekrit");
+    expect(r).toMatchObject({ kind: "failed", diagnosis: { code: "cors-blocked" } });
+    expect(JSON.stringify(r)).not.toContain("sekrit");
   });
 
   it("refuses a body larger than the limit", async () => {
     const f = fakeFetch(() => new Response("x".repeat(100)));
     const r = await fetchRemoteText(target, deps(f.fn, { maxBytes: 10 }));
-    expect(r).toMatchObject({ ok: false, tooLarge: true });
+    expect(r).toMatchObject({ kind: "too-large" });
   });
 });

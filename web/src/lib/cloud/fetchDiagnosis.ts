@@ -137,6 +137,48 @@ function originOf(url: string): string {
   }
 }
 
+/** The default title for each diagnosis; callers override only where their context differs. */
+export const DIAGNOSIS_TITLES: Readonly<Record<FetchDiagnosisCode, string>> = {
+  "csp-blocked": "Blocked by twain's security policy",
+  "cors-blocked": "Blocked by the bucket's CORS rules",
+  expired: "Link expired",
+  forbidden: "Access denied",
+  "not-found": "Not found",
+  "wrong-region": "Wrong region",
+  "clock-skew": "Clock out of sync",
+  network: "Network error",
+  "http-error": "Storage error",
+};
+
+/** Title for an HTTP error answer, e.g. "HTTP 503". */
+export const httpErrorTitle = (status: number) => `HTTP ${status}`;
+
+export interface DiagnosisFields extends Partial<Omit<FetchDiagnosis, "code" | "message" | "host" | "provider">> {
+  code: FetchDiagnosisCode;
+  message: string;
+  host: string;
+  provider: StorageProvider;
+}
+
+/**
+ * Assembles a diagnosis: the title defaults from `DIAGNOSIS_TITLES`, the message is scrubbed of
+ * signed query strings, and CORS guidance is offered for a CORS block.
+ */
+export function buildDiagnosis(fields: DiagnosisFields): FetchDiagnosis {
+  return {
+    title: DIAGNOSIS_TITLES[fields.code],
+    retryable: false,
+    showCorsConfig: fields.code === "cors-blocked",
+    ...fields,
+    message: scrubUrls(fields.message),
+  };
+}
+
+/** Message for a host that answered a `no-cors` probe but blocked the CORS request. */
+export function corsBlockedMessage(host: string, nextStep: string): string {
+  return `${host} is reachable, but its CORS rules don't let twain's web page read the response. ${nextStep}`;
+}
+
 function statusCode(status: number): FetchDiagnosisCode {
   if (status === 401 || status === 403) return "forbidden";
   if (status === 404 || status === 410) return "not-found";
@@ -144,38 +186,43 @@ function statusCode(status: number): FetchDiagnosisCode {
   return "http-error";
 }
 
+/** True for a 2xx answer, the one outcome that needs no diagnosis. */
+function isSuccess(outcome: CorsOutcome | undefined): boolean {
+  return outcome?.kind === "response" && outcome.status >= 200 && outcome.status < 300;
+}
+
+/** The diagnosis for a request, or `null` when it succeeded (a 2xx answer that CSP didn't block). */
 export function diagnoseFetch(input: FetchDiagnosisInput): FetchDiagnosis | null {
+  if (input.cspAllowed && !input.cspViolationObserved && isSuccess(input.outcome)) return null;
+  return diagnoseFailure(input);
+}
+
+/**
+ * The diagnosis for a request the caller already knows failed: CSP or expiry stopped it before it
+ * was sent (no `outcome`), it threw, or it got a non-2xx answer. A 2xx `outcome` here reads as an
+ * HTTP error, so callers that may hold a success use `diagnoseFetch`.
+ */
+export function diagnoseFailure(input: FetchDiagnosisInput): FetchDiagnosis {
   const { url, outcome } = input;
   const host = hostOf(url);
   const provider = guessStorageProvider(url);
   const what = input.subject ?? "this link";
-  const make = (code: FetchDiagnosisCode, title: string, message: string, extra: Partial<FetchDiagnosis> = {}): FetchDiagnosis => ({
-    code,
-    title,
-    message: scrubUrls(message),
-    retryable: false,
-    host,
-    provider,
-    showCorsConfig: code === "cors-blocked",
-    ...extra,
-  });
+  const make = (code: FetchDiagnosisCode, message: string, extra: Partial<FetchDiagnosis> = {}): FetchDiagnosis =>
+    buildDiagnosis({ ...extra, code, message, host, provider });
 
   if (!input.cspAllowed || input.cspViolationObserved) {
     return make(
       "csp-blocked",
-      "Blocked by twain's security policy",
       `twain only connects to storage hosts on its allowlist, and ${host || "this host"} isn't on it, so the browser won't send the request. ` +
         `Ask the twain maintainers to add the host, or self-host twain built with VITE_EXTRA_CONNECT_ORIGINS=${originOf(url)}.`
     );
   }
 
-  if (outcome?.kind === "response" && outcome.status >= 200 && outcome.status < 300) return null;
-
   const now = input.now ?? Date.now();
   const expiry = input.expiry ?? inspectPresignedUrl(url).expiry;
   const expiredMessage = `${input.subject ?? "This link"} has expired. Ask your provider for a fresh link.`;
   if (expiryStatus(expiry, now) === "expired") {
-    return make("expired", "Link expired", expiredMessage, outcome?.kind === "response" ? { status: outcome.status } : {});
+    return make("expired", expiredMessage, outcome?.kind === "response" ? { status: outcome.status } : {});
   }
 
   if (outcome?.kind === "response") {
@@ -192,11 +239,10 @@ export function diagnoseFetch(input: FetchDiagnosisInput): FetchDiagnosis | null
 
     switch (code) {
       case "expired":
-        return make(code, "Link expired", expiredMessage, extra);
+        return make(code, expiredMessage, extra);
       case "forbidden":
         return make(
           code,
-          "Access denied",
           `${host} refused ${what}${providerCode ? ` (${providerCode})` : ` (HTTP ${outcome.status})`}. ` +
             "The link may have been revoked, copied incompletely, or signed for a different object. Ask your provider for a new link.",
           extra
@@ -204,30 +250,27 @@ export function diagnoseFetch(input: FetchDiagnosisInput): FetchDiagnosis | null
       case "not-found":
         return make(
           code,
-          "Not found",
           `${host} has no object at this path${providerCode ? ` (${providerCode})` : ""}. Check that the link is complete, or ask your provider whether the file was moved or deleted.`,
           extra
         );
       case "wrong-region":
         return make(
           code,
-          "Wrong region",
           `The bucket lives in a different region${parsed.region ? ` (${parsed.region})` : ""} than the link was signed for. Ask your provider to re-sign it for the bucket's region.`,
           extra
         );
       case "clock-skew":
-        return make(code, "Clock out of sync", "The storage service rejected the request because this computer's clock is off. Set the system clock to update automatically, then retry.", extra);
+        return make(code, "The storage service rejected the request because this computer's clock is off. Set the system clock to update automatically, then retry.", extra);
       case "csp-blocked":
       case "cors-blocked":
       case "network":
-        return make(code, "Request failed", `${host} answered with HTTP ${outcome.status}.`, extra);
+        return make(code, `${host} answered with HTTP ${outcome.status}.`, extra);
       case "http-error": {
         const retryable = outcome.status === 429 || outcome.status >= 500;
         return make(
           code,
-          `HTTP ${outcome.status}`,
           `${host} answered with HTTP ${outcome.status}${providerCode ? ` (${providerCode})` : ""}.${retryable ? " This is usually temporary; retry in a moment." : ""}`,
-          { ...extra, retryable }
+          { ...extra, title: httpErrorTitle(outcome.status), retryable }
         );
       }
     }
@@ -236,15 +279,12 @@ export function diagnoseFetch(input: FetchDiagnosisInput): FetchDiagnosis | null
   if (input.noCorsOutcome === "opaque") {
     return make(
       "cors-blocked",
-      "Blocked by the bucket's CORS rules",
-      `${host} is reachable, but its CORS rules don't let twain's web page read the response. ` +
-        "Ask the bucket owner to add the CORS configuration below, then check the links again."
+      corsBlockedMessage(host, "Ask the bucket owner to add the CORS configuration below, then check the links again.")
     );
   }
 
   return make(
     "network",
-    "Network error",
     `Couldn't reach ${host || "the storage host"}. Check your connection, VPN or firewall, then retry. ` +
       "If other sites load, the host may be down or blocking this network.",
     { retryable: true }

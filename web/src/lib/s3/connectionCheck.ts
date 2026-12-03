@@ -6,9 +6,17 @@
  * before sending anything; a failed fetch with no response is split into CORS (host reachable via
  * an unsigned `no-cors` probe of the endpoint origin) or network. Every string is secret-free.
  */
-import { abortError, isAbortError } from "../abort";
-import { diagnoseFetch, type FetchDiagnosis, type FetchDiagnosisCode } from "../cloud/fetchDiagnosis";
+import { isAbortError } from "../abort";
+import {
+  buildDiagnosis,
+  corsBlockedMessage,
+  diagnoseFailure,
+  httpErrorTitle,
+  type FetchDiagnosis,
+  type FetchDiagnosisCode,
+} from "../cloud/fetchDiagnosis";
 import type { StorageProvider } from "../cloud/presignedUrl";
+import { probeNoCors } from "../cloud/probe";
 import { S3Error, type S3Client } from "./client";
 import { requestTarget, resolveConnection, type S3Connection, type S3ProviderId } from "./providers";
 
@@ -29,17 +37,8 @@ const STORAGE_PROVIDER: Record<S3ProviderId, StorageProvider> = {
   custom: "custom",
 };
 
-const TITLES: Record<FetchDiagnosisCode, string> = {
-  "csp-blocked": "Blocked by twain's security policy",
-  "cors-blocked": "Blocked by the bucket's CORS rules",
-  expired: "Credentials expired",
-  forbidden: "Access denied",
-  "not-found": "Not found",
-  "wrong-region": "Wrong region",
-  "clock-skew": "Clock out of sync",
-  network: "Network error",
-  "http-error": "Storage error",
-};
+/** Titles that differ from the shared `DIAGNOSIS_TITLES` when the request was signed with the user's keys. */
+const KEY_TITLES: Partial<Record<FetchDiagnosisCode, string>> = { expired: "Credentials expired" };
 
 /**
  * `HeadBucket` through the client; on failure, a diagnosis. Keys scoped to a prefix often may not
@@ -73,32 +72,22 @@ export async function diagnoseS3Failure(err: unknown, ctx: S3DiagnosisContext): 
   const origin = bucketOrigin(ctx.connection) ?? "https://invalid.invalid";
   const host = new URL(origin).host;
   const provider = STORAGE_PROVIDER[ctx.connection.provider];
-  const make = (code: FetchDiagnosisCode, message: string, extra: Partial<FetchDiagnosis> = {}): FetchDiagnosis => ({
-    code,
-    title: TITLES[code],
-    message,
-    retryable: false,
-    host,
-    provider,
-    showCorsConfig: code === "cors-blocked",
-    ...extra,
-  });
+  const make = (code: FetchDiagnosisCode, message: string, extra: Partial<FetchDiagnosis> = {}): FetchDiagnosis => {
+    const title = KEY_TITLES[code];
+    return buildDiagnosis({ ...(title ? { title } : {}), ...extra, code, message, host, provider });
+  };
 
   if (!(err instanceof S3Error)) {
     return make("network", `Couldn't reach ${host}. Check your connection, VPN or firewall, then retry.`, { retryable: true });
   }
   const d = err.diagnosis;
   if (d.kind === "csp-blocked") {
-    return { ...diagnoseFetch({ url: `${origin}/`, cspAllowed: false })!, provider };
+    return { ...diagnoseFailure({ url: `${origin}/`, cspAllowed: false }), provider };
   }
   if (d.kind === "network" && d.status === null) {
-    const reachable = await probeNoCors(ctx.fetch, `${origin}/`, ctx.signal);
-    if (reachable) {
-      return make(
-        "cors-blocked",
-        `${host} is reachable, but the bucket's CORS rules don't let twain's web page read the response. ` +
-          "Add the CORS configuration below to the bucket, then test the connection again."
-      );
+    const reachable = await probeNoCors({ fetch: ctx.fetch, url: `${origin}/`, signal: ctx.signal, cancelMessage: "Connection test cancelled" });
+    if (reachable === "opaque") {
+      return make("cors-blocked", corsBlockedMessage(host, "Add the CORS configuration below to the bucket, then test the connection again."));
     }
     return make("network", `Couldn't reach ${host}. Check the endpoint, your connection, VPN or firewall, then retry.`, { retryable: true });
   }
@@ -107,17 +96,8 @@ export async function diagnoseS3Failure(err: unknown, ctx: S3DiagnosisContext): 
   if (d.code) extra.providerCode = d.code;
   if (d.region) extra.region = d.region;
   const code: FetchDiagnosisCode = d.kind === "network" ? "http-error" : d.kind;
-  const message = code === "http-error" && d.status !== null ? `${host} answered with HTTP ${d.status}${d.code ? ` (${d.code})` : ""}.` : d.message;
-  return { ...make(code, message, extra), title: code === "http-error" && d.status !== null ? `HTTP ${d.status}` : TITLES[code] };
-}
-
-/** True when an unsigned `no-cors` GET to the origin resolves (an opaque response means reachable). */
-async function probeNoCors(doFetch: typeof fetch, url: string, signal?: AbortSignal): Promise<boolean> {
-  try {
-    await doFetch(url, { method: "GET", mode: "no-cors", credentials: "omit", cache: "no-store", signal });
-    return true;
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) throw abortError("Connection test cancelled");
-    return false;
+  if (code === "http-error" && d.status !== null) {
+    return make(code, `${host} answered with HTTP ${d.status}${d.code ? ` (${d.code})` : ""}.`, { ...extra, title: httpErrorTitle(d.status) });
   }
+  return make(code, d.message, extra);
 }

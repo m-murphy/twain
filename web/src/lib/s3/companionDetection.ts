@@ -98,13 +98,10 @@ export async function loadCompanionPreview(
   try {
     const plan = await deps.resolver.resolve(descriptor, { purpose: "download", signal });
     const res = await deps.fetchText({ url: plan.url, name: candidate.fileName }, signal);
-    if (!res.ok) {
-      return failed(
-        res.tooLarge
-          ? `${candidate.fileName} is larger than ${MAX_COMPANION_BYTES / (1024 * 1024)} MB, so it is not a sample sheet.`
-          : `${candidate.fileName}: ${res.diagnosis.message}`
-      );
+    if (res.kind === "too-large") {
+      return failed(`${candidate.fileName} is larger than ${MAX_COMPANION_BYTES / (1024 * 1024)} MB, so it is not a sample sheet.`);
     }
+    if (res.kind === "failed") return failed(`${candidate.fileName}: ${res.diagnosis.message}`);
     text = res.text;
   } catch (err) {
     if (signal?.aborted) throw abortError("Sample-sheet search cancelled");

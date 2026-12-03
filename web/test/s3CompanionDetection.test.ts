@@ -50,8 +50,8 @@ function fakeDeps(files: Record<string, string>, extra: { list?: S3Object[]; tex
     async fetchText(target): Promise<RemoteTextResult> {
       fetched.push(target);
       const key = new URL(target.url).pathname.replace("/seq-runs/", "");
-      if (extra.textFails?.includes(key)) return { ok: false, tooLarge: true };
-      return { ok: true, text: files[key] ?? "" };
+      if (extra.textFails?.includes(key)) return { kind: "too-large" };
+      return { kind: "ok", text: files[key] ?? "" };
     },
     sniffers: [],
   };

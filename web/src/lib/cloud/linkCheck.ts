@@ -5,7 +5,8 @@
  * `fetch`, the CSP check and the clock are injected.
  */
 import { abortError, isAbortError } from "../abort";
-import { diagnoseFetch, type CorsOutcome, type FetchDiagnosis, type NoCorsOutcome } from "./fetchDiagnosis";
+import { diagnoseFailure, type CorsOutcome, type FetchDiagnosis, type NoCorsOutcome } from "./fetchDiagnosis";
+import { probeNoCors, readErrorBody, type CloudFetchDeps } from "./probe";
 import { expiryStatus, inspectPresignedUrl, type ExpiryStatus } from "./presignedUrl";
 
 export interface LinkCheckTarget {
@@ -26,20 +27,12 @@ export interface LinkCheckResult {
   diagnosis: FetchDiagnosis | null;
 }
 
-export interface LinkCheckDeps {
-  fetch?: typeof fetch;
-  /** Whether the deployed CSP allows the URL (normally `isOriginAllowed`). */
-  isAllowed: (url: string) => boolean;
-  /** Whether a `securitypolicyviolation` was seen for the URL. */
-  cspViolationObserved?: (url: string) => boolean;
-  now?: () => number;
+export interface LinkCheckDeps extends CloudFetchDeps {
   /** "Expires soon" horizon; see `expiryStatus`. */
   soonWithinMs?: number;
-  signal?: AbortSignal;
 }
 
 export const DEFAULT_LINK_CHECK_CONCURRENCY = 6;
-const MAX_ERROR_BODY_CHARS = 16 * 1024;
 
 /** Total length from a `Content-Range` such as `bytes 0-0/12345`; `null` when absent or unknown. */
 export function parseContentRangeTotal(header: string | null): number | null {
@@ -57,37 +50,11 @@ function sizeOf(res: Response): number | null {
   return null;
 }
 
-export async function readErrorBody(res: Response): Promise<string | undefined> {
-  try {
-    return (await res.text()).slice(0, MAX_ERROR_BODY_CHARS);
-  } catch {
-    return undefined;
-  }
-}
-
 async function discard(res: Response): Promise<void> {
   try {
     await res.body?.cancel();
   } catch {
     // Already consumed or closed.
-  }
-}
-
-/** The `no-cors` follow-up: an opaque response means the host is reachable. */
-export async function probeNoCors(doFetch: typeof fetch, url: string, signal?: AbortSignal): Promise<NoCorsOutcome> {
-  const ctl = new AbortController();
-  const onAbort = () => ctl.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    await doFetch(url, { method: "GET", mode: "no-cors", credentials: "omit", cache: "no-store", headers: { Range: "bytes=0-0" }, signal: ctl.signal });
-    return "opaque";
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) throw abortError();
-    return "error";
-  } finally {
-    // Stop any body the server sends despite the range.
-    ctl.abort();
-    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -98,7 +65,7 @@ export async function checkLink(target: LinkCheckTarget, deps: LinkCheckDeps): P
   const status = expiryStatus(expiry, now, { soonWithinMs: deps.soonWithinMs });
   const base = { id: target.id, size: null, expiryStatus: status, ...(expiry !== undefined ? { expiry } : {}) };
   const diagnose = (outcome?: CorsOutcome, noCorsOutcome?: NoCorsOutcome) =>
-    diagnoseFetch({
+    diagnoseFailure({
       url: target.url,
       subject: target.name,
       cspAllowed: deps.isAllowed(target.url),
@@ -124,7 +91,7 @@ export async function checkLink(target: LinkCheckTarget, deps: LinkCheckDeps): P
     });
   } catch (err) {
     if (deps.signal?.aborted || isAbortError(err)) throw abortError();
-    const noCors = await probeNoCors(doFetch, target.url, deps.signal);
+    const noCors = await probeNoCors({ fetch: doFetch, url: target.url, signal: deps.signal });
     return { ...base, diagnosis: diagnose({ kind: "error", error: err }, noCors) };
   }
 

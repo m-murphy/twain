@@ -4,7 +4,8 @@
  * clock are injected. Never returns or throws text that contains the URL's query string.
  */
 import { abortError, isAbortError } from "../abort";
-import { diagnoseFetch, type CorsOutcome, type FetchDiagnosis, type NoCorsOutcome } from "./fetchDiagnosis";
+import { diagnoseFailure, type CorsOutcome, type FetchDiagnosis, type NoCorsOutcome } from "./fetchDiagnosis";
+import { probeNoCors, readErrorBody } from "./probe";
 import type { TransferOutcome } from "./transferSession";
 
 export interface PresignedPutDeps {
@@ -15,31 +16,10 @@ export interface PresignedPutDeps {
   signal?: AbortSignal;
 }
 
-const MAX_ERROR_BODY_CHARS = 16 * 1024;
-
 /** A diagnosis when the upload can't be attempted (CSP-blocked or already expired), else `null`. */
 export function preflightPutUrl(url: string, subject: string, deps: Pick<PresignedPutDeps, "isAllowed" | "now">): FetchDiagnosis | null {
-  const diagnosis = diagnoseFetch({ url, subject, cspAllowed: deps.isAllowed(url), now: (deps.now ?? Date.now)() });
-  return diagnosis && (diagnosis.code === "csp-blocked" || diagnosis.code === "expired") ? diagnosis : null;
-}
-
-async function readBody(res: Response): Promise<string | undefined> {
-  try {
-    return (await res.text()).slice(0, MAX_ERROR_BODY_CHARS);
-  } catch {
-    return undefined;
-  }
-}
-
-/** `no-cors` HEAD to the same URL: an opaque answer means the host is reachable, so CORS blocked the PUT. */
-async function probeNoCors(doFetch: typeof fetch, url: string, signal?: AbortSignal): Promise<NoCorsOutcome> {
-  try {
-    await doFetch(url, { method: "HEAD", mode: "no-cors", credentials: "omit", cache: "no-store", signal });
-    return "opaque";
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) throw abortError("Export cancelled");
-    return "error";
-  }
+  const diagnosis = diagnoseFailure({ url, subject, cspAllowed: deps.isAllowed(url), now: (deps.now ?? Date.now)() });
+  return diagnosis.code === "csp-blocked" || diagnosis.code === "expired" ? diagnosis : null;
 }
 
 export interface PutOptions {
@@ -60,10 +40,8 @@ export async function putToPresignedUrl(url: string, body: Blob, opts: PutOption
   if (blocked) return { ok: false, error: blocked.message, diagnosis: blocked };
 
   const diagnose = (outcome: CorsOutcome, noCorsOutcome?: NoCorsOutcome): TransferOutcome => {
-    const diagnosis = diagnoseFetch({ url, subject: opts.subject, cspAllowed: true, now: now(), outcome, noCorsOutcome });
-    return diagnosis
-      ? { ok: false, error: diagnosis.message, diagnosis }
-      : { ok: false, error: `${opts.subject}: upload failed` };
+    const diagnosis = diagnoseFailure({ url, subject: opts.subject, cspAllowed: true, now: now(), outcome, noCorsOutcome });
+    return { ok: false, error: diagnosis.message, diagnosis };
   };
 
   let contentType = opts.contentType || undefined;
@@ -82,7 +60,9 @@ export async function putToPresignedUrl(url: string, body: Blob, opts: PutOption
       });
     } catch (err) {
       if (deps.signal?.aborted || isAbortError(err)) throw abortError("Export cancelled");
-      return diagnose({ kind: "error", error: err }, await probeNoCors(doFetch, url, deps.signal));
+      // A `no-cors` HEAD to the same URL: an opaque answer means the host is reachable, so CORS blocked the PUT.
+      const noCors = await probeNoCors({ fetch: doFetch, url, signal: deps.signal, method: "HEAD", cancelMessage: "Export cancelled" });
+      return diagnose({ kind: "error", error: err }, noCors);
     }
     if (res.ok) {
       try {
@@ -92,7 +72,7 @@ export async function putToPresignedUrl(url: string, body: Blob, opts: PutOption
       }
       return { ok: true, bytes: body.size };
     }
-    const text = await readBody(res);
+    const text = await readErrorBody(res);
     if (contentType && res.status === 403 && text?.includes("SignatureDoesNotMatch")) {
       contentType = undefined;
       continue;
