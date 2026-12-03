@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pauseBanner, reconnectAndResume, registerReconnect, getReconnect } from "../src/lib/remote/reconnect";
+import { cancelledWhilePausedMessage, pauseBanner, reconnectAndResume, registerReconnect, getReconnect } from "../src/lib/remote/reconnect";
 
 function pausedFor(providerKind: "gdrive" | "s3") {
   const events: string[] = [];
@@ -57,5 +57,20 @@ describe("reconnectAndResume", () => {
     const { paused, events } = pausedFor("s3");
     await reconnectAndResume(paused, () => undefined);
     expect(events).toEqual(["resume"]);
+  });
+});
+
+describe("cancelledWhilePausedMessage", () => {
+  it("names the provider the run was waiting on and says nothing was saved", () => {
+    const lookup = () => ({ label: "Google", reconnect: async () => {} });
+    expect(cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "gdrive" }, lookup })).toBe(
+      "Cancelled Plate 7 while it was waiting for you to reconnect Google. The run wasn't saved, and its temporary downloads were removed."
+    );
+  });
+
+  it("falls back to the provider kind when no reconnect is registered", () => {
+    expect(cancelledWhilePausedMessage({ runName: "Plate 7", paused: { providerKind: "s3" }, lookup: () => undefined })).toMatch(
+      /^Cancelled Plate 7 while it was waiting for you to reconnect s3\./
+    );
   });
 });

@@ -45,3 +45,17 @@ export async function reconnectAndResume(
   await lookup(paused.providerKind)?.reconnect();
   paused.resume();
 }
+
+/** The notice after the user cancels a run that was paused for re-authorisation. */
+export function cancelledWhilePausedMessage({
+  runName,
+  paused,
+  lookup = getReconnect,
+}: {
+  runName: string;
+  paused: Pick<PausedState, "providerKind">;
+  lookup?: ReconnectLookup;
+}): string {
+  const label = lookup(paused.providerKind)?.label ?? paused.providerKind;
+  return `Cancelled ${runName} while it was waiting for you to reconnect ${label}. The run wasn't saved, and its temporary downloads were removed.`;
+}
