@@ -107,26 +107,41 @@ let eventLog: string[] = [];
 /** Optional async stand-in for demux replies (a reply, or a worker error payload). */
 let demuxOverride: ((msg: Msg) => Promise<Record<string, unknown>>) | null = null;
 
+/** Every fake worker created, so a test can see that all of them were stopped. */
+let fakeWorkers: FakeWorker[] = [];
+
 class FakeWorker {
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   onerror: ((ev: { message: string }) => void) | null = null;
+  /** Like a real Web Worker, a terminated one never posts another message. */
+  terminated = false;
+  constructor() {
+    fakeWorkers.push(this);
+  }
+  /** Delivers a reply unless the worker was terminated first. */
+  deliver(data: Record<string, unknown>) {
+    if (!this.terminated) this.onmessage?.({ data });
+  }
   postMessage(msg: Msg) {
+    if (this.terminated) return;
     if (msg.type === "cancel" || msg.type === "plan_reply") return;
     workerMessages.push(msg);
     eventLog.push(`worker:${msg.type}`);
     if (msg.type === "demux" && demuxOverride) {
-      void demuxOverride(msg).then((data) => this.onmessage?.({ data: { id: msg.id, ...data } }));
+      void demuxOverride(msg).then((data) => this.deliver({ id: msg.id, ...data }));
       return;
     }
     queueMicrotask(() => {
       try {
-        this.onmessage?.({ data: { id: msg.id, ok: true, ...reply(msg) } });
+        this.deliver({ id: msg.id, ok: true, ...reply(msg) });
       } catch (e) {
-        this.onmessage?.({ data: { id: msg.id, ok: false, error: (e as Error).message } });
+        this.deliver({ id: msg.id, ok: false, error: (e as Error).message });
       }
     });
   }
-  terminate() {}
+  terminate() {
+    this.terminated = true;
+  }
 }
 
 const panel: MergedPanelPayload = {
@@ -203,6 +218,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.stubGlobal("Worker", FakeWorker);
   demuxOverride = null;
+  fakeWorkers = [];
   provenanceMessages = [];
   workerMessages = [];
   eventLog = [];
@@ -1012,5 +1028,151 @@ describe("pausing a run (soft stop)", () => {
     expect(resumed.status).toBe("completed");
     expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
     expect(workerMessages.some((m) => m.type === "calibrate")).toBe(true);
+  });
+});
+
+describe("hard cancel while a worker request is in flight", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 500,
+  });
+  const accs = ["SRR1", "SRR2", "SRR3"];
+  const pairs = accs.map((a) => pair(a, ena(a, 1), ena(a, 2)));
+  const mates = [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false }));
+  const enaRegistry = buildResolverRegistry([createEnaResolver()]);
+  const ok = () => ({ ok: true, summaryJson: JSON.stringify(SUMMARY), evidenceByteLength: 100, mates });
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  /** A controller over the real runner, in-memory locks, and files that verify every sample's evidence. */
+  async function controllerTab() {
+    const { createRunController } = await import("../src/lib/runController");
+    const { createRunLeases } = await import("../src/lib/runLease");
+    const { memoryLockRegistry } = await import("./fixtures/memoryLocks");
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const files = {
+      deleteRunFiles: vi.fn(async () => {}),
+      deleteRunEvidence: vi.fn(async () => {}),
+      deleteRunTempFastqs: vi.fn(async () => {}),
+      listRunDirIds: async () => [],
+      verifyRunEvidence: async () => [],
+    };
+    const controller = createRunController({
+      store,
+      leases: createRunLeases({ locks: registry.tab(), heartbeat: (id) => store.touch(id) }),
+      runNewRun: executeNewRun,
+      files,
+      savedRunIds: async () => new Set(),
+      resolveRun: async () => ({ panel, prior: null }),
+      online: () => true,
+      capabilities: () => ({ directoryHandles: true, reconnectable: new Set(["basespace", "gdrive", "s3"]) }),
+    });
+    const job = {
+      runId: "run_cancel", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 2 },
+    };
+    return { controller, store, registry, files, job };
+  }
+
+  it("cancelling during Pass 1 settles with an AbortError and stops every worker", async () => {
+    const cancel = new AbortController();
+    demuxOverride = () => new Promise(() => {}); // the worker is busy and never answers on its own
+    const done = executeNewRun({
+      runId: "run_c1", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry, signal: cancel.signal,
+    });
+    await settle();
+    expect(workerMessages.filter((m) => m.type === "demux")).toHaveLength(2);
+    cancel.abort();
+    await expect(done).rejects.toMatchObject({ name: "AbortError" });
+    expect(fakeWorkers.length).toBeGreaterThan(0);
+    expect(fakeWorkers.every((w) => w.terminated)).toBe(true);
+    expect(vi.mocked(opfs.deleteRunTempFastqs)).toHaveBeenCalledWith("run_c1");
+  });
+
+  it("cancelling during Pass 2 settles with an AbortError and saves no record", async () => {
+    const cancel = new AbortController();
+    demuxOverride = async () => ok();
+    const worker = FakeWorker.prototype.postMessage;
+    vi.spyOn(FakeWorker.prototype, "postMessage").mockImplementation(function (this: FakeWorker, msg: Msg) {
+      if (msg.type === "calibrate") {
+        workerMessages.push(msg);
+        return; // calibrate is still running when Cancel lands
+      }
+      worker.call(this, msg);
+    });
+    try {
+      const done = executeNewRun({
+        runId: "run_c2", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+        options, onProgress: () => {}, resolvers: enaRegistry, signal: cancel.signal,
+      });
+      await settle();
+      expect(workerMessages.some((m) => m.type === "calibrate")).toBe(true);
+      cancel.abort();
+      await expect(done).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      vi.mocked(FakeWorker.prototype.postMessage).mockRestore();
+    }
+    expect(vi.mocked(db.saveRun)).not.toHaveBeenCalled();
+  });
+
+  it("Cancel in Pass 1 releases the run's lease, and Discard then frees the run", async () => {
+    const { controller, store, registry, files, job } = await controllerTab();
+    const cancel = new AbortController();
+    let n = 0;
+    // The first sample finishes; the next ones are in flight when Cancel lands.
+    demuxOverride = () => (++n === 1 ? Promise.resolve(ok()) : new Promise(() => {}));
+    const done = controller.startNewRun(job, { onProgress: () => {}, signal: cancel.signal, resolvers: enaRegistry });
+    await settle();
+    expect(registry.heldNames()).toContain("twain-run:run_cancel");
+    cancel.abort();
+    await expect(done).rejects.toMatchObject({ name: "AbortError" });
+    expect(registry.heldNames()).not.toContain("twain-run:run_cancel");
+    const entry = await store.get("run_cancel");
+    expect(entry?.ok && entry.checkpoint.status).toBe("paused");
+    await controller.discard("run_cancel");
+    expect(await store.get("run_cancel")).toBeUndefined();
+    expect(files.deleteRunFiles).toHaveBeenCalledWith("run_cancel");
+  });
+
+  it("Cancel in Pass 2 releases the run's lease, and Call completed samples now saves the record", async () => {
+    const { controller, store, registry, job } = await controllerTab();
+    const cancel = new AbortController();
+    demuxOverride = async () => ok();
+    const worker = FakeWorker.prototype.postMessage;
+    let blockCalibrate = true;
+    vi.spyOn(FakeWorker.prototype, "postMessage").mockImplementation(function (this: FakeWorker, msg: Msg) {
+      if (msg.type === "calibrate" && blockCalibrate) {
+        workerMessages.push(msg);
+        return;
+      }
+      worker.call(this, msg);
+    });
+    try {
+      const done = controller.startNewRun(job, { onProgress: () => {}, signal: cancel.signal, resolvers: enaRegistry });
+      await settle();
+      expect(workerMessages.some((m) => m.type === "calibrate")).toBe(true);
+      cancel.abort();
+      await expect(done).rejects.toMatchObject({ name: "AbortError" });
+      expect(registry.heldNames()).not.toContain("twain-run:run_cancel");
+      const entry = await store.get("run_cancel");
+      expect(entry?.ok && entry.checkpoint.status).toBe("paused");
+
+      blockCalibrate = false;
+      const outcome = await controller.callCompleted("run_cancel", { onProgress: () => {}, resolvers: enaRegistry });
+      expect(outcome.status).toBe("completed");
+      expect(vi.mocked(db.saveRun)).toHaveBeenCalledTimes(1);
+      expect(await store.get("run_cancel")).toBeUndefined();
+      expect(registry.heldNames()).not.toContain("twain-run:run_cancel");
+    } finally {
+      vi.mocked(FakeWorker.prototype.postMessage).mockRestore();
+    }
   });
 });

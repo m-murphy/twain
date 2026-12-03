@@ -75,6 +75,7 @@ type WorkerReplyMessage = WorkerProgressMessage | PlanRequestMessage | WorkerRes
 class ManagedWorker {
   private worker: Worker;
   private nextId = 1;
+  private terminated = false;
   private pending = new Map<
     number,
     {
@@ -137,6 +138,8 @@ class ManagedWorker {
     remote?: RemoteSendOptions
   ): Promise<WorkerResultReply> {
     return new Promise((resolve, reject) => {
+      // A stopped worker never replies: settle at once instead of waiting forever.
+      if (this.terminated) return reject(abortError());
       const id = this.nextId++;
       this.pending.set(id, { resolve, reject, onProgress, remote });
       const w = this.worker;
@@ -152,15 +155,25 @@ class ManagedWorker {
     });
   }
 
+  /** Replaces the worker; a request still waiting on the old one (there shouldn't be any) fails. */
   recycle(): void {
     this.worker.terminate();
-    this.pending.clear();
+    this.rejectPending(() => new Error("Worker was restarted before it replied"));
     this.worker = this.spawn();
   }
 
+  /** Stops the worker; every request still waiting on it rejects with an AbortError. */
   terminate(): void {
+    this.terminated = true;
     this.worker.terminate();
+    this.rejectPending(() => abortError());
+  }
+
+  /** A terminated worker never replies, so every request still waiting on it is settled here. */
+  private rejectPending(error: () => Error): void {
+    const waiting = [...this.pending.values()];
     this.pending.clear();
+    for (const p of waiting) p.reject(error());
   }
 }
 
@@ -553,9 +566,10 @@ function untilStopped<T>(stop: AbortSignal | undefined, work: Promise<T>): Promi
   if (!stop) return work;
   return new Promise<T>((resolve, reject) => {
     const onStop = () => reject(new PausedInPass2());
+    // Always observe `work`: once the pool is torn down it rejects, and that must not go unhandled.
+    work.then(resolve, reject).finally(() => stop.removeEventListener("abort", onStop));
     if (stop.aborted) return onStop();
     stop.addEventListener("abort", onStop, { once: true });
-    work.then(resolve, reject).finally(() => stop.removeEventListener("abort", onStop));
   });
 }
 
