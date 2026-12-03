@@ -418,7 +418,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
               <span>
                 {summary.runCount} run{summary.runCount === 1 ? "" : "s"} · {formatBytes(summary.totalBytes)}
                 {summary.runCount > 0 && ` · download and demux ${formatEta(summary.etaSeconds)}`}
-                {summary.runCount > 0 && ` · up to ${formatBytes(summary.peakTempBytes)} temporary storage`}
+                {summary.runCount > 0 && ` · up to ${formatBytes(summary.peakTempBytes + summary.evidenceBytes)} browser storage`}
               </span>
               {hintedPanel && <span>Staging also selects the suggested panel, {hintedPanel.shortLabel}.</span>}
               {summary.runCount > 0 && catalog && (

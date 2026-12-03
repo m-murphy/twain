@@ -186,6 +186,19 @@ describe("summariseSelection", () => {
     expect(roomy.quotaWarning).toBeNull();
   });
 
+  it("counts the Pass-1 evidence kept for every selected sample on top of the peak temp files", async () => {
+    const runs = [await sized("SRR1", 300, 200), await sized("SRR2", 40, 60), await sized("SRR3", 1, 1)];
+    const opts = { concurrency: 2, evidenceBytesPerSample: 4 * MiB };
+    const s = summariseSelection(runs, opts);
+    expect(s.peakTempBytes).toBe(600 * MiB);
+    expect(s.evidenceBytes).toBe(12 * MiB);
+    // 605 MiB free covers the temp files alone but not temp files plus evidence.
+    const tight = summariseSelection(runs, { ...opts, storage: { quota: 1105 * MiB, usage: 500 * MiB } });
+    expect(tight.quotaWarning).toMatch(/evidence/);
+    const roomy = summariseSelection(runs, { ...opts, storage: { quota: 1112 * MiB, usage: 500 * MiB } });
+    expect(roomy.quotaWarning).toBeNull();
+  });
+
   it("is empty for no selection", () => {
     expect(summariseSelection([], {})).toMatchObject({ runCount: 0, totalBytes: 0, etaSeconds: 0, peakTempBytes: 0 });
   });

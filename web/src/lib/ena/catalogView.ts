@@ -181,11 +181,20 @@ export const ENA_DOWNLOAD_BYTES_PER_SEC = 4 * 1024 * 1024;
 /** Demux throughput per worker on compressed FASTQ, the same prior as the run ETA tracker. */
 export const DEMUX_BYTES_PER_SEC = DEMUX_PRIOR_BYTES_PER_SEC;
 
+/**
+ * Storage allowed per sample for its Pass-1 evidence (`.tpe1`), which stays in OPFS for the whole
+ * run, unlike the temp FASTQs. Typical evidence is about 0.4 MB per sample; this allows headroom
+ * for deep libraries.
+ */
+export const EVIDENCE_BYTES_PER_SAMPLE = 1024 * 1024;
+
 export interface SelectionSummaryOptions {
   /** Samples in flight at once. Defaults to `ENA_IN_FLIGHT_SAMPLES`. */
   concurrency?: number;
   downloadBytesPerSec?: number;
   demuxBytesPerSec?: number;
+  /** Evidence allowance per sample. Defaults to `EVIDENCE_BYTES_PER_SAMPLE`. */
+  evidenceBytesPerSample?: number;
   /** `navigator.storage.estimate()` result, when the browser offers one. */
   storage?: { quota: number; usage: number };
 }
@@ -201,6 +210,9 @@ export interface SelectionSummary {
    * while their sample is in flight, so this is the figure to compare with free storage.
    */
   peakTempBytes: number;
+  /** Evidence kept for every selected sample, which adds to the peak temp storage. */
+  evidenceBytes: number;
+  /** Set when `peakTempBytes + evidenceBytes` exceeds the free browser storage. */
   quotaWarning: string | null;
 }
 
@@ -219,16 +231,18 @@ export function summariseSelection(runs: readonly EnaRun[], opts: SelectionSumma
     .sort((a, b) => b - a)
     .slice(0, inFlight)
     .reduce((a, b) => a + b, 0);
+  const evidenceBytes = sizes.length * (opts.evidenceBytesPerSample ?? EVIDENCE_BYTES_PER_SAMPLE);
   let quotaWarning: string | null = null;
   if (opts.storage) {
     const free = Math.max(0, opts.storage.quota - opts.storage.usage);
-    if (peakTempBytes > free) {
+    if (peakTempBytes + evidenceBytes > free) {
       quotaWarning =
         `Downloading ${inFlight} sample${inFlight === 1 ? "" : "s"} at once needs up to ${formatBytes(peakTempBytes)} ` +
-        `of temporary browser storage, but only ${formatBytes(free)} is free. Free up space or select smaller runs.`;
+        `of temporary browser storage, plus about ${formatBytes(evidenceBytes)} for the evidence kept per sample, ` +
+        `but only ${formatBytes(free)} is free. Free up space or select fewer or smaller runs.`;
     }
   }
-  return { runCount: sizes.length, totalBytes, etaSeconds, peakTempBytes, quotaWarning };
+  return { runCount: sizes.length, totalBytes, etaSeconds, peakTempBytes, evidenceBytes, quotaWarning };
 }
 
 export type SelectionWarningKind = "mixed-study" | "mixed-chemistry" | "non-amplicon";
