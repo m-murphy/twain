@@ -607,6 +607,8 @@ export interface MatchedFastqPair {
   detectedStrain?: string;
   /** Provider-supplied chemistry hint, carried through staging unchanged. */
   chemistryHint?: ChemistryHint;
+  /** Non-secret hints from the source tab that staged this pair, recorded as input-source attributes. */
+  inputSourceHints?: Record<string, string>;
 }
 
 export interface QueuedRunSummary {

@@ -4,6 +4,7 @@
  * logic of its own.
  */
 import { detectRoleFromName, matchFastqInputs, type FastqMatchResult } from "../lib/fastqMatch";
+import { containsSecret, isUrlWithQuery } from "../lib/secrets";
 import { fastqInputSize, type ChemistryHint, type FastqInput, type MatchedFastqPair } from "../types";
 
 /** A pair a source already knows (it bypasses filename-based pairing). */
@@ -24,6 +25,15 @@ export interface StagePayload {
   sourceLabel: string;
   /** Non-secret per-source hints for input-source provenance. */
   inputSourceHints?: Record<string, string>;
+}
+
+/** The hints minus any entry whose key or value looks like a credential or signed URL. */
+function secretFreeHints(hints: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!hints) return undefined;
+  const kept = Object.entries(hints).filter(
+    ([k, v]) => typeof v === "string" && !containsSecret(k) && !containsSecret(v) && !isUrlWithQuery(v)
+  );
+  return kept.length > 0 ? Object.fromEntries(kept) : undefined;
 }
 
 const DEFAULT_NEGATIVE_PATTERNS = ["neg", "blank", "water", "ntc"];
@@ -47,7 +57,10 @@ export function matchStagePayload(
     return pair;
   });
   const explicitSamples = new Set(explicit.map((p) => p.sample));
-  const pairs = [...explicit, ...byName.pairs.filter((p) => !explicitSamples.has(p.sample))];
+  const hints = secretFreeHints(payload.inputSourceHints);
+  const pairs = [...explicit, ...byName.pairs.filter((p) => !explicitSamples.has(p.sample))].map((p) =>
+    hints ? { ...p, inputSourceHints: { ...hints } } : p
+  );
   return {
     pairs,
     orphans: byName.orphans,

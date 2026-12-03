@@ -36,6 +36,20 @@ const pair = (sample: string, r1: MatchedFastqPair["r1"], r2: MatchedFastqPair["
 const registry = buildResolverRegistry([createBaseSpaceResolver({ getSession: () => null })]);
 
 describe("buildInputSources", () => {
+  it("records the staging source's hints as attributes, under the descriptor's own attributes", () => {
+    const r1 = { ...bs("F1", "S1_R1.fastq.gz", 5), sourceAttributes: { run: "from-descriptor" } };
+    const p = { ...pair("S1", r1, bs("F2", "S1_R2.fastq.gz", 5)), inputSourceHints: { run: "hint", study: "X" } };
+    const [record] = buildInputSources([p], {}, registry);
+    expect(record!.attributes).toMatchObject({ run: "from-descriptor", study: "X", project_id: "P1" });
+    const local = { ...pair("L", localFile("L_R1.fq", 1), localFile("L_R2.fq", 1)), inputSourceHints: { folder: "plate7" } };
+    expect(buildInputSources([local], {}, registry)[0]!.attributes).toEqual({ folder: "plate7" });
+  });
+
+  it("refuses secret-bearing hints through the redaction guard", () => {
+    const p = { ...pair("L", localFile("L_R1.fq", 1), localFile("L_R2.fq", 1)), inputSourceHints: { h: "Bearer abc" } };
+    expect(() => buildInputSources([p], {}, registry)).toThrow(/credential or signed URL/);
+  });
+
   it("records local files by name and size", () => {
     const pairs = [pair("S1", localFile("S1_R1.fastq.gz", 5), localFile("S1_R2.fastq.gz", 7))];
     const verification: Record<string, DemuxMateResult[]> = {

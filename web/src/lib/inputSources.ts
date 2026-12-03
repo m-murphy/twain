@@ -45,7 +45,8 @@ function providerOf(input: FastqInput): InputProvider {
 
 /**
  * Builds one record per staged pair. Local files contribute name and size; remote descriptors
- * contribute their resolver's `uri` and attributes plus the descriptor's `sourceAttributes`.
+ * contribute their resolver's `uri` and attributes plus the descriptor's `sourceAttributes`, on top
+ * of the staging source's `inputSourceHints`. Everything passes the redaction guard.
  * Byte counts and MD5 come from the worker's verification results when present.
  */
 export function buildInputSources(
@@ -54,7 +55,8 @@ export function buildInputSources(
   registry: Pick<ResolverRegistry, "toInputSource">
 ): InputSourceRecord[] {
   return pairs.map((pair) => {
-    const attributes: Record<string, string> = {};
+    // Source-tab hints first, so a descriptor's own attributes win on a shared key.
+    const attributes: Record<string, string> = { ...pair.inputSourceHints };
     const mates = ([pair.r1, pair.r2] as const).map((input, i): InputSourceMate => {
       const mate = (i + 1) as 1 | 2;
       const entry: InputSourceMate = {

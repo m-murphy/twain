@@ -1,4 +1,12 @@
-import { fastqInputSize, type FastqInput, type MatchedFastqPair, type RemoteFastqFile, type SampleRole } from "../types";
+import {
+  fastqInputSize,
+  isRemoteFastq,
+  type ChemistryHint,
+  type FastqInput,
+  type MatchedFastqPair,
+  type RemoteFastqFile,
+  type SampleRole,
+} from "../types";
 
 const FASTQ_EXT = /\.(fastq|fq)(\.gz)?$/i;
 const POSITIVE_PATTERNS: Array<{ re: RegExp; strain: string }> = [
@@ -55,6 +63,11 @@ export function parseFastqName(fileName: string): { sample: string; mate: 1 | 2 
   return null;
 }
 
+/** A remote descriptor's provider-supplied chemistry hint (local files have none). */
+function chemistryHintOf(input: FastqInput): ChemistryHint | undefined {
+  return isRemoteFastq(input) ? input.chemistryHint : undefined;
+}
+
 export interface FastqMatchResult {
   pairs: MatchedFastqPair[];
   orphans: string[];
@@ -98,14 +111,17 @@ export function matchFastqInputs(
       if (det.role === "pos") posCount += 1;
       const bytes = fastqInputSize(slot.r1) + fastqInputSize(slot.r2);
       totalBytes += bytes;
-      pairs.push({
+      const pair: MatchedFastqPair = {
         sample,
         r1: slot.r1,
         r2: slot.r2,
         totalBytes: bytes,
         detectedRole: det.role,
         detectedStrain: det.strain,
-      });
+      };
+      const chemistryHint = chemistryHintOf(slot.r1) ?? chemistryHintOf(slot.r2);
+      if (chemistryHint) pair.chemistryHint = chemistryHint;
+      pairs.push(pair);
     } else {
       orphans.push((slot.r1 ?? slot.r2)!.name);
     }

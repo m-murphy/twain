@@ -58,4 +58,25 @@ describe("matchStagePayload", () => {
     const res = matchStagePayload({ pairs: [{ sample: "S", r1, r2: ena("SRR1", 2, 7) }], sourceLabel: "ENA" });
     expect(res.pairs[0]!.totalBytes).toBe(7);
   });
+
+  it("keeps a remote descriptor's chemistryHint on name-matched pairs", () => {
+    const g = (name: string): GDriveRemoteFastq => ({ kind: "gdrive", fileId: name, name, size: 1, chemistryHint: "4colour" });
+    const res = matchStagePayload({ files: [g("A_R1.fastq.gz"), g("A_R2.fastq.gz")], sourceLabel: "Drive" });
+    expect(res.pairs[0]!.chemistryHint).toBe("4colour");
+    const plain = matchStagePayload({ files: [ena("SRR1", 1, 1), ena("SRR1", 2, 1)], sourceLabel: "ENA" });
+    expect(plain.pairs[0]).not.toHaveProperty("chemistryHint");
+  });
+
+  it("carries inputSourceHints onto every staged pair, dropping secret-bearing entries", () => {
+    const res = matchStagePayload({
+      files: [ena("SRR1", 1, 1), ena("SRR1", 2, 1)],
+      pairs: [{ sample: "P", r1: ena("SRR2", 1, 1), r2: ena("SRR2", 2, 1) }],
+      sourceLabel: "ENA",
+      inputSourceHints: { study: "PRJEB1", link: "https://x.example/f?X-Amz-Signature=abc", access_token: "t" },
+    });
+    expect(res.pairs).toHaveLength(2);
+    for (const p of res.pairs) expect(p.inputSourceHints).toEqual({ study: "PRJEB1" });
+    const none = matchStagePayload({ files: [ena("SRR1", 1, 1), ena("SRR1", 2, 1)], sourceLabel: "ENA" });
+    expect(none.pairs[0]).not.toHaveProperty("inputSourceHints");
+  });
 });
