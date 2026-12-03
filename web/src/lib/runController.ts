@@ -33,6 +33,7 @@ import {
   newRunCheckpoint,
   resumeOf,
   withEvidenceMissing,
+  withFailed,
   type NewRunCheckpoint,
   type ResumablePair,
 } from "./runCheckpoint";
@@ -80,7 +81,16 @@ export interface ResumeBindings {
   inputs?: ReadonlyMap<string, { r1: FastqInput; r2: FastqInput }>;
   /** Providers the caller reconnected (inside the click) before calling `resume()`. */
   reconnected?: ReadonlyArray<Extract<ResumeRequirement, { kind: "reconnect" }>["provider"]>;
+  /**
+   * Remaining samples the user chose to resume without (their FASTQs weren't found). They're
+   * recorded as failed with `FASTQ_NOT_FOUND_ON_RESUME` when the run starts; a bound or already
+   * finished sample is never skipped.
+   */
+  skip?: readonly string[];
 }
+
+/** The failure recorded for a remaining sample the user resumed without. */
+export const FASTQ_NOT_FOUND_ON_RESUME = "FASTQ not found when resuming";
 
 /** Thrown by `resolveRun` when the checkpoint's custom panel or prior no longer exists. */
 export class RunInputsMissingError extends Error {
@@ -97,7 +107,7 @@ export function unmetRequirements(requirements: ResumeRequirement[], bindings: R
   return requirements.flatMap((r): ResumeRequirement[] => {
     if (r.kind === "online" || r.kind === "blocked") return [r];
     if (r.kind === "reconnect" && bindings.reconnected?.includes(r.provider)) return [];
-    const samples = r.samples.filter((s) => !bindings.inputs?.has(s));
+    const samples = r.samples.filter((s) => !bindings.inputs?.has(s) && !bindings.skip?.includes(s));
     return samples.length === 0 ? [] : [{ ...r, samples }];
   });
 }
@@ -371,6 +381,11 @@ export function createRunController(deps: RunControllerDeps): RunController {
           const { panel, prior } = await deps.resolveRun(cp);
           // Leftover partial downloads from the interrupted session are never reused.
           await files.deleteRunTempFastqs(runId);
+          const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
+          if (skipped.length > 0) {
+            for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now()) as NewRunCheckpoint;
+            await store.put(cp);
+          }
           if (cp.status !== "active") await store.setStatus(runId, "active");
           const pairs: ResumablePair[] = cp.pairs.map((p) => {
             const live = bindings.inputs?.get(p.sample);
