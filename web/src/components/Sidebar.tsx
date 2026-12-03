@@ -13,7 +13,8 @@ import { BUILD_INFO, formatBuildTag, formatBuildTimestamp } from "../lib/version
 import type { ActiveRunProgress, QueuedRunSummary, RunRecord } from "../types";
 
 export type AppRoute =
-  | { kind: "new-run" }
+  /** `params` carries a deep link's query (for example `source=ena&acc=…`) for a source tab to read. */
+  | { kind: "new-run"; params?: Readonly<Record<string, string>> }
   | { kind: "running" }
   | { kind: "run"; runId: string }
   | { kind: "library" };

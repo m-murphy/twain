@@ -78,3 +78,30 @@ describe("URL hash & history state routing", () => {
     expect(appStateEquals(parsedPlot.state, withPlot)).toBe(true);
   });
 });
+
+describe("New Run deep-link params", () => {
+  it("keeps New Run query params through parse and serialise", () => {
+    const hash = "#/new?source=ena&acc=PRJNA1252738&runs=SRR33216419+SRR33216516";
+    const parsed = parseAppLocation(hash, null);
+    expect(parsed.hasExplicitHash).toBe(true);
+    expect(parsed.state.route).toEqual({
+      kind: "new-run",
+      params: { source: "ena", acc: "PRJNA1252738", runs: "SRR33216419 SRR33216516" },
+    });
+    expect(serializeAppHash(parsed.state)).toBe(hash);
+  });
+
+  it("serialises a bare New Run route without a query", () => {
+    expect(serializeAppHash({ route: { kind: "new-run" }, runView: { ...DEFAULT_RUN_VIEW } })).toBe("#/new");
+    expect(parseAppLocation("#/new", null).state.route).toEqual({ kind: "new-run" });
+  });
+
+  it("treats New Run routes with different params as different states", () => {
+    const plain = parseAppLocation("#/new", null).state;
+    const linked = parseAppLocation("#/new?source=ena&acc=SRR33216419", null).state;
+    const other = parseAppLocation("#/new?source=ena&acc=SRR33216516", null).state;
+    expect(appStateEquals(plain, linked)).toBe(false);
+    expect(appStateEquals(linked, other)).toBe(false);
+    expect(appStateEquals(linked, parseAppLocation("#/new?acc=SRR33216419&source=ena", null).state)).toBe(true);
+  });
+});

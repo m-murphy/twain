@@ -89,6 +89,12 @@ Base policy: `default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `work
 | `connect-src` | `https://www.ebi.ac.uk` | ENA Portal and Browser APIs. |
 | `connect-src` | `https://ftp.sra.ebi.ac.uk` | FASTQ downloads over HTTPS. No `ftp:` and no `*.ebi.ac.uk`. |
 
+ENA works without a proxy only because both hosts send `Access-Control-Allow-Origin: *`, including for `Range` requests. Before a release, or when a user reports that ENA lookups or downloads fail, run the live check (it's skipped in the default test run):
+
+```sh
+ENA_LIVE=1 pnpm --dir web exec vitest run test/enaLive.test.ts
+```
+
 ### Self-hosting: extra `connect-src` origins
 
 To use an endpoint that isn't listed (MinIO, an on-premises object store, another presigned host), build your own copy with `VITE_EXTRA_CONNECT_ORIGINS`:

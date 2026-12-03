@@ -36,8 +36,10 @@ import type {
 } from "../types";
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
+import { chemistrySourceLabel } from "../lib/ena/chemistry";
 import { CredentialError } from "../lib/remote/fetchPlan";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
+import { DOWNLOAD_ORIGIN_LIMITS, cappedConcurrency, knownOriginOf } from "./originLimiter";
 import type {
   DemuxMateResult,
   PlanRequestMessage,
@@ -403,9 +405,17 @@ export async function compilePriorFromRuns(runs: RunRecord[]): Promise<string> {
   }
 }
 
-/** Demux options for the WASM (§C9). The WASM rejects unknown keys, so send only `chemistry`. */
-export function buildDemuxOptionsJson(opts: RunOptions): string {
-  return JSON.stringify({ chemistry: opts.chemistry ?? "auto" });
+/**
+ * Demux options for the WASM (§C9). The WASM rejects unknown keys, so send only `chemistry`.
+ * Under a run-level `auto`, a sample's chemistry hint (e.g. from the archive instrument model) is
+ * sent as that sample's explicit chemistry; an explicit run-level choice always wins.
+ */
+export function buildDemuxOptionsJson(
+  opts: RunOptions,
+  sample: Pick<MatchedFastqPair, "chemistryHint"> = {}
+): string {
+  const runLevel = opts.chemistry ?? "auto";
+  return JSON.stringify({ chemistry: runLevel === "auto" ? sample.chemistryHint ?? "auto" : runLevel });
 }
 
 /**
@@ -503,12 +513,20 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
   const pool = new Pool(workerCount);
   const onAbort = () => pool.terminate();
   signal?.addEventListener("abort", onAbort, { once: true });
+  // Samples that can download at once under the per-origin limits (all of them for local runs).
+  // Pass 2 still uses the whole pool.
+  const demuxWorkers = cappedConcurrency(
+    pairs.map((p) => [knownOriginOf(p.r1), knownOriginOf(p.r2)]),
+    workerCount,
+    DOWNLOAD_ORIGIN_LIMITS
+  );
 
   const totalDemuxBytes = Math.max(1, pairs.reduce((acc, p) => acc + p.totalBytes, 0));
   const eta = new BatchEtaTracker({
     totalDemuxBytes,
     sampleCount: pairs.length,
     workerCount,
+    demuxWorkerCount: demuxWorkers,
     hasPriorDb: Boolean(prior),
     runContam: options.contamination,
     runAnnotate: options.annotate,
@@ -516,7 +534,14 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
   const priorLabel = prior ? prior.name : "No prior";
   const telemetry = new LiveTelemetryCollector({
-    samples: pairs.map((p) => ({ sample: p.sample, totalBytes: p.totalBytes })),
+    samples: pairs.map((p) => ({
+      sample: p.sample,
+      totalBytes: p.totalBytes,
+      chemistrySource: chemistrySourceLabel({
+        runChemistry: options.chemistry,
+        inputSource: isRemoteFastq(p.r1) ? { provider: p.r1.kind, attributes: p.r1.sourceAttributes ?? {} } : undefined,
+      }),
+    })),
     sampleMeta,
     negativePatterns: options.negativePatterns,
     targetCount: panel.targetCount,
@@ -551,7 +576,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       startedAt,
       etaSeconds,
       demuxRateMBps,
-      activeWorkers: workerCount,
+      activeWorkers: phase === "demux" ? demuxWorkers : workerCount,
       peakWasmBytes: pool.peakWasmBytes,
       telemetry: telemetry.snapshot(nowMs, demuxRateMBps, forceTrace),
     });
@@ -579,7 +604,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       .map((pair, origIdx) => ({ pair, origIdx }))
       .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes);
 
-    emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${workerCount} workers…`, null, 0, true);
+    emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${demuxWorkers} workers…`, null, 0, true);
 
     const demuxByOrigIdx = new Array<DemuxSummary | undefined>(pairs.length);
     // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample,
@@ -591,6 +616,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       concurrency: workerCount,
       registry,
       purpose: "download",
+      originLimits: DOWNLOAD_ORIGIN_LIMITS,
       signal,
       onPause: args.onPause,
       isSampleFailure: isRemoteFetchFailure,
@@ -609,7 +635,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
               r2: ctx.inputs[1]!,
               ampliconInfo: panel.ampliconInfo,
               referenceFasta: panel.referenceFasta,
-              optionsJson: demuxOptsJson,
+              optionsJson: buildDemuxOptionsJson(options, pair),
             },
             true, // recycle worker if WASM linear memory exceeded 160 MB
             (bytesRead, memBytes) => {
@@ -627,7 +653,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
                 demuxDone,
                 pairs.length,
                 snap.percent,
-                `Streaming & merging (${demuxDone} / ${pairs.length} done · ${workerCount} workers)`,
+                `Streaming & merging (${demuxDone} / ${pairs.length} done · ${demuxWorkers} workers)`,
                 snap.etaSeconds,
                 snap.demuxRateMBps
               );
@@ -650,7 +676,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
             demuxDone,
             pairs.length,
             snap.percent,
-            `Streaming & merging (${demuxDone} / ${pairs.length} done · ${workerCount} workers)`,
+            `Streaming & merging (${demuxDone} / ${pairs.length} done · ${demuxWorkers} workers)`,
             snap.etaSeconds,
             snap.demuxRateMBps,
             demuxDone === pairs.length
@@ -861,7 +887,14 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
 
   const priorLabel = prior ? prior.name : "No prior";
   const telemetry = new LiveTelemetryCollector({
-    samples: run.sampleNames.map((sample) => ({ sample, totalBytes: 0 })),
+    samples: run.sampleNames.map((sample) => ({
+      sample,
+      totalBytes: 0,
+      chemistrySource: chemistrySourceLabel({
+        runChemistry: run.options.chemistry,
+        inputSource: run.inputSources?.find((src) => src.sample === sample),
+      }),
+    })),
     sampleMeta,
     negativePatterns: options.negativePatterns,
     targetCount: panel.targetCount,
@@ -925,7 +958,9 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       prior,
       sampleMeta,
       options,
-      demuxOptsJson: buildDemuxOptionsJson(options),
+      // A re-call reuses the parent's Pass-1 evidence without demuxing again, so provenance keeps the
+      // demux options that evidence came from.
+      demuxOptsJson: buildDemuxOptionsJson(run.options),
       callOptsJson: buildCallOptionsJson(options),
       contamOptsJson: buildContamOptionsJson(options),
       // `...run` below carries the parent's input sources onto the re-call record too.
@@ -992,7 +1027,8 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
             rowCount: prior.rowCount,
           }
         : null,
-      options,
+      // Chemistry is a demux option, and the re-call didn't demux again.
+      options: { ...options, chemistry: run.options.chemistry },
       sampleMeta,
       callSummaries: pass2.callSummaries,
       contamSummary: pass2.contamSummary,

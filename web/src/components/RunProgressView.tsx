@@ -561,17 +561,25 @@ export function RunProgressView({
               {inspectedStatus.label}
             </span>
           </div>
-          <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
-            {inspected.stage === "queued" && (inspected.totalBytes > 0 ? `${formatBytes(inspected.totalBytes)} queued` : "Queued")}
-            {inspected.stage === "demuxing" &&
-              `W${(inspected.workerIdx ?? 0) + 1} · ${formatBytes(inspected.bytesRead)} / ${formatBytes(inspected.totalBytes)}`}
-            {inspected.stage === "calling" &&
-              `W${(inspected.workerIdx ?? 0) + 1} · calling ${inspected.lociWithReads ?? 0} loci…`}
-            {inspected.stage === "demuxed" &&
-              `${(inspected.inputPairs ?? 0).toLocaleString()} pairs · ${((inspected.mergeRate ?? 0) * 100).toFixed(1)}% kept · ${inspected.lociWithReads ?? 0}/${telemetry.targetCount} loci`}
-            {inspected.stage === "called" &&
-              `${inspected.lociCalled ?? 0}/${telemetry.targetCount} called · ${(inspected.medianDepth ?? 0).toLocaleString()}× depth · ${Math.round(inspected.genomes ?? 0).toLocaleString()} genomes`}
-          </span>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2, minWidth: 0 }}>
+            <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
+              {inspected.stage === "queued" && (inspected.totalBytes > 0 ? `${formatBytes(inspected.totalBytes)} queued` : "Queued")}
+              {inspected.stage === "demuxing" &&
+                `W${(inspected.workerIdx ?? 0) + 1} · ${formatBytes(inspected.bytesRead)} / ${formatBytes(inspected.totalBytes)}`}
+              {inspected.stage === "calling" &&
+                `W${(inspected.workerIdx ?? 0) + 1} · calling ${inspected.lociWithReads ?? 0} loci…`}
+              {inspected.stage === "demuxed" &&
+                `${(inspected.inputPairs ?? 0).toLocaleString()} pairs · ${((inspected.mergeRate ?? 0) * 100).toFixed(1)}% kept · ${inspected.lociWithReads ?? 0}/${telemetry.targetCount} loci`}
+              {inspected.stage === "called" &&
+                `${inspected.lociCalled ?? 0}/${telemetry.targetCount} called · ${(inspected.medianDepth ?? 0).toLocaleString()}× depth · ${Math.round(inspected.genomes ?? 0).toLocaleString()} genomes`}
+            </span>
+            {(inspected.chemistry || inspected.chemistrySource) && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
+                Chemistry: {inspected.chemistry ?? "pending"}
+                {inspected.chemistrySource ? ` · ${inspected.chemistrySource}` : ""}
+              </span>
+            )}
+          </div>
         </div>
       )}
     </div>
