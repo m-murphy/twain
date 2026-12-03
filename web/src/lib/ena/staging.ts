@@ -70,10 +70,12 @@ function descriptor(run: EnaRun, file: EnaFastqFile, mate: 1 | 2): EnaRemoteFast
   return d;
 }
 
+/** The study accession, or `ENA_<first run>_+N` (N other runs) when the selection spans studies. */
 function suggestedRunName(runs: readonly EnaRun[]): string | undefined {
   const studies = [...new Set(runs.map((r) => r.studyAccession).filter(Boolean))];
-  if (studies.length === 0) return undefined;
-  return studies.length === 1 ? studies[0] : `${studies[0]}+${studies.length - 1}`;
+  const first = runs[0];
+  if (studies.length === 0 || !first) return undefined;
+  return studies.length === 1 ? studies[0] : `ENA_${first.runAccession}_+${runs.length - 1}`;
 }
 
 /** Stages every `ok` run as an explicit pair; unavailable runs are skipped. */

@@ -117,10 +117,11 @@ describe("enaStagePayload", () => {
     expect(res.posCount).toBe(1);
   });
 
-  it("names a multi-study selection after its first study", async () => {
+  it("names a multi-study selection ENA_<first run>_+N, N counting the other runs", async () => {
     const base = await stageable();
-    const other = variant(base, { runAccession: "ERR4000001", studyAccession: "PRJEB6285" });
-    expect(enaStagePayload([base, other]).suggestedRunName).toBe("PRJNA428490+1");
+    const sibling = variant(base, { runAccession: "SRR4000002", sampleAlias: "sib" });
+    const other = variant(base, { runAccession: "ERR4000001", studyAccession: "PRJEB6285", sampleAlias: "x" });
+    expect(enaStagePayload([base, sibling, other]).suggestedRunName).toBe(`ENA_${base.runAccession}_+2`);
   });
 
   it("carries the instrument model's chemistry hint on the catalog row, descriptors and staged pair", async () => {
