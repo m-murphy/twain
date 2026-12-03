@@ -23,15 +23,19 @@ interface Call {
   body: Uint8Array | null;
 }
 
-/** Fake fetch: records PUTs and answers from `respond` (default 200). */
+/**
+ * Fake fetch: records requests in the order they were sent (before reading the body, so two
+ * concurrent uploads can't swap places) and answers from `respond` (default 200).
+ */
 function fakeFetch(respond: (call: Call, n: number) => Response | Promise<Response> = () => new Response(null, { status: 200 })) {
   const calls: Call[] = [];
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
-    const body = init?.body instanceof Blob ? new Uint8Array(await init.body.arrayBuffer()) : (init?.body as Uint8Array | null) ?? null;
-    const call = { url: String(input), method: init?.method ?? "GET", contentType: headers.get("Content-Type"), body };
+    const call: Call = { url: String(input), method: init?.method ?? "GET", contentType: headers.get("Content-Type"), body: null };
     calls.push(call);
-    return respond(call, calls.length);
+    const n = calls.length;
+    call.body = init?.body instanceof Blob ? new Uint8Array(await init.body.arrayBuffer()) : (init?.body as Uint8Array | null) ?? null;
+    return respond(call, n);
   }) as typeof globalThis.fetch;
   return { fetch, calls };
 }
@@ -240,11 +244,11 @@ describe("presigned PUT export destination", () => {
       calls.length = 0;
       failures = 0;
       const retried = await exportWith(choice, fetch, { retry: true });
-      expect(calls.map((c) => c.url.split("?")[0])).toEqual([
-        "https://bucket.s3.amazonaws.com/out/calls.tsv",
-        "https://bucket.s3.amazonaws.com/out/db_bundle.tsv",
-        "https://bucket.s3.amazonaws.com/out/calls.tsv",
-      ]);
+      const paths = calls.map((c) => new URL(c.url).pathname);
+      // The first pass uploads both files concurrently, so their order is unspecified; the retry
+      // pass that follows re-uploads only the file that failed.
+      expect(paths.slice(0, 2).sort()).toEqual(["/out/calls.tsv", "/out/db_bundle.tsv"]);
+      expect(paths.slice(2)).toEqual(["/out/calls.tsv"]);
       expect(retried.receipt).toMatchObject({ partial: false });
     });
 
