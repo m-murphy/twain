@@ -821,7 +821,7 @@ export function App() {
           const cp = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
           notify(
             first?.kind === "blocked" && cp
-              ? `${job.runName}: Can't resume: ${blockedMessage(first.reason, cp)}`
+              ? `${job.runName}: Can't resume: ${blockedMessage(first, cp)}`
               : `${job.runName} needs you to resume it: ${first ? requirementMessage(first) : "open it from the sidebar"}`
           );
           if (routeRef.current.kind === "running" && queueLenRef.current === 0) {

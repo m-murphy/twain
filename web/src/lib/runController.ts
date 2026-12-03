@@ -36,7 +36,8 @@ import type {
   SampleSheetSourceRef,
 } from "../types";
 import { abortError, isAbortError } from "./abort";
-import type { LocalFolderSelection } from "./localFolder";
+import { directoryPicker, type LocalFolderSelection } from "./localFolder";
+import { getReconnect } from "./remote/reconnect";
 import {
   checkpointProgress,
   everyLocalMateHasPath,
@@ -55,9 +56,10 @@ import { LeaseHeldError, type RunLeases } from "./runLease";
 import {
   classifyCheckpoints,
   planResume,
-  type BlockedReason,
   type ClassifiedCheckpoint,
+  type MissingInputReason,
   type PlannableCheckpoint,
+  type RemoteProvider,
   type ResumeEnv,
   type ResumePlan,
   type ResumeRequirement,
@@ -119,8 +121,8 @@ export const FASTQ_NOT_FOUND_ON_RESUME = "FASTQ not found when resuming";
 
 /** Thrown by `resolveRun` when the checkpoint's custom panel or prior no longer exists. */
 export class RunInputsMissingError extends Error {
-  readonly reason: BlockedReason;
-  constructor(reason: BlockedReason, message: string) {
+  readonly reason: MissingInputReason;
+  constructor(reason: MissingInputReason, message: string) {
     super(message);
     this.name = "RunInputsMissingError";
     this.reason = reason;
@@ -208,6 +210,11 @@ export interface RunControllerDeps {
   resolveRun(checkpoint: NewRunCheckpoint): Promise<ResolvedRunInputs>;
   /** Defaults to `navigator.onLine` (true when unknown). */
   online?: () => boolean;
+  /**
+   * What this browser can do for a resume: the folder-handle API and the providers with a
+   * registered reconnect. Defaults to detecting both (`showDirectoryPicker`, the reconnect registry).
+   */
+  capabilities?: () => Omit<ResumeEnv, "online">;
   /** Resolves when the browser comes back online. Defaults to the window `online` event. */
   whenOnline?: (signal?: AbortSignal) => Promise<void>;
   /**
@@ -292,11 +299,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
   const { store, leases, files } = deps;
   const now = deps.now ?? Date.now;
   const isOnline = () => (deps.online ? deps.online() : typeof navigator === "undefined" || navigator.onLine !== false);
-  const env = (): ResumeEnv => ({ online: isOnline() });
+  const capabilities = deps.capabilities ?? browserCapabilities;
+  const env = (): ResumeEnv => ({ online: isOnline(), ...capabilities() });
   const whenOnline = deps.whenOnline ?? windowOnline;
 
   /** Why the checkpoint's panel or prior can't be resolved, or `null` when both are there. */
-  const blockedReason = async (cp: NewRunCheckpoint): Promise<BlockedReason | null> => {
+  const blockedReason = async (cp: NewRunCheckpoint): Promise<MissingInputReason | null> => {
     try {
       await deps.resolveRun(cp);
       return null;
@@ -851,6 +859,16 @@ export function mergeBindings(a: ResumeBindings | undefined, b: ResumeBindings):
     ...(inputs.size > 0 ? { inputs } : {}),
     ...(reconnected.length > 0 ? { reconnected } : {}),
     ...(skip.length > 0 ? { skip } : {}),
+  };
+}
+
+const REMOTE_PROVIDERS: readonly RemoteProvider[] = ["basespace", "gdrive", "s3"];
+
+/** This browser's resume capabilities: the folder-handle API, and the providers whose reconnect is registered. */
+function browserCapabilities(): Omit<ResumeEnv, "online"> {
+  return {
+    directoryHandles: directoryPicker() !== null,
+    reconnectable: new Set(REMOTE_PROVIDERS.filter((p) => getReconnect(p) !== undefined)),
   };
 }
 

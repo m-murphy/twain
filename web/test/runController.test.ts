@@ -102,6 +102,7 @@ function tabOver(
     savedRunIds: async () => new Set([...saved, ...runner.saved]),
     resolveRun: async () => ({ panel, prior: null }),
     online: () => true,
+    capabilities: () => ({ directoryHandles: true, reconnectable: new Set(["basespace", "gdrive", "s3"]) }),
     ...extra,
   };
   return { controller: createRunController(deps), runner };

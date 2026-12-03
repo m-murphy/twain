@@ -84,24 +84,40 @@ export function checkpointStatusLabel(c: ClassifiedCheckpoint): { chip: string; 
 export type ResumeRequirement =
   /** ENA while offline: wait, don't fail. */
   | { kind: "online" }
-  | { kind: "reconnect"; provider: "basespace" | "gdrive" | "s3"; samples: string[] }
+  | { kind: "reconnect"; provider: RemoteProvider; samples: string[] }
   /** Local folder handle stored: re-grant read permission. */
   | { kind: "local-permission"; samples: string[] }
   /** No handle: re-select the files. */
   | { kind: "local-reselect"; samples: string[] }
   | { kind: "presigned-repaste"; samples: string[] }
-  | { kind: "blocked"; reason: "panel-missing" | "prior-missing" | "target-run-missing" };
+  | BlockedRequirement;
 
-/** What the planner knows about this tab. Later tickets add capability flags here. */
+/** Why a checkpoint can't resume at all (it can only be discarded). */
+export type BlockedRequirement =
+  | { kind: "blocked"; reason: "panel-missing" | "prior-missing" | "target-run-missing" }
+  /** This browser has no reconnect for a provider the remaining samples come from. */
+  | { kind: "blocked"; reason: "reconnect-unavailable"; provider: RemoteProvider };
+
+/** A remote source whose credentials died with the tab, so resuming it needs a reconnect. */
+export type RemoteProvider = "basespace" | "gdrive" | "s3";
+
+/** What the planner knows about this tab: the network and what this browser can do. */
 export interface ResumeEnv {
   online: boolean;
+  /** The File System Access directory API is present (a stored folder handle can be re-permitted). */
+  directoryHandles: boolean;
+  /** Providers with a registered reconnect action. */
+  reconnectable: ReadonlySet<RemoteProvider>;
 }
 
-export type BlockedReason = Extract<ResumeRequirement, { kind: "blocked" }>["reason"];
+export type BlockedReason = BlockedRequirement["reason"];
+
+/** A blocked reason the caller finds outside the planner (its panel, prior or re-call target is gone). */
+export type MissingInputReason = Exclude<BlockedReason, "reconnect-unavailable">;
 
 /** What the caller found out about one checkpoint outside the planner (its panel and prior still exist). */
 export interface CheckpointFacts {
-  blocked?: BlockedReason | null;
+  blocked?: MissingInputReason | null;
   /** Whether the run's local-folder handle is still stored (unknown: assume it is). */
   hasDirHandle?: boolean;
 }
@@ -124,29 +140,51 @@ export interface ResumePlan {
 export type PlannableCheckpoint = Extract<ClassifiedCheckpoint, { checkpoint: RunCheckpoint }>;
 
 type SourceRequirement = Exclude<ResumeRequirement, { kind: "online" } | { kind: "blocked" }>;
-type SourceNeed = SourceRequirement extends infer R ? (R extends { samples: string[] } ? Omit<R, "samples"> : never) : never;
+
+/** What a remaining sample's source needs, before samples are grouped per requirement. */
+type SourceNeed =
+  | { kind: "local-permission" | "local-reselect" | "presigned-repaste" }
+  | { kind: "reconnect"; provider: RemoteProvider }
+  | { kind: "reconnect-unavailable"; provider: RemoteProvider }
+  | { kind: "online" };
 
 /** The requirement a remaining sample's source adds, or `null` when the checkpoint holds all it needs. */
-function sourceRequirement(input: CheckpointInput, cp: NewRunCheckpoint, facts: CheckpointFacts): SourceNeed | "online" | null {
+function sourceRequirement(input: CheckpointInput, cp: NewRunCheckpoint, env: ResumeEnv, facts: CheckpointFacts): SourceNeed | null {
   switch (input.kind) {
-    case "local":
-      return {
-        kind: cp.localSource === "directory-handle" && facts.hasDirHandle !== false ? "local-permission" : "local-reselect",
-      };
+    case "local": {
+      const permission = cp.localSource === "directory-handle" && facts.hasDirHandle !== false && env.directoryHandles;
+      return { kind: permission ? "local-permission" : "local-reselect" };
+    }
     case "basespace":
     case "gdrive":
     case "s3":
-      return { kind: "reconnect", provider: input.kind };
+      return env.reconnectable.has(input.kind)
+        ? { kind: "reconnect", provider: input.kind }
+        : { kind: "reconnect-unavailable", provider: input.kind };
     case "presigned":
       return { kind: "presigned-repaste" };
     case "ena":
-      return "online";
+      return { kind: "online" };
     default:
       return null;
   }
 }
 
-const requirementKey = (r: SourceNeed) => (r.kind === "reconnect" ? `reconnect:${r.provider}` : r.kind);
+const needKey = (n: SourceNeed) => ("provider" in n ? `${n.kind}:${n.provider}` : n.kind);
+
+/** The first requirement for `need`, holding `sample`. */
+function requirementFor(need: SourceNeed, sample: string): ResumeRequirement {
+  switch (need.kind) {
+    case "reconnect":
+      return { kind: "reconnect", provider: need.provider, samples: [sample] };
+    case "reconnect-unavailable":
+      return { kind: "blocked", reason: "reconnect-unavailable", provider: need.provider };
+    case "online":
+      return { kind: "online" };
+    default:
+      return { kind: need.kind, samples: [sample] };
+  }
+}
 
 /**
  * What resuming a checkpoint needs. Requirements cover only remaining samples: completed samples
@@ -165,23 +203,23 @@ export function planResume(c: PlannableCheckpoint, env: ResumeEnv, facts: Checkp
   const remainingPairs = cp.pairs.filter((p) => !cp.completed[p.sample] && !failed.has(p.sample));
   const requirements: ResumeRequirement[] = [];
   if (facts.blocked) requirements.push({ kind: "blocked", reason: facts.blocked });
-  const bySource = new Map<string, SourceRequirement>();
+  const bySource = new Map<string, ResumeRequirement>();
   let needsNetwork = false;
   for (const pair of remainingPairs) {
     for (const input of [pair.r1, pair.r2]) {
-      const need = sourceRequirement(input, cp, facts);
-      if (need === "online") {
+      const need = sourceRequirement(input, cp, env, facts);
+      if (!need) continue;
+      if (need.kind === "online") {
         needsNetwork = true;
         continue;
       }
-      if (!need) continue;
-      const key = requirementKey(need);
+      const key = needKey(need);
       const existing = bySource.get(key);
       if (!existing) {
-        const req = { ...need, samples: [pair.sample] } as SourceRequirement;
+        const req = requirementFor(need, pair.sample);
         bySource.set(key, req);
         requirements.push(req);
-      } else if (!existing.samples.includes(pair.sample)) {
+      } else if ("samples" in existing && !existing.samples.includes(pair.sample)) {
         existing.samples.push(pair.sample);
       }
     }
@@ -201,7 +239,7 @@ export function resumedChip(resumed: { completed: number; total: number } | unde
   return resumed ? `Resumed (${resumed.completed}/${resumed.total} done)` : null;
 }
 
-const PROVIDER_LABELS: Record<Extract<ResumeRequirement, { kind: "reconnect" }>["provider"], string> = {
+const PROVIDER_LABELS: Record<RemoteProvider, string> = {
   basespace: "BaseSpace",
   gdrive: "Google Drive",
   s3: "S3",
@@ -248,14 +286,16 @@ export function requirementMessage(r: ResumeRequirement): string {
 }
 
 /** Why a blocked checkpoint can't resume ("Can't resume: …"). */
-export function blockedMessage(reason: BlockedReason, cp: RunCheckpoint): string {
-  switch (reason) {
+export function blockedMessage(r: BlockedRequirement, cp: RunCheckpoint): string {
+  switch (r.reason) {
     case "panel-missing":
       return cp.job === "new-run" ? `the custom panel '${cp.panel.label}' was deleted` : "its custom panel was deleted";
     case "prior-missing":
       return cp.job === "new-run" && cp.prior ? `the prior '${cp.prior.name}' was deleted` : "its prior was deleted";
     case "target-run-missing":
       return "the run it re-calls was deleted";
+    case "reconnect-unavailable":
+      return `this browser can't reconnect to ${PROVIDER_LABELS[r.provider]}, which the remaining samples download from`;
   }
 }
 
