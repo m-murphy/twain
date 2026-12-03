@@ -87,6 +87,18 @@ export interface DemuxMateResult extends MateVerification {
   remote: boolean;
 }
 
+/** The demux worker's successful reply to the runner. */
+export interface DemuxReply {
+  id: number;
+  ok: true;
+  summaryJson: string;
+  /** Bytes of `<sample>.tpe1` as written to OPFS; flushed and renamed into place before this reply. */
+  evidenceByteLength: number;
+  mates: DemuxMateResult[];
+  wasmMemoryBytes: number;
+  ms: number;
+}
+
 /** Worker → runner request for a fresh plan before a retry (the only remote-specific message). */
 export interface PlanRequestMessage {
   id: number;
@@ -321,15 +333,16 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
         try {
           const bytes = out.evidence_bytes;
           const summaryJson = out.summary_json;
-          await writeEvidenceBlob(demux.runId, demux.sample, bytes);
+          const evidenceByteLength = await writeEvidenceBlob(demux.runId, demux.sample, bytes);
           self.postMessage({
             id,
             ok: true,
             summaryJson,
+            evidenceByteLength,
             mates: verification,
             wasmMemoryBytes: wasmBytes(),
             ms: performance.now() - t0,
-          });
+          } satisfies DemuxReply);
         } finally {
           out.free();
         }

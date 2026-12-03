@@ -89,10 +89,65 @@ export function safeFileKey(name: string): string {
   return encodeURIComponent(name);
 }
 
-export async function writeEvidenceBlob(runId: string, sample: string, bytes: Uint8Array): Promise<void> {
+const EVIDENCE_SUFFIX = ".tpe1";
+const PART_SUFFIX = ".part";
+
+/** `FileSystemFileHandle.move(newName)`, which TypeScript's DOM lib doesn't declare yet. */
+type MovableFileHandle = FileSystemFileHandle & { move?: (newName: string) => Promise<void> };
+
+/**
+ * Writes one sample's Pass-1 evidence and returns its byte length. Where the browser has
+ * `FileSystemFileHandle.move()`, the bytes go to `<sample>.tpe1.part` first (flushed and closed)
+ * and are then renamed, so a crash mid-write never leaves a short file under the final name.
+ * Elsewhere the final name is written directly; `verifyRunEvidence` catches a torn write there.
+ */
+export async function writeEvidenceBlob(runId: string, sample: string, bytes: Uint8Array): Promise<number> {
   const dir = await getDir(["runs", runId, "evidence"], true);
-  const handle = await dir.getFileHandle(`${safeFileKey(sample)}.tpe1`, { create: true });
-  await writeFileHandle(handle, bytes);
+  const finalName = `${safeFileKey(sample)}${EVIDENCE_SUFFIX}`;
+  const partName = `${finalName}${PART_SUFFIX}`;
+  const part = (await dir.getFileHandle(partName, { create: true })) as MovableFileHandle;
+  if (typeof part.move === "function") {
+    await writeFileHandle(part, bytes);
+    await dir.removeEntry(finalName).catch(() => {});
+    await part.move(finalName);
+  } else {
+    await dir.removeEntry(partName).catch(() => {});
+    await writeFileHandle(await dir.getFileHandle(finalName, { create: true }), bytes);
+  }
+  return bytes.byteLength;
+}
+
+/**
+ * Checks a run's evidence against the byte lengths recorded when each sample finished. Returns
+ * the samples whose `.tpe1` is missing or the wrong size (they need Pass 1 again), and deletes
+ * any leftover `.part` files from writes that never finished.
+ */
+export async function verifyRunEvidence(runId: string, expected: Record<string, number>): Promise<string[]> {
+  let dir: FileSystemDirectoryHandle | null = null;
+  try {
+    dir = await getDir(["runs", runId, "evidence"], false);
+  } catch {
+    // no evidence directory: every expected sample is missing
+  }
+  if (!dir) return Object.keys(expected);
+
+  const sizes = new Map<string, number>();
+  const parts: string[] = [];
+  // @ts-expect-error FileSystemDirectoryHandle.values() is standard in modern browsers
+  for await (const entry of dir.values() as AsyncIterable<FileSystemHandle>) {
+    if (entry.kind !== "file") continue;
+    if (entry.name.endsWith(PART_SUFFIX)) {
+      parts.push(entry.name);
+    } else if (entry.name.endsWith(EVIDENCE_SUFFIX)) {
+      const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
+      if (f) sizes.set(entry.name, f.size);
+    }
+  }
+  for (const name of parts) await dir.removeEntry(name).catch(() => {});
+
+  return Object.entries(expected)
+    .filter(([sample, len]) => sizes.get(`${safeFileKey(sample)}${EVIDENCE_SUFFIX}`) !== len)
+    .map(([sample]) => sample);
 }
 
 export async function readEvidenceBlob(runId: string, sample: string): Promise<Uint8Array> {
@@ -299,12 +354,16 @@ export async function inspectTwainStorage(
   };
 }
 
-/** Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB. */
+/**
+ * Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB.
+ * `extraKnownRunIds` keeps run directories that have no saved run record yet (checkpointed runs).
+ */
 export async function sweepOrphanedTwainStorage(
   knownRunIds: string[],
-  knownPriorHashes: string[]
+  knownPriorHashes: string[],
+  extraKnownRunIds: string[] = []
 ): Promise<number> {
-  const knownRuns = new Set(knownRunIds);
+  const knownRuns = new Set([...knownRunIds, ...extraKnownRunIds]);
   const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
   let freed = 0;
 

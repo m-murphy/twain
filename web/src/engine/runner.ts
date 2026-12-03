@@ -484,7 +484,14 @@ function canonicalDensities(meta: Record<string, SampleMeta>): string | null {
   return rows.length > 0 ? rows.join("\n") + "\n" : null;
 }
 
+/** A fresh run ID. The app mints it when a job is submitted so a checkpoint and its run record share it. */
+export function newRunId(): string {
+  return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 export interface ExecuteNewRunArgs {
+  /** Minted by the caller (`newRunId()`); the saved record and every OPFS path use it. */
+  runId: string;
   runName: string;
   pairs: MatchedFastqPair[];
   panel: MergedPanelPayload;
@@ -502,9 +509,8 @@ export interface ExecuteNewRunArgs {
 }
 
 export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord> {
-  const { runName, panel, prior, sampleMeta, options, signal, onProgress } = args;
+  const { runId, runName, panel, prior, sampleMeta, options, signal, onProgress } = args;
   let pairs = args.pairs.map(normalizePairInputs);
-  const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const startedAt = Date.now();
   const tStart = performance.now();
   await requestPersistentStorage();
@@ -785,10 +791,6 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       telemetry.setSingleWorkerPhase("saving", `Outputs ${done}/${total}`, done / Math.max(1, total), 0);
       emit("saving", done, total, pct, `Saving compressed outputs (${done} / ${total})…`, remS);
     });
-    if (!options.keepEvidence) {
-      await deleteRunEvidence(runId);
-    }
-
     emit("saving", pass2.outputFiles.length, pass2.outputFiles.length, 99, "Computing QA/QC summary…", 1);
     const qc = computeRunQc({
       demuxSummaries,
@@ -845,6 +847,10 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     if (inputSources.length > 0) record.inputSources = inputSources;
 
     await saveRun(record);
+    // Evidence goes only once the record is saved, so a crash in between never loses the run.
+    if (!options.keepEvidence) {
+      await deleteRunEvidence(runId);
+    }
     emit("saving", 1, 1, 100, "Complete", 0);
     return record;
   } finally {

@@ -9,7 +9,9 @@ export const browserRunImportStore: RunImportStore = {
     const { compressedBytes } = await writeRunOutputText(runId, fileName, new TextDecoder().decode(bytes));
     return { compressedBytes };
   },
-  writeEvidence: writeEvidenceBlob,
+  async writeEvidence(runId, sample, bytes) {
+    await writeEvidenceBlob(runId, sample, bytes);
+  },
   deleteRunFiles,
   saveRun,
 };

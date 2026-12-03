@@ -29,6 +29,8 @@ vi.mock("../src/storage/opfs", () => ({
 vi.mock("../src/storage/db", async (orig) => ({ ...(await orig<object>()), saveRun: vi.fn(async () => {}) }));
 
 const { executeNewRun, executeRecallRun } = await import("../src/engine/runner");
+const opfs = await import("../src/storage/opfs");
+const db = await import("../src/storage/db");
 
 const SUMMARY = {
   input_pairs: 10, dropped_no_fwd_primer: 0, dropped_no_rev_primer: 0, dropped_mismatched_primers: 0,
@@ -43,6 +45,8 @@ type Msg = Record<string, unknown> & { id: number; type: string };
 
 /** The provenance messages the fake worker saw, in order. */
 let provenanceMessages: Msg[] = [];
+/** Every message the fake worker saw, in order. */
+let workerMessages: Msg[] = [];
 
 function reply(msg: Msg): Record<string, unknown> {
   switch (msg.type) {
@@ -54,7 +58,7 @@ function reply(msg: Msg): Record<string, unknown> {
           ? { mate: i + 1, remote: true, bytes: 1000 + i, bytesVerified: true, md5Verified: false }
           : { mate: i + 1, remote: false, bytes: x.size ?? 0, bytesVerified: false, md5Verified: false }
       );
-      return { summaryJson: JSON.stringify(SUMMARY), mates };
+      return { summaryJson: JSON.stringify(SUMMARY), evidenceByteLength: SUMMARY.evidence_bytes, mates };
     }
     case "calibrate":
       return { calibrationTsv: "# run: R\n# samples: 1\n# min_parent: 25\n" };
@@ -101,6 +105,7 @@ class FakeWorker {
   onerror: ((ev: { message: string }) => void) | null = null;
   postMessage(msg: Msg) {
     if (msg.type === "cancel" || msg.type === "plan_reply") return;
+    workerMessages.push(msg);
     if (msg.type === "demux" && demuxOverride) {
       void demuxOverride(msg).then((data) => this.onmessage?.({ data: { id: msg.id, ...data } }));
       return;
@@ -161,6 +166,7 @@ const pair = (sample: string, r1: MatchedFastqPair["r1"], r2: MatchedFastqPair["
 
 async function run(pairs: MatchedFastqPair[]): Promise<{ record: RunRecord; provenance: Record<string, unknown> }> {
   const record = await executeNewRun({
+    runId: "run_test",
     runName: "R",
     pairs,
     panel,
@@ -183,7 +189,9 @@ beforeEach(() => {
   vi.stubGlobal("Worker", FakeWorker);
   demuxOverride = null;
   provenanceMessages = [];
+  workerMessages = [];
   outputs.clear();
+  vi.clearAllMocks();
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -270,6 +278,7 @@ describe("ENA downloads through the runner", () => {
 
   function enaRun(pairs: MatchedFastqPair[], workers: number, onProgress: (p: ActiveRunProgress) => void = () => {}) {
     return executeNewRun({
+      runId: "run_ena",
       runName: "R",
       pairs,
       panel,
@@ -357,5 +366,53 @@ describe("ENA downloads through the runner", () => {
     expect(failed.error).toContain("SRR100002_2.fastq.gz");
     expect(failed.error).toContain(badUrl);
     expect(failed.error).toMatch(/MD5 mismatch/);
+  });
+});
+
+describe("run ID and evidence retention", () => {
+  const local = (sample: string) =>
+    pair(sample, new File([new Uint8Array(3)], `${sample}_R1.fastq.gz`), new File([new Uint8Array(4)], `${sample}_R2.fastq.gz`));
+
+  function runWith(keepEvidence: boolean) {
+    return executeNewRun({
+      runId: "run_from_caller",
+      runName: "R",
+      pairs: [local("S1"), local("S2")],
+      panel,
+      prior: null,
+      sampleMeta: {},
+      options: { ...options, keepEvidence },
+      onProgress: () => {},
+    });
+  }
+
+  it("uses the run ID it's given for the saved record and every OPFS path", async () => {
+    const record = await runWith(true);
+    expect(record.id).toBe("run_from_caller");
+    expect(vi.mocked(db.saveRun)).toHaveBeenCalledWith(expect.objectContaining({ id: "run_from_caller" }));
+    const ids = new Set(workerMessages.filter((m) => "runId" in m).map((m) => m.runId));
+    expect(ids).toEqual(new Set(["run_from_caller"]));
+    expect(workerMessages.some((m) => m.type === "demux")).toBe(true);
+    expect(vi.mocked(opfs.deleteRunTempFastqs)).toHaveBeenCalledWith("run_from_caller");
+  });
+
+  it("with keepEvidence off, deletes evidence only after the run record is saved", async () => {
+    const record = await runWith(false);
+    expect(record.hasEvidenceCache).toBe(false);
+    const saved = vi.mocked(db.saveRun).mock.invocationCallOrder[0]!;
+    const deleted = vi.mocked(opfs.deleteRunEvidence).mock.invocationCallOrder[0]!;
+    expect(vi.mocked(opfs.deleteRunEvidence)).toHaveBeenCalledWith("run_from_caller");
+    expect(saved).toBeLessThan(deleted);
+  });
+
+  it("with keepEvidence on, never deletes evidence", async () => {
+    await runWith(true);
+    expect(vi.mocked(opfs.deleteRunEvidence)).not.toHaveBeenCalled();
+  });
+
+  it("keeps the evidence when saving the run record fails", async () => {
+    vi.mocked(db.saveRun).mockRejectedValueOnce(new Error("quota exceeded"));
+    await expect(runWith(false)).rejects.toThrow(/quota exceeded/);
+    expect(vi.mocked(opfs.deleteRunEvidence)).not.toHaveBeenCalled();
   });
 });
