@@ -69,6 +69,29 @@ describe("sample-sheet rows core: 96-well grid plate maps", () => {
     ]);
   });
 
+  it("reads a partial 384-well block (A–H × 1–24) without losing columns 13–24", () => {
+    const header = ["", ...Array.from({ length: 24 }, (_, i) => String(i + 1))];
+    const body = "ABCDEFGH".split("").map((r) => {
+      const row = [r, ...Array.from({ length: 24 }, () => "")];
+      if (r === "A") row[1] = "FIRST";
+      if (r === "H") row[24] = "LAST";
+      return row;
+    });
+    expect(parseSampleSheetRows([header, ...body], { fallbackPlateName: "half" })).toEqual([
+      { sample: "FIRST", plate: "half", well: "A1" },
+      { sample: "LAST", plate: "half", well: "H24" },
+    ]);
+  });
+
+  it("reads a 384-well block with only 12 columns but rows past H (A–P × 1–12)", () => {
+    const header = ["", ...Array.from({ length: 12 }, (_, i) => String(i + 1))];
+    const body = "ABCDEFGHIJKLMNOP".split("").map((r) => [r, ...Array.from({ length: 12 }, () => "")]);
+    body[15]![12] = "P12S";
+    expect(parseSampleSheetRows([header, ...body], { fallbackPlateName: "tall" })).toEqual([
+      { sample: "P12S", plate: "tall", well: "P12" },
+    ]);
+  });
+
   it("maps control tokens in cells to roles and strains", () => {
     const rows = parseSampleSheetRows(
       gridBlock({ A1: "ZNZ_1", H9: "3D7", H10: "Dd2", H11: "HB3", H12: "NTC" })

@@ -8,6 +8,12 @@ export type SampleSheetRow = { sample: string } & Partial<Omit<SampleMeta, "samp
 
 const PLATE_ROWS = "ABCDEFGHIJKLMNOP";
 
+/** True when a well (`A1` form) lies outside A–H × 1–12, so the plate must be 384-well. */
+export function isWellBeyond96(well: string): boolean {
+  const m = well.match(/^([A-P])(\d+)$/);
+  return Boolean(m) && (m![1]! > "H" || Number(m![2]) > 12);
+}
+
 /** Normalises 96- and 384-well coordinates (`A1`/`A01` … `P24`) to `A1` form. */
 export function normalizeWell(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
@@ -107,9 +113,9 @@ function findGridBlocks(cells: string[][]): GridBlock[] {
       }
       let nRows = 0;
       while (nRows < 16 && cellAt(cells, r + 1 + nRows, j - 1).toUpperCase() === PLATE_ROWS[nRows]) nRows++;
-      const is96 = nCols >= 12 && nRows >= 8;
-      if (!is96) continue;
-      const is384 = nCols === 24 && nRows === 16;
+      if (nCols < 12 || nRows < 8) continue;
+      // Anything wider than 12 columns or taller than 8 rows is a (possibly partial) 384-well plate.
+      const is384 = nCols > 12 || nRows > 8;
       blocks.push({ headerRow: r, labelCol: j - 1, nRows: is384 ? 16 : 8, nCols: is384 ? 24 : 12 });
       r += nRows; // skip past this block's body
       break;
