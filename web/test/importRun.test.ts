@@ -4,7 +4,9 @@ import { buildRunExportBundle } from "../src/lib/export/bundle";
 import type { QcProfile } from "../src/lib/qcThresholds";
 import {
   findDuplicateImport,
+  importProviderLabel,
   importRun,
+  recallUnavailableReason,
   RunImportError,
   type DuplicateChoice,
   type RunImportSource,
@@ -206,6 +208,26 @@ describe("rejected imports leave nothing behind", () => {
     const mem = memoryStore({ failSave: true });
     await expect(importRun(memorySource(await exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
     expect(mem.files.size).toBe(0);
+  });
+});
+
+describe("re-call availability", () => {
+  const origin = { provider: "gdrive" as const, locator: "f", exportedAt: EXPORTED_AT, sourceAppVersion: "0.9.0", sourceRunId: SOURCE_RUN_ID };
+
+  it("explains that an import without evidence is read-only", () => {
+    expect(recallUnavailableReason(fixtureRun({ hasEvidenceCache: false, importedFrom: origin }))).toBe(
+      "Imported without Pass-1 evidence; re-call needs an export that includes evidence."
+    );
+  });
+
+  it("keeps the pruned-cache reason for local runs, and nothing when evidence is there", () => {
+    expect(recallUnavailableReason(fixtureRun({ hasEvidenceCache: false }))).toBe("Pass-1 cache was pruned for this run");
+    expect(recallUnavailableReason(fixtureRun({ importedFrom: origin }))).toBeNull();
+  });
+
+  it("names the provider an import came from", () => {
+    expect(importProviderLabel("gdrive")).toBe("Google Drive");
+    expect(importProviderLabel("s3")).toBe("S3");
   });
 });
 

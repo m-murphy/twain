@@ -50,6 +50,7 @@ import { useDestinationExport } from "./ExportProgressPanel";
 import { FunnelCard } from "./FunnelCard";
 import { SourcesCard } from "./SourcesCard";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
+import { importProviderLabel, recallUnavailableReason } from "../lib/import/importRun";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
@@ -752,11 +753,8 @@ export function RunDetailView({
               className="btn"
               disabled={!run.hasEvidenceCache}
               title={
-                run.hasEvidenceCache
-                  ? busy
-                    ? "Queue a Pass-2 re-call after the active run finishes"
-                    : "Re-call instantly from cached Pass-1 evidence"
-                  : "Pass-1 cache was pruned for this run"
+                recallUnavailableReason(run) ??
+                (busy ? "Queue a Pass-2 re-call after the active run finishes" : "Re-call instantly from cached Pass-1 evidence")
               }
               onClick={() => setOpenPop((p) => (p === "recall" ? null : "recall"))}
             >
@@ -1014,9 +1012,10 @@ export function RunDetailView({
         <div className="alert-banner info" style={{ flexWrap: "wrap", gap: "4px 16px", fontSize: 12 }}>
           {run.importedFrom && (
             <span>
-              Imported from {run.importedFrom.provider} · exported{" "}
+              Imported from {importProviderLabel(run.importedFrom.provider)} · exported{" "}
               {formatRelativeTime(Date.parse(run.importedFrom.exportedAt))} by twain v
               {run.importedFrom.sourceAppVersion}
+              {!run.hasEvidenceCache && " · read-only: no Pass-1 evidence, so re-call is off"}
             </span>
           )}
           {latestExports.map((r) => (

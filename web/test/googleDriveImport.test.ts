@@ -76,7 +76,7 @@ describe("Drive export folder as an import source", () => {
     ev: [{ id: "s1", name: "S1.tpe1", mimeType: "application/octet-stream", size: "4" }],
     junk: [{ id: "n", name: "readme.txt", mimeType: "text/plain" }],
   };
-  const bodies: Record<string, Uint8Array> = { m: new Uint8Array([1, 2, 3]), s1: new Uint8Array([9, 9, 9, 9]) };
+  const bodies: Record<string, Uint8Array<ArrayBuffer>> = { m: new Uint8Array([1, 2, 3]), s1: new Uint8Array([9, 9, 9, 9]) };
   const drive = () =>
     fakeDrive((url) => {
       if (url.pathname === "/drive/v3/files") {

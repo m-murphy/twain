@@ -77,6 +77,26 @@ export function findDuplicateImport(
   );
 }
 
+const PROVIDER_LABELS: Record<ExportProvider, string> = {
+  zip: "a ZIP export",
+  gdrive: "Google Drive",
+  s3: "S3",
+  presigned: "a presigned URL",
+};
+
+/** Where an import came from, for the run's provenance line. */
+export function importProviderLabel(provider: ExportProvider): string {
+  return PROVIDER_LABELS[provider];
+}
+
+/** Why Re-call is disabled for `run`, or `null` when it has the Pass-1 evidence re-calling needs. */
+export function recallUnavailableReason(run: RunRecord): string | null {
+  if (run.hasEvidenceCache) return null;
+  return run.importedFrom
+    ? "Imported without Pass-1 evidence; re-call needs an export that includes evidence."
+    : "Pass-1 cache was pruned for this run";
+}
+
 const EVIDENCE_FILE = /^evidence\/(.+)\.tpe1$/;
 
 async function readManifest(source: RunImportSource, signal?: AbortSignal): Promise<unknown> {
