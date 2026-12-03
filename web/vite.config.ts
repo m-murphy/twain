@@ -133,9 +133,13 @@ export default defineConfig({
     format: "es",
   },
   server: {
+    host: "127.0.0.1",
     fs: {
       allow: [path.resolve(__dirname, "..")],
     },
+  },
+  preview: {
+    host: "127.0.0.1",
   },
   build: {
     target: "es2022",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Menu } from "lucide-react";
 import { registerSW } from "virtual:pwa-register";
 import { LibraryView } from "./components/LibraryView";
@@ -78,6 +78,7 @@ import type {
   RunOptions,
   RunRecord,
   SampleMeta,
+  SampleRole,
 } from "./types";
 
 type QueuedJob =
@@ -109,6 +110,61 @@ function getInitialTheme(): "light" | "dark" {
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+interface ViewErrorBoundaryProps {
+  resetKey: string;
+  onResetToNewRun: () => void;
+  children: ReactNode;
+}
+
+class ViewErrorBoundary extends Component<ViewErrorBoundaryProps, { error: Error | null }> {
+  override state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  override componentDidUpdate(prevProps: ViewErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  override render() {
+    if (this.state.error) {
+      return (
+        <div className="card" style={{ maxWidth: 560, margin: "28px auto" }}>
+          <div className="page-title" style={{ marginBottom: 6 }}>
+            Couldn&apos;t render this view
+          </div>
+          <div className="page-sub" style={{ marginBottom: 14 }}>
+            {this.state.error.message || "Unexpected rendering error."}
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => {
+                this.setState({ error: null });
+                this.props.onResetToNewRun();
+              }}
+            >
+              Go to New Run
+            </button>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -130,7 +186,11 @@ export function App() {
 
   // Runs with verdicts dynamically evaluated against the active global QC profile (keeps Sidebar dots in sync!)
   const evaluatedRuns = useMemo(
-    () => runs.map((r) => ({ ...r, qc: reapplyQcThresholds(r.qc, qcThresholds) })),
+    () =>
+      runs.map((r) => ({
+        ...r,
+        qc: reapplyQcThresholds(r.qc, qcThresholds, r.sampleMeta, r.options.negativePatterns),
+      })),
     [runs, qcThresholds]
   );
 
@@ -520,7 +580,10 @@ export function App() {
           await refreshStorage(nextRuns);
           notify(`${record.name} complete (${record.sampleNames.length} samples)`);
           if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
-            navigateRoute({ kind: "run", runId: record.id }, "replace");
+            commitNav(
+              { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
+              "replace"
+            );
           }
         } else {
           const targetRun = runsRef.current.find((r) => r.id === job.runId);
@@ -542,7 +605,10 @@ export function App() {
           await refreshStorage();
           notify(`Re-called ${updated.name} (${prior ? prior.name : "neutral prior"})`);
           if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
-            navigateRoute({ kind: "run", runId: updated.id }, "replace");
+            commitNav(
+              { route: { kind: "run", runId: updated.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
+              "replace"
+            );
           }
         }
       } catch (err) {
@@ -558,7 +624,7 @@ export function App() {
         setDrainTick((t) => t + 1);
       }
     })();
-  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, notify, navigateRoute]);
+  }, [queue, drainTick, priors, resolvePanelForRun, refreshStorage, notify, commitNav]);
 
   // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
   useEffect(() => {
@@ -836,6 +902,33 @@ export function App() {
     [resolvePanelForRun, notify]
   );
 
+  const handleUpdateSampleRole = useCallback(
+    async (run: RunRecord, sample: string, role: SampleRole) => {
+      const existing = run.sampleMeta[sample] ?? { sample };
+      const mergedMeta: Record<string, SampleMeta> = {
+        ...run.sampleMeta,
+        [sample]: { ...existing, sample, role },
+      };
+      const updatedQc = reapplyQcThresholds(
+        run.qc,
+        qcThresholds,
+        mergedMeta,
+        run.options.negativePatterns
+      );
+      const updated: RunRecord = {
+        ...run,
+        sampleMeta: mergedMeta,
+        qc: updatedQc,
+        updatedAt: Date.now(),
+      };
+      await saveRun(updated);
+      setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      const roleLabel = role === "neg" ? "Negative Control" : role === "pos" ? "Positive Control" : "Clinical Sample";
+      notify(`Set ${sample} as ${roleLabel}`);
+    },
+    [qcThresholds, notify]
+  );
+
   const handleRenameRun = useCallback(
     async (runId: string, rawName: string) => {
       const name = rawName.trim();
@@ -1009,12 +1102,15 @@ export function App() {
 
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
   const pageWidth =
-    route.kind === "run"
+    route.kind === "run" || route.kind === "running"
       ? "wide"
-      : route.kind === "new-run" || route.kind === "running"
+      : route.kind === "new-run"
         ? "narrow"
         : "default";
-  const isFillWorkspace = route.kind === "run" && Boolean(selectedRun) && runView.tab !== "qc";
+  const isFillWorkspace =
+    route.kind === "run" &&
+    Boolean(selectedRun) &&
+    (runView.tab === "samples" || runView.tab === "loci");
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -1099,7 +1195,11 @@ export function App() {
             </div>
           )}
 
-          {route.kind === "new-run" && (
+          <ViewErrorBoundary
+            resetKey={route.kind === "run" ? `run:${route.runId}` : route.kind}
+            onResetToNewRun={() => navigateRoute({ kind: "new-run" }, "replace")}
+          >
+            {route.kind === "new-run" && (
             <NewRunView
               runs={runs}
               priors={priors}
@@ -1117,6 +1217,7 @@ export function App() {
             <RunProgressView
               progress={activeRun}
               queuedRuns={queuedSummaries}
+              thresholds={qcThresholds}
               onCancel={() => abortRef.current?.abort()}
               onRemoveQueued={handleRemoveQueued}
               onClearQueue={handleClearQueue}
@@ -1146,6 +1247,7 @@ export function App() {
               onRecall={(priorId, opts) => handleEnqueueRecall(selectedRun, priorId, opts)}
               onRenameRun={(id, name) => void handleRenameRun(id, name)}
               onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}
+              onUpdateSampleRole={(sample, role) => void handleUpdateSampleRole(selectedRun, sample, role)}
               onDeleteRun={(id) => void handleDeleteRun(id)}
               onNotify={notify}
             />
@@ -1174,6 +1276,7 @@ export function App() {
               onClearAllData={handleClearAllData}
             />
           )}
+          </ViewErrorBoundary>
         </div>
       </main>
 

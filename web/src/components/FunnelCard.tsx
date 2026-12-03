@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
+import { normalizeFunnelTotals } from "../storage/db";
 import type { FunnelTotals, SampleQcRow } from "../types";
 
 interface FunnelCardProps {
@@ -8,6 +9,7 @@ interface FunnelCardProps {
   samples?: SampleQcRow[];
   thresholds?: QcThresholds;
   onInspectSample?: (sample: string) => void;
+  title?: string;
 }
 
 function pct(part: number, total: number): number {
@@ -25,16 +27,19 @@ export function FunnelCard({
   samples,
   thresholds = DEFAULT_QC_THRESHOLDS,
   onInspectSample,
+  title = "Read-Loss Funnel",
 }: FunnelCardProps) {
   const [showWorst, setShowWorst] = useState(false);
-  const total = Math.max(1, funnel.input);
+  const f = normalizeFunnelTotals(funnel);
+  const total = Math.max(1, f.input);
   const segments = [
-    { label: "Kept (merged / joined)", count: funnel.kept, color: "var(--brand)" },
-    { label: "No primer", count: funnel.noPrimer, color: "#8b5cf6" },
-    { label: "Primer mismatch / ambiguous", count: funnel.primerMismatch, color: "var(--warn)" },
-    { label: "Short / PhiX", count: funnel.shortOrPhix, color: "var(--fg-3)" },
-    { label: "Low quality (EE / N)", count: funnel.lowQuality, color: "var(--err)" },
-    { label: "Unmerged", count: funnel.unmerged, color: "var(--bd-strong)" },
+    { label: "Kept (merged / joined)", count: f.kept, color: "var(--viz-pass)" },
+    { label: "No primer", count: f.noPrimer, color: "var(--viz-violet)" },
+    { label: "Primer dimers", count: f.primerDimers, color: "var(--viz-pink)" },
+    { label: "Primer mismatch / ambiguous", count: f.primerMismatch, color: "var(--viz-warn)" },
+    { label: "Short / PhiX", count: f.shortOrPhix, color: "var(--fg-3)" },
+    { label: "Low quality (EE / N)", count: f.lowQuality, color: "var(--viz-fail)" },
+    { label: "Unmerged", count: f.unmerged, color: "var(--bd-strong)" },
   ];
 
   const lowestMergeSamples = useMemo(() => {
@@ -53,11 +58,11 @@ export function FunnelCard({
 
   return (
     <div className="card">
-      <div className="card-head" style={{ marginBottom: 10 }}>
-        <div className="card-title">Read-Loss Funnel</div>
+      <div className="card-head">
+        <div className="card-title">{title}</div>
         <span style={{ fontSize: 12, color: "var(--fg-2)", fontFamily: "var(--f-mono)" }}>
-          {funnel.input.toLocaleString()} input → {funnel.kept.toLocaleString()} kept (
-          {fmtPct(pct(funnel.kept, total))})
+          {f.input.toLocaleString()} input → {f.kept.toLocaleString()} kept (
+          {fmtPct(pct(f.kept, total))})
         </span>
       </div>
 

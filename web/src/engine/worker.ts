@@ -24,7 +24,16 @@ import init, {
   WasmCaller,
   WasmContamBuilder,
 } from "@twain-wasm";
-import { readEvidenceBlob, readPriorSnapshotText, writeEvidenceBlob, writeRunOutputText } from "../storage/opfs";
+import {
+  deleteTempFastq,
+  readEvidenceBlob,
+  readPriorSnapshotText,
+  streamResponseToTempFastq,
+  writeEvidenceBlob,
+  writeRunOutputText,
+} from "../storage/opfs";
+import { resolvePresignedFileUrl } from "../lib/basespace";
+import { isRemoteFastq, type FastqInput, type RemoteFastqFile } from "../types";
 
 let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
 let wasmMem: WebAssembly.Memory | null = null;
@@ -59,18 +68,49 @@ function makeBlobChunkReader(
   };
 }
 
+const PROBE_RANGE_BYTES = 256 * 1024;
+
+async function fetchRemoteProbeBlob(remote: RemoteFastqFile): Promise<Blob> {
+  const s3Url = await resolvePresignedFileUrl(remote.apiBase, remote.accessToken, remote.fileId);
+  const headers: Record<string, string> = {};
+  if (remote.size === 0 || remote.size > PROBE_RANGE_BYTES) {
+    headers["Range"] = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
+  }
+  const res = await fetch(s3Url, { method: "GET", headers });
+  if (!res.ok && res.status !== 206) {
+    throw new Error(`Failed to probe BaseSpace FASTQ (${remote.name}, HTTP ${res.status}).`);
+  }
+  const buf = await res.arrayBuffer();
+  return new Blob([buf]);
+}
+
+async function downloadRemoteFastqToTemp(
+  runId: string,
+  sample: string,
+  mate: 1 | 2,
+  remote: RemoteFastqFile,
+  onChunk?: (bytesWritten: number) => void
+): Promise<File> {
+  const s3Url = await resolvePresignedFileUrl(remote.apiBase, remote.accessToken, remote.fileId);
+  const res = await fetch(s3Url, { method: "GET" });
+  if (!res.ok) {
+    throw new Error(`Failed to download ${remote.name} from BaseSpace S3 (HTTP ${res.status}).`);
+  }
+  return streamResponseToTempFastq(runId, sample, mate, res, onChunk);
+}
+
 export type PwaWorkerPayload =
   | {
       type: "probe_fastq";
       sample: string;
-      r1: File;
+      r1: FastqInput;
     }
   | {
       type: "demux";
       runId: string;
       sample: string;
-      r1: File;
-      r2: File;
+      r1: FastqInput;
+      r2: FastqInput;
       ampliconInfo: string;
       referenceFasta: string;
       optionsJson: string;
@@ -153,7 +193,8 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
     const t0 = performance.now();
 
     if (msg.type === "probe_fastq") {
-      const metaJson = probe_fastq_meta(makeBlobChunkReader(msg.r1), msg.sample);
+      const probeBlob = isRemoteFastq(msg.r1) ? await fetchRemoteProbeBlob(msg.r1) : msg.r1;
+      const metaJson = probe_fastq_meta(makeBlobChunkReader(probeBlob), msg.sample);
       self.postMessage({
         id,
         ok: true,
@@ -165,37 +206,75 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
     }
 
     if (msg.type === "demux") {
+      const r1Remote = isRemoteFastq(msg.r1) ? msg.r1 : null;
+      const r2Remote = isRemoteFastq(msg.r2) ? msg.r2 : null;
+      const hasRemote = Boolean(r1Remote || r2Remote);
+
       let bytesRead = 0;
       let lastReport = performance.now();
-      const reportChunk = (delta: number) => {
+      const reportProgress = (delta: number) => {
         bytesRead += delta;
         const now = performance.now();
         if (now - lastReport >= 250) {
           lastReport = now;
-          self.postMessage({ id, progress: true, bytesRead });
+          self.postMessage({ id, progress: true, bytesRead, wasmMemoryBytes: wasmBytes() });
         }
       };
-      const out = demux_and_merge_stream(
-        makeBlobChunkReader(msg.r1, reportChunk),
-        makeBlobChunkReader(msg.r2, reportChunk),
-        msg.sample,
-        msg.ampliconInfo,
-        msg.referenceFasta,
-        msg.optionsJson
-      );
+
+      // When streaming from BaseSpace S3, download both mates to temporary OPFS files
+      // (first 50% of reported byte progress), run WASM demux from OPFS (second 50%),
+      // and immediately delete the raw temp FASTQs in `finally`.
+      let r1File: File | null = null;
+      let r2File: File | null = null;
       try {
-        const bytes = out.evidence_bytes;
-        const summaryJson = out.summary_json;
-        await writeEvidenceBlob(msg.runId, msg.sample, bytes);
-        self.postMessage({
-          id,
-          ok: true,
-          summaryJson,
-          wasmMemoryBytes: wasmBytes(),
-          ms: performance.now() - t0,
-        });
+        if (r1Remote || r2Remote) {
+          const [f1, f2] = await Promise.all([
+            r1Remote
+              ? downloadRemoteFastqToTemp(msg.runId, msg.sample, 1, r1Remote, (d) =>
+                  reportProgress(d * 0.5)
+                )
+              : Promise.resolve(msg.r1 as File),
+            r2Remote
+              ? downloadRemoteFastqToTemp(msg.runId, msg.sample, 2, r2Remote, (d) =>
+                  reportProgress(d * 0.5)
+                )
+              : Promise.resolve(msg.r2 as File),
+          ]);
+          r1File = f1;
+          r2File = f2;
+        } else {
+          r1File = msg.r1 as File;
+          r2File = msg.r2 as File;
+        }
+
+        const demuxWeight = hasRemote ? 0.5 : 1.0;
+        const reportDemuxChunk = (delta: number) => reportProgress(delta * demuxWeight);
+
+        const out = demux_and_merge_stream(
+          makeBlobChunkReader(r1File, reportDemuxChunk),
+          makeBlobChunkReader(r2File, reportDemuxChunk),
+          msg.sample,
+          msg.ampliconInfo,
+          msg.referenceFasta,
+          msg.optionsJson
+        );
+        try {
+          const bytes = out.evidence_bytes;
+          const summaryJson = out.summary_json;
+          await writeEvidenceBlob(msg.runId, msg.sample, bytes);
+          self.postMessage({
+            id,
+            ok: true,
+            summaryJson,
+            wasmMemoryBytes: wasmBytes(),
+            ms: performance.now() - t0,
+          });
+        } finally {
+          out.free();
+        }
       } finally {
-        out.free();
+        if (r1Remote) await deleteTempFastq(msg.runId, msg.sample, 1);
+        if (r2Remote) await deleteTempFastq(msg.runId, msg.sample, 2);
       }
       return;
     }

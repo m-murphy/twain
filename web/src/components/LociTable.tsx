@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, ScatterChart, X } from "lucide-react";
 import { median, naturalCompare } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
+import type { SampleDisplayMap } from "../lib/sampleNames";
+import type { LocusStatusFilter, PlotViewConfig } from "../lib/urlState";
 import type { LocusQcRow, PoolQcRow } from "../types";
 import {
-  LOCUS_DEFAULT_PAIRS,
-  POOL_PALETTE,
-  PairwiseBrushPlot,
+  LOCUS_PRESETS,
+  POOL_COLOR_VARS,
+  STATUS_COLOR_VARS,
   buildLocusAxes,
-  type LegendItem,
-} from "./PairwiseBrushPlot";
+} from "./charts/scales";
+import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 import { LocusInspector } from "./SelectionInspector";
 
 const COMPACT_FMT = new Intl.NumberFormat("en-US", {
@@ -23,45 +25,72 @@ function fmtCount(n: number): string {
   return Math.round(n).toLocaleString();
 }
 
-const PLOTS_STORAGE_KEY = "twain-loci-plots-open-v1";
+const PLOTS_STORAGE_KEY = "twain-loci-plots-open-v2";
+const PLOT_HEIGHT_KEY = "twain-loci-plot-h-v1";
+
+function loadPlotHeight(): number {
+  if (typeof localStorage === "undefined") return 340;
+  try {
+    const n = Number(localStorage.getItem(PLOT_HEIGHT_KEY));
+    const maxH = typeof window !== "undefined" ? Math.min(560, Math.round(window.innerHeight * 0.58)) : 560;
+    return Number.isFinite(n) && n >= 240 ? Math.min(maxH, n) : Math.min(maxH, 340);
+  } catch {
+    return 340;
+  }
+}
 
 interface LociTableProps {
   loci: LocusQcRow[];
   pools?: PoolQcRow[];
+  displayMap?: SampleDisplayMap;
   thresholds?: QcThresholds;
   query: string;
   onQueryChange: (q: string) => void;
   poolFilter: string;
   onPoolFilterChange: (pool: string) => void;
-  statusFilter: "all" | "warn" | "low";
-  onStatusFilterChange: (s: "all" | "warn" | "low") => void;
+  statusFilter: LocusStatusFilter;
+  onStatusFilterChange: (s: LocusStatusFilter) => void;
   brushedLoci: Set<string>;
   onChangeBrush: (next: Set<string>) => void;
   onCommitBrush?: (final: Set<string>) => void;
+  plotConfig?: PlotViewConfig;
+  onChangePlotConfig?: (next: PlotViewConfig) => void;
   expandedLocus: string | null;
   onExpandedLocusChange: (locus: string | null) => void;
-  onSelectPoint?: (locus: string) => void;
   onInspectSample: (sample: string) => void;
+  onViewDroppedInSamples?: (samples: string[]) => void;
   onExportLoci: (rows: LocusQcRow[], label?: string) => void;
 }
 
 type SortKey = "locus" | "pool" | "coverage" | "medianDepth" | "uniqueAlleles" | "dropouts";
 
-function effDropout(l: LocusQcRow): number {
-  return l.passingTotal && l.passingTotal >= 3 && typeof l.passingDropoutPct === "number"
-    ? l.passingDropoutPct
-    : l.dropoutPct;
+function effCovPct(l: LocusQcRow): number {
+  if (l.effectiveTotal && l.effectiveTotal > 0 && typeof l.effectiveCovered === "number") {
+    return Math.max(0, Math.min(100, Math.round((l.effectiveCovered / l.effectiveTotal) * 100)));
+  }
+  const drop =
+    l.passingTotal && l.passingTotal >= 3 && typeof l.passingDropoutPct === "number"
+      ? l.passingDropoutPct
+      : l.dropoutPct;
+  return Math.max(0, Math.min(100, 100 - drop));
+}
+
+function effDropCount(l: LocusQcRow): number {
+  if (typeof l.effectiveDropouts === "number") return l.effectiveDropouts;
+  return l.droppedSamples?.length ?? 0;
 }
 
 function locusBadge(l: LocusQcRow): { label: string; cls: string } {
+  if (l.isSpeciesMarker) return { label: l.statusLabel ?? "Species", cls: "muted" };
   if (l.status === "healthy") return { label: l.statusLabel ?? "Healthy", cls: "ok" };
-  if (l.status === "warn") return { label: l.statusLabel ?? `${effDropout(l)}% dropout`, cls: "warn" };
-  return { label: l.statusLabel ?? "Low cov / depth", cls: "err" };
+  if (l.status === "warn") return { label: l.statusLabel ?? "Low coverage", cls: "warn" };
+  return { label: l.statusLabel ?? "Low cov & depth", cls: "err" };
 }
 
 export function LociTable({
   loci,
   pools,
+  displayMap,
   thresholds = DEFAULT_QC_THRESHOLDS,
   query,
   onQueryChange,
@@ -72,23 +101,56 @@ export function LociTable({
   brushedLoci,
   onChangeBrush,
   onCommitBrush,
+  plotConfig,
+  onChangePlotConfig,
   expandedLocus,
   onExpandedLocusChange,
-  onSelectPoint,
   onInspectSample,
+  onViewDroppedInSamples,
   onExportLoci,
 }: LociTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("coverage");
   const [desc, setDesc] = useState(false); // ascending coverage puts worst-covered loci first
+  const tableBodyRef = useRef<HTMLTableSectionElement>(null);
   const [showPlots, setShowPlots] = useState<boolean>(() => {
     if (brushedLoci.size > 0) return true;
     try {
-      return localStorage.getItem(PLOTS_STORAGE_KEY) === "true";
+      const saved = localStorage.getItem(PLOTS_STORAGE_KEY);
+      if (saved !== null) return saved === "true";
     } catch {
-      return false;
+      // ignore
     }
+    return loci.length >= 3;
   });
+  const [plotPaneHeight, setPlotPaneHeight] = useState<number>(loadPlotHeight);
+  const [hoveredLocus, setHoveredLocus] = useState<string | null>(null);
   const locusAxes = useMemo(() => buildLocusAxes(thresholds), [thresholds]);
+
+  const startResizePlot = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = plotPaneHeight;
+    const onMove = (ev: PointerEvent) => {
+      const maxH = Math.min(560, Math.round(window.innerHeight * 0.58));
+      const next = Math.max(220, Math.min(maxH, startH + (ev.clientY - startY)));
+      setPlotPaneHeight(next);
+    };
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      const maxH = Math.min(560, Math.round(window.innerHeight * 0.58));
+      const finalH = Math.max(240, Math.min(maxH, startH + (ev.clientY - startY)));
+      try {
+        localStorage.setItem(PLOT_HEIGHT_KEY, String(finalH));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
 
   const togglePlots = () => {
     setShowPlots((prev) => {
@@ -110,15 +172,54 @@ export function LociTable({
   const poolColorMap = useMemo(() => {
     const m = new Map<string, string>();
     poolNames.forEach((p, idx) => {
-      m.set(p, POOL_PALETTE[idx % POOL_PALETTE.length]!);
+      m.set(p, POOL_COLOR_VARS[idx % POOL_COLOR_VARS.length]!);
     });
     return m;
   }, [poolNames]);
 
-  const poolLegend: LegendItem[] = useMemo(
-    () => poolNames.map((p) => ({ label: p, color: poolColorMap.get(p) ?? "#2563eb", shape: "circle" })),
-    [poolNames, poolColorMap]
-  );
+  const speciesCount = useMemo(() => loci.filter((l) => l.isSpeciesMarker).length, [loci]);
+  const scopeSample = loci.find((l) => !l.isSpeciesMarker && l.effectiveTotal);
+  const scopeLabel =
+    scopeSample?.effectiveTotal
+      ? scopeSample.effectiveScope === "passing"
+        ? `of ${scopeSample.effectiveTotal} pass`
+        : `of ${scopeSample.effectiveTotal}`
+      : null;
+
+  const locusColorOptions: ColorOption<LocusQcRow>[] = useMemo(() => {
+    const locusPriority = (l: LocusQcRow) =>
+      l.isSpeciesMarker ? 0 : l.status === "low" ? 3 : l.status === "warn" ? 2 : 1;
+    const statusOpt: ColorOption<LocusQcRow> = {
+      id: "status",
+      label: "QC Status",
+      getKey: (l) => (l.isSpeciesMarker ? "species" : l.status),
+      getLabel: (k) =>
+        k === "species" ? "Species" : k === "low" ? "Low" : k === "warn" ? "Warning" : "Healthy",
+      getColor: (k) =>
+        k === "species"
+          ? STATUS_COLOR_VARS.negOk
+          : k === "low"
+            ? STATUS_COLOR_VARS.fail
+            : k === "warn"
+              ? STATUS_COLOR_VARS.warn
+              : STATUS_COLOR_VARS.pass,
+      getPriority: locusPriority,
+      order: ["healthy", "warn", "low", "species"],
+    };
+    if (poolNames.length <= 1) return [statusOpt];
+    return [
+      statusOpt,
+      {
+        id: "pool",
+        label: "Pool",
+        getKey: (l) => l.pool,
+        getLabel: (k) => k,
+        getColor: (k) => poolColorMap.get(k) ?? POOL_COLOR_VARS[0]!,
+        getPriority: locusPriority,
+        order: poolNames,
+      },
+    ];
+  }, [poolNames, poolColorMap]);
 
   const poolSummaries: PoolQcRow[] = useMemo(() => {
     if (pools && pools.length > 0) return pools;
@@ -128,19 +229,11 @@ export function LociTable({
         pool,
         lociCount: pLoci.length,
         medianDepth: Math.round(median(pLoci.map((l) => l.medianDepth))),
-        medianDropoutPct: Math.round(median(pLoci.map((l) => effDropout(l)))),
+        medianDropoutPct: Math.round(median(pLoci.map((l) => 100 - effCovPct(l)))),
         samplesWithDropout: 0,
       };
     });
   }, [pools, poolNames, loci]);
-
-  const maxLogDepth = useMemo(() => {
-    let hi = 100;
-    for (const l of loci) {
-      if (l.medianDepth > hi) hi = l.medianDepth;
-    }
-    return Math.log10(hi + 1);
-  }, [loci]);
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) setDesc((d) => !d);
@@ -155,8 +248,13 @@ export function LociTable({
     const list = loci.filter((l) => {
       if (brushedLoci.size > 0 && !brushedLoci.has(l.locus)) return false;
       if (poolFilter !== "all" && l.pool !== poolFilter) return false;
-      if (statusFilter === "warn" && l.status !== "warn" && l.status !== "low") return false;
-      if (statusFilter === "low" && l.status !== "low") return false;
+      if (statusFilter === "species") {
+        if (!l.isSpeciesMarker) return false;
+      } else if (statusFilter === "warn") {
+        if (l.isSpeciesMarker || (l.status !== "warn" && l.status !== "low")) return false;
+      } else if (statusFilter === "low") {
+        if (l.isSpeciesMarker || l.status !== "low") return false;
+      }
       if (q && !l.locus.toLowerCase().includes(q) && !l.pool.toLowerCase().includes(q)) {
         return false;
       }
@@ -170,8 +268,12 @@ export function LociTable({
         case "pool":
           return (naturalCompare(a.pool, b.pool) || naturalCompare(a.locus, b.locus)) * mul;
         case "coverage": {
-          const ca = 100 - effDropout(a);
-          const cb = 100 - effDropout(b);
+          // Put species markers at bottom when sorting by coverage ascending so failed Pf loci surface first
+          if (statusFilter === "all" && !desc && Boolean(a.isSpeciesMarker) !== Boolean(b.isSpeciesMarker)) {
+            return a.isSpeciesMarker ? 1 : -1;
+          }
+          const ca = effCovPct(a);
+          const cb = effCovPct(b);
           return (ca - cb || a.medianDepth - b.medianDepth) * mul;
         }
         case "medianDepth":
@@ -179,7 +281,7 @@ export function LociTable({
         case "uniqueAlleles":
           return (a.uniqueAlleles - b.uniqueAlleles) * mul;
         case "dropouts":
-          return ((a.droppedSamples?.length ?? 0) - (b.droppedSamples?.length ?? 0)) * mul;
+          return (effDropCount(a) - effDropCount(b)) * mul;
       }
     });
   }, [loci, brushedLoci, poolFilter, statusFilter, query, sortKey, desc]);
@@ -193,6 +295,15 @@ export function LociTable({
     [loci, expandedLocus]
   );
 
+  // Scroll selected locus row into view
+  useEffect(() => {
+    if (!expandedLocus || !tableBodyRef.current) return;
+    const row = tableBodyRef.current.querySelector<HTMLTableRowElement>(
+      `tr[data-locus="${CSS.escape(expandedLocus)}"]`
+    );
+    row?.scrollIntoView({ block: "nearest" });
+  }, [expandedLocus]);
+
   // Keyboard ↑/↓ (or j/k) stepping when inspector is open, Esc to close
   useEffect(() => {
     if (!expandedLocus) return;
@@ -200,6 +311,7 @@ export function LociTable({
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {
+        e.preventDefault();
         onExpandedLocusChange(null);
       } else if ((e.key === "ArrowDown" || e.key === "j") && rows.length > 0) {
         e.preventDefault();
@@ -283,6 +395,17 @@ export function LociTable({
             >
               Low
             </button>
+            {speciesCount > 0 && (
+              <button
+                type="button"
+                aria-pressed={statusFilter === "species"}
+                className={statusFilter === "species" ? "active" : ""}
+                onClick={() => onStatusFilterChange("species")}
+                title="Non-P. falciparum species identification markers"
+              >
+                Species ({speciesCount})
+              </button>
+            )}
           </div>
         </div>
 
@@ -306,79 +429,87 @@ export function LociTable({
         </div>
       </div>
 
-      {/* Collapsible pairwise brush plots */}
-      {showPlots && (
-        <div className="card plot-strip">
-          <PairwiseBrushPlot
-            items={loci}
-            getId={(l) => l.locus}
-            getLabel={(l) => l.locus}
-            getSublabel={(l) => `${l.pool} · ${locusBadge(l).label}`}
-            getColor={(l) => poolColorMap.get(l.pool) ?? "#2563eb"}
-            axes={locusAxes}
-            defaultPairs={LOCUS_DEFAULT_PAIRS}
-            selectedIds={brushedLoci}
-            onChangeSelection={onChangeBrush}
-            onCommitSelection={onCommitBrush}
-            onPointClick={(l) => {
-              if (onSelectPoint) {
-                onSelectPoint(l.locus);
-              } else {
-                onExpandedLocusChange(l.locus);
-                onChangeBrush(new Set([l.locus]));
-              }
-            }}
-            legend={poolLegend}
-            entityLabel="loci"
-            compact
-            renderSelectionSummary={(sel) => {
-              const medD = Math.round(median(sel.map((l) => l.medianDepth)));
-              const medCov = Math.round(median(sel.map((l) => 100 - effDropout(l))));
-              return `Table filtered · Median ${medD.toLocaleString()}× · ${medCov}% coverage`;
-            }}
-            onExportSelected={(sel) => onExportLoci(sel, "brushed")}
-          />
-        </div>
-      )}
-
-      {!showPlots && brushedLoci.size > 0 && (
-        <div className="brush-bar compact-bar">
-          <span className="pill brand">Brushed {brushedLoci.size} loci</span>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button type="button" className="btn sm" onClick={togglePlots}>
-              Edit brush
-            </button>
-            <button
-              type="button"
-              className="btn ghost sm"
-              onClick={() => {
-                const empty = new Set<string>();
-                onChangeBrush(empty);
-                onCommitBrush?.(empty);
-              }}
-            >
-              <X size={12} /> Clear
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Main full-height split region: fixed-column table + docked right Inspector */}
+      {/* Main full-height split region: [Plot Explorer + Table] on left, full-height Inspector on right */}
       <div className="data-region">
-        <div className="table-wrap fill">
-          <table className="data-table compact loci-fixed-table">
-            <colgroup>
-              <col />
-              <col style={{ width: 92 }} />
-              <col style={{ width: 146 }} />
-              <col style={{ width: 122 }} />
-              <col style={{ width: 82 }} />
-              <col style={{ width: 92 }} />
-              <col style={{ width: 138 }} />
-            </colgroup>
+        <div className="data-left">
+          {showPlots && (
+            <>
+              <div className="card explorer-pane" style={{ height: plotPaneHeight }}>
+                <ScatterExplorer
+                  items={loci}
+                  getId={(l) => l.locus}
+                  getLabel={(l) => l.locus}
+                  getTooltipMeta={(l) => {
+                    const b = locusBadge(l);
+                    return {
+                      statusLabel: b.label,
+                      statusCls: b.cls,
+                      reason: l.statusReason,
+                      extras: [
+                        { label: "Pool", value: l.pool },
+                        { label: "Alleles", value: String(l.uniqueAlleles) },
+                      ],
+                    };
+                  }}
+                  axes={locusAxes}
+                  presets={LOCUS_PRESETS}
+                  colorOptions={locusColorOptions}
+                  plotConfig={plotConfig}
+                  onChangePlotConfig={onChangePlotConfig}
+                  selectedIds={brushedLoci}
+                  onChangeSelection={onChangeBrush}
+                  onCommitSelection={onCommitBrush}
+                  focusedId={expandedLocus}
+                  onFocusItem={(l) => onExpandedLocusChange(l.locus)}
+                  hoveredId={hoveredLocus}
+                  onHoverItem={setHoveredLocus}
+                  entityLabel="loci"
+                  variant="explorer"
+                  renderSelectionSummary={(sel) => {
+                    const medD = Math.round(median(sel.map((l) => l.medianDepth)));
+                    const medCov = Math.round(median(sel.map((l) => effCovPct(l))));
+                    return `Med ${medD.toLocaleString()}× · ${medCov}% cov`;
+                  }}
+                  onExportSelected={(sel) => onExportLoci(sel, "brushed")}
+                />
+              </div>
+              <div
+                className="explorer-resize"
+                onPointerDown={startResizePlot}
+                title="Drag to resize plot height"
+                role="separator"
+                aria-orientation="horizontal"
+              />
+            </>
+          )}
+
+          {!showPlots && brushedLoci.size > 0 && (
+            <div className="brush-bar compact-bar">
+              <span className="pill brand">Selected {brushedLoci.size} loci</span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button type="button" className="btn sm" onClick={togglePlots}>
+                  Show plot
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => {
+                    const empty = new Set<string>();
+                    onChangeBrush(empty);
+                    onCommitBrush?.(empty);
+                  }}
+                >
+                  <X size={12} /> Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="table-wrap fill">
+          <table className="data-table compact">
             <thead>
               <tr>
-                <th className="sortable" onClick={() => handleSort("locus")}>
+                <th className="sortable" style={{ minWidth: 180 }} onClick={() => handleSort("locus")}>
                   Amplicon{renderSortIcon("locus")}
                 </th>
                 <th className="sortable" onClick={() => handleSort("pool")}>
@@ -387,9 +518,13 @@ export function LociTable({
                 <th
                   className="num sortable"
                   onClick={() => handleSort("coverage")}
-                  title="Fraction of samples with called alleles (evaluated over passing clinical samples when ≥3 passed)"
+                  title={
+                    scopeLabel
+                      ? `Fraction of samples with called alleles (${scopeLabel})`
+                      : "Fraction of clinical samples with called alleles"
+                  }
                 >
-                  Coverage{renderSortIcon("coverage")}
+                  Coverage{scopeLabel ? ` (${scopeLabel})` : ""}{renderSortIcon("coverage")}
                 </th>
                 <th
                   className="num sortable"
@@ -404,14 +539,18 @@ export function LociTable({
                 <th
                   className="num sortable"
                   onClick={() => handleSort("dropouts")}
-                  title="Number of clinical samples with zero called reads at this locus"
+                  title={
+                    scopeLabel
+                      ? `Samples with zero called reads (${scopeLabel})`
+                      : "Clinical samples with zero called reads at this locus"
+                  }
                 >
                   Dropouts{renderSortIcon("dropouts")}
                 </th>
                 <th>QC</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody ref={tableBodyRef}>
               {rows.length === 0 && (
                 <tr>
                   <td colSpan={7} style={{ textAlign: "center", color: "var(--fg-3)", padding: 28 }}>
@@ -422,39 +561,20 @@ export function LociTable({
               {rows.map((l) => {
                 const badge = locusBadge(l);
                 const isSelected = expandedLocus === l.locus;
-                const usePass = Boolean(
-                  l.passingTotal && l.passingTotal >= 3 && typeof l.passingCovered === "number"
-                );
-                const covNum = usePass ? l.passingCovered! : l.samplesCovered;
-                const covDen = usePass ? l.passingTotal! : l.totalSamples;
-                const dropPct = effDropout(l);
-                const covPct = Math.max(0, Math.min(100, 100 - dropPct));
-                const covBarCls =
-                  dropPct > thresholds.locusLowDropoutPct
-                    ? "err"
-                    : dropPct > thresholds.locusWarnDropoutPct
-                      ? "warn"
-                      : "";
-                const depthLogPct = Math.min(
-                  100,
-                  Math.round((Math.log10(Math.max(0, l.medianDepth) + 1) / Math.max(1, maxLogDepth)) * 100)
-                );
-                const depthBarCls =
-                  l.medianDepth < thresholds.locusLowDepth
-                    ? "err"
-                    : l.medianDepth < thresholds.locusWarnDepth
-                      ? "warn"
-                      : "";
-                const dropCount = l.droppedSamples?.length ?? 0;
-                const sevCls =
-                  l.status === "low" ? "sev-err" : l.status === "warn" ? "sev-warn" : "";
+                const covNum = l.effectiveCovered ?? l.samplesCovered;
+                const covDen = l.effectiveTotal ?? l.totalSamples;
+                const covPct = effCovPct(l);
+                const dropCount = effDropCount(l);
 
                 return (
                   <tr
                     key={l.locus}
-                    className={`clickable ${isSelected ? "row-selected" : ""} ${sevCls}`}
+                    data-locus={l.locus}
+                    className={`clickable ${isSelected ? "row-selected" : ""} ${hoveredLocus === l.locus ? "row-hovered" : ""}`}
                     tabIndex={0}
                     aria-selected={isSelected}
+                    onMouseEnter={() => setHoveredLocus(l.locus)}
+                    onMouseLeave={() => setHoveredLocus((prev) => (prev === l.locus ? null : prev))}
                     onClick={() => onExpandedLocusChange(isSelected ? null : l.locus)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
@@ -465,7 +585,7 @@ export function LociTable({
                   >
                     <td
                       className="sample-id-cell"
-                      style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                      style={{ overflow: "hidden", textOverflow: "ellipsis", maxWidth: 260 }}
                       title={l.locus}
                     >
                       {l.locus}
@@ -473,14 +593,7 @@ export function LociTable({
                     <td>
                       <button
                         type="button"
-                        className="pill"
-                        style={{
-                          cursor: "pointer",
-                          border: "none",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                        }}
+                        className="pool-inline-btn"
                         title={`Filter to pool ${l.pool}`}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -491,46 +604,37 @@ export function LociTable({
                           className="fl-dot"
                           style={{ width: 6, height: 6, background: poolColorMap.get(l.pool) ?? "var(--fg-3)" }}
                         />
-                        {l.pool}
+                        <span>{l.pool}</span>
                       </button>
                     </td>
                     <td
                       className="num"
-                      title={
-                        usePass
-                          ? `Passing samples: ${l.passingCovered}/${l.passingTotal} (${covPct}%) · All non-neg: ${l.samplesCovered}/${l.totalSamples} (${100 - l.dropoutPct}%)`
-                          : `${covNum}/${covDen} non-neg samples (${covPct}%)`
-                      }
+                      title={`${covNum}/${covDen} samples (${covPct}%)`}
                     >
                       <span className="micro-bar-cell">
                         <span className="micro-bar">
-                          <span className={`micro-bar-fill ${covBarCls}`} style={{ width: `${covPct}%` }} />
+                          <span className="micro-bar-fill neutral" style={{ width: `${covPct}%` }} />
                         </span>
                         <span className="micro-bar-val">{covPct}%</span>
                       </span>
                     </td>
                     <td className="num" title={`${l.medianDepth.toLocaleString()}× median called depth`}>
-                      <span className="micro-bar-cell">
-                        <span className="micro-bar" style={{ width: 38 }}>
-                          <span className={`micro-bar-fill ${depthBarCls}`} style={{ width: `${depthLogPct}%` }} />
-                        </span>
-                        <span className="micro-bar-val">{fmtCount(l.medianDepth)}×</span>
-                      </span>
+                      {fmtCount(l.medianDepth)}×
                     </td>
                     <td className="num">{l.uniqueAlleles}</td>
                     <td
                       className="num"
-                      style={{ color: dropCount > 0 ? "var(--fg)" : "var(--fg-3)" }}
+                      style={{ color: dropCount > 0 ? "var(--fg-2)" : "var(--fg-3)" }}
                       title={
                         dropCount > 0
-                          ? `${dropCount} clinical sample${dropCount === 1 ? "" : "s"} with 0 reads — click row to view`
+                          ? `${dropCount} of ${covDen} samples with 0 reads — click row to inspect`
                           : "0 dropouts"
                       }
                     >
                       {dropCount}
                     </td>
                     <td>
-                      <span className={`pill ${badge.cls}`} title={l.statusReason ?? badge.label}>
+                      <span className={`status-txt ${badge.cls}`} title={l.statusReason ?? badge.label}>
                         {badge.label}
                       </span>
                     </td>
@@ -540,8 +644,9 @@ export function LociTable({
             </tbody>
           </table>
         </div>
+        </div>
 
-        {/* Docked right-hand Locus Inspector */}
+        {/* Docked full-height right-hand Locus Inspector */}
         {selectedLocusObj && (
           <>
             <div
@@ -551,7 +656,8 @@ export function LociTable({
             />
             <LocusInspector
               locus={selectedLocusObj}
-              poolColor={poolColorMap.get(selectedLocusObj.pool) ?? "#2563eb"}
+              poolColor={poolColorMap.get(selectedLocusObj.pool) ?? "var(--viz-teal)"}
+              displayMap={displayMap}
               positionLabel={selectedIdx >= 0 ? `${selectedIdx + 1} / ${rows.length}` : undefined}
               onPrev={
                 selectedIdx > 0
@@ -565,6 +671,7 @@ export function LociTable({
               }
               onClose={() => onExpandedLocusChange(null)}
               onInspectSample={onInspectSample}
+              onViewDroppedInSamples={onViewDroppedInSamples}
             />
           </>
         )}

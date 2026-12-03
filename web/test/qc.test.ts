@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCleanCallsTsv,
+  classifyRerunAction,
+  computeDepthSkew,
   computeRunQc,
+  findContamSourcesForSample,
+  hasMeaningfulGenomes,
+  isSpeciesMarkerLocus,
   naturalCompare,
   normalizeFlagName,
   parseCallsBySample,
@@ -28,6 +34,7 @@ function makeDemux(sample: string, input: number, kept: number): DemuxSummary {
     dropped_no_rev_primer: 0,
     dropped_mismatched_primers: 0,
     dropped_ambiguous_primer: 0,
+    dropped_primer_dimer: 0,
     demuxed_pairs: demuxed,
     trimmed_readthrough: 0,
     dropped_short: 0,
@@ -61,6 +68,7 @@ function makeFullDemux(
     noRev: number;
     mismatched: number;
     ambiguous: number;
+    dimer: number;
     short: number;
     phix: number;
     merged: number;
@@ -73,13 +81,14 @@ function makeFullDemux(
 ): DemuxSummary {
   const pairsIn = c.merged + c.joined + c.pShort + c.overlap + c.n + c.ee;
   const demuxed = c.short + c.phix + pairsIn;
-  const input = c.noFwd + c.noRev + c.mismatched + c.ambiguous + demuxed;
+  const input = c.noFwd + c.noRev + c.mismatched + c.ambiguous + c.dimer + demuxed;
   return {
     ...makeDemux(sample, input, c.merged),
     dropped_no_fwd_primer: c.noFwd,
     dropped_no_rev_primer: c.noRev,
     dropped_mismatched_primers: c.mismatched,
     dropped_ambiguous_primer: c.ambiguous,
+    dropped_primer_dimer: c.dimer,
     demuxed_pairs: demuxed,
     trimmed_readthrough: 9,
     dropped_short: c.short,
@@ -303,12 +312,12 @@ describe("QC metrics, verdicts, pool dropouts, and flag normalization", () => {
     expect(norm.locusLowDropoutPct).toBe(50);
     expect(norm.runPassRateFailPct).toBe(80);
   });
-  it("funnel_stages_sum_to_input: builds the six §C10 stages from every demux and Pass-1 counter", () => {
+  it("funnel_stages_sum_to_input: builds the seven §C10 stages from every demux and Pass-1 counter", () => {
     const qc = computeRunQc({
       demuxSummaries: [
-        makeFullDemux("S1", { noFwd: 11, noRev: 7, mismatched: 3, ambiguous: 2, short: 5, phix: 4, merged: 800, joined: 30, pShort: 6, overlap: 9, n: 1, ee: 13 }),
-        makeFullDemux("S2", { noFwd: 21, noRev: 17, mismatched: 13, ambiguous: 12, short: 15, phix: 14, merged: 600, joined: 40, pShort: 16, overlap: 19, n: 11, ee: 23 }),
-        makeFullDemux("S3", { noFwd: 1, noRev: 2, mismatched: 3, ambiguous: 4, short: 5, phix: 6, merged: 70, joined: 8, pShort: 9, overlap: 10, n: 11, ee: 12 }),
+        makeFullDemux("S1", { noFwd: 11, noRev: 7, mismatched: 3, ambiguous: 2, dimer: 8, short: 5, phix: 4, merged: 800, joined: 30, pShort: 6, overlap: 9, n: 1, ee: 13 }),
+        makeFullDemux("S2", { noFwd: 21, noRev: 17, mismatched: 13, ambiguous: 12, dimer: 14, short: 15, phix: 14, merged: 600, joined: 40, pShort: 16, overlap: 19, n: 11, ee: 23 }),
+        makeFullDemux("S3", { noFwd: 1, noRev: 2, mismatched: 3, ambiguous: 4, dimer: 7, short: 5, phix: 6, merged: 70, joined: 8, pShort: 9, overlap: 10, n: 11, ee: 12 }),
       ],
       callSummaries: [makeCall("S1", 830, 10), makeCall("S2", 640, 10), makeCall("S3", 78, 10)],
       contamSummary: null,
@@ -320,23 +329,24 @@ describe("QC metrics, verdicts, pool dropouts, and flag normalization", () => {
     });
     const f = qc.funnel;
     expect(f).toEqual({
-      input: 1833,
+      input: 1862,
       kept: 1548,
       noPrimer: 59,
+      primerDimers: 29,
       primerMismatch: 37,
       shortOrPhix: 49,
       lowQuality: 71,
       unmerged: 69,
     });
-    expect(f.kept + f.noPrimer + f.primerMismatch + f.shortOrPhix + f.lowQuality + f.unmerged).toBe(
-      f.input
-    );
+    expect(
+      f.kept + f.noPrimer + f.primerDimers + f.primerMismatch + f.shortOrPhix + f.lowQuality + f.unmerged
+    ).toBe(f.input);
   });
 
   it("computes the merge rate from merged plus joined pairs", () => {
     const qc = computeRunQc({
       demuxSummaries: [
-        makeFullDemux("S1", { noFwd: 10, noRev: 10, mismatched: 10, ambiguous: 10, short: 10, phix: 10, merged: 600, joined: 200, pShort: 40, overlap: 40, n: 30, ee: 30 }),
+        makeFullDemux("S1", { noFwd: 10, noRev: 10, mismatched: 10, ambiguous: 5, dimer: 5, short: 10, phix: 10, merged: 600, joined: 200, pShort: 40, overlap: 40, n: 30, ee: 30 }),
       ],
       callSummaries: [makeCall("S1", 777, 10)],
       contamSummary: null,
@@ -350,5 +360,111 @@ describe("QC metrics, verdicts, pool dropouts, and flag normalization", () => {
     expect(row.inputPairs).toBe(1000);
     expect(row.mergedPairs).toBe(800);
     expect(row.mergeRate).toBeCloseTo(0.8, 10);
+  });
+
+  it("separates non-Pf species markers from Pf dropout alarms and floors sub-80% partial labels", () => {
+    const locusToPool: Record<string, string> = {
+      PKNH_12_v2_0198893: "D1.1",
+      PmUG01_12_v1_1398020: "D1.1+R1.2",
+    };
+    for (let i = 1; i <= 212; i++) locusToPool[`Pf3D7_01_v3-${i}`] = "D1.1";
+
+    // S_partial has 171 / 214 = 79.906% loci -> must NOT display as "Partial (80%)"
+    const rows = ["sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags"];
+    for (let i = 1; i <= 171; i++) {
+      rows.push(`S_partial\tPf3D7_01_v3-${i}\tAAAA\t100\t1.0\t-40\t0\tNA`);
+    }
+    rows.push("S_partial\tPmUG01_12_v1_1398020\tGGGG\t15\t1.0\t-10\t0\tNA");
+
+    const qc = computeRunQc({
+      demuxSummaries: [makeDemux("S_partial", 20000, 18000)],
+      callSummaries: [makeCall("S_partial", 18000, 171)],
+      contamSummary: null,
+      contamEnabled: false,
+      callsTsv: rows.join("\n") + "\n",
+      locusToPool,
+      sampleMeta: {},
+      negativePatterns: ["ntc"],
+    });
+
+    const sPartial = qc.samples[0]!;
+    expect(sPartial.status).toBe("warn");
+    expect(sPartial.statusLabel).toBe("Partial (79%)");
+
+    expect(isSpeciesMarkerLocus("PKNH_12_v2-0198893-0199083")).toBe(true);
+    expect(isSpeciesMarkerLocus("Pf3D7_01_v3-0145420-0145630")).toBe(false);
+
+    const pknh = qc.loci.find((l) => l.locus === "PKNH_12_v2_0198893")!;
+    expect(pknh.isSpeciesMarker).toBe(true);
+    expect(pknh.status).toBe("healthy");
+    expect(pknh.statusLabel).toBe("Species");
+    expect(qc.speciesHits?.some((h) => h.locus === "PmUG01_12_v1_1398020")).toBe(true);
+  });
+
+  it("classifies re-run actions, detects contamination sources, computes depth skew, and exports clean calls", () => {
+    const locusToPool: Record<string, string> = {};
+    for (let i = 1; i <= 10; i++) locusToPool[`L${i}`] = "D1.1";
+
+    const rows = ["sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags"];
+    for (let i = 1; i <= 10; i++) {
+      rows.push(`S_pass\tL${i}\tHAP_A_${i}\t500\t0.98\t-50\t0\tNA`);
+      rows.push(`NTC_bad\tL${i}\tHAP_A_${i}\t12\t1.0\t-12\t0\tNA`);
+    }
+    rows.push("S_pass\tL1\tHAP_NOISE\t4\t0.01\t-5.5\t0\tstutter");
+    // S_lowdepth has 8/10 loci (80%) but only 8x median depth -> re-pool / more reads
+    for (let i = 1; i <= 8; i++) {
+      rows.push(`S_lowdepth\tL${i}\tHAP_B_${i}\t8\t1.0\t-10\t0\tNA`);
+    }
+
+    const callsTsv = rows.join("\n") + "\n";
+    const qc = computeRunQc({
+      demuxSummaries: [
+        makeDemux("S_pass", 6000, 5500),
+        makeDemux("S_lowdepth", 200, 150),
+        makeDemux("S_empty", 10, 5),
+        makeDemux("NTC_bad", 300, 200),
+      ],
+      callSummaries: [
+        makeCall("S_pass", 5500, 10),
+        makeCall("S_lowdepth", 150, 8),
+        { ...makeCall("S_empty", 5, 0), genomes: 2 },
+        { ...makeCall("NTC_bad", 200, 10), genomes: 2 },
+      ],
+      contamSummary: null,
+      contamEnabled: false,
+      callsTsv,
+      locusToPool,
+      sampleMeta: {},
+      negativePatterns: ["ntc"],
+    });
+
+    const sLow = qc.samples.find((s) => s.sample === "S_lowdepth")!;
+    const sEmpty = qc.samples.find((s) => s.sample === "S_empty")!;
+    expect(classifyRerunAction(sLow)?.action).toBe("re-pool");
+    expect(classifyRerunAction(sEmpty)?.action).toBe("re-prep");
+    expect(hasMeaningfulGenomes(sEmpty)).toBe(false);
+    expect(hasMeaningfulGenomes(qc.samples.find((s) => s.sample === "S_pass")!)).toBe(true);
+
+    const parsed = parseCallsBySample(callsTsv);
+    const sources = findContamSourcesForSample("NTC_bad", parsed, qc.samples);
+    expect(sources[0]?.sample).toBe("S_pass");
+    expect(sources[0]?.overlapPct).toBe(100);
+
+    const clean = buildCleanCallsTsv(callsTsv, qc);
+    expect(clean.sampleCount).toBe(1);
+    expect(clean.callCount).toBe(10);
+    expect(clean.droppedFlaggedCalls).toBe(1);
+
+    // Depth skew with 10 samples spanning 10x to 1000x
+    const skewSamples = Array.from({ length: 10 }, (_, idx) => ({
+      ...sLow,
+      sample: `C${idx}`,
+      medianDepth: idx === 9 ? 1000 : 10,
+      mergedPairs: idx === 9 ? 50000 : 500,
+    }));
+    const skew = computeDepthSkew(skewSamples);
+    expect(skew).not.toBeNull();
+    expect(skew!.ratio).toBe(100);
+    expect(skew!.top10ReadSharePct).toBeGreaterThan(80);
   });
 });

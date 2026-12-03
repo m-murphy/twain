@@ -209,6 +209,7 @@ const DEMUX_COUNTERS = [
   ["dropped_no_rev_primer", "droppedNoRevPrimer"],
   ["dropped_mismatched_primers", "droppedMismatchedPrimers"],
   ["dropped_ambiguous_primer", "droppedAmbiguousPrimer"],
+  ["dropped_primer_dimer", "droppedPrimerDimer"],
   ["demuxed_pairs", "demuxedPairs"],
   ["trimmed_readthrough", "trimmedReadthrough"],
   ["dropped_short", "droppedShort"],

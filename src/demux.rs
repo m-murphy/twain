@@ -4,8 +4,11 @@
 //! Each read pair goes through `preprocess_pair` (§C2), in order:
 //! 1. joint primer-pair match: the forward primer at R1's 5′ end and the reverse primer at R2's
 //!    5′ end, with up to `--primer-errors` mismatches each (`primers::PairMatcher`);
-//! 2. read-through trim: each mate is cut where it runs into the opposite primer's reverse
-//!    complement (`trim::readthrough_cut`), which also collapses primer-dimers;
+//! 2. read-through trim & primer-dimer screen: each mate is scanned for the opposite primer's
+//!    reverse complement (`trim::readthrough_cut_with_primer`, covering both blunt/short-filler
+//!    and 3′-overlapping primer-dimers). Pairs where read-through collapses either mate below
+//!    `--min-len` (both same-target `Fᵢ + Rᵢ` and cross-target `Fᵢ + Rⱼ` heterodimers) are
+//!    dropped as `dropped_primer_dimer`;
 //! 3. one 3′ quality trim per mate (2-colour poly-G aware or 4-colour, resolved per file from
 //!    `--chemistry`), then N-end trim;
 //! 4. a per-mate `--min-len` gate, then the phiX screen (unless `--keep-phix`).
@@ -29,7 +32,7 @@ use crate::provenance::{
     Pass1ParamsProvenance, PROVENANCE_SCHEMA_VERSION,
 };
 use crate::store;
-use crate::trim::{nextseq_trim, quality_trim, readthrough_cut, trim_n};
+use crate::trim::{nextseq_trim, quality_trim, readthrough_cut_with_primer, trim_n};
 use anyhow::{bail, Context, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
@@ -93,7 +96,7 @@ impl PreprocessParams {
 
 /// Exact per-sample read-pair loss funnel through demux (§C2). Identities:
 /// - `input_pairs == dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers
-///   + dropped_ambiguous_primer + demuxed_pairs`
+///   + dropped_ambiguous_primer + dropped_primer_dimer + demuxed_pairs`
 /// - `demuxed_pairs == dropped_short + dropped_phix + filtered_pairs`
 /// - `trimmed_readthrough <= demuxed_pairs` (not exclusive with the drops)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +106,7 @@ pub struct DemuxStats {
     pub dropped_no_rev_primer: u64,
     pub dropped_mismatched_primers: u64,
     pub dropped_ambiguous_primer: u64,
+    pub dropped_primer_dimer: u64,
     pub demuxed_pairs: u64,
     pub trimmed_readthrough: u64,
     pub dropped_short: u64,
@@ -118,6 +122,7 @@ impl DemuxStats {
                 + self.dropped_no_rev_primer
                 + self.dropped_mismatched_primers
                 + self.dropped_ambiguous_primer
+                + self.dropped_primer_dimer
                 + self.demuxed_pairs
             && self.demuxed_pairs == self.dropped_short + self.dropped_phix + self.filtered_pairs
             && self.trimmed_readthrough <= self.demuxed_pairs
@@ -410,9 +415,35 @@ enum PairFate {
     NoRev,
     Mismatched,
     Ambiguous,
+    PrimerDimer,
     Short { target: usize },
     Phix { target: usize },
     Kept { target: usize, v1: View, v2: View },
+}
+
+/// Checks whether a mismatched `(Fᵢ, Rⱼ)` pair is a cross-target primer-dimer (heterodimer):
+/// opposite-primer read-through collapses either mate below `min_len`.
+fn is_mismatched_primer_dimer(
+    ctx: &DemuxContext,
+    min_len: usize,
+    r1: &[u8],
+    r2: &[u8],
+    scratch: &MatchScratch,
+) -> bool {
+    for f in scratch.fwd_hits() {
+        let f_probe = &ctx.fwd_probe[f.primer as usize];
+        let f_budget = ctx.matcher.fwd_budget(f.primer);
+        for r in scratch.rev_hits() {
+            let r_probe = &ctx.rev_probe[r.primer as usize];
+            let r_budget = ctx.matcher.rev_budget(r.primer);
+            if readthrough_cut_with_primer(r1, f.len as usize, r_probe, r_budget).is_some_and(|c| c < min_len)
+                || readthrough_cut_with_primer(r2, r.len as usize, f_probe, f_budget).is_some_and(|c| c < min_len)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// §C2 steps 2–7 for one pair. Returns the fate and whether read-through trimming fired.
@@ -427,16 +458,35 @@ fn preprocess_pair(
     let (target, fwd, rev) = match ctx.matcher.match_pair(&a.seq, &b.seq, scratch) {
         PairMatch::NoFwd => return (PairFate::NoFwd, false),
         PairMatch::NoRev => return (PairFate::NoRev, false),
-        PairMatch::Mismatched => return (PairFate::Mismatched, false),
+        PairMatch::Mismatched => {
+            return if is_mismatched_primer_dimer(ctx, p.min_len, &a.seq, &b.seq, scratch) {
+                (PairFate::PrimerDimer, false)
+            } else {
+                (PairFate::Mismatched, false)
+            };
+        }
         PairMatch::Ambiguous => return (PairFate::Ambiguous, false),
         PairMatch::Matched { target, fwd, rev, .. } => (target as usize, fwd, rev),
     };
     // The matcher only reports primers no longer than the read.
+    let c1 = readthrough_cut_with_primer(
+        &a.seq,
+        fwd.len as usize,
+        &ctx.rev_probe[rev.primer as usize],
+        ctx.matcher.rev_budget(rev.primer),
+    );
+    let c2 = readthrough_cut_with_primer(
+        &b.seq,
+        rev.len as usize,
+        &ctx.fwd_probe[fwd.primer as usize],
+        ctx.matcher.fwd_budget(fwd.primer),
+    );
+    if c1.is_some_and(|c| c < p.min_len) || c2.is_some_and(|c| c < p.min_len) {
+        return (PairFate::PrimerDimer, false);
+    }
+
     let mut v1 = View::whole(a).sub((fwd.len as usize, a.seq.len()));
     let mut v2 = View::whole(b).sub((rev.len as usize, b.seq.len()));
-
-    let c1 = readthrough_cut(v1.seq(a), &ctx.rev_probe[rev.primer as usize], ctx.matcher.rev_budget(rev.primer));
-    let c2 = readthrough_cut(v2.seq(b), &ctx.fwd_probe[fwd.primer as usize], ctx.matcher.fwd_budget(fwd.primer));
     if let Some(c) = c1 {
         v1 = v1.sub((0, c));
     }
@@ -547,6 +597,10 @@ fn demux_pairs(
             }
             PairFate::Ambiguous => {
                 stats.dropped_ambiguous_primer += 1;
+                continue;
+            }
+            PairFate::PrimerDimer => {
+                stats.dropped_primer_dimer += 1;
                 continue;
             }
             PairFate::Short { target } | PairFate::Phix { target } | PairFate::Kept { target, .. } => target,
@@ -1093,11 +1147,12 @@ mod tests {
     #[test]
     fn stats_identities() {
         let mut s = DemuxStats {
-            input_pairs: 10,
+            input_pairs: 12,
             dropped_no_fwd_primer: 1,
             dropped_no_rev_primer: 1,
             dropped_mismatched_primers: 1,
             dropped_ambiguous_primer: 1,
+            dropped_primer_dimer: 2,
             demuxed_pairs: 6,
             trimmed_readthrough: 2,
             dropped_short: 1,
@@ -1109,6 +1164,9 @@ mod tests {
         assert!(!s.is_consistent());
         s.trimmed_readthrough = 0;
         s.filtered_pairs = 3;
+        assert!(!s.is_consistent());
+        s.filtered_pairs = 4;
+        s.dropped_primer_dimer = 1;
         assert!(!s.is_consistent());
     }
 
@@ -1234,5 +1292,91 @@ mod tests {
         assert_eq!(call::encode_evidence(&file_ev).unwrap(), call::encode_evidence(&stream_ev).unwrap());
         assert_eq!(summary.pass1, Pass1Totals::from_evidence(&file_ev));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primer_dimer_classification() {
+        // Construct two targets where:
+        // - F1 and R1 share a 5 bp 3′ complementary overlap (to test same-target overlapping dimer)
+        // - F2 and R1 also share a 5 bp 3′ complementary overlap (to test cross-target overlapping heterodimer)
+        let r1p = b"GTTCAGCATGCAATGGACTCGCTAC".to_vec(); // 25 bp; rc(r1p) starts with GTAGC
+        let rc_r1p = rc(&r1p);
+        let f1 = [b"CCAAGGTTAACCTTGGACCA".as_slice(), &rc_r1p[..5]].concat(); // 25 bp, ends with GTAGC
+        let f2 = [b"TTGGCCAATTGGCCAATTGG".as_slice(), &rc_r1p[..5]].concat(); // 25 bp, ends with GTAGC
+        let r2p = b"AACCGGTTAACCGGTTAACCGGTTA".to_vec(); // 25 bp, distinct from r1p
+        let ins1 = random_seq(150, 77);
+        let ins2 = random_seq(150, 88);
+        let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let tsv = format!(
+            "target_name\tfwd_primer\trev_primer\tchrom\tinsert_start\tinsert_end\n\
+             A\t{}\t{}\tc\t100\t250\nB\t{}\t{}\tc\t500\t650\n",
+            String::from_utf8_lossy(&f1),
+            String::from_utf8_lossy(&r1p),
+            String::from_utf8_lossy(&f2),
+            String::from_utf8_lossy(&r2p),
+        );
+        let mut fq1 = String::new();
+        let mut fq2 = String::new();
+        let mut n = 0usize;
+        let mut add_pair = |m1: Vec<u8>, m2: Vec<u8>, q1_char: char, low_tail: usize| {
+            let m1 = &m1[..m1.len().min(150)];
+            let m2 = &m2[..m2.len().min(150)];
+            let q1: String = (0..m1.len())
+                .map(|i| if i >= m1.len().saturating_sub(low_tail) { '#' } else { q1_char })
+                .collect();
+            let q2: String = vec!['I'; m2.len()].into_iter().collect();
+            fq1.push_str(&format!("@r{n} 1:N:0:A\n{}\n+\n{q1}\n", String::from_utf8_lossy(m1)));
+            fq2.push_str(&format!("@r{n} 2:N:0:A\n{}\n+\n{q2}\n", String::from_utf8_lossy(m2)));
+            n += 1;
+        };
+
+        // 1. Same-target blunt primer-dimer (F1 + rc(R1) + adapter): dropped_primer_dimer
+        add_pair([&f1[..], &rc_r1p, adapter].concat(), [&r1p[..], &rc(&f1), adapter].concat(), 'I', 0);
+        // 2. Same-target 3′-overlapping primer-dimer (F1 + rc(R1)[5..] + adapter): dropped_primer_dimer
+        add_pair([&f1[..], &rc_r1p[5..], adapter].concat(), [&r1p[..], &rc(&f1)[5..], adapter].concat(), 'I', 0);
+        // 3. Same-target small-filler primer-dimer (F1 + 12bp + rc(R1) + adapter): dropped_primer_dimer
+        let filler = random_seq(12, 99);
+        add_pair(
+            [&f1[..], &filler, &rc_r1p, adapter].concat(),
+            [&r1p[..], &rc(&filler), &rc(&f1), adapter].concat(),
+            'I',
+            0,
+        );
+        // 4. Cross-target blunt heterodimer (F1 + rc(R2) + adapter): dropped_primer_dimer (NOT mismatched)
+        add_pair([&f1[..], &rc(&r2p), adapter].concat(), [&r2p[..], &rc(&f1), adapter].concat(), 'I', 0);
+        // 5. Cross-target 3′-overlapping heterodimer (F2 + rc(R1)[5..] + adapter): dropped_primer_dimer
+        add_pair([&f2[..], &rc_r1p[5..], adapter].concat(), [&r1p[..], &rc(&f2)[5..], adapter].concat(), 'I', 0);
+        // 6. Cross-target full-length chimera (F1 + ins1 vs R2 + rc(ins2)): dropped_mismatched_primers
+        add_pair([&f1[..], &ins1].concat(), [&r2p[..], &rc(&ins2)].concat(), 'I', 0);
+        // 7. Quality-collapsed short read (normal A insert, Q2 across last 110 bp -> < 50 bp): dropped_short
+        add_pair([&f1[..], &ins1].concat(), [&r1p[..], &rc(&ins1)].concat(), 'I', 110);
+        // 8. Valid short amplicon (70 bp insert >= min_len 50): demuxed + trimmed_readthrough + filtered
+        let short_ins = random_seq(70, 55);
+        add_pair(
+            [&f1[..], &short_ins, &rc_r1p, adapter].concat(),
+            [&r1p[..], &rc(&short_ins), &rc(&f1), adapter].concat(),
+            'I',
+            0,
+        );
+
+        let params = PreprocessParams::default();
+        let (_, summary) = demux_to_evidence(
+            Box::new(std::io::Cursor::new(gz(&fq1))),
+            Box::new(std::io::Cursor::new(gz(&fq2))),
+            "S",
+            &tsv,
+            None,
+            &params,
+        )
+        .unwrap();
+        let s = summary.demux.stats;
+        assert!(s.is_consistent());
+        assert_eq!(s.input_pairs, 8);
+        assert_eq!(s.dropped_primer_dimer, 5, "all 5 same- and cross-target dimers: {s:?}");
+        assert_eq!(s.dropped_mismatched_primers, 1, "full-length chimera stays mismatched: {s:?}");
+        assert_eq!(s.demuxed_pairs, 2, "only quality-collapsed + valid short amplicon: {s:?}");
+        assert_eq!(s.trimmed_readthrough, 1, "only valid short amplicon counts as trimmed_readthrough: {s:?}");
+        assert_eq!(s.dropped_short, 1, "quality collapse stays dropped_short: {s:?}");
+        assert_eq!(s.filtered_pairs, 1);
     }
 }

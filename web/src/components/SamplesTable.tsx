@@ -1,18 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Columns3, Copy, Download, ScatterChart, X } from "lucide-react";
-import { median, naturalCompare, parseCallsBySample, type ParsedCallEntry } from "../lib/qc";
-import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
-import { readRunOutputText } from "../storage/opfs";
-import type { RunQcSummary, RunRecord, SampleFilterPreset, SampleQcRow } from "../types";
 import {
-  PairwiseBrushPlot,
-  SAMPLE_DEFAULT_PAIRS,
-  SAMPLE_LEGEND,
+  classifyRerunAction,
+  findContamSourcesForSample,
+  hasMeaningfulGenomes,
+  median,
+  naturalCompare,
+  parseCallsBySample,
+  type ParsedCallEntry,
+} from "../lib/qc";
+import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
+import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
+import type { PlotViewConfig } from "../lib/urlState";
+import { readRunOutputText } from "../storage/opfs";
+import type {
+  RerunAction,
+  RunQcSummary,
+  RunRecord,
+  SampleFilterPreset,
+  SampleQcRow,
+  SampleRole,
+} from "../types";
+import {
+  POOL_COLOR_VARS,
+  SAMPLE_PRESETS,
   buildSampleAxes,
-  samplePointColor,
   samplePointShape,
-} from "./PairwiseBrushPlot";
-import { sampleStatusPill } from "./PlateQcCard";
+} from "./charts/scales";
+import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
+import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
 import { SampleInspector } from "./SelectionInspector";
 
 // Cache parsed calls.tsv per run so inspecting rows is instant at 192+ samples
@@ -49,23 +65,11 @@ const FLAG_ABBREV: Record<string, string> = {
   neg_control: "NC",
   low_confidence: "LC",
   single_read_site: "SR",
+  damage: "DAM",
 };
 
 function shortFlagCode(flag: string): string {
   return FLAG_ABBREV[flag] ?? flag.slice(0, 3).toUpperCase();
-}
-
-function MiddleTruncate({ text }: { text: string }) {
-  if (text.length <= 26) return <span>{text}</span>;
-  const tailLen = 11;
-  const head = text.slice(0, text.length - tailLen);
-  const tail = text.slice(text.length - tailLen);
-  return (
-    <span className="mid-trunc">
-      <span className="mid-trunc-head">{head}</span>
-      <span className="mid-trunc-tail">{tail}</span>
-    </span>
-  );
 }
 
 interface OptionalCols {
@@ -75,11 +79,23 @@ interface OptionalCols {
   density: boolean;
 }
 
-const COLS_STORAGE_KEY = "twain-samples-cols-v1";
-const PLOTS_STORAGE_KEY = "twain-samples-plots-open-v1";
+const COLS_STORAGE_KEY = "twain-samples-cols-v2";
+const PLOTS_STORAGE_KEY = "twain-samples-plots-open-v2";
+const PLOT_HEIGHT_KEY = "twain-samples-plot-h-v1";
+
+function loadPlotHeight(): number {
+  if (typeof localStorage === "undefined") return 340;
+  try {
+    const n = Number(localStorage.getItem(PLOT_HEIGHT_KEY));
+    const maxH = typeof window !== "undefined" ? Math.min(560, Math.round(window.innerHeight * 0.58)) : 560;
+    return Number.isFinite(n) && n >= 240 ? Math.min(maxH, n) : Math.min(maxH, 340);
+  } catch {
+    return 340;
+  }
+}
 
 function loadOptionalCols(): OptionalCols {
-  const defaults: OptionalCols = { plateWell: true, genomes: true, moi: true, density: true };
+  const defaults: OptionalCols = { plateWell: true, genomes: false, moi: false, density: true };
   if (typeof localStorage === "undefined") return defaults;
   try {
     const raw = localStorage.getItem(COLS_STORAGE_KEY);
@@ -101,11 +117,14 @@ interface SamplesTableProps {
   brushedSamples: Set<string>;
   onChangeBrush: (next: Set<string>) => void;
   onCommitBrush?: (final: Set<string>) => void;
-  onSelectPoint?: (sample: string) => void;
+  plotConfig?: PlotViewConfig;
+  onChangePlotConfig?: (next: PlotViewConfig) => void;
   expandedSample: string | null;
   onExpandedSampleChange: (sample: string | null) => void;
   onJumpToLocus: (locus: string) => void;
   onExportSamples: (rows: SampleQcRow[], label?: string) => void;
+  onExportRerunList?: (rows: SampleQcRow[]) => void;
+  onChangeRole?: (sample: string, role: SampleRole) => void;
 }
 
 type SortKey =
@@ -151,13 +170,17 @@ export function SamplesTable({
   brushedSamples,
   onChangeBrush,
   onCommitBrush,
-  onSelectPoint,
+  plotConfig,
+  onChangePlotConfig,
   expandedSample,
   onExpandedSampleChange,
   onJumpToLocus,
   onExportSamples,
+  onExportRerunList,
+  onChangeRole,
 }: SamplesTableProps) {
   const [plateFilter, setPlateFilter] = useState<string>("all");
+  const [rerunBucket, setRerunBucket] = useState<RerunAction | "all">("all");
   const [sortKey, setSortKey] = useState<SortKey>("status");
   const [desc, setDesc] = useState(false);
   const [densityMode, setDensityMode] = useState<"compact" | "comfortable">(() =>
@@ -166,18 +189,62 @@ export function SamplesTable({
   const [optCols, setOptCols] = useState<OptionalCols>(loadOptionalCols);
   const [colsOpen, setColsOpen] = useState(false);
   const colsRef = useRef<HTMLDivElement>(null);
+  const tableBodyRef = useRef<HTMLTableSectionElement>(null);
+
+  const displayMap = useMemo(
+    () => buildSampleDisplayMap(qc.samples.map((s) => s.sample)),
+    [qc.samples]
+  );
 
   const [showPlots, setShowPlots] = useState<boolean>(() => {
     if (brushedSamples.size > 0) return true;
     try {
-      return localStorage.getItem(PLOTS_STORAGE_KEY) === "true";
+      const saved = localStorage.getItem(PLOTS_STORAGE_KEY);
+      if (saved !== null) return saved === "true";
     } catch {
-      return false;
+      // ignore
     }
+    return qc.samples.length >= 3;
   });
+  const [plotPaneHeight, setPlotPaneHeight] = useState<number>(loadPlotHeight);
+  const [hoveredSample, setHoveredSample] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sampleCalls, setSampleCalls] = useState<ParsedCallEntry[] | null>(null);
+  const [callsMapTick, setCallsMapTick] = useState(0);
   const [loadingCalls, setLoadingCalls] = useState(false);
+
+  // Reset rerun bucket when leaving review mode
+  useEffect(() => {
+    if (filter !== "review" && filter !== "pool-dropout") {
+      setRerunBucket("all");
+    }
+  }, [filter]);
+
+  const startResizePlot = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = plotPaneHeight;
+    const onMove = (ev: PointerEvent) => {
+      const maxH = Math.min(560, Math.round(window.innerHeight * 0.58));
+      const next = Math.max(220, Math.min(maxH, startH + (ev.clientY - startY)));
+      setPlotPaneHeight(next);
+    };
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      const maxH = Math.min(560, Math.round(window.innerHeight * 0.58));
+      const finalH = Math.max(240, Math.min(maxH, startH + (ev.clientY - startY)));
+      try {
+        localStorage.setItem(PLOT_HEIGHT_KEY, String(finalH));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
 
   const togglePlots = () => {
     setShowPlots((prev) => {
@@ -215,6 +282,26 @@ export function SamplesTable({
     return names.sort(naturalCompare);
   }, [qc.samples]);
 
+  const sampleColorOptions: ColorOption<SampleQcRow>[] = useMemo(() => {
+    const opts: ColorOption<SampleQcRow>[] = [buildSampleStatusColorOption()];
+    if (plates.length > 1) {
+      const plateIdx = new Map(plates.map((p, i) => [p, i]));
+      opts.push({
+        id: "plate",
+        label: "Plate",
+        getKey: (s) => s.plate || "Unmapped",
+        getLabel: (k) => k,
+        getColor: (k) =>
+          k === "Unmapped"
+            ? "var(--fg-3)"
+            : POOL_COLOR_VARS[(plateIdx.get(k) ?? 0) % POOL_COLOR_VARS.length]!,
+        getShape: samplePointShape,
+        order: [...plates, "Unmapped"],
+      });
+    }
+    return opts;
+  }, [plates]);
+
   const hasWells = useMemo(() => qc.samples.some((s) => Boolean(s.well)), [qc.samples]);
   const hasUnmapped = useMemo(
     () => hasWells && qc.samples.some((s) => !s.well),
@@ -224,20 +311,33 @@ export function SamplesTable({
     () => qc.samples.some((s) => typeof s.density === "number" && Number.isFinite(s.density)),
     [qc.samples]
   );
-  const poolDropoutCount = useMemo(
-    () => qc.samples.filter((s) => (s.poolDropouts?.length ?? 0) > 0).length,
+  const rerunCounts = useMemo(() => {
+    const counts: Record<RerunAction, number> = {
+      "re-prep": 0,
+      "re-pool": 0,
+      "pool-repeat": 0,
+      "re-extract": 0,
+      partial: 0,
+    };
+    let total = 0;
+    for (const s of qc.samples) {
+      const cls = classifyRerunAction(s, thresholds);
+      if (cls) {
+        counts[cls.action] += 1;
+        total += 1;
+      }
+    }
+    return { total, counts };
+  }, [qc.samples, thresholds]);
+
+  const controlsCount = useMemo(
+    () => qc.samples.filter((s) => s.role === "neg" || s.role === "pos").length,
     [qc.samples]
   );
-  const reviewCount = useMemo(
-    () =>
-      qc.samples.filter(
-        (s) =>
-          s.status === "fail" ||
-          s.status === "warn" ||
-          s.status === "neg-fail" ||
-          s.status === "pos-warn"
-      ).length,
-    [qc.samples]
+
+  const systemicPoolSet = useMemo(
+    () => new Set((qc.systemicPoolDropouts ?? []).map((d) => d.pool)),
+    [qc.systemicPoolDropouts]
   );
 
   // Load calls for selected sample (instant once calls.tsv is cached)
@@ -270,6 +370,7 @@ export function SamplesTable({
         const parsed = parseCallsBySample(text);
         setCachedCallsMap(cacheKey, parsed);
         if (!cancelled) {
+          setCallsMapTick((t) => t + 1);
           const entries = [...(parsed.get(expandedSample) ?? [])].sort(
             (a, b) => b.flags.length - a.flags.length || b.reads - a.reads
           );
@@ -286,6 +387,16 @@ export function SamplesTable({
       cancelled = true;
     };
   }, [expandedSample, run.id, run.updatedAt, run.outputs]);
+
+  // Compute likely contamination sources when inspecting a contaminated negative control
+  const contamSources = useMemo(() => {
+    if (!expandedSample) return [];
+    const target = qc.samples.find((s) => s.sample === expandedSample);
+    if (!target || target.status !== "neg-fail") return [];
+    const cached = getCachedCallsMap(`${run.id}:${run.updatedAt}`);
+    if (!cached) return [];
+    return findContamSourcesForSample(expandedSample, cached, qc.samples, 3);
+  }, [expandedSample, qc.samples, run.id, run.updatedAt, callsMapTick]);
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) setDesc((d) => !d);
@@ -313,12 +424,10 @@ export function SamplesTable({
       if (filter === "flagged") return s.flagCount > 0;
       if (filter === "controls") return s.role === "neg" || s.role === "pos";
       if (filter === "review") {
-        return (
-          s.status === "fail" ||
-          s.status === "warn" ||
-          s.status === "neg-fail" ||
-          s.status === "pos-warn"
-        );
+        const cls = classifyRerunAction(s, thresholds);
+        if (!cls) return false;
+        if (rerunBucket !== "all" && cls.action !== rerunBucket) return false;
+        return true;
       }
       if (filter === "pool-dropout") return (s.poolDropouts?.length ?? 0) > 0;
       if (filter === "unmapped") return !s.well;
@@ -329,7 +438,7 @@ export function SamplesTable({
     return [...list].sort((a, b) => {
       switch (sortKey) {
         case "sample":
-          return naturalCompare(a.sample, b.sample) * mul;
+          return naturalCompare(shortSampleName(displayMap, a.sample), shortSampleName(displayMap, b.sample)) * mul;
         case "plateWell": {
           const ap = `${a.plate ?? "zzz"} ${a.well ?? "zzz"}`;
           const bp = `${b.plate ?? "zzz"} ${b.well ?? "zzz"}`;
@@ -350,8 +459,8 @@ export function SamplesTable({
           return (a.medianDepth - b.medianDepth) * mul;
         case "genomes":
           return (
-            ((Number.isFinite(a.genomes) ? a.genomes : -1) -
-              (Number.isFinite(b.genomes) ? b.genomes : -1)) *
+            ((hasMeaningfulGenomes(a) ? a.genomes : -1) -
+              (hasMeaningfulGenomes(b) ? b.genomes : -1)) *
             mul
           );
         case "moi":
@@ -362,7 +471,7 @@ export function SamplesTable({
           return (a.flagCount - b.flagCount) * mul;
       }
     });
-  }, [qc.samples, brushedSamples, plateFilter, query, filter, sortKey, desc]);
+  }, [qc.samples, brushedSamples, plateFilter, query, filter, rerunBucket, thresholds, displayMap, sortKey, desc]);
 
   // Keyboard ↑/↓ (or j/k) stepping when inspector is open, Esc to close
   const selectedIdx = useMemo(
@@ -374,12 +483,22 @@ export function SamplesTable({
     [qc.samples, expandedSample]
   );
 
+  // Scroll selected row into view when selected from plot or keyboard
+  useEffect(() => {
+    if (!expandedSample || !tableBodyRef.current) return;
+    const row = tableBodyRef.current.querySelector<HTMLTableRowElement>(
+      `tr[data-sample="${CSS.escape(expandedSample)}"]`
+    );
+    row?.scrollIntoView({ block: "nearest" });
+  }, [expandedSample]);
+
   useEffect(() => {
     if (!expandedSample) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {
+        e.preventDefault();
         onExpandedSampleChange(null);
       } else if ((e.key === "ArrowDown" || e.key === "j") && filtered.length > 0) {
         e.preventDefault();
@@ -450,11 +569,19 @@ export function SamplesTable({
             </button>
             <button
               type="button"
-              aria-pressed={filter === "review"}
-              className={filter === "review" ? "active" : ""}
+              aria-pressed={filter === "review" || filter === "pool-dropout"}
+              className={filter === "review" || filter === "pool-dropout" ? "active" : ""}
               onClick={() => onFilterChange("review")}
             >
-              Review{reviewCount > 0 ? ` (${reviewCount})` : ""}
+              Re-run{rerunCounts.total > 0 ? ` (${rerunCounts.total})` : ""}
+            </button>
+            <button
+              type="button"
+              aria-pressed={filter === "controls"}
+              className={filter === "controls" ? "active" : ""}
+              onClick={() => onFilterChange("controls")}
+            >
+              Controls{controlsCount > 0 ? ` (${controlsCount})` : ""}
             </button>
             <button
               type="button"
@@ -464,24 +591,6 @@ export function SamplesTable({
             >
               Flagged
             </button>
-            <button
-              type="button"
-              aria-pressed={filter === "controls"}
-              className={filter === "controls" ? "active" : ""}
-              onClick={() => onFilterChange("controls")}
-            >
-              Controls
-            </button>
-            {poolDropoutCount > 0 && (
-              <button
-                type="button"
-                aria-pressed={filter === "pool-dropout"}
-                className={filter === "pool-dropout" ? "active" : ""}
-                onClick={() => onFilterChange("pool-dropout")}
-              >
-                Pool drop ({poolDropoutCount})
-              </button>
-            )}
             {hasUnmapped && (
               <button
                 type="button"
@@ -592,73 +701,201 @@ export function SamplesTable({
         </div>
       </div>
 
-      {/* Collapsible pairwise brush plot strip */}
-      {showPlots && (
-        <div className="card plot-strip">
-          <PairwiseBrushPlot
-            items={qc.samples}
-            getId={(s) => s.sample}
-            getLabel={(s) => s.sample}
-            getSublabel={(s) => sampleStatusPill(s).label}
-            getColor={samplePointColor}
-            getShape={samplePointShape}
-            axes={sampleAxes}
-            defaultPairs={SAMPLE_DEFAULT_PAIRS}
-            selectedIds={brushedSamples}
-            onChangeSelection={onChangeBrush}
-            onCommitSelection={onCommitBrush}
-            onPointClick={(s) => {
-              if (onSelectPoint) {
-                onSelectPoint(s.sample);
-              } else {
-                onExpandedSampleChange(s.sample);
-                onChangeBrush(new Set([s.sample]));
-              }
-            }}
-            legend={SAMPLE_LEGEND}
-            entityLabel="samples"
-            compact
-            renderSelectionSummary={(sel) => {
-              const medD = Math.round(median(sel.map((s) => s.medianDepth)));
-              const medL = Math.round(
-                median(sel.map((s) => (s.lociTotal > 0 ? (s.lociCalled / s.lociTotal) * 100 : 0)))
-              );
-              return `Table filtered · Median ${medD.toLocaleString()}× · ${medL}% loci`;
-            }}
-            onExportSelected={(sel) => onExportSamples(sel, "brushed")}
-          />
-        </div>
-      )}
-
-      {!showPlots && brushedSamples.size > 0 && (
-        <div className="brush-bar compact-bar">
-          <span className="pill brand">Brushed {brushedSamples.size} samples</span>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button type="button" className="btn sm" onClick={togglePlots}>
-              Edit brush
-            </button>
-            <button
-              type="button"
-              className="btn ghost sm"
-              onClick={() => {
-                const empty = new Set<string>();
-                onChangeBrush(empty);
-                onCommitBrush?.(empty);
-              }}
-            >
-              <X size={12} /> Clear
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Main full-height split region: single-scroll table + docked right Inspector */}
+      {/* Main full-height split region: [Plot Explorer + Table] on left, full-height Inspector on right */}
       <div className="data-region">
-        <div className="table-wrap fill">
+        <div className="data-left">
+          {showPlots && (
+            <>
+              <div className="card explorer-pane" style={{ height: plotPaneHeight }}>
+                <ScatterExplorer
+                  items={qc.samples}
+                  getId={(s) => s.sample}
+                  getLabel={(s) => shortSampleName(displayMap, s.sample)}
+                  getTooltipMeta={(s) => {
+                    const p = sampleStatusPill(s);
+                    return {
+                      statusLabel: p.label,
+                      statusCls: p.cls,
+                      reason: s.statusReason,
+                      extras: [
+                        ...(s.well ? [{ label: "Well", value: s.well }] : []),
+                        { label: "Loci", value: `${s.lociCalled} / ${s.lociTotal}` },
+                      ],
+                    };
+                  }}
+                  axes={sampleAxes}
+                  presets={SAMPLE_PRESETS}
+                  colorOptions={sampleColorOptions}
+                  plotConfig={plotConfig}
+                  onChangePlotConfig={onChangePlotConfig}
+                  selectedIds={brushedSamples}
+                  onChangeSelection={onChangeBrush}
+                  onCommitSelection={onCommitBrush}
+                  focusedId={expandedSample}
+                  onFocusItem={(s) => onExpandedSampleChange(s.sample)}
+                  hoveredId={hoveredSample}
+                  onHoverItem={setHoveredSample}
+                  entityLabel="samples"
+                  variant="explorer"
+                  renderSelectionSummary={(sel) => {
+                    const medD = Math.round(median(sel.map((s) => s.medianDepth)));
+                    const medL = Math.round(
+                      median(sel.map((s) => (s.lociTotal > 0 ? (s.lociCalled / s.lociTotal) * 100 : 0)))
+                    );
+                    return `Med ${medD.toLocaleString()}× · ${medL}% loci`;
+                  }}
+                  onExportSelected={(sel) => onExportSamples(sel, "brushed")}
+                />
+              </div>
+              <div
+                className="explorer-resize"
+                onPointerDown={startResizePlot}
+                title="Drag to resize plot height"
+                role="separator"
+                aria-orientation="horizontal"
+              />
+            </>
+          )}
+
+          {!showPlots && brushedSamples.size > 0 && (
+            <div className="brush-bar compact-bar">
+              <span className="pill brand">Selected {brushedSamples.size} samples</span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button type="button" className="btn sm" onClick={togglePlots}>
+                  Show plot
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => {
+                    const empty = new Set<string>();
+                    onChangeBrush(empty);
+                    onCommitBrush?.(empty);
+                  }}
+                >
+                  <X size={12} /> Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Contextual Re-run Pick List bar when filtering Re-run candidates */}
+          {(filter === "review" || filter === "pool-dropout") && rerunCounts.total > 0 && (
+            <div className="workflow-strip">
+              <div className="workflow-strip-left">
+                <button
+                  type="button"
+                  className={`wf-chip ${rerunBucket === "all" && filter === "review" ? "active" : ""}`}
+                  onClick={() => {
+                    setRerunBucket("all");
+                    if (filter !== "review") onFilterChange("review");
+                  }}
+                >
+                  All ({rerunCounts.total})
+                </button>
+                {rerunCounts.counts["re-prep"] > 0 && (
+                  <button
+                    type="button"
+                    className={`wf-chip ${rerunBucket === "re-prep" ? "active" : ""}`}
+                    onClick={() => {
+                      if (filter !== "review") onFilterChange("review");
+                      setRerunBucket((b) => (b === "re-prep" ? "all" : "re-prep"));
+                    }}
+                  >
+                    Re-prep ({rerunCounts.counts["re-prep"]})
+                  </button>
+                )}
+                {rerunCounts.counts["re-pool"] > 0 && (
+                  <button
+                    type="button"
+                    className={`wf-chip ${rerunBucket === "re-pool" ? "active" : ""}`}
+                    onClick={() => {
+                      if (filter !== "review") onFilterChange("review");
+                      setRerunBucket((b) => (b === "re-pool" ? "all" : "re-pool"));
+                    }}
+                  >
+                    Re-pool ({rerunCounts.counts["re-pool"]})
+                  </button>
+                )}
+                {rerunCounts.counts["pool-repeat"] > 0 && (
+                  <button
+                    type="button"
+                    className={`wf-chip ${rerunBucket === "pool-repeat" || filter === "pool-dropout" ? "active" : ""}`}
+                    onClick={() => {
+                      if (filter !== "review") onFilterChange("review");
+                      setRerunBucket((b) => (b === "pool-repeat" ? "all" : "pool-repeat"));
+                    }}
+                  >
+                    Pool repeat ({rerunCounts.counts["pool-repeat"]})
+                  </button>
+                )}
+                {rerunCounts.counts.partial > 0 && (
+                  <button
+                    type="button"
+                    className={`wf-chip ${rerunBucket === "partial" ? "active" : ""}`}
+                    onClick={() => {
+                      if (filter !== "review") onFilterChange("review");
+                      setRerunBucket((b) => (b === "partial" ? "all" : "partial"));
+                    }}
+                  >
+                    Partial ({rerunCounts.counts.partial})
+                  </button>
+                )}
+                {rerunCounts.counts["re-extract"] > 0 && (
+                  <button
+                    type="button"
+                    className={`wf-chip ${rerunBucket === "re-extract" ? "active" : ""}`}
+                    onClick={() => {
+                      if (filter !== "review") onFilterChange("review");
+                      setRerunBucket((b) => (b === "re-extract" ? "all" : "re-extract"));
+                    }}
+                  >
+                    Contam ({rerunCounts.counts["re-extract"]})
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={filtered.length === 0}
+                onClick={() =>
+                  onExportRerunList ? onExportRerunList(filtered) : onExportSamples(filtered, "rerun_list")
+                }
+              >
+                <Download size={12} /> Export Re-run List ({filtered.length})
+              </button>
+            </div>
+          )}
+
+          {/* Contextual Controls Triage strip */}
+          {filter === "controls" && controlsCount > 0 && (
+            <div className="workflow-strip">
+              <div className="workflow-strip-left" style={{ fontSize: 12, color: "var(--fg-2)" }}>
+                <span>
+                  {qc.negClean}/{qc.negTotal} negative controls clean
+                  {qc.posTotal > 0 ? ` · ${qc.posOk}/${qc.posTotal} positive controls OK` : ""}
+                </span>
+                <span style={{ color: "var(--fg-3)" }}>·</span>
+                <span style={{ color: "var(--fg-3)" }}>
+                  Click a contaminated negative to inspect matching source samples, or re-assign role in the Inspector.
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="table-wrap fill">
           <table className={`data-table ${densityMode}`}>
             <thead>
               <tr>
-                <th className="sortable" onClick={() => handleSort("sample")}>
+                <th
+                  className="sortable"
+                  onClick={() => handleSort("sample")}
+                  title={
+                    displayMap.strippedSummary
+                      ? `Shared prefix hidden: ${displayMap.strippedSummary}`
+                      : undefined
+                  }
+                >
                   Sample{renderSortIcon("sample")}
                 </th>
                 {showPlateWell && (
@@ -717,7 +954,7 @@ export function SamplesTable({
                 </th>
               </tr>
             </thead>
-            <tbody>
+            <tbody ref={tableBodyRef}>
               {filtered.length === 0 && (
                 <tr>
                   <td colSpan={colCount} style={{ textAlign: "center", color: "var(--fg-3)", padding: 28 }}>
@@ -729,30 +966,42 @@ export function SamplesTable({
                 const badge = sampleStatusPill(s);
                 const isSelected = expandedSample === s.sample;
                 const mRate = s.mergeRate ?? (s.inputPairs > 0 ? s.mergedPairs / s.inputPairs : 0);
-                const lociPct = s.lociTotal > 0 ? Math.min(100, Math.round((s.lociCalled / s.lociTotal) * 100)) : 0;
-                const barCls =
-                  s.role === "neg"
-                    ? s.status === "neg-fail"
-                      ? "err"
-                      : ""
-                    : lociPct < thresholds.sampleFailLociPct
-                      ? "err"
-                      : lociPct < thresholds.samplePassLociPct
-                        ? "warn"
-                        : "";
-                const sevCls =
-                  s.status === "fail" || s.status === "neg-fail"
-                    ? "sev-err"
-                    : s.status === "warn" || s.status === "pos-warn"
-                      ? "sev-warn"
-                      : "";
+                const lociFrac = s.lociTotal > 0 ? s.lociCalled / s.lociTotal : 0;
+                const lociPct =
+                  lociFrac < thresholds.samplePassLociPct / 100
+                    ? Math.floor(lociFrac * 100)
+                    : Math.min(100, Math.round(lociFrac * 100));
+                const shortName = shortSampleName(displayMap, s.sample);
+                // Single-encode status: only true anomalies (contamination) get loud pills;
+                // systemic pool dropouts and routine failures render quietly.
+                const isSystemicPoolDrop =
+                  s.status === "warn" &&
+                  Boolean(s.poolDropouts?.length) &&
+                  s.poolDropouts!.every((p) => systemicPoolSet.has(p));
+                const isHighSeverityPill =
+                  s.status === "neg-fail" || (s.severeFlagCount ?? 0) > 0;
+                const statusToneCls =
+                  isHighSeverityPill
+                    ? "pill err"
+                    : s.status === "pass" || s.status === "pos-ok"
+                      ? "status-txt ok"
+                      : s.status === "neg-ok"
+                        ? "status-txt muted"
+                        : isSystemicPoolDrop
+                          ? "status-txt muted"
+                          : s.status === "fail"
+                            ? "status-txt err"
+                            : "status-txt warn";
 
                 return (
                   <tr
                     key={s.sample}
-                    className={`clickable ${isSelected ? "row-selected" : ""} ${sevCls}`}
+                    data-sample={s.sample}
+                    className={`clickable ${isSelected ? "row-selected" : ""} ${hoveredSample === s.sample ? "row-hovered" : ""}`}
                     tabIndex={0}
                     aria-selected={isSelected}
+                    onMouseEnter={() => setHoveredSample(s.sample)}
+                    onMouseLeave={() => setHoveredSample((prev) => (prev === s.sample ? null : prev))}
                     onClick={() => onExpandedSampleChange(isSelected ? null : s.sample)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
@@ -763,11 +1012,11 @@ export function SamplesTable({
                   >
                     <td className="sample-id-cell" title={s.sample}>
                       <div className="sample-id-inner">
-                        <MiddleTruncate text={s.sample} />
+                        <span className="sample-id-text">{shortName}</span>
                         <button
                           type="button"
                           className="row-copy-btn"
-                          title="Copy sample ID"
+                          title="Copy full sample ID"
                           aria-label={`Copy ${s.sample}`}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -786,7 +1035,7 @@ export function SamplesTable({
                       </td>
                     )}
                     <td>
-                      <span className={`pill ${badge.cls}`} title={s.statusReason ?? badge.label}>
+                      <span className={statusToneCls} title={s.statusReason ?? badge.label}>
                         {badge.label}
                       </span>
                     </td>
@@ -804,7 +1053,10 @@ export function SamplesTable({
                       className="num"
                       style={{
                         color:
-                          mRate > 0 && mRate < thresholds.sampleLowMergePct / 100
+                          s.role !== "neg" &&
+                          s.status === "pass" &&
+                          mRate > 0 &&
+                          mRate < thresholds.sampleLowMergePct / 100
                             ? "var(--warn)"
                             : undefined,
                       }}
@@ -814,7 +1066,7 @@ export function SamplesTable({
                     <td className="num" title={`${s.lociCalled} / ${s.lociTotal} loci (${lociPct}%)`}>
                       <span className="micro-bar-cell">
                         <span className="micro-bar">
-                          <span className={`micro-bar-fill ${barCls}`} style={{ width: `${lociPct}%` }} />
+                          <span className="micro-bar-fill neutral" style={{ width: `${lociPct}%` }} />
                         </span>
                         <span className="micro-bar-val">{lociPct}%</span>
                       </span>
@@ -826,12 +1078,12 @@ export function SamplesTable({
                       <td
                         className="num"
                         title={
-                          s.genomes > 0 && Number.isFinite(s.genomes)
+                          hasMeaningfulGenomes(s)
                             ? `${Math.round(s.genomes).toLocaleString()} estimated template genomes`
                             : undefined
                         }
                       >
-                        {s.genomes > 0 && Number.isFinite(s.genomes) ? fmtCount(s.genomes) : "—"}
+                        {hasMeaningfulGenomes(s) ? fmtCount(s.genomes) : "—"}
                       </td>
                     )}
                     {showMoi && <td className="num">{s.role === "neg" ? "—" : s.moi || "—"}</td>}
@@ -852,13 +1104,13 @@ export function SamplesTable({
                       {s.flagCount > 0 ? (
                         <span className="flag-badges">
                           <span className="flag-count">{s.flagCount}</span>
-                          {s.flagTypes.slice(0, 3).map((ft) => (
+                          {s.flagTypes.slice(0, 2).map((ft) => (
                             <span key={ft} className="flag-code">
                               {shortFlagCode(ft)}
                             </span>
                           ))}
-                          {s.flagTypes.length > 3 && (
-                            <span className="flag-more">+{s.flagTypes.length - 3}</span>
+                          {s.flagTypes.length > 2 && (
+                            <span className="flag-more">+{s.flagTypes.length - 2}</span>
                           )}
                         </span>
                       ) : (
@@ -871,8 +1123,9 @@ export function SamplesTable({
             </tbody>
           </table>
         </div>
+        </div>
 
-        {/* Docked right-hand Inspector (or slide-over drawer below 1280px) */}
+        {/* Docked full-height right-hand Inspector (spans both plot and table) */}
         {selectedSampleObj && (
           <>
             <div
@@ -884,6 +1137,8 @@ export function SamplesTable({
               sample={selectedSampleObj}
               calls={sampleCalls}
               loadingCalls={loadingCalls}
+              contamSources={contamSources}
+              displayMap={displayMap}
               thresholds={thresholds}
               positionLabel={
                 selectedIdx >= 0 ? `${selectedIdx + 1} / ${filtered.length}` : undefined
@@ -900,6 +1155,8 @@ export function SamplesTable({
               }
               onClose={() => onExpandedSampleChange(null)}
               onJumpToLocus={onJumpToLocus}
+              onInspectSample={(s) => onExpandedSampleChange(s)}
+              onChangeRole={onChangeRole}
             />
           </>
         )}

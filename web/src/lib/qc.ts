@@ -13,10 +13,237 @@ import type {
   PoolCoverageEntry,
   PoolQcRow,
   QcVerdictReason,
+  RerunAction,
   RunQcSummary,
   SampleMeta,
   SampleQcRow,
+  SpeciesMarkerHit,
+  SystemicPoolDropout,
 } from "../types";
+
+const SPECIES_MARKER_RE = /^(?:PvP01|PmUG01|PocGH01|Pow|PKNH|Pcy|Pmal|Pova|Pviv|Pkno)[_-]/i;
+
+/**
+ * Identifies non-P. falciparum species markers (Pv, Pm, Po, Pk) that are expected to have
+ * 0% coverage in Pf-only clinical samples and should not trigger Pf locus dropout alarms.
+ */
+export function isSpeciesMarkerLocus(locus: string, pool?: string): boolean {
+  if (SPECIES_MARKER_RE.test(locus)) return true;
+  if (pool && /\bspec(?:ies)?\b/i.test(pool)) return true;
+  return false;
+}
+
+/**
+ * Returns true only when `genomes` carries meaningful signal (not the caller's low-read floor
+ * on empty negatives or near-zero read samples).
+ */
+export function hasMeaningfulGenomes(s: SampleQcRow): boolean {
+  return (
+    s.role !== "neg" &&
+    Number.isFinite(s.genomes) &&
+    s.genomes > 0 &&
+    s.lociCalled >= 5 &&
+    s.mergedPairs >= 50
+  );
+}
+
+export interface RerunClassification {
+  action: RerunAction;
+  label: string;
+  detail: string;
+}
+
+/**
+ * Categorizes a non-passing clinical sample by recommended wet-lab remediation action.
+ */
+export function classifyRerunAction(
+  s: SampleQcRow,
+  rawThresholds?: Partial<QcThresholds> | null
+): RerunClassification | null {
+  if (s.role !== "sample") return null;
+  if (s.status !== "fail" && s.status !== "warn") return null;
+  const t = normalizeQcThresholds(rawThresholds ?? DEFAULT_QC_THRESHOLDS);
+  const lociFrac = s.lociTotal > 0 ? s.lociCalled / s.lociTotal : 0;
+  const failLoci = lociFrac < t.sampleFailLociPct / 100;
+  const failDepth = s.medianDepth < t.sampleMinDepth;
+
+  if ((s.severeFlagCount ?? 0) > 0) {
+    return {
+      action: "re-extract",
+      label: "Check contam",
+      detail: `${s.severeFlagCount} plate-match contamination flag${s.severeFlagCount === 1 ? "" : "s"}`,
+    };
+  }
+  if (s.status === "fail") {
+    if (!failLoci && failDepth) {
+      return {
+        action: "re-pool",
+        label: "Re-pool / more reads",
+        detail: `${s.medianDepth}× depth (<${t.sampleMinDepth}×), loci present`,
+      };
+    }
+    return {
+      action: "re-prep",
+      label: "Re-prep / PCR",
+      detail: `${Math.floor(lociFrac * 100)}% loci, ${s.medianDepth}× depth`,
+    };
+  }
+  if (s.poolDropouts && s.poolDropouts.length > 0) {
+    return {
+      action: "pool-repeat",
+      label: `Repeat ${s.poolDropouts.join("+")}`,
+      detail: `Pool ${s.poolDropouts.join(", ")} absent while other pool succeeded`,
+    };
+  }
+  return {
+    action: "partial",
+    label: "Partial loci",
+    detail: `${Math.floor(lociFrac * 100)}% loci (${s.lociCalled}/${s.lociTotal})`,
+  };
+}
+
+export interface DepthSkewSummary {
+  p10: number;
+  p90: number;
+  ratio: number;
+  top10ReadSharePct: number;
+  sampleCount: number;
+}
+
+/**
+ * Quantifies library pooling / normalization skew across clinical samples with reads.
+ */
+export function computeDepthSkew(samples: readonly SampleQcRow[]): DepthSkewSummary | null {
+  const clinical = samples.filter((s) => s.role === "sample" && s.medianDepth > 0);
+  if (clinical.length < 10) return null;
+  const depths = clinical.map((s) => s.medianDepth).sort((a, b) => a - b);
+  const p10 = depths[Math.floor(depths.length * 0.1)] ?? 0;
+  const p90 = depths[Math.min(depths.length - 1, Math.floor(depths.length * 0.9))] ?? 0;
+  const ratio = p90 / Math.max(1, p10);
+
+  const pairs = clinical.map((s) => s.mergedPairs).sort((a, b) => b - a);
+  const totalPairs = pairs.reduce((a, b) => a + b, 0);
+  const topN = Math.max(1, Math.ceil(pairs.length * 0.1));
+  const topPairs = pairs.slice(0, topN).reduce((a, b) => a + b, 0);
+  const top10ReadSharePct = totalPairs > 0 ? Math.round((topPairs / totalPairs) * 100) : 0;
+
+  return { p10, p90, ratio, top10ReadSharePct, sampleCount: clinical.length };
+}
+
+export interface ContamSourceMatch {
+  sample: string;
+  sharedAlleles: number;
+  targetAlleles: number;
+  overlapPct: number;
+  medianDepth: number;
+}
+
+/**
+ * Finds the top non-negative samples sharing exact called `(locus, seq)` haplotypes
+ * with a contaminated negative control (for rapid splash-over / sample-swap triage).
+ */
+export function findContamSourcesForSample(
+  targetSample: string,
+  callsBySample: Map<string, ParsedCallEntry[]>,
+  samples: readonly SampleQcRow[],
+  limit = 3
+): ContamSourceMatch[] {
+  const targetCalls = callsBySample.get(targetSample);
+  if (!targetCalls || targetCalls.length === 0) return [];
+  const targetKeys = new Set<string>();
+  for (const c of targetCalls) {
+    if (c.locus && c.seq) targetKeys.add(`${c.locus}\t${c.seq}`);
+  }
+  if (targetKeys.size === 0) return [];
+
+  const matches: ContamSourceMatch[] = [];
+  for (const s of samples) {
+    if (s.sample === targetSample || s.role === "neg") continue;
+    const sc = callsBySample.get(s.sample);
+    if (!sc || sc.length === 0) continue;
+    let shared = 0;
+    const seen = new Set<string>();
+    for (const c of sc) {
+      const k = `${c.locus}\t${c.seq}`;
+      if (targetKeys.has(k) && !seen.has(k)) {
+        seen.add(k);
+        shared += 1;
+      }
+    }
+    if (shared > 0) {
+      matches.push({
+        sample: s.sample,
+        sharedAlleles: shared,
+        targetAlleles: targetKeys.size,
+        overlapPct: Math.round((shared / targetKeys.size) * 100),
+        medianDepth: s.medianDepth,
+      });
+    }
+  }
+  matches.sort((a, b) => b.sharedAlleles - a.sharedAlleles || b.medianDepth - a.medianDepth);
+  return matches.slice(0, limit);
+}
+
+/**
+ * Filters raw `calls.tsv` to analysis-ready clinical calls (excluding controls,
+ * non-passing samples, and artifact-flagged alleles).
+ */
+export function buildCleanCallsTsv(
+  callsTsv: string,
+  qc: RunQcSummary,
+  opts?: { includeWarn?: boolean }
+): {
+  tsv: string;
+  sampleCount: number;
+  callCount: number;
+  droppedFlaggedCalls: number;
+} {
+  const allowedSamples = new Set<string>();
+  for (const s of qc.samples) {
+    if (s.role !== "sample") continue;
+    if (s.status === "pass" || (opts?.includeWarn && s.status === "warn")) {
+      allowedSamples.add(s.sample);
+    }
+  }
+
+  const lines = callsTsv.split(/\r?\n/);
+  if (lines.length === 0) {
+    return { tsv: "", sampleCount: 0, callCount: 0, droppedFlaggedCalls: 0 };
+  }
+  const header = lines[0]!;
+  const idx = parseCallsHeader(header);
+  const out: string[] = [header];
+  const includedSamples = new Set<string>();
+  let droppedFlaggedCalls = 0;
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const c = line.split("\t");
+    const sample = c[idx.iSample >= 0 ? idx.iSample : 0] ?? "";
+    if (!allowedSamples.has(sample)) continue;
+    const rawFlags = (idx.iFlags >= 0 ? c[idx.iFlags] : c[c.length - 1]) ?? "";
+    const hasFlags = rawFlags
+      .split(";")
+      .some((f) => {
+        const t = f.trim();
+        return t.length > 0 && t !== "NA";
+      });
+    if (hasFlags) {
+      droppedFlaggedCalls += 1;
+      continue;
+    }
+    includedSamples.add(sample);
+    out.push(line);
+  }
+
+  return {
+    tsv: out.join("\n") + "\n",
+    sampleCount: includedSamples.size,
+    callCount: out.length - 1,
+    droppedFlaggedCalls,
+  };
+}
 
 export function median(nums: number[]): number {
   if (nums.length === 0) return 0;
@@ -158,12 +385,31 @@ export function extractCallsForSample(callsTsv: string, targetSample: string): P
  */
 export function reapplyQcThresholds(
   qc: RunQcSummary,
-  rawThresholds?: Partial<QcThresholds> | null
+  rawThresholds?: Partial<QcThresholds> | null,
+  sampleMeta?: Record<string, SampleMeta>,
+  negativePatterns?: string[]
 ): RunQcSummary {
   const t = normalizeQcThresholds(rawThresholds ?? DEFAULT_QC_THRESHOLDS);
 
+  // Resolve effective sample roles (explicit sampleMeta override > stored role > improved auto-detection)
+  const resolvedRoles = new Map<string, { role: SampleQcRow["role"]; strain?: string }>();
+  for (const s of qc.samples) {
+    const meta = sampleMeta?.[s.sample];
+    if (meta?.role) {
+      resolvedRoles.set(s.sample, { role: meta.role, strain: meta.strain ?? s.strain });
+    } else if (s.role === "sample") {
+      const det = detectRoleFromName(s.sample, negativePatterns);
+      resolvedRoles.set(s.sample, {
+        role: det.role,
+        strain: det.strain ?? s.strain,
+      });
+    } else {
+      resolvedRoles.set(s.sample, { role: s.role, strain: s.strain });
+    }
+  }
+
   const nonNegMergedPairs = qc.samples
-    .filter((s) => s.role !== "neg" && s.mergedPairs > 0)
+    .filter((s) => (resolvedRoles.get(s.sample)?.role ?? s.role) !== "neg" && s.mergedPairs > 0)
     .map((s) => s.mergedPairs);
   const medianSampleMerged = median(nonNegMergedPairs);
   const negPairThreshold =
@@ -184,7 +430,8 @@ export function reapplyQcThresholds(
   let posOk = 0;
 
   const passingClinicalNames = new Set<string>();
-  const contaminatedNegs: string[] = [];
+  const allClinicalNames = new Set<string>();
+  const contaminatedNegs: SampleQcRow[] = [];
   const lowPosControls: string[] = [];
   const poolDropoutCountsByPool = new Map<string, number>();
   const samplesWithPoolDropout: string[] = [];
@@ -196,7 +443,12 @@ export function reapplyQcThresholds(
   const poolDropFrac = t.poolDropoutMaxPct / 100;
   const poolActiveFrac = t.poolActiveMinPct / 100;
 
-  const evaluatedSamples: SampleQcRow[] = qc.samples.map((s) => {
+  const evaluatedSamples: SampleQcRow[] = qc.samples.map((raw) => {
+    const resolved = resolvedRoles.get(raw.sample);
+    const s: SampleQcRow = resolved
+      ? { ...raw, role: resolved.role, strain: resolved.strain }
+      : raw;
+
     // Re-evaluate single-pool dropout from stored poolCoverage
     const poolDropouts: string[] = [];
     if (s.role !== "neg" && s.poolCoverage) {
@@ -215,9 +467,16 @@ export function reapplyQcThresholds(
         }
       }
     }
+    if (poolDropouts.length > 0) {
+      samplesWithPoolDropout.push(s.sample);
+    }
 
     const locusFrac = s.lociTotal > 0 ? s.lociCalled / s.lociTotal : 0;
-    const locusPct = Math.round(locusFrac * 100);
+    // Floor below pass threshold so 79.9% (171/214) never displays as "Partial (80%)"
+    const locusPct =
+      locusFrac < passLociFrac
+        ? Math.floor(locusFrac * 100)
+        : Math.min(100, Math.round(locusFrac * 100));
     const severeCount =
       typeof s.severeFlagCount === "number"
         ? s.severeFlagCount
@@ -238,7 +497,7 @@ export function reapplyQcThresholds(
         status = "neg-fail";
         statusLabel = "Neg Contam";
         statusReason = `Contaminated negative (${s.lociCalled} loci, ${s.mergedPairs.toLocaleString()} merged pairs; limit ≤${t.negMaxLoci} loci & <${negPairThreshold} pairs)`;
-        contaminatedNegs.push(s.sample);
+        contaminatedNegs.push(s);
       }
     } else if (s.role === "pos") {
       posTotal += 1;
@@ -262,6 +521,7 @@ export function reapplyQcThresholds(
     } else {
       nonNegSamples += 1;
       clinicalTotal += 1;
+      allClinicalNames.add(s.sample);
 
       const failLoci = locusFrac < failLociFrac;
       const failDepth = s.medianDepth < t.sampleMinDepth;
@@ -282,7 +542,6 @@ export function reapplyQcThresholds(
         status = "warn";
         statusLabel = "Pool dropout";
         statusReason = `Pool ${poolDropouts.join(", ")} <${t.poolDropoutMaxPct}% covered while other pools succeeded (${locusPct}% total loci)`;
-        samplesWithPoolDropout.push(s.sample);
       } else if (severeCount > 0) {
         status = "warn";
         statusLabel = "Contam flag";
@@ -314,17 +573,55 @@ export function reapplyQcThresholds(
     };
   });
 
-  // Re-evaluate loci against newly passing clinical samples & thresholds
+  // Detect run-wide systemic pool dropouts (>=50% of non-neg samples and >=5 samples)
+  const systemicPoolDropouts: SystemicPoolDropout[] = [];
+  if (nonNegSamples >= 5) {
+    for (const [pool, count] of [...poolDropoutCountsByPool.entries()].sort((a, b) => b[1] - a[1])) {
+      if (count >= 5 && count >= Math.ceil(nonNegSamples * 0.5)) {
+        systemicPoolDropouts.push({ pool, count, total: nonNegSamples });
+      }
+    }
+  }
+
+  // Re-evaluate loci with ONE consistent denominator for both Coverage % and Dropouts.
+  // Use passing clinical samples only when passing cohort is representative (>=25% of clinical,
+  // or >=3 in small runs with <12 clinical samples); otherwise evaluate over all clinical samples.
   const passingTotal = passingClinicalNames.size;
+  const usePassingScope =
+    clinicalTotal > 0 &&
+    (clinicalTotal < 12 ? passingTotal >= 3 : passingTotal >= Math.max(10, Math.round(clinicalTotal * 0.25)));
+
+  const speciesHits: SpeciesMarkerHit[] = [];
+
   const evaluatedLoci: LocusQcRow[] = qc.loci.map((l) => {
+    const speciesMarker = l.isSpeciesMarker ?? isSpeciesMarkerLocus(l.locus, l.pool);
     let passingCovered = l.passingCovered ?? l.samplesCovered;
     let passingDropoutPct = l.passingDropoutPct ?? l.dropoutPct;
     let effectivePassingTotal = l.passingTotal ?? 0;
 
+    let effectiveCovered = l.samplesCovered;
+    let effectiveTotal = Math.max(1, l.totalSamples);
+    let effectiveDropouts = Math.max(0, effectiveTotal - effectiveCovered);
+    let effectiveScope: "passing" | "clinical" = "clinical";
+
     if (Array.isArray(l.droppedSamples)) {
+      const droppedSet = new Set(l.droppedSamples);
       effectivePassingTotal = passingTotal;
+
+      // Clinical-only counts (consistent with role overrides)
+      if (allClinicalNames.size > 0) {
+        let clinCov = 0;
+        let clinDrop = 0;
+        for (const sName of allClinicalNames) {
+          if (droppedSet.has(sName)) clinDrop += 1;
+          else clinCov += 1;
+        }
+        effectiveCovered = clinCov;
+        effectiveTotal = allClinicalNames.size;
+        effectiveDropouts = clinDrop;
+      }
+
       if (passingTotal > 0) {
-        const droppedSet = new Set(l.droppedSamples);
         let cov = 0;
         for (const sName of passingClinicalNames) {
           if (!droppedSet.has(sName)) cov += 1;
@@ -335,10 +632,46 @@ export function reapplyQcThresholds(
         passingCovered = 0;
         passingDropoutPct = l.dropoutPct;
       }
+
+      if (usePassingScope) {
+        effectiveCovered = passingCovered;
+        effectiveTotal = passingTotal;
+        effectiveDropouts = Math.max(0, passingTotal - passingCovered);
+        effectiveScope = "passing";
+      }
     }
 
-    const effDropout = effectivePassingTotal >= 3 ? passingDropoutPct : l.dropoutPct;
+    const effDropout =
+      effectiveTotal > 0 ? Math.round((effectiveDropouts / effectiveTotal) * 100) : l.dropoutPct;
     const med = l.medianDepth;
+
+    if (speciesMarker) {
+      if (l.samplesCovered > 0) {
+        speciesHits.push({
+          locus: l.locus,
+          samplesCovered: l.samplesCovered,
+          medianDepth: med,
+        });
+      }
+      return {
+        ...l,
+        isSpeciesMarker: true,
+        passingCovered,
+        passingTotal: effectivePassingTotal,
+        passingDropoutPct,
+        effectiveCovered,
+        effectiveTotal,
+        effectiveDropouts,
+        effectiveScope,
+        status: "healthy",
+        statusLabel: l.samplesCovered > 0 ? `Species (${l.samplesCovered})` : "Species",
+        statusReason:
+          l.samplesCovered > 0
+            ? `Non-Pf species marker detected in ${l.samplesCovered} sample${l.samplesCovered === 1 ? "" : "s"} (${med}× med depth)`
+            : "Non-Pf species marker (0% expected in Pf-only samples)",
+      };
+    }
+
     const highDrop = effDropout > t.locusLowDropoutPct;
     const veryLowDepth = med < t.locusLowDepth;
     const modDrop = effDropout > t.locusWarnDropoutPct;
@@ -346,62 +679,69 @@ export function reapplyQcThresholds(
 
     let status: LocusQcRow["status"] = "healthy";
     let statusLabel = "Healthy";
-    let statusReason = `${100 - effDropout}% covered, ${med}× median called depth`;
+    let statusReason = `${100 - effDropout}% covered (${effectiveCovered}/${effectiveTotal}), ${med}× median called depth`;
 
     if (highDrop || veryLowDepth) {
       status = "low";
       if (highDrop && veryLowDepth) {
         statusLabel = "Low cov & depth";
-        statusReason = `${effDropout}% dropout (>${t.locusLowDropoutPct}%) and ${med}× median called depth (<${t.locusLowDepth}×)`;
+        statusReason = `${effDropout}% dropout (>${t.locusLowDropoutPct}%) and ${med}× median depth (<${t.locusLowDepth}×)`;
       } else if (highDrop) {
-        statusLabel = `High dropout (${effDropout}%)`;
-        statusReason = `${effDropout}% dropout (>${t.locusLowDropoutPct}% threshold) at ${med}× median called depth`;
+        statusLabel = "Low coverage";
+        statusReason = `${effDropout}% dropout (>${t.locusLowDropoutPct}% threshold) at ${med}× median depth`;
       } else {
-        statusLabel = `Low depth (${med}×)`;
-        statusReason = `${med}× median called depth (<${t.locusLowDepth}× threshold); ${100 - effDropout}% covered`;
+        statusLabel = "Low depth";
+        statusReason = `${med}× median depth (<${t.locusLowDepth}× threshold); ${100 - effDropout}% covered`;
       }
     } else if (modDrop || lowDepth) {
       status = "warn";
       if (modDrop && lowDepth) {
-        statusLabel = "Dropout & depth";
-        statusReason = `${effDropout}% dropout (>${t.locusWarnDropoutPct}%) and ${med}× median called depth (<${t.locusWarnDepth}×)`;
+        statusLabel = "Low cov & depth";
+        statusReason = `${effDropout}% dropout (>${t.locusWarnDropoutPct}%) and ${med}× median depth (<${t.locusWarnDepth}×)`;
       } else if (modDrop) {
-        statusLabel = `${effDropout}% dropout`;
-        statusReason = `${effDropout}% dropout (>${t.locusWarnDropoutPct}% threshold) at ${med}× median called depth`;
+        statusLabel = "Low coverage";
+        statusReason = `${effDropout}% dropout (>${t.locusWarnDropoutPct}% threshold) at ${med}× median depth`;
       } else {
-        statusLabel = `Low depth (${med}×)`;
-        statusReason = `${med}× median called depth (<${t.locusWarnDepth}× threshold); ${100 - effDropout}% covered`;
+        statusLabel = "Low depth";
+        statusReason = `${med}× median depth (<${t.locusWarnDepth}× threshold); ${100 - effDropout}% covered`;
       }
     }
 
     return {
       ...l,
+      isSpeciesMarker: false,
       passingCovered,
       passingTotal: effectivePassingTotal,
       passingDropoutPct,
+      effectiveCovered,
+      effectiveTotal,
+      effectiveDropouts,
+      effectiveScope,
       status,
       statusLabel,
       statusReason,
     };
   });
 
-  // Re-evaluate pool summaries
+  // Re-evaluate pool summaries (excluding pure species-marker-only pools from failure stats)
   const poolNameSet = new Set<string>(
     qc.pools && qc.pools.length > 0
       ? qc.pools.map((p) => p.pool)
       : evaluatedLoci.map((l) => l.pool).filter((p) => p && p !== "—")
   );
   const pools: PoolQcRow[] = [...poolNameSet].sort(naturalCompare).map((pool) => {
-    const pLoci = evaluatedLoci.filter((l) => l.pool === pool);
+    const allPoolLoci = evaluatedLoci.filter((l) => l.pool === pool);
+    const nonSpeciesLoci = allPoolLoci.filter((l) => !l.isSpeciesMarker);
+    const statLoci = nonSpeciesLoci.length > 0 ? nonSpeciesLoci : allPoolLoci;
     return {
       pool,
-      lociCount: pLoci.length,
-      medianDepth: Math.round(median(pLoci.map((l) => l.medianDepth))),
+      lociCount: allPoolLoci.length,
+      medianDepth: Math.round(median(statLoci.map((l) => l.medianDepth))),
       medianDropoutPct: Math.round(
         median(
-          pLoci.map((l) =>
-            l.passingTotal && l.passingTotal >= 3 && typeof l.passingDropoutPct === "number"
-              ? l.passingDropoutPct
+          statLoci.map((l) =>
+            l.effectiveTotal && l.effectiveTotal > 0 && typeof l.effectiveDropouts === "number"
+              ? Math.round((l.effectiveDropouts / l.effectiveTotal) * 100)
               : l.dropoutPct
           )
         )
@@ -418,39 +758,23 @@ export function reapplyQcThresholds(
         ? (passedSamples / nonNegSamples) * 100
         : 100;
 
-  // Build self-explaining verdict reasons
+  // Build concise, causally ordered verdict reasons (no raw 45-char sample names in header chips)
   const reasons: QcVerdictReason[] = [];
 
   if (contaminatedNegs.length > 0) {
-    const preview = contaminatedNegs.slice(0, 3).join(", ");
-    const more = contaminatedNegs.length > 3 ? ` +${contaminatedNegs.length - 3} more` : "";
+    const majorCount = contaminatedNegs.filter((s) => s.lociCalled >= 10 || s.mergedPairs >= 500).length;
+    const traceCount = contaminatedNegs.length - majorCount;
+    const detail =
+      majorCount > 0 && traceCount > 0
+        ? ` (${majorCount} major, ${traceCount} trace)`
+        : majorCount > 0
+          ? ` (${majorCount} major)`
+          : traceCount > 0
+            ? ` (trace spillover)`
+            : "";
     reasons.push({
       severity: "fail",
-      text: `${contaminatedNegs.length}/${negTotal} negative control${negTotal === 1 ? "" : "s"} contaminated (${preview}${more})`,
-      target: { tab: "samples", filter: "controls" },
-    });
-  }
-
-  if (clinicalTotal > 0 && clinicalPassRate < t.runPassRateFailPct) {
-    reasons.push({
-      severity: "fail",
-      text: `Sample pass rate ${clinicalPassRate.toFixed(1)}% (${clinicalPassed}/${clinicalTotal} below ${t.runPassRateFailPct}% target)`,
-      target: { tab: "samples", filter: "review" },
-    });
-  } else if (clinicalTotal > 0 && clinicalPassRate < t.runPassRateWarnPct) {
-    reasons.push({
-      severity: "warn",
-      text: `Sample pass rate ${clinicalPassRate.toFixed(1)}% (${clinicalPassed}/${clinicalTotal} below ${t.runPassRateWarnPct}% target)`,
-      target: { tab: "samples", filter: "review" },
-    });
-  }
-
-  if (lowPosControls.length > 0) {
-    const preview = lowPosControls.slice(0, 2).join(", ");
-    const more = lowPosControls.length > 2 ? ` +${lowPosControls.length - 2}` : "";
-    reasons.push({
-      severity: "warn",
-      text: `${lowPosControls.length}/${posTotal} positive control${posTotal === 1 ? "" : "s"} below target (${preview}${more})`,
+      text: `${contaminatedNegs.length}/${negTotal} negative control${negTotal === 1 ? "" : "s"} contaminated${detail}`,
       target: { tab: "samples", filter: "controls" },
     });
   }
@@ -464,6 +788,31 @@ export function reapplyQcThresholds(
       severity: "warn",
       text: `Single-pool dropout in ${samplesWithPoolDropout.length} sample${samplesWithPoolDropout.length === 1 ? "" : "s"}: ${affectedPools}`,
       target: { tab: "samples", filter: "pool-dropout" },
+    });
+  }
+
+  if (clinicalTotal > 0 && clinicalPassRate < t.runPassRateFailPct) {
+    const causedByPool = systemicPoolDropouts.length > 0
+      ? ` — driven by ${systemicPoolDropouts.map((d) => d.pool).join("+")} dropout`
+      : "";
+    reasons.push({
+      severity: "fail",
+      text: `Sample pass rate ${clinicalPassRate.toFixed(1)}% (${clinicalPassed}/${clinicalTotal} below ${t.runPassRateFailPct}% target)${causedByPool}`,
+      target: { tab: "samples", filter: "review" },
+    });
+  } else if (clinicalTotal > 0 && clinicalPassRate < t.runPassRateWarnPct) {
+    reasons.push({
+      severity: "warn",
+      text: `Sample pass rate ${clinicalPassRate.toFixed(1)}% (${clinicalPassed}/${clinicalTotal} below ${t.runPassRateWarnPct}% target)`,
+      target: { tab: "samples", filter: "review" },
+    });
+  }
+
+  if (lowPosControls.length > 0) {
+    reasons.push({
+      severity: "warn",
+      text: `${lowPosControls.length}/${posTotal} positive control${posTotal === 1 ? "" : "s"} below target`,
+      target: { tab: "samples", filter: "controls" },
     });
   }
 
@@ -530,6 +879,8 @@ export function reapplyQcThresholds(
     posOk,
     verdict,
     reasons,
+    systemicPoolDropouts,
+    speciesHits,
     pools,
     samples: evaluatedSamples,
     loci: evaluatedLoci,
@@ -670,6 +1021,7 @@ export function computeRunQc(args: {
     input: 0,
     kept: 0,
     noPrimer: 0,
+    primerDimers: 0,
     primerMismatch: 0,
     shortOrPhix: 0,
     lowQuality: 0,
@@ -680,6 +1032,7 @@ export function computeRunQc(args: {
     funnel.input += d.input_pairs;
     funnel.kept += d.pairs_merged + d.pairs_joined;
     funnel.noPrimer += d.dropped_no_fwd_primer + d.dropped_no_rev_primer;
+    funnel.primerDimers += d.dropped_primer_dimer;
     funnel.primerMismatch += d.dropped_mismatched_primers + d.dropped_ambiguous_primer;
     funnel.shortOrPhix += d.dropped_short + d.dropped_phix;
     funnel.lowQuality += d.pairs_dropped_ee + d.pairs_dropped_n;
@@ -871,5 +1224,5 @@ export function computeRunQc(args: {
     loci: rawLoci,
   };
 
-  return reapplyQcThresholds(baseSummary, thresholds);
+  return reapplyQcThresholds(baseSummary, thresholds, sampleMeta, negativePatterns);
 }

@@ -1,4 +1,4 @@
-import type { MatchedFastqPair, SampleRole } from "../types";
+import type { FastqInput, MatchedFastqPair, RemoteFastqFile, SampleRole } from "../types";
 
 const FASTQ_EXT = /\.(fastq|fq)(\.gz)?$/i;
 const POSITIVE_PATTERNS: Array<{ re: RegExp; strain: string }> = [
@@ -7,15 +7,20 @@ const POSITIVE_PATTERNS: Array<{ re: RegExp; strain: string }> = [
   { re: /(^|[^a-z0-9])hb3([^a-z0-9]|$)/i, strain: "HB3" },
   { re: /(^|[^a-z0-9])nf54([^a-z0-9]|$)/i, strain: "NF54" },
   { re: /(^|[^a-z0-9])w2([^a-z0-9]|$)/i, strain: "W2" },
-  { re: /(^|[^a-z0-9])pos(ctrl|_?control)?([^a-z0-9]|$)/i, strain: "Positive" },
+  { re: /(^|[^a-z0-9])(?:\d+[km]?)?pos(?:ctrl|_?control)?([^a-z0-9]|$)/i, strain: "Positive" },
 ];
+
+const NEG_TYPO_RE = /ne[ag]{2,3}tiv/i;
 
 export function detectRoleFromName(
   sample: string,
   negativePatterns: string[] = ["neg", "blank", "water", "ntc"]
 ): { role: SampleRole; strain?: string } {
   const lower = sample.toLowerCase();
-  if (negativePatterns.some((p) => p && lower.includes(p.toLowerCase()))) {
+  if (
+    negativePatterns.some((p) => p && lower.includes(p.toLowerCase())) ||
+    (negativePatterns.some((p) => p.toLowerCase() === "neg") && NEG_TYPO_RE.test(lower))
+  ) {
     return { role: "neg" };
   }
   for (const p of POSITIVE_PATTERNS) {
@@ -59,11 +64,11 @@ export interface FastqMatchResult {
   posCount: number;
 }
 
-export function matchFastqFiles(
-  files: File[],
+export function matchFastqInputs(
+  files: readonly FastqInput[],
   negativePatterns: string[] = ["neg", "blank", "water", "ntc"]
 ): FastqMatchResult {
-  const bySample = new Map<string, { r1?: File; r2?: File }>();
+  const bySample = new Map<string, { r1?: FastqInput; r2?: FastqInput }>();
   const ignored: string[] = [];
 
   for (const file of files) {
@@ -107,4 +112,18 @@ export function matchFastqFiles(
   }
 
   return { pairs, orphans, ignored, totalBytes, negCount, posCount };
+}
+
+export function matchFastqFiles(
+  files: File[],
+  negativePatterns: string[] = ["neg", "blank", "water", "ntc"]
+): FastqMatchResult {
+  return matchFastqInputs(files, negativePatterns);
+}
+
+export function matchRemoteFastqFiles(
+  files: RemoteFastqFile[],
+  negativePatterns: string[] = ["neg", "blank", "water", "ntc"]
+): FastqMatchResult {
+  return matchFastqInputs(files, negativePatterns);
 }

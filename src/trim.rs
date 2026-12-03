@@ -41,6 +41,34 @@ pub fn readthrough_cut(read: &[u8], probe: &[u8], budget: u32) -> Option<usize> 
     })
 }
 
+/// Like [`readthrough_cut`], but takes the unstripped `full_read` and the length `primer_len` of
+/// its matched 5′ primer so it also catches 3′-overlapping primer-dimers where the opposite
+/// primer's reverse complement (`probe`) starts inside the 5′ primer (`p < primer_len`) and spans
+/// across its 3′ end (`p + probe.len() >= primer_len`).
+///
+/// Returns the cut position relative to `&full_read[primer_len..]` (`Some(0)` for an overlapping
+/// dimer).
+pub fn readthrough_cut_with_primer(
+    full_read: &[u8],
+    primer_len: usize,
+    probe: &[u8],
+    budget: u32,
+) -> Option<usize> {
+    let n = full_read.len();
+    if primer_len > n {
+        return None;
+    }
+    let m = probe.len();
+    if n >= m {
+        let start = primer_len.saturating_sub(m);
+        let end = primer_len.min(n - m + 1);
+        if (start..end).any(|p| iupac::mismatches_within(probe, &full_read[p..], budget).is_some()) {
+            return Some(0);
+        }
+    }
+    readthrough_cut(&full_read[primer_len..], probe, budget)
+}
+
 /// `-q CUTOFF` (3' only, BWA algorithm, §5.1): returns the `(start, stop)` slice to keep.
 pub fn quality_trim(qual: &[u8], cutoff: i32) -> (usize, usize) {
     // The 5' cutoff is 0, which never trims valid FASTQ (§5.1), so `start` is always 0 unless
@@ -183,6 +211,35 @@ mod tests {
         let read = cat(&[&probe, ADAPTER]);
         assert_eq!(readthrough_cut(&read, &probe, 1), Some(0));
         assert_eq!(readthrough_cut(&read, &probe, 0), Some(0));
+    }
+
+    #[test]
+    fn overlapping_primer_dimer_cuts_at_zero() {
+        let probe = probe();
+        // Forward primer shares its 3′ 5 bases with probe[..5], modelling 5 bp 3′ hybridization.
+        let fwd = cat(&[b"CCAAGGTTAACCTTGG", &probe[..5]]);
+        // Full top strand: F + probe[5..] + ADAPTER == fwd[..16] + probe + ADAPTER.
+        let full_read = cat(&[&fwd, &probe[5..], ADAPTER]);
+        // Without primer context, stripping `fwd` removes probe[..5] so readthrough_cut misses it.
+        assert_eq!(readthrough_cut(&full_read[fwd.len()..], &probe, 1), None);
+        // With primer context, readthrough_cut_with_primer finds the full probe starting inside fwd.
+        assert_eq!(readthrough_cut_with_primer(&full_read, fwd.len(), &probe, 0), Some(0));
+        assert_eq!(readthrough_cut_with_primer(&full_read, fwd.len(), &probe, 1), Some(0));
+
+        // 1 mismatch inside the overlapping probe still cuts at 0 with budget 1, not budget 0.
+        let mutated = substitute(&probe, 8);
+        let full_mut = cat(&[&fwd, &mutated[5..], ADAPTER]);
+        assert_eq!(readthrough_cut_with_primer(&full_mut, fwd.len(), &probe, 1), Some(0));
+        assert_eq!(readthrough_cut_with_primer(&full_mut, fwd.len(), &probe, 0), None);
+
+        // Normal short amplicon still returns the insert length relative to full_read[fwd.len()..].
+        let normal = cat(&[&fwd, INSERT, &probe, ADAPTER]);
+        assert_eq!(readthrough_cut_with_primer(&normal, fwd.len(), &probe, 1), Some(INSERT.len()));
+
+        // A shorter probe wholly contained before fwd's 3′ end (does not span primer_len) does not trigger.
+        let short_probe = b"CCAAGGTT";
+        let normal_no_rt = cat(&[&fwd, INSERT]);
+        assert_eq!(readthrough_cut_with_primer(&normal_no_rt, fwd.len(), short_probe, 0), None);
     }
 
     #[test]

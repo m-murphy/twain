@@ -352,6 +352,88 @@ export async function sweepOrphanedTwainStorage(
   return freed;
 }
 
+/**
+ * Streams an HTTP `Response` body directly to a temporary OPFS file under
+ * `runs/<runId>/temp-fastq/` without holding the entire `.fastq.gz` in RAM,
+ * returning a disk-backed `File` ready for `FileReaderSync` streaming.
+ */
+export async function streamResponseToTempFastq(
+  runId: string,
+  sample: string,
+  mate: 1 | 2,
+  response: Response,
+  onChunk?: (bytesWritten: number) => void
+): Promise<File> {
+  const fileName = `${safeFileKey(sample)}_R${mate}.fastq.gz`;
+  const dir = await getDir(["runs", runId, "temp-fastq"], true);
+  const handle = await dir.getFileHandle(fileName, { create: true });
+
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    await writeFileHandle(handle, buf);
+    onChunk?.(buf.byteLength);
+    return handle.getFile();
+  }
+
+  const reader = response.body.getReader();
+  if (typeof handle.createSyncAccessHandle === "function") {
+    const sync = await handle.createSyncAccessHandle();
+    try {
+      sync.truncate(0);
+      let offset = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const view = new Uint8Array(value.buffer as ArrayBuffer, value.byteOffset, value.byteLength);
+          sync.write(view, { at: offset });
+          offset += value.byteLength;
+          onChunk?.(value.byteLength);
+        }
+      }
+      sync.flush();
+    } finally {
+      sync.close();
+    }
+    return handle.getFile();
+  }
+
+  const writable = await handle.createWritable();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        await writable.write(toBlobPart(value));
+        onChunk?.(value.byteLength);
+      }
+    }
+    await writable.close();
+  } catch (err) {
+    await writable.abort().catch(() => {});
+    throw err;
+  }
+  return handle.getFile();
+}
+
+export async function deleteTempFastq(runId: string, sample: string, mate: 1 | 2): Promise<void> {
+  try {
+    const dir = await getDir(["runs", runId, "temp-fastq"], false);
+    await dir.removeEntry(`${safeFileKey(sample)}_R${mate}.fastq.gz`);
+  } catch {
+    // already removed
+  }
+}
+
+export async function deleteRunTempFastqs(runId: string): Promise<void> {
+  try {
+    const runDir = await getDir(["runs", runId], false);
+    await runDir.removeEntry("temp-fastq", { recursive: true });
+  } catch {
+    // absent
+  }
+}
+
 /** Deletes the entire `twain-pwa/` OPFS directory (does not touch other apps on the origin). */
 export async function clearAllTwainOpfs(): Promise<void> {
   if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return;

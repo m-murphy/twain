@@ -216,6 +216,7 @@ describe("twain-ts streaming end-to-end", () => {
                 d.droppedNoRevPrimer +
                 d.droppedMismatchedPrimers +
                 d.droppedAmbiguousPrimer +
+                d.droppedPrimerDimer +
                 d.demuxedPairs
             );
             expect(d.demuxedPairs).toBe(d.droppedShort + d.droppedPhix + d.filteredPairs);

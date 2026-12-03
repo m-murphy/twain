@@ -12,6 +12,7 @@ const COUNTER_KEYS = [
   "dropped_no_rev_primer",
   "dropped_mismatched_primers",
   "dropped_ambiguous_primer",
+  "dropped_primer_dimer",
   "demuxed_pairs",
   "trimmed_readthrough",
   "dropped_short",

@@ -15,7 +15,7 @@ import { serializeDemuxOptions } from "../src/options.js";
 
 const FULL_SUMMARY_JSON =
   '{"input_pairs":1200,"dropped_no_fwd_primer":40,"dropped_no_rev_primer":30,' +
-  '"dropped_mismatched_primers":20,"dropped_ambiguous_primer":10,"demuxed_pairs":1100,' +
+  '"dropped_mismatched_primers":15,"dropped_ambiguous_primer":5,"dropped_primer_dimer":10,"demuxed_pairs":1100,' +
   '"trimmed_readthrough":75,"dropped_short":25,"dropped_phix":15,"filtered_pairs":1060,' +
   '"loci_with_reads":3,"haplotypes":9,"pairs_in":1060,"pairs_merged":900,"pairs_joined":60,' +
   '"pairs_dropped_short":35,"pairs_dropped_overlap":25,"pairs_dropped_n":15,"pairs_dropped_ee":25,' +
@@ -28,8 +28,9 @@ const FULL_SUMMARY: DemuxSummary = {
   inputPairs: 1200,
   droppedNoFwdPrimer: 40,
   droppedNoRevPrimer: 30,
-  droppedMismatchedPrimers: 20,
-  droppedAmbiguousPrimer: 10,
+  droppedMismatchedPrimers: 15,
+  droppedAmbiguousPrimer: 5,
+  droppedPrimerDimer: 10,
   demuxedPairs: 1100,
   trimmedReadthrough: 75,
   droppedShort: 25,

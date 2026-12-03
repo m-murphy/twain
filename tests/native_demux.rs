@@ -222,7 +222,7 @@ fn build_fixture(dir: &Path) -> Fixture {
     for p in &random_pairs {
         add(1, &|| Pair::new(p.clone()));
     }
-    // 11. F4–R1 primer-dimer: both mates trim to nothing, so short.
+    // 11. F4–R1 same-target primer-dimer: read-through cuts to 0 (< min_len), so dropped_primer_dimer.
     add(3, &|| Pair::new(make_pair(f4, b"", r1p, &tail)));
     // 12. F1 + 130 bp phiX / R1 + rc(phiX): phiX.
     let genome: Vec<u8> = PHIX_FASTA.lines().skip(1).flat_map(|l| l.trim().bytes()).collect();
@@ -257,7 +257,15 @@ fn build_fixture(dir: &Path) -> Fixture {
         p.q1[P + 100] = Q2;
         p
     });
-    assert_eq!(pairs.len(), 57);
+    // 17. F1–R3 cross-target primer-dimer (heterodimer): dropped_primer_dimer (not mismatched).
+    add(2, &|| Pair::new(make_pair(f1, b"", r3p, &tail)));
+    // 18. T1 pair whose 3′ quality tail collapses R1 to 30 bp (< min_len 50): dropped_short.
+    add(2, &|| {
+        let mut p = Pair::new(t1());
+        p.q1[P + 30..].fill(Q2);
+        p
+    });
+    assert_eq!(pairs.len(), 61);
 
     let r1 = dir.join("S_R1.fastq.gz");
     let r2 = dir.join("S_R2.fastq.gz");
@@ -312,12 +320,13 @@ fn strs(b: &RecordBatch, name: &str) -> StringArray {
     b.column_by_name(name).unwrap().as_any().downcast_ref::<StringArray>().unwrap().clone()
 }
 
-const DEMUX: [&str; 10] = [
+const DEMUX: [&str; 11] = [
     "input_pairs",
     "dropped_no_fwd_primer",
     "dropped_no_rev_primer",
     "dropped_mismatched_primers",
     "dropped_ambiguous_primer",
+    "dropped_primer_dimer",
     "demuxed_pairs",
     "trimmed_readthrough",
     "dropped_short",
@@ -337,17 +346,17 @@ const PASS1: [&str; 7] = [
 
 /// The single sample row: demux counters (in `DEMUX` order) and Pass-1 totals (`PASS1` order),
 /// after asserting both §C2 identities, `filtered_pairs == pairs_in` and the §C3 identity.
-fn sample_counters(part: &Path) -> ([u64; 10], [u64; 7]) {
+fn sample_counters(part: &Path) -> ([u64; 11], [u64; 7]) {
     let batches = read_batches(&part.join("sample.parquet"));
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
     let b = &batches[0];
     assert_eq!(strs(b, "sample").value(0), "S");
-    let d: [u64; 10] = std::array::from_fn(|k| u64s(b, DEMUX[k]).value(0));
+    let d: [u64; 11] = std::array::from_fn(|k| u64s(b, DEMUX[k]).value(0));
     let p: [u64; 7] = std::array::from_fn(|k| u64s(b, PASS1[k]).value(0));
-    assert_eq!(d[0], d[1] + d[2] + d[3] + d[4] + d[5], "demux identity: {d:?}");
-    assert_eq!(d[5], d[7] + d[8] + d[9], "filter identity: {d:?}");
-    assert!(d[6] <= d[5]);
-    assert_eq!(d[9], p[0], "filtered_pairs == pairs_in");
+    assert_eq!(d[0], d[1] + d[2] + d[3] + d[4] + d[5] + d[6], "demux identity: {d:?}");
+    assert_eq!(d[6], d[8] + d[9] + d[10], "filter identity: {d:?}");
+    assert!(d[7] <= d[6]);
+    assert_eq!(d[10], p[0], "filtered_pairs == pairs_in");
     assert_eq!(p[0], p[1..].iter().sum::<u64>(), "Pass-1 identity: {p:?}");
     (d, p)
 }
@@ -395,9 +404,9 @@ fn every_scenario_is_counted_exactly() {
     let part = run_demux(&work, &fx, "l1", &[]);
 
     let (d, p) = sample_counters(&part);
-    // input 57; no fwd: 6 (3) + 10 (4); no rev: 9 (3); mismatched: 7 (2); ambiguous: 8 (2);
-    // read-through: 4 (6) + 11 (3); short: 11 (3); phiX: 12 (2).
-    assert_eq!(d, [57, 7, 3, 2, 2, 43, 9, 3, 2, 38], "{DEMUX:?}");
+    // input 61; no fwd: 6 (3) + 10 (4); no rev: 9 (3); mismatched: 7 (2); ambiguous: 8 (2);
+    // primer dimer: 11 (3) + 17 (2); read-through: 4 (6); short: 18 (2); phiX: 12 (2).
+    assert_eq!(d, [61, 7, 3, 2, 2, 5, 42, 6, 2, 2, 38], "{DEMUX:?}");
     // T1: 1 (10) + 5 (4) + 13 (2) + 16 (2) merged, 15 (2) unresolved N, 14 (2) over max_ee.
     assert_eq!(p, [38, 34, 0, 0, 0, 2, 2], "{PASS1:?}");
 
@@ -431,16 +440,16 @@ fn flags_move_scenarios_between_counters() {
 
     // Exact primers: scenario 5 loses its forward primer; scenario 8's R2 primer matches neither.
     let (d, _) = sample_counters(&run_demux(&work, &fx, "exact", &["--primer-errors", "0"]));
-    assert_eq!(d, [57, 11, 5, 2, 0, 39, 9, 3, 2, 34], "{DEMUX:?}");
+    assert_eq!(d, [61, 11, 5, 2, 0, 5, 38, 6, 2, 2, 34], "{DEMUX:?}");
 
     // --keep-phix: scenario 12 is kept by demux.
     let (d, _) = sample_counters(&run_demux(&work, &fx, "keep_phix", &["--keep-phix"]));
-    assert_eq!(d, [57, 7, 3, 2, 2, 43, 9, 3, 0, 40], "{DEMUX:?}");
+    assert_eq!(d, [61, 7, 3, 2, 2, 5, 42, 6, 2, 0, 40], "{DEMUX:?}");
 
     // --max-ee 100: scenario 14 is kept by Pass 1.
     let part = run_demux(&work, &fx, "max_ee", &["--max-ee", "100"]);
     let (d, p) = sample_counters(&part);
-    assert_eq!(d, [57, 7, 3, 2, 2, 43, 9, 3, 2, 38], "{DEMUX:?}");
+    assert_eq!(d, [61, 7, 3, 2, 2, 5, 42, 6, 2, 2, 38], "{DEMUX:?}");
     assert_eq!(p, [38, 36, 0, 0, 0, 2, 0], "{PASS1:?}");
     assert_eq!(locus_counters(&part)["T1"], (Some(180), [22, 20, 0, 0, 0, 2, 0]));
     let prov = twain::level1::read_provenance(&work.join("max_ee"), "SYN").unwrap().unwrap();

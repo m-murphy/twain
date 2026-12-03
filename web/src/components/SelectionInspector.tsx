@@ -1,65 +1,178 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, ChevronUp, Copy, X } from "lucide-react";
-import type { ParsedCallEntry } from "../lib/qc";
+import { ArrowRight, Check, ChevronDown, ChevronRight, ChevronUp, Copy, X } from "lucide-react";
+import {
+  classifyRerunAction,
+  hasMeaningfulGenomes,
+  type ContamSourceMatch,
+  type ParsedCallEntry,
+} from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
-import type { LocusQcRow, SampleQcRow } from "../types";
+import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
+import type { LocusQcRow, SampleQcRow, SampleRole } from "../types";
 import { sampleStatusPill } from "./PlateQcCard";
+
+const FLAG_ABBREV: Record<string, string> = {
+  cross_talk: "XT",
+  chimera: "CH",
+  stutter: "ST",
+  matches_plate_sample: "PM",
+  neg_control: "NC",
+  low_confidence: "LC",
+  single_read_site: "SR",
+  damage: "DAM",
+};
+
+function shortFlagCode(flag: string): string {
+  return FLAG_ABBREV[flag] ?? flag.slice(0, 3).toUpperCase();
+}
+
+function isMinorOrFlagged(c: ParsedCallEntry): boolean {
+  if (c.flags.length > 0) return true;
+  if (c.log10Tail && c.log10Tail.toLowerCase() !== "major") return true;
+  return c.share < 0.5;
+}
 
 interface SampleInspectorProps {
   sample: SampleQcRow;
   calls: ParsedCallEntry[] | null;
   loadingCalls: boolean;
+  contamSources?: ContamSourceMatch[];
+  displayMap?: SampleDisplayMap;
   thresholds?: QcThresholds;
   positionLabel?: string; // e.g. "12 / 192"
   onPrev?: () => void;
   onNext?: () => void;
   onClose: () => void;
   onJumpToLocus: (locus: string) => void;
+  onInspectSample?: (sample: string) => void;
+  onChangeRole?: (sample: string, role: SampleRole) => void;
 }
 
 export function SampleInspector({
   sample,
   calls,
   loadingCalls,
+  contamSources = [],
+  displayMap,
   thresholds = DEFAULT_QC_THRESHOLDS,
   positionLabel,
   onPrev,
   onNext,
   onClose,
   onJumpToLocus,
+  onInspectSample,
+  onChangeRole,
 }: SampleInspectorProps) {
   const [callQuery, setCallQuery] = useState("");
-  const [showAll, setShowAll] = useState(false);
+  const [showMajors, setShowMajors] = useState(false);
+  const [showAllMajors, setShowAllMajors] = useState(false);
+  const [expandedSeqKey, setExpandedSeqKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     setCallQuery("");
-    setShowAll(false);
+    setShowMajors(false);
+    setShowAllMajors(false);
+    setExpandedSeqKey(null);
     setCopied(false);
   }, [sample.sample]);
 
   const badge = sampleStatusPill(sample);
   const mRate =
     sample.mergeRate ?? (sample.inputPairs > 0 ? sample.mergedPairs / sample.inputPairs : 0);
+  const rerun = useMemo(() => classifyRerunAction(sample, thresholds), [sample, thresholds]);
+  const displayName = shortSampleName(displayMap, sample.sample);
+  const showGenomes = hasMeaningfulGenomes(sample);
 
-  const filteredCalls = useMemo(() => {
-    if (!calls) return [];
+  const { exceptionCalls, cleanMajorCalls, queryMatches } = useMemo(() => {
+    if (!calls) {
+      return { exceptionCalls: [], cleanMajorCalls: [], queryMatches: null as ParsedCallEntry[] | null };
+    }
     const q = callQuery.trim().toLowerCase();
-    if (!q) return calls;
-    return calls.filter(
-      (c) =>
-        c.locus.toLowerCase().includes(q) ||
-        c.flagNames.some((f) => f.toLowerCase().includes(q)) ||
-        c.seq.toLowerCase().includes(q)
-    );
+    if (q) {
+      const matched = calls.filter(
+        (c) =>
+          c.locus.toLowerCase().includes(q) ||
+          c.flagNames.some((f) => f.toLowerCase().includes(q) || shortFlagCode(f).toLowerCase().includes(q)) ||
+          c.seq.toLowerCase().includes(q)
+      );
+      return { exceptionCalls: [], cleanMajorCalls: [], queryMatches: matched };
+    }
+    const exc: ParsedCallEntry[] = [];
+    const maj: ParsedCallEntry[] = [];
+    for (const c of calls) {
+      if (isMinorOrFlagged(c)) exc.push(c);
+      else maj.push(c);
+    }
+    exc.sort((a, b) => b.flags.length - a.flags.length || b.reads - a.reads);
+    maj.sort((a, b) => b.reads - a.reads);
+    return { exceptionCalls: exc, cleanMajorCalls: maj, queryMatches: null };
   }, [calls, callQuery]);
 
-  const visibleCalls = showAll ? filteredCalls : filteredCalls.slice(0, 100);
+  const visibleMajors = showAllMajors ? cleanMajorCalls : cleanMajorCalls.slice(0, 60);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(sample.sample);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
+  };
+
+  const renderCallRow = (c: ParsedCallEntry, idx: number, prefix: string) => {
+    const rowKey = `${prefix}-${c.locus}-${idx}`;
+    const seqOpen = expandedSeqKey === rowKey;
+    return (
+      <tr
+        key={rowKey}
+        className="inspector-call-row"
+        onClick={() => setExpandedSeqKey(seqOpen ? null : rowKey)}
+        title="Click row to toggle haplotype sequence"
+      >
+        <td className="inspector-locus-cell">
+          <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+            <button
+              type="button"
+              className="inline-link inspector-locus-link"
+              title={`Jump to ${c.locus} in Loci tab`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpToLocus(c.locus);
+              }}
+            >
+              {c.locus}
+            </button>
+          </div>
+          {seqOpen && (
+            <div className="inspector-seq-box" title={c.seq}>
+              {c.seq} <span style={{ color: "var(--fg-3)" }}>({c.seq.length}bp)</span>
+            </div>
+          )}
+        </td>
+        <td className="num">{c.reads.toLocaleString()}</td>
+        <td className="num">{(c.share * 100).toFixed(1)}%</td>
+        <td
+          className="num"
+          title={`Evidence (log10 p): ${c.log10Tail || "—"} · Prior odds: ${Number.isFinite(c.log10Odds) ? c.log10Odds.toFixed(2) : "—"}`}
+        >
+          {c.log10Tail || "—"}
+        </td>
+        <td>
+          {c.flags.length > 0 ? (
+            <span className="flag-badges" title={c.flags.join("; ")}>
+              {c.flagNames.slice(0, 2).map((fn) => (
+                <span key={fn} className="flag-code">
+                  {shortFlagCode(fn)}
+                </span>
+              ))}
+              {c.flagNames.length > 2 && (
+                <span className="flag-more">+{c.flagNames.length - 2}</span>
+              )}
+            </span>
+          ) : (
+            <span style={{ color: "var(--fg-3)" }}>—</span>
+          )}
+        </td>
+      </tr>
+    );
   };
 
   return (
@@ -69,40 +182,53 @@ export function SampleInspector({
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span className={`pill ${badge.cls}`}>{badge.label}</span>
             {sample.well && (
-              <span style={{ fontFamily: "var(--f-mono)", fontSize: 11.5, color: "var(--fg-2)" }}>
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
                 {sample.plate ? `${sample.plate} · ` : ""}
                 {sample.well}
               </span>
             )}
+            {onChangeRole && (
+              <select
+                aria-label="Sample role"
+                className="inspector-role-select"
+                value={sample.role}
+                onChange={(e) => onChangeRole(sample.sample, e.target.value as SampleRole)}
+                title="Override detected sample role (Clinical / Neg Control / Pos Control)"
+              >
+                <option value="sample">Clinical</option>
+                <option value="neg">Neg Control</option>
+                <option value="pos">Pos Control</option>
+              </select>
+            )}
             {positionLabel && (
-              <span style={{ fontFamily: "var(--f-mono)", fontSize: 11, color: "var(--fg-3)", marginLeft: "auto" }}>
+              <span className="mono" style={{ fontSize: 11, color: "var(--fg-3)", marginLeft: "auto" }}>
                 {positionLabel}
               </span>
             )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 5, minWidth: 0 }}>
             <code
-              style={{
-                fontSize: 12,
-                fontWeight: 600,
-                background: "transparent",
-                padding: 0,
-                wordBreak: "break-all",
-              }}
+              className="inspector-title-id"
+              title={sample.sample}
             >
-              {sample.sample}
+              {displayName}
             </code>
             <button
               type="button"
               className="btn ghost sm"
               style={{ padding: 3, flexShrink: 0 }}
-              title="Copy sample ID"
+              title={`Copy full ID: ${sample.sample}`}
               aria-label="Copy sample ID"
               onClick={handleCopy}
             >
               {copied ? <Check size={12} style={{ color: "var(--ok)" }} /> : <Copy size={12} />}
             </button>
           </div>
+          {displayName !== sample.sample && (
+            <div className="inspector-full-id" title={sample.sample}>
+              {sample.sample}
+            </div>
+          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
@@ -144,80 +270,116 @@ export function SampleInspector({
       </div>
 
       <div className="inspector-body">
-        {sample.statusReason && (
-          <div className="inspector-note">{sample.statusReason}</div>
+        {/* Status note + recommended action */}
+        {(sample.statusReason || rerun) && (
+          <div className="inspector-note">
+            {rerun && (
+              <div style={{ fontWeight: 600, color: "var(--fg)", marginBottom: 2 }}>
+                Recommended: {rerun.label}
+              </div>
+            )}
+            <div>{sample.statusReason}</div>
+          </div>
         )}
 
-        <div className="inspector-kv-grid">
-          <div className="inspector-kv">
-            <span>Median Depth</span>
+        {/* Contamination source matching for contaminated negative controls */}
+        {sample.status === "neg-fail" && contamSources.length > 0 && (
+          <div className="inspector-contam-box">
+            <div className="inspector-contam-title">Likely contamination source</div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {contamSources.map((src) => (
+                <button
+                  key={src.sample}
+                  type="button"
+                  className="inspector-contam-row"
+                  onClick={() => onInspectSample?.(src.sample)}
+                  title={`Inspect ${src.sample}`}
+                >
+                  <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {shortSampleName(displayMap, src.sample)}
+                  </span>
+                  <span className="mono" style={{ color: "var(--fg-2)", flexShrink: 0 }}>
+                    {src.sharedAlleles}/{src.targetAlleles} ({src.overlapPct}%)
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Compact 2-row metrics summary (replaces 7 bordered tiles) */}
+        <div className="inspector-summary-strip">
+          <div className="inspector-stat">
+            <span>Depth</span>
             <strong>{sample.medianDepth.toLocaleString()}×</strong>
           </div>
-          <div className="inspector-kv">
-            <span>Loci Called</span>
+          <div className="inspector-stat">
+            <span>Loci</span>
             <strong>
-              {sample.lociCalled} / {sample.lociTotal}
+              {sample.lociCalled}/{sample.lociTotal}
             </strong>
           </div>
-          <div className="inspector-kv">
-            <span>Merged / Input</span>
+          <div className="inspector-stat">
+            <span>Merged</span>
             <strong>
               {sample.mergedPairs.toLocaleString()}
-              {sample.inputPairs > 0 ? ` (${(mRate * 100).toFixed(1)}%)` : ""}
+              {sample.inputPairs > 0 ? ` (${(mRate * 100).toFixed(0)}%)` : ""}
             </strong>
           </div>
-          <div className="inspector-kv">
-            <span>Est. Genomes</span>
-            <strong>
-              {sample.genomes > 0 && Number.isFinite(sample.genomes)
-                ? Math.round(sample.genomes).toLocaleString()
-                : "—"}
-            </strong>
-          </div>
-          <div className="inspector-kv">
-            <span>MOI (2nd-max)</span>
-            <strong>{sample.role === "neg" ? "—" : sample.moi || "—"}</strong>
-          </div>
-          <div className="inspector-kv">
-            <span>Damage Rate</span>
-            <strong>{(sample.damage * 100).toFixed(3)}%</strong>
-          </div>
-          {sample.chemistry && (
-            <div className="inspector-kv">
-              <span>Chemistry</span>
-              <strong>{sample.chemistry}</strong>
+          {sample.role !== "neg" && (
+            <div className="inspector-stat">
+              <span>MOI</span>
+              <strong>{sample.moi || "—"}</strong>
+            </div>
+          )}
+          {showGenomes && (
+            <div className="inspector-stat">
+              <span>Genomes</span>
+              <strong>{Math.round(sample.genomes).toLocaleString()}</strong>
+            </div>
+          )}
+          {sample.damage > 0.001 && (
+            <div className="inspector-stat">
+              <span>Damage</span>
+              <strong>{(sample.damage * 100).toFixed(2)}%</strong>
             </div>
           )}
           {typeof sample.density === "number" && Number.isFinite(sample.density) && (
-            <div className="inspector-kv">
-              <span>qPCR Density</span>
+            <div className="inspector-stat">
+              <span>Density</span>
               <strong>{sample.density.toLocaleString()}</strong>
             </div>
           )}
         </div>
 
+        {/* Per-pool coverage strip */}
         {sample.poolCoverage && Object.keys(sample.poolCoverage).length > 1 && (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11.5, color: "var(--fg-2)" }}>
             {Object.entries(sample.poolCoverage).map(([pool, cov]) => {
               const pct = cov.total > 0 ? Math.round((cov.called / cov.total) * 100) : 0;
               const drop = sample.poolDropouts?.includes(pool);
               return (
                 <span
                   key={pool}
-                  className={`pill ${drop ? "err" : pct < thresholds.poolActiveMinPct ? "warn" : ""}`}
-                  style={{ fontSize: 11 }}
+                  className="mono"
+                  style={{
+                    color: drop ? "var(--warn)" : "var(--fg-2)",
+                    fontWeight: drop ? 600 : 400,
+                  }}
                 >
-                  {pool}: {cov.called}/{cov.total} ({pct}%) · {cov.depth}×
+                  {pool}: {pct}% ({cov.depth}×)
                 </span>
               );
             })}
           </div>
         )}
 
-        {/* Calls section */}
+        {/* Exception-first Called Alleles section */}
         <div className="inspector-section-head">
           <span>
-            Called Alleles ({sample.totalCalls} total · {sample.minorCalls} minor)
+            Called Alleles ({sample.totalCalls}
+            {sample.minorCalls > 0 ? ` · ${sample.minorCalls} minor` : ""}
+            {sample.flagCount > 0 ? ` · ${sample.flagCount} flagged` : ""})
           </span>
           <input
             type="text"
@@ -225,99 +387,116 @@ export function SampleInspector({
             placeholder="Filter locus or flag…"
             value={callQuery}
             onChange={(e) => setCallQuery(e.target.value)}
-            style={{ width: 155, padding: "4px 8px", fontSize: 11.5 }}
+            style={{ width: 142, padding: "4px 8px", fontSize: 11.5 }}
           />
         </div>
 
         {loadingCalls && (
-          <div style={{ fontSize: 12, color: "var(--fg-2)", padding: "8px 0" }}>
+          <div style={{ fontSize: 12, color: "var(--fg-2)", padding: "6px 0" }}>
             Indexing calls from OPFS…
           </div>
         )}
-        {!loadingCalls && calls && filteredCalls.length === 0 && (
-          <div style={{ fontSize: 12, color: "var(--fg-3)", padding: "8px 0" }}>
-            {calls.length === 0 ? "No alleles called in this sample." : "No calls match filter."}
+
+        {!loadingCalls && calls && calls.length === 0 && (
+          <div style={{ fontSize: 12, color: "var(--fg-3)", padding: "6px 0" }}>
+            No alleles called in this sample.
           </div>
         )}
 
-        {!loadingCalls && visibleCalls.length > 0 && (
-          <>
+        {/* Search mode */}
+        {!loadingCalls && queryMatches !== null && (
+          queryMatches.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--fg-3)", padding: "6px 0" }}>
+              No calls match &ldquo;{callQuery}&rdquo;.
+            </div>
+          ) : (
             <div className="inspector-calls-wrap">
               <table className="inspector-calls-table">
                 <thead>
                   <tr>
-                    <th>Locus / Seq</th>
+                    <th>Locus</th>
                     <th className="num">Reads</th>
                     <th className="num">Share</th>
-                    <th className="num" title="Evidence (log10 p) / Prior odds">
-                      Evidence
-                    </th>
+                    <th className="num">Evid.</th>
                     <th>Flags</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleCalls.map((c, idx) => (
-                    <tr key={`${c.locus}-${idx}`}>
-                      <td style={{ whiteSpace: "normal", maxWidth: 185 }}>
-                        <button
-                          type="button"
-                          className="inline-link"
-                          style={{ fontFamily: "var(--f-mono)", fontSize: 11.5, textAlign: "left", wordBreak: "break-all" }}
-                          title={`Jump to ${c.locus} in Loci tab`}
-                          onClick={() => onJumpToLocus(c.locus)}
-                        >
-                          {c.locus}
-                        </button>
-                        <div
-                          style={{
-                            fontFamily: "var(--f-mono)",
-                            fontSize: 10,
-                            color: "var(--fg-3)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={c.seq}
-                        >
-                          {c.seq.slice(0, 26)}
-                          {c.seq.length > 26 ? `… (${c.seq.length}bp)` : ""}
-                        </div>
-                      </td>
-                      <td className="num">{c.reads.toLocaleString()}</td>
-                      <td className="num">{(c.share * 100).toFixed(1)}%</td>
-                      <td
-                        className="num"
-                        title={`Evidence (log10 p): ${c.log10Tail || "—"} · Prior odds: ${Number.isFinite(c.log10Odds) ? c.log10Odds.toFixed(2) : "—"}`}
-                      >
-                        <div>{c.log10Tail || "—"}</div>
-                        {Number.isFinite(c.log10Odds) && c.log10Odds !== 0 && (
-                          <div style={{ fontSize: 10, color: "var(--fg-3)" }}>
-                            {c.log10Odds > 0 ? `+${c.log10Odds.toFixed(1)}` : c.log10Odds.toFixed(1)}
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        {c.flags.length > 0 ? (
-                          <span className="pill warn" style={{ fontSize: 10.5, padding: "1px 6px" }} title={c.flags.join("; ")}>
-                            {c.flagNames.join(", ")}
-                          </span>
-                        ) : (
-                          <span style={{ color: "var(--fg-3)" }}>—</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {queryMatches.slice(0, 100).map((c, i) => renderCallRow(c, i, "q"))}
                 </tbody>
               </table>
             </div>
-            {filteredCalls.length > 100 && (
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--fg-2)" }}>
-                <span>
-                  Showing {visibleCalls.length} of {filteredCalls.length} calls
-                </span>
-                <button type="button" className="inline-link" onClick={() => setShowAll((v) => !v)}>
-                  {showAll ? "Show top 100" : `Show all ${filteredCalls.length}`}
+          )
+        )}
+
+        {/* Default exception-first view */}
+        {!loadingCalls && calls && calls.length > 0 && queryMatches === null && (
+          <>
+            {exceptionCalls.length > 0 ? (
+              <div className="inspector-calls-wrap">
+                <table className="inspector-calls-table">
+                  <thead>
+                    <tr>
+                      <th>Flagged &amp; Minor ({exceptionCalls.length})</th>
+                      <th className="num">Reads</th>
+                      <th className="num">Share</th>
+                      <th className="num">Evid.</th>
+                      <th>Flags</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {exceptionCalls.slice(0, 80).map((c, i) => renderCallRow(c, i, "exc"))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={{ fontSize: 12, color: "var(--fg-3)" }}>
+                No flagged or minor alleles.
+              </div>
+            )}
+
+            {cleanMajorCalls.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  className="inspector-collapse-toggle"
+                  onClick={() => setShowMajors((v) => !v)}
+                >
+                  {showMajors ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>
+                    {cleanMajorCalls.length} clean major call{cleanMajorCalls.length === 1 ? "" : "s"}
+                  </span>
                 </button>
+                {showMajors && (
+                  <>
+                    <div className="inspector-calls-wrap" style={{ marginTop: 6 }}>
+                      <table className="inspector-calls-table">
+                        <thead>
+                          <tr>
+                            <th>Locus</th>
+                            <th className="num">Reads</th>
+                            <th className="num">Share</th>
+                            <th className="num">Evid.</th>
+                            <th>Flags</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {visibleMajors.map((c, i) => renderCallRow(c, i, "maj"))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {cleanMajorCalls.length > 60 && (
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--fg-2)", marginTop: 6 }}>
+                        <span>
+                          Showing {visibleMajors.length} of {cleanMajorCalls.length}
+                        </span>
+                        <button type="button" className="inline-link" onClick={() => setShowAllMajors((v) => !v)}>
+                          {showAllMajors ? "Show fewer" : `Show all ${cleanMajorCalls.length}`}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             )}
           </>
@@ -330,39 +509,54 @@ export function SampleInspector({
 interface LocusInspectorProps {
   locus: LocusQcRow;
   poolColor: string;
+  displayMap?: SampleDisplayMap;
   positionLabel?: string;
   onPrev?: () => void;
   onNext?: () => void;
   onClose: () => void;
   onInspectSample: (sample: string) => void;
+  onViewDroppedInSamples?: (samples: string[]) => void;
 }
 
 export function LocusInspector({
   locus,
   poolColor,
+  displayMap,
   positionLabel,
   onPrev,
   onNext,
   onClose,
   onInspectSample,
+  onViewDroppedInSamples,
 }: LocusInspectorProps) {
   const [dropQuery, setDropQuery] = useState("");
+  const [showAllDropped, setShowAllDropped] = useState(false);
 
   useEffect(() => {
     setDropQuery("");
+    setShowAllDropped(false);
   }, [locus.locus]);
 
-  const usePass = Boolean(
-    locus.passingTotal && locus.passingTotal >= 3 && typeof locus.passingCovered === "number"
-  );
-  const effDrop = usePass ? (locus.passingDropoutPct ?? locus.dropoutPct) : locus.dropoutPct;
-  const badgeCls = locus.status === "healthy" ? "ok" : locus.status === "warn" ? "warn" : "err";
-  const badgeLabel = locus.statusLabel ?? (locus.status === "healthy" ? "Healthy" : `${effDrop}% dropout`);
+  const covNum = locus.effectiveCovered ?? locus.samplesCovered;
+  const covDen = locus.effectiveTotal ?? locus.totalSamples;
+  const covPct = covDen > 0 ? Math.round((covNum / covDen) * 100) : 0;
+  const badgeCls = locus.isSpeciesMarker
+    ? ""
+    : locus.status === "healthy"
+      ? "ok"
+      : locus.status === "warn"
+        ? "warn"
+        : "err";
+  const badgeLabel = locus.statusLabel ?? (locus.status === "healthy" ? "Healthy" : "Low coverage");
   const dropped = locus.droppedSamples ?? [];
   const filteredDropped = useMemo(() => {
     const q = dropQuery.trim().toLowerCase();
-    return q ? dropped.filter((s) => s.toLowerCase().includes(q)) : dropped;
-  }, [dropped, dropQuery]);
+    if (!q) return dropped;
+    return dropped.filter(
+      (s) => s.toLowerCase().includes(q) || shortSampleName(displayMap, s).toLowerCase().includes(q)
+    );
+  }, [dropped, dropQuery, displayMap]);
+  const visibleDropped = showAllDropped || dropQuery.trim() ? filteredDropped : filteredDropped.slice(0, 20);
 
   return (
     <aside className="inspector-pane" aria-label={`Details for locus ${locus.locus}`}>
@@ -375,22 +569,12 @@ export function LocusInspector({
               {locus.pool}
             </span>
             {positionLabel && (
-              <span style={{ fontFamily: "var(--f-mono)", fontSize: 11, color: "var(--fg-3)", marginLeft: "auto" }}>
+              <span className="mono" style={{ fontSize: 11, color: "var(--fg-3)", marginLeft: "auto" }}>
                 {positionLabel}
               </span>
             )}
           </div>
-          <code
-            style={{
-              display: "block",
-              marginTop: 5,
-              fontSize: 12,
-              fontWeight: 600,
-              background: "transparent",
-              padding: 0,
-              wordBreak: "break-all",
-            }}
-          >
+          <code className="inspector-title-id" style={{ display: "block", marginTop: 5 }} title={locus.locus}>
             {locus.locus}
           </code>
         </div>
@@ -434,50 +618,43 @@ export function LocusInspector({
       </div>
 
       <div className="inspector-body">
-        {locus.statusReason && <div className="inspector-note">{locus.statusReason}</div>}
+        {locus.isSpeciesMarker && (
+          <div className="inspector-note">{locus.statusReason}</div>
+        )}
 
-        <div className="inspector-kv-grid">
-          <div className="inspector-kv">
-            <span>{usePass ? "Passing Coverage" : "Coverage"}</span>
+        {/* Compact 4-stat summary strip */}
+        <div className="inspector-summary-strip">
+          <div className="inspector-stat">
+            <span>{locus.effectiveScope === "passing" ? "Passing Cov." : "Coverage"}</span>
             <strong>
-              {usePass
-                ? `${locus.passingCovered}/${locus.passingTotal} (${100 - effDrop}%)`
-                : `${locus.samplesCovered}/${locus.totalSamples} (${100 - locus.dropoutPct}%)`}
+              {covNum}/{covDen} ({covPct}%)
             </strong>
           </div>
-          {usePass && (
-            <div className="inspector-kv">
-              <span>All Non-Neg Cov.</span>
-              <strong>
-                {locus.samplesCovered}/{locus.totalSamples} ({100 - locus.dropoutPct}%)
-              </strong>
-            </div>
-          )}
-          <div className="inspector-kv">
-            <span>Median Called Depth</span>
+          <div className="inspector-stat">
+            <span>Median Depth</span>
             <strong>{locus.medianDepth.toLocaleString()}×</strong>
           </div>
-          <div className="inspector-kv">
-            <span>Unique Clean Alleles</span>
+          <div className="inspector-stat">
+            <span>Alleles</span>
             <strong>{locus.uniqueAlleles}</strong>
           </div>
-          <div className="inspector-kv">
-            <span>Zero-Cov. Samples</span>
+          <div className="inspector-stat">
+            <span>Zero-Cov</span>
             <strong>{dropped.length}</strong>
           </div>
         </div>
 
         <div className="inspector-section-head">
-          <span>Zero-Coverage Samples ({dropped.length})</span>
-          {dropped.length > 8 && (
-            <input
-              type="text"
-              aria-label="Filter dropped samples"
-              placeholder="Filter sample…"
-              value={dropQuery}
-              onChange={(e) => setDropQuery(e.target.value)}
-              style={{ width: 140, padding: "4px 8px", fontSize: 11.5 }}
-            />
+          <span>Zero-Coverage Clinical Samples ({dropped.length})</span>
+          {onViewDroppedInSamples && dropped.length > 0 && (
+            <button
+              type="button"
+              className="inline-link"
+              style={{ fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 3 }}
+              onClick={() => onViewDroppedInSamples(dropped)}
+            >
+              Show in Samples <ArrowRight size={11} />
+            </button>
           )}
         </div>
 
@@ -485,22 +662,48 @@ export function LocusInspector({
           <div style={{ fontSize: 12, color: "var(--fg-3)" }}>
             Covered in all clinical samples (0 dropouts).
           </div>
-        ) : filteredDropped.length === 0 ? (
-          <div style={{ fontSize: 12, color: "var(--fg-3)" }}>No dropped samples match filter.</div>
         ) : (
-          <div className="inspector-dropout-grid">
-            {filteredDropped.map((s) => (
-              <button
-                key={s}
-                type="button"
-                className="inspector-dropout-item"
-                title={`Open ${s} in Samples & Calls`}
-                onClick={() => onInspectSample(s)}
-              >
-                {s}
-              </button>
-            ))}
-          </div>
+          <>
+            {dropped.length > 10 && (
+              <input
+                type="text"
+                aria-label="Filter dropped samples"
+                placeholder="Filter dropped sample…"
+                value={dropQuery}
+                onChange={(e) => setDropQuery(e.target.value)}
+                style={{ width: "100%", padding: "5px 8px", fontSize: 11.5 }}
+              />
+            )}
+            {filteredDropped.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--fg-3)" }}>No dropped samples match filter.</div>
+            ) : (
+              <>
+                <div className="inspector-dropout-list">
+                  {visibleDropped.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className="inspector-dropout-item"
+                      title={`Open ${s} in Samples & Calls`}
+                      onClick={() => onInspectSample(s)}
+                    >
+                      {shortSampleName(displayMap, s)}
+                    </button>
+                  ))}
+                </div>
+                {!dropQuery.trim() && filteredDropped.length > 20 && (
+                  <button
+                    type="button"
+                    className="inline-link"
+                    style={{ fontSize: 11.5, alignSelf: "flex-start" }}
+                    onClick={() => setShowAllDropped((v) => !v)}
+                  >
+                    {showAllDropped ? "Show top 20" : `Show all ${filteredDropped.length} samples`}
+                  </button>
+                )}
+              </>
+            )}
+          </>
         )}
       </div>
     </aside>

@@ -1,11 +1,13 @@
 import { BatchEtaTracker } from "../lib/eta";
 import { detectRoleFromName } from "../lib/fastqMatch";
 import { parseDemuxSummary } from "../lib/demuxSummary";
+import { LiveTelemetryCollector } from "../lib/liveQc";
 import { computeRunQc } from "../lib/qc";
 import type { MergedPanelPayload } from "../panels/catalog";
 import { saveRun } from "../storage/db";
 import {
   deleteRunEvidence,
+  deleteRunTempFastqs,
   ensureRunOutputsDir,
   readRunOutputText,
   requestPersistentStorage,
@@ -16,6 +18,7 @@ import type {
   ContamSummary,
   DemuxSummary,
   FastqMeta,
+  LiveRunTelemetry,
   MatchedFastqPair,
   PriorDbRecord,
   RunOptions,
@@ -46,7 +49,7 @@ class ManagedWorker {
     {
       resolve: (r: WorkerReply) => void;
       reject: (e: Error) => void;
-      onProgress?: (bytesRead: number) => void;
+      onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void;
     }
   >();
 
@@ -60,7 +63,10 @@ class ManagedWorker {
       const p = this.pending.get(ev.data.id);
       if (!p) return;
       if (ev.data.progress) {
-        p.onProgress?.(Number(ev.data.bytesRead ?? 0));
+        p.onProgress?.(
+          Number(ev.data.bytesRead ?? 0),
+          typeof ev.data.wasmMemoryBytes === "number" ? ev.data.wasmMemoryBytes : undefined
+        );
         return;
       }
       this.pending.delete(ev.data.id);
@@ -76,7 +82,10 @@ class ManagedWorker {
     return w;
   }
 
-  send(req: PwaWorkerPayload, onProgress?: (bytesRead: number) => void): Promise<WorkerReply> {
+  send(
+    req: PwaWorkerPayload,
+    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void
+  ): Promise<WorkerReply> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       this.pending.set(id, { resolve, reject, onProgress });
@@ -108,10 +117,15 @@ class Pool {
     index: number,
     req: PwaWorkerPayload,
     allowRecycle = false,
-    onProgress?: (bytesRead: number) => void
+    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void
   ): Promise<WorkerReply> {
     const mw = this.workers[index % this.workers.length]!;
-    const reply = await mw.send(req, onProgress);
+    const reply = await mw.send(req, (bytesRead, memBytes) => {
+      if (typeof memBytes === "number" && memBytes > this.peakWasmBytes) {
+        this.peakWasmBytes = memBytes;
+      }
+      onProgress?.(bytesRead, memBytes);
+    });
     const mem = Number(reply.wasmMemoryBytes ?? 0);
     if (mem > this.peakWasmBytes) this.peakWasmBytes = mem;
     if (allowRecycle && mem > WORKER_RECYCLE_BYTES) {
@@ -143,6 +157,81 @@ class Pool {
   terminate(): void {
     for (const w of this.workers) w.terminate();
   }
+}
+
+/**
+ * Builds a completed `ActiveRunProgress` snapshot for rendering the Dashboard tab of any
+ * finished run (uses the persisted `run.telemetry` when available, or reconstructs an
+ * equivalent snapshot from `run.qc` and summaries for older runs).
+ */
+export function buildCompletedProgressFromRun(run: RunRecord): ActiveRunProgress {
+  const demuxBySample = new Map(run.demuxSummaries.map((d) => [d.sample, d]));
+  const callBySample = new Map(run.callSummaries.map((c) => [c.sample, c]));
+
+  const telemetry: LiveRunTelemetry =
+    run.telemetry ?? {
+      targetCount: run.panel.targetCount,
+      poolNames: run.panel.pools,
+      samples: run.qc.samples.map((s) => {
+        const d = demuxBySample.get(s.sample);
+        const c = callBySample.get(s.sample);
+        return {
+          sample: s.sample,
+          role: s.role,
+          plate: s.plate,
+          well: s.well,
+          totalBytes: 0,
+          bytesRead: 0,
+          stage: "called",
+          workerIdx: null,
+          inputPairs: s.inputPairs,
+          keptPairs: s.mergedPairs,
+          mergeRate: s.mergeRate ?? (s.inputPairs > 0 ? s.mergedPairs / s.inputPairs : 0),
+          lociWithReads: d?.loci_with_reads ?? s.lociCalled,
+          chemistry: s.chemistry ?? undefined,
+          lociCalled: s.lociCalled,
+          totalCalls: s.totalCalls,
+          minorCalls: s.minorCalls,
+          medianDepth: s.medianDepth,
+          genomes: c?.genomes ?? s.genomes,
+          damage: c?.damage ?? s.damage,
+        };
+      }),
+      workers: [],
+      funnel: run.qc.funnel,
+      trace: [],
+      poolStats: (run.qc.pools ?? []).map((p) => ({
+        pool: p.pool,
+        lociTotal: p.lociCount,
+        samplesCalled: run.qc.samples.filter((s) => s.role === "sample").length,
+        meanCoveragePct: Math.max(0, 100 - p.medianDropoutPct),
+        medianDepth: p.medianDepth,
+      })),
+      demuxDone: run.sampleNames.length,
+      callDone: run.sampleNames.length,
+      detectedChemistry: run.qc.samples.find((s) => s.chemistry)?.chemistry ?? null,
+      detectedPlatform: run.qc.detectedPlatforms?.[0] ?? null,
+      lastCompletedSample: run.sampleNames[run.sampleNames.length - 1] ?? null,
+      isRecall: run.recallCount > 0,
+    };
+
+  return {
+    runId: run.id,
+    runName: run.name,
+    panelLabel: run.panel.label,
+    priorLabel: run.prior ? run.prior.name : "No prior",
+    phase: "saving",
+    completed: run.sampleNames.length,
+    total: run.sampleNames.length,
+    percent: 100,
+    message: `Complete · ${run.sampleNames.length} ${run.sampleNames.length === 1 ? "sample" : "samples"} processed`,
+    startedAt: run.createdAt,
+    etaSeconds: 0,
+    demuxRateMBps: null,
+    activeWorkers: Math.min(Math.max(1, run.options.workers), Math.max(1, run.sampleNames.length)),
+    peakWasmBytes: run.peakWasmMemoryBytes,
+    telemetry,
+  };
 }
 
 /** Returns true when a completed run has either a saved `db_bundle.tsv` or cached Pass-1 evidence. */
@@ -308,6 +397,17 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
   });
 
   const priorLabel = prior ? prior.name : "No prior";
+  const telemetry = new LiveTelemetryCollector({
+    samples: pairs.map((p) => ({ sample: p.sample, totalBytes: p.totalBytes })),
+    sampleMeta,
+    negativePatterns: options.negativePatterns,
+    targetCount: panel.targetCount,
+    locusToPool: panel.locusToPool,
+    workerCount,
+    startedAt,
+  });
+
+  let lastProgressEmitMs = 0;
   const emit = (
     phase: ActiveRunProgress["phase"],
     completed: number,
@@ -315,8 +415,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     percent: number,
     message: string,
     etaSeconds: number | null = null,
-    demuxRateMBps: number | null = null
+    demuxRateMBps: number | null = null,
+    forceTrace = false
   ) => {
+    const nowMs = Date.now();
+    lastProgressEmitMs = nowMs;
     onProgress({
       runId,
       runName,
@@ -332,6 +435,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       demuxRateMBps,
       activeWorkers: workerCount,
       peakWasmBytes: pool.peakWasmBytes,
+      telemetry: telemetry.snapshot(nowMs, demuxRateMBps, forceTrace),
     });
   };
 
@@ -357,10 +461,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       .map((pair, origIdx) => ({ pair, origIdx }))
       .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes);
 
-    emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${workerCount} workers…`, null);
+    emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${workerCount} workers…`, null, 0, true);
 
     const demuxByOrigIdx = new Array<DemuxSummary>(pairs.length);
     await pool.mapParallel(indexedScheduled, signal, async ({ pair, origIdx }, _idx, wi) => {
+      telemetry.startDemux(pair.sample, wi);
       const reply = await pool.runOn(
         wi,
         {
@@ -374,8 +479,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
           optionsJson: demuxOptsJson,
         },
         true, // recycle worker if WASM linear memory exceeded 160 MB
-        (bytesRead) => {
+        (bytesRead, memBytes) => {
           inFlightBytes[wi] = Math.min(pair.totalBytes, bytesRead);
+          telemetry.progressDemux(pair.sample, wi, bytesRead, memBytes);
+          const nowMs = Date.now();
+          if (nowMs - lastProgressEmitMs < 150) return;
           const snap = eta.updateDemux({
             bytesReadTotal: completedBytes + sumInFlight(),
             samplesDone: demuxDone,
@@ -397,6 +505,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       completedBytes += pair.totalBytes;
       evidenceBytesSoFar += parsed.evidence_bytes;
       demuxDone += 1;
+      telemetry.finishDemux(pair.sample, wi, parsed, Number(reply.wasmMemoryBytes ?? 0));
       const snap = eta.updateDemux({
         bytesReadTotal: completedBytes + sumInFlight(),
         samplesDone: demuxDone,
@@ -409,7 +518,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
         snap.percent,
         `Streaming & merging (${demuxDone} / ${pairs.length} done · ${workerCount} workers)`,
         snap.etaSeconds,
-        snap.demuxRateMBps
+        snap.demuxRateMBps,
+        demuxDone === pairs.length
       );
       demuxByOrigIdx[origIdx] = parsed;
     });
@@ -424,13 +534,16 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
     // 2. Calibrate-run (two-pass streaming from OPFS)
     const calSnap = eta.updatePass2({ phase: "calibrate" });
+    telemetry.setSingleWorkerPhase("calibrate", "Error model", 0.35, 0);
     emit(
       "calibrate",
       0,
       1,
       calSnap.percent,
       "Calibrating run error model from OPFS evidence…",
-      calSnap.etaSeconds
+      calSnap.etaSeconds,
+      null,
+      true
     );
     const tCal0 = performance.now();
     const calReply = await pool.runOn(0, {
@@ -445,6 +558,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
     // 2b. Build compact, sample-ID-free Level-1 evidence bundle (`db_bundle.tsv`) so this run
     // can be used as an allele prior for future runs even if Pass-1 `.tpe1` cache is later pruned.
+    telemetry.setSingleWorkerPhase("calibrate", "Prior bundle", 0.85, 0);
     const clinicalSamples = clinicalSamplesForBundle(
       sampleNames,
       sampleMeta,
@@ -463,6 +577,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
     const pass2 = await runPass2Stages({
       pool,
       eta,
+      telemetry,
       runId,
       runName,
       sampleNames,
@@ -483,6 +598,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
     const outputs = await persistRunOutputs(pool, runId, pass2.outputFiles, signal, (done, total, remS) => {
       const pct = Math.min(99, 95 + Math.round((done / Math.max(1, total)) * 4));
+      telemetry.setSingleWorkerPhase("saving", `Outputs ${done}/${total}`, done / Math.max(1, total), 0);
       emit("saving", done, total, pct, `Saving compressed outputs (${done} / ${total})…`, remS);
     });
     if (!options.keepEvidence) {
@@ -536,6 +652,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       },
       peakWasmMemoryBytes: pool.peakWasmBytes,
       recallCount: 0,
+      telemetry: telemetry.snapshot(Date.now(), null, true),
     };
 
     await saveRun(record);
@@ -544,6 +661,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
   } finally {
     signal?.removeEventListener("abort", onAbort);
     pool.terminate();
+    await deleteRunTempFastqs(runId);
   }
 }
 
@@ -579,13 +697,27 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
   signal?.addEventListener("abort", onAbort, { once: true });
 
   const priorLabel = prior ? prior.name : "No prior";
+  const telemetry = new LiveTelemetryCollector({
+    samples: run.sampleNames.map((sample) => ({ sample, totalBytes: 0 })),
+    sampleMeta,
+    negativePatterns: options.negativePatterns,
+    targetCount: panel.targetCount,
+    locusToPool: panel.locusToPool,
+    workerCount,
+    startedAt,
+    isRecall: true,
+    initialDemuxSummaries: run.demuxSummaries,
+  });
+
   const emit = (
     phase: ActiveRunProgress["phase"],
     completed: number,
     total: number,
     percent: number,
     message: string,
-    etaSeconds: number | null = null
+    etaSeconds: number | null = null,
+    demuxRateMBps: number | null = null,
+    forceTrace = false
   ) => {
     onProgress({
       runId: run.id,
@@ -599,8 +731,10 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       message,
       startedAt,
       etaSeconds,
+      demuxRateMBps,
       activeWorkers: workerCount,
       peakWasmBytes: pool.peakWasmBytes,
+      telemetry: telemetry.snapshot(Date.now(), demuxRateMBps, forceTrace),
     });
   };
 
@@ -618,6 +752,7 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
     const pass2 = await runPass2Stages({
       pool,
       eta,
+      telemetry,
       runId: run.id,
       runName: run.name,
       sampleNames: run.sampleNames,
@@ -656,6 +791,7 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
 
     const outputs = await persistRunOutputs(pool, run.id, pass2.outputFiles, signal, (done, total, remS) => {
       const pct = Math.min(99, 95 + Math.round((done / Math.max(1, total)) * 4));
+      telemetry.setSingleWorkerPhase("saving", `Outputs ${done}/${total}`, done / Math.max(1, total), 0);
       emit("saving", done, total, pct, `Saving compressed outputs (${done} / ${total})…`, remS);
     });
 
@@ -670,6 +806,15 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       sampleMeta,
       negativePatterns: options.negativePatterns,
     });
+
+    const recallSnap = telemetry.snapshot(Date.now(), null, true);
+    const mergedTelemetry: LiveRunTelemetry = {
+      ...recallSnap,
+      funnel: run.qc.funnel,
+      trace: run.telemetry?.trace && run.telemetry.trace.length > 0 ? run.telemetry.trace : recallSnap.trace,
+      detectedChemistry: run.telemetry?.detectedChemistry ?? recallSnap.detectedChemistry,
+      detectedPlatform: run.telemetry?.detectedPlatform ?? recallSnap.detectedPlatform,
+    };
 
     const updated: RunRecord = {
       ...run,
@@ -696,6 +841,7 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
       },
       peakWasmMemoryBytes: Math.max(run.peakWasmMemoryBytes, pool.peakWasmBytes),
       recallCount: run.recallCount + 1,
+      telemetry: mergedTelemetry,
     };
 
     await saveRun(updated);
@@ -710,6 +856,7 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
 async function runPass2Stages(args: {
   pool: Pool;
   eta: BatchEtaTracker;
+  telemetry: LiveTelemetryCollector;
   runId: string;
   runName: string;
   sampleNames: string[];
@@ -730,12 +877,14 @@ async function runPass2Stages(args: {
     percent: number,
     message: string,
     etaSeconds?: number | null,
-    demuxRateMBps?: number | null
+    demuxRateMBps?: number | null,
+    forceTrace?: boolean
   ) => void;
 }) {
   const {
     pool,
     eta,
+    telemetry,
     runId,
     runName,
     sampleNames,
@@ -763,7 +912,9 @@ async function runPass2Stages(args: {
     sampleNames.length,
     prepSnap.percent,
     prior ? `Loading prior (${prior.name}) into workers…` : "Initializing calibrated caller…",
-    prepSnap.etaSeconds
+    prepSnap.etaSeconds,
+    null,
+    true
   );
   const tCall0 = performance.now();
   const prepReplies = await Promise.all(
@@ -780,29 +931,47 @@ async function runPass2Stages(args: {
   const headers = prepReplies[0]!.headers as { clusters: string; calls: string; samples: string };
 
   let calledDone = 0;
+  let lastCallEmitMs = 0;
   const perSample = await pool.mapParallel(sampleNames, signal, async (sample, _idx, wi) => {
     const density = sampleMeta[sample]?.density ?? null;
+    telemetry.startCall(sample, wi);
     const reply = await pool.runOn(wi, {
       type: "call_sample",
       runId,
       sample,
       density,
     });
+    const callsRows = String(reply.callsRows);
+    const summary = JSON.parse(String(reply.summaryJson)) as CallSummary;
     calledDone += 1;
-    const snap = eta.updatePass2({ phase: "call", calledDone });
-    emit(
-      "call",
-      calledDone,
-      sampleNames.length,
-      snap.percent,
-      `Calling haplotypes (${calledDone} / ${sampleNames.length})`,
-      snap.etaSeconds
+    telemetry.finishCall(
+      sample,
+      wi,
+      summary,
+      headers.calls,
+      callsRows,
+      Number(reply.wasmMemoryBytes ?? 0)
     );
+    const nowMs = Date.now();
+    if (nowMs - lastCallEmitMs >= 80 || calledDone === sampleNames.length || calledDone <= activeWorkers) {
+      lastCallEmitMs = nowMs;
+      const snap = eta.updatePass2({ phase: "call", calledDone });
+      emit(
+        "call",
+        calledDone,
+        sampleNames.length,
+        snap.percent,
+        `Calling haplotypes (${calledDone} / ${sampleNames.length})`,
+        snap.etaSeconds,
+        null,
+        calledDone === sampleNames.length
+      );
+    }
     return {
       clustersRows: String(reply.clustersRows),
-      callsRows: String(reply.callsRows),
+      callsRows,
       sampleRow: String(reply.sampleRow),
-      summary: JSON.parse(String(reply.summaryJson)) as CallSummary,
+      summary,
     };
   });
   const tCall = performance.now() - tCall0;
@@ -823,6 +992,7 @@ async function runPass2Stages(args: {
   let tContam = 0;
   if (options.contamination) {
     const snap = eta.updatePass2({ phase: "contam" });
+    telemetry.setSingleWorkerPhase("contam", "Cross-talk", 0.5, 0);
     emit("contam", 0, 1, snap.percent, "Running plate-level contamination check…", snap.etaSeconds);
     const t0 = performance.now();
     const reply = await pool.runOn(0, {
@@ -846,6 +1016,7 @@ async function runPass2Stages(args: {
   let tAnnot = 0;
   if (options.annotate) {
     const snap = eta.updatePass2({ phase: "annotate" });
+    telemetry.setSingleWorkerPhase("annotate", "Reference align", 0.5, 0);
     emit("annotate", 0, 1, snap.percent, "Annotating haplotypes against panel reference…", snap.etaSeconds);
     const t0 = performance.now();
     const reply = await pool.runOn(0, {

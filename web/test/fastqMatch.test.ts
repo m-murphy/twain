@@ -34,5 +34,12 @@ describe("FASTQ pairing and control detection", () => {
     expect(res.posCount).toBe(1);
     expect(res.totalBytes).toBe(2100);
     expect(detectRoleFromName("Dd2_control")).toEqual({ role: "pos", strain: "Dd2" });
+    expect(detectRoleFromName("Zanz_MH_07_AE_2024-08-16_8068183650_1Kpos")).toEqual({
+      role: "pos",
+      strain: "Positive",
+    });
+    expect(detectRoleFromName("Zanz_MH_07_AE_2024-08-16_NeagtiveControlG8_1A")).toEqual({
+      role: "neg",
+    });
   });
 });

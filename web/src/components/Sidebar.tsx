@@ -144,6 +144,10 @@ export function Sidebar({
 
         {runs.map((r) => {
           const isActive = route.kind === "run" && route.runId === r.id;
+          const hasDupName = runs.filter((o) => o.name === r.name).length > 1;
+          const timeTag = hasDupName
+            ? new Date(r.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+            : null;
           return (
             <button
               key={r.id}
@@ -153,7 +157,16 @@ export function Sidebar({
             >
               <span className="nav-item-main">
                 <span className={`status-dot ${r.qc.verdict}`} />
-                {!collapsed && <span className="nav-title">{r.name}</span>}
+                {!collapsed && (
+                  <span className="nav-title">
+                    {r.name}
+                    {timeTag && (
+                      <span style={{ color: "var(--fg-3)", fontWeight: 400, marginLeft: 5, fontSize: 11 }}>
+                        {timeTag}
+                      </span>
+                    )}
+                  </span>
+                )}
               </span>
               {!collapsed && <span className="nav-meta">{r.sampleNames.length}</span>}
             </button>
@@ -183,16 +196,19 @@ export function Sidebar({
             <button
               type="button"
               className="btn ghost sm"
-              style={{ padding: "2px 4px", fontSize: 11, color: "var(--fg-3)" }}
-              title="Manage local twain storage"
+              style={{ padding: "2px 4px", fontSize: 11, color: "var(--fg-3)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+              title={`twain ${formatBuildTag(BUILD_INFO)} · built ${formatBuildTimestamp(BUILD_INFO.buildTime)} · ${formatBytes(storageUsageBytes)} stored`}
               onClick={() => onNavigate({ kind: "library" })}
             >
-              {formatBytes(storageUsageBytes)} stored
+              <span>
+                {formatBytes(storageUsageBytes)} · {formatBuildTag(BUILD_INFO).split(" · ")[0]}
+              </span>
+              {updateAvailable && <span className="sidebar-update-pill" style={{ marginLeft: 4 }}>Update</span>}
             </button>
           )}
           <button
             className="btn ghost sm"
-            style={{ padding: "3px 6px" }}
+            style={{ padding: "3px 6px", flexShrink: 0 }}
             onClick={onToggleTheme}
             title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
             aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
@@ -200,18 +216,6 @@ export function Sidebar({
             {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
           </button>
         </div>
-
-        {!collapsed && (
-          <button
-            type="button"
-            className="sidebar-version-btn"
-            onClick={() => onNavigate({ kind: "library" })}
-            title={`twain ${formatBuildTag(BUILD_INFO)} · built ${formatBuildTimestamp(BUILD_INFO.buildTime)} · click for version & update details`}
-          >
-            <span className="sidebar-version-text">{formatBuildTag(BUILD_INFO)}</span>
-            {updateAvailable && <span className="sidebar-update-pill">Update</span>}
-          </button>
-        )}
       </div>
     </aside>
   );

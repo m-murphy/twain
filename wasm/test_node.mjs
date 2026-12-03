@@ -80,7 +80,8 @@ function assertEqualText(label, expected, actual) {
 // §C9 summary keys, in order.
 const SUMMARY_KEYS = [
   'input_pairs', 'dropped_no_fwd_primer', 'dropped_no_rev_primer', 'dropped_mismatched_primers',
-  'dropped_ambiguous_primer', 'demuxed_pairs', 'trimmed_readthrough', 'dropped_short', 'dropped_phix',
+  'dropped_ambiguous_primer', 'dropped_primer_dimer', 'demuxed_pairs', 'trimmed_readthrough',
+  'dropped_short', 'dropped_phix',
   'filtered_pairs', 'loci_with_reads', 'haplotypes', 'pairs_in', 'pairs_merged', 'pairs_joined',
   'pairs_dropped_short', 'pairs_dropped_overlap', 'pairs_dropped_n', 'pairs_dropped_ee', 'evidence_bytes',
   'nextseq_used', 'chemistry_source', 'instrument_id', 'platform', 'flowcell_id', 'sequencing_run',
@@ -95,7 +96,7 @@ function assertSummary(sample, sum) {
   }
   const demuxIn =
     sum.dropped_no_fwd_primer + sum.dropped_no_rev_primer + sum.dropped_mismatched_primers +
-    sum.dropped_ambiguous_primer + sum.demuxed_pairs;
+    sum.dropped_ambiguous_primer + sum.dropped_primer_dimer + sum.demuxed_pairs;
   const pass1In =
     sum.pairs_merged + sum.pairs_joined + sum.pairs_dropped_short + sum.pairs_dropped_overlap +
     sum.pairs_dropped_n + sum.pairs_dropped_ee;

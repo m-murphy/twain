@@ -138,7 +138,7 @@ export interface RecallOptions {
 /**
  * Per-sample demux + Pass-1 summary: the camelCase mirror of the WASM `summary_json` (see
  * `parseDemuxSummary`). Demux identities:
- * `inputPairs = droppedNoFwdPrimer + droppedNoRevPrimer + droppedMismatchedPrimers + droppedAmbiguousPrimer + demuxedPairs`,
+ * `inputPairs = droppedNoFwdPrimer + droppedNoRevPrimer + droppedMismatchedPrimers + droppedAmbiguousPrimer + droppedPrimerDimer + demuxedPairs`,
  * `demuxedPairs = droppedShort + droppedPhix + filteredPairs`, and
  * `pairsIn = pairsMerged + pairsJoined + pairsDroppedShort + pairsDroppedOverlap + pairsDroppedN + pairsDroppedEe`.
  */
@@ -149,6 +149,7 @@ export interface DemuxSummary {
   droppedNoRevPrimer: number;
   droppedMismatchedPrimers: number;
   droppedAmbiguousPrimer: number;
+  droppedPrimerDimer: number;
   demuxedPairs: number;
   /** Pairs whose reads ran through into the opposite primer/adapter and were trimmed (not a drop). */
   trimmedReadthrough: number;

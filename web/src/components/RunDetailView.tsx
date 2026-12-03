@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
@@ -12,30 +11,40 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { canRunBeUsedAsPrior } from "../engine/runner";
-import { formatBytes, formatDuration, formatRelativeTime, triggerDownload } from "../lib/format";
-import { normalizeFlagName, reapplyQcThresholds } from "../lib/qc";
+import { buildCompletedProgressFromRun, canRunBeUsedAsPrior } from "../engine/runner";
+import { formatBytes, formatDuration, triggerDownload } from "../lib/format";
+import {
+  buildCleanCallsTsv,
+  classifyRerunAction,
+  computeDepthSkew,
+  hasMeaningfulGenomes,
+  reapplyQcThresholds,
+} from "../lib/qc";
 import {
   thresholdsEqual,
   type QcProfile,
   type QcThresholds,
 } from "../lib/qcThresholds";
+import { buildSampleDisplayMap } from "../lib/sampleNames";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
 import { buildZipBlob } from "../lib/zip";
-import { readRunOutputBytes } from "../storage/opfs";
+import { readRunOutputBytes, readRunOutputText } from "../storage/opfs";
 import type {
   LocusQcRow,
   PriorDbRecord,
   QcVerdictReason,
+  RerunAction,
   RunOptions,
   RunRecord,
   SampleFilterPreset,
   SampleQcRow,
+  SampleRole,
 } from "../types";
 import { FunnelCard } from "./FunnelCard";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
+import { RunProgressView } from "./RunProgressView";
 import { SamplesTable } from "./SamplesTable";
 
 interface RunDetailViewProps {
@@ -59,22 +68,19 @@ interface RunDetailViewProps {
   onRecall: (priorId: string | null, opts: RunOptions) => void;
   onRenameRun: (runId: string, name: string) => void;
   onAttachPlateMap: (file: File) => void;
+  onUpdateSampleRole?: (sample: string, role: SampleRole) => void;
   onDeleteRun: (runId: string) => void;
   onNotify: (msg: string) => void;
 }
 
-function formatCrosstalkRate(rate: number): string {
-  if (!Number.isFinite(rate) || rate <= 0) return "0 ppm";
-  const ppm = rate * 1_000_000;
-  if (ppm < 1) return `${rate.toExponential(1)}`;
-  if (ppm < 1000) return `${ppm.toFixed(ppm < 10 ? 1 : 0)} ppm`;
-  return `${(rate * 100).toFixed(3)}%`;
-}
-
 function describeOutputFile(fileName: string): string {
   switch (fileName) {
+    case "__rerun__":
+      return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
+    case "__clean__":
+      return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
     case "__zip__":
-      return "ZIP archive of all output files below plus qc_summary.tsv (evaluated with your active QC profile).";
+      return "ZIP archive of all raw output files below plus qc_summary.tsv (evaluated with your active QC profile).";
     case "calls.tsv":
       return "Final per-sample, per-locus haplotype calls with read counts, shares, log10_tail evidence, prior odds, and flags.";
     case "allele_data.txt":
@@ -109,8 +115,6 @@ export function RunDetailView({
   priors,
   busy,
   viewState,
-  canGoBack,
-  onGoBack,
   onChangeView,
   qcProfiles,
   activeQcProfile,
@@ -124,6 +128,7 @@ export function RunDetailView({
   onRecall,
   onRenameRun,
   onAttachPlateMap,
+  onUpdateSampleRole,
   onDeleteRun,
   onNotify,
 }: RunDetailViewProps) {
@@ -144,11 +149,37 @@ export function RunDetailView({
     [allRuns, run.id]
   );
 
-  // Instant (<1ms) client-side evaluation against active global QC threshold profile
+  // Instant (<1ms) client-side evaluation against active global QC threshold profile & role overrides
   const qc = useMemo(
-    () => reapplyQcThresholds(run.qc, qcThresholds),
-    [run.qc, qcThresholds]
+    () => reapplyQcThresholds(run.qc, qcThresholds, run.sampleMeta, run.options.negativePatterns),
+    [run.qc, qcThresholds, run.sampleMeta, run.options.negativePatterns]
   );
+
+  const sampleDisplayMap = useMemo(
+    () => buildSampleDisplayMap(qc.samples.map((s) => s.sample)),
+    [qc.samples]
+  );
+
+  const rerunSummary = useMemo(() => {
+    const rows: SampleQcRow[] = [];
+    const counts: Record<RerunAction, number> = {
+      "re-prep": 0,
+      "re-pool": 0,
+      "pool-repeat": 0,
+      "re-extract": 0,
+      partial: 0,
+    };
+    for (const s of qc.samples) {
+      const cls = classifyRerunAction(s, qcThresholds);
+      if (cls) {
+        rows.push(s);
+        counts[cls.action] += 1;
+      }
+    }
+    return { rows, counts };
+  }, [qc.samples, qcThresholds]);
+
+  const depthSkew = useMemo(() => computeDepthSkew(qc.samples), [qc.samples]);
 
   // Per-sample Pass-1 counters for TSV exports. Records saved before the §C9 summary have no
   // such counters, so those cells stay blank.
@@ -175,6 +206,7 @@ export function RunDetailView({
   );
 
   const actionsRef = useRef<HTMLDivElement>(null);
+  const issuesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setDraftName(run.name);
@@ -216,7 +248,8 @@ export function RunDetailView({
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
-      if (!actionsRef.current?.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (!actionsRef.current?.contains(target) && !issuesRef.current?.contains(target)) {
         setOpenPop(null);
       }
     };
@@ -224,11 +257,16 @@ export function RunDetailView({
     return () => document.removeEventListener("mousedown", onDocClick);
   }, []);
 
+  const viewStateRef = useRef(viewState);
+  viewStateRef.current = viewState;
+
   const patchView = (
     patch: Partial<RunViewState>,
     mode: "push" | "replace" | "none" = "push"
   ) => {
-    onChangeView({ ...viewState, ...patch }, mode);
+    const next = { ...viewStateRef.current, ...patch };
+    viewStateRef.current = next;
+    onChangeView(next, mode);
   };
 
   // Cross-link navigation helpers (each pushes a clean browser history step!)
@@ -329,7 +367,7 @@ export function RunDetailView({
         s.lociCalled,
         s.lociTotal,
         s.medianDepth,
-        Number.isFinite(s.genomes) && s.genomes > 0 ? s.genomes.toFixed(1) : "",
+        hasMeaningfulGenomes(s) ? s.genomes.toFixed(1) : "",
         s.role === "neg" ? "" : s.moi,
         typeof s.density === "number" ? s.density : "",
         s.flagCount,
@@ -342,6 +380,65 @@ export function RunDetailView({
       `${run.name}_samples_${label}.tsv`
     );
     onNotify(`Exported ${rows.length} samples to TSV`);
+  };
+
+  const exportRerunListTsv = (rows: SampleQcRow[] = rerunSummary.rows) => {
+    setOpenPop(null);
+    const header =
+      "sample\tplate\twell\trecommended_action\tstatus\treason\tmissing_pools\tloci_called\tloci_total\tloci_pct\tmedian_depth\tmerged_pairs";
+    const body = rows.map((s) => {
+      const cls = classifyRerunAction(s, qcThresholds);
+      const pct = s.lociTotal > 0 ? Math.floor((s.lociCalled / s.lociTotal) * 100) : 0;
+      return [
+        s.sample,
+        s.plate ?? "",
+        s.well ?? "",
+        cls?.label ?? s.statusLabel ?? s.status,
+        s.statusLabel ?? s.status,
+        s.statusReason ?? "",
+        (s.poolDropouts ?? []).join(","),
+        s.lociCalled,
+        s.lociTotal,
+        pct,
+        s.medianDepth,
+        s.mergedPairs,
+      ].join("\t");
+    });
+    const tsv = [header, ...body].join("\n") + "\n";
+    triggerDownload(
+      new Blob([tsv], { type: "text/tab-separated-values" }),
+      `${run.name}_rerun_list.tsv`
+    );
+    onNotify(`Exported ${rows.length} re-run candidate${rows.length === 1 ? "" : "s"} to TSV`);
+  };
+
+  const handleDownloadCleanCalls = async () => {
+    setOpenPop(null);
+    const callsOut = run.outputs.find((o) => o.fileName === "calls.tsv");
+    if (!callsOut) {
+      onNotify("No calls.tsv available for this run");
+      return;
+    }
+    setExporting(true);
+    try {
+      const rawText = await readRunOutputText(run.id, callsOut.opfsKey);
+      const res = buildCleanCallsTsv(rawText, qc);
+      if (res.callCount === 0) {
+        onNotify("No passing clean calls under current QC thresholds");
+        return;
+      }
+      triggerDownload(
+        new Blob([res.tsv], { type: "text/tab-separated-values" }),
+        `${run.name}_clean_calls.tsv`
+      );
+      onNotify(
+        `Exported ${res.callCount.toLocaleString()} clean calls across ${res.sampleCount} passing samples`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Clean calls export failed");
+    } finally {
+      setExporting(false);
+    }
   };
 
   const exportLociTsv = (rows: LocusQcRow[], label = "selected") => {
@@ -475,22 +572,6 @@ export function RunDetailView({
 
   const totalRawBytes = run.outputs.reduce((a, o) => a + o.rawBytes, 0);
 
-  // Normalize flag breakdown even for older runs saved before parameter stripping
-  const normalizedFlagBreakdown = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const [k, v] of Object.entries(qc.flagBreakdown)) {
-      const norm = normalizeFlagName(k) || k;
-      counts[norm] = (counts[norm] ?? 0) + v;
-    }
-    return Object.entries(counts).sort((a, b) => b[1] - a[1]);
-  }, [qc.flagBreakdown]);
-
-  const flagSummaryText =
-    normalizedFlagBreakdown
-      .slice(0, 2)
-      .map(([k, v]) => `${v.toLocaleString()} ${k}`)
-      .join(" · ") || "No flags";
-
   // Consistent locus denominator across KPIs & sample table
   const locusDenom = qc.samples[0]?.lociTotal ?? run.panel.targetCount;
   const displayPassRate = qc.clinicalPassRate ?? qc.passRate;
@@ -503,56 +584,64 @@ export function RunDetailView({
         ? "warn"
         : "err";
 
-  // Honest 3-state cross-talk presentation
-  const crosstalkStatus =
-    qc.crosstalkStatus ??
-    (!run.options.contamination || !run.contamSummary
-      ? "not_run"
-      : run.contamSummary.negatives > 0
-        ? "measured"
-        : "assumed");
-  const crosstalkNegs = qc.crosstalkNegativesUsed ?? run.contamSummary?.negatives ?? 0;
-
   const poolNames = useMemo(
     () => (qc.pools ? qc.pools.map((p) => p.pool) : [...new Set(qc.loci.map((l) => l.pool))]),
     [qc.pools, qc.loci]
   );
 
+  // Exclude tiny species-only pools (<5 loci with all species markers) from Overview pool KPI summary
+  const mainPools = useMemo(() => {
+    const pools = qc.pools ?? [];
+    if (pools.length <= 1) return pools;
+    const filtered = pools.filter((p) => {
+      const pLoci = qc.loci.filter((l) => l.pool === p.pool);
+      return pLoci.some((l) => !l.isSpeciesMarker);
+    });
+    return filtered.length > 0 ? filtered : pools;
+  }, [qc.pools, qc.loci]);
+
   const controlsOk =
     (qc.negTotal === 0 || qc.negClean === qc.negTotal) &&
     (qc.posTotal === 0 || qc.posOk === qc.posTotal);
   const controlsFail = qc.negTotal > 0 && qc.negClean < qc.negTotal;
-  const isTableTab = sub !== "qc";
-  const hasSpatialMap = useMemo(() => qc.samples.some((s) => Boolean(s.well)), [qc.samples]);
+  const isTableTab = sub === "samples" || sub === "loci";
+  const completedProgress = useMemo(() => buildCompletedProgressFromRun(run), [run]);
   const issueReasons = useMemo(
     () => reasons.filter((r) => r.severity === "fail" || r.severity === "warn"),
     [reasons]
   );
+  const keptRatePct =
+    qc.funnel.input > 0 ? ((qc.funnel.kept / qc.funnel.input) * 100).toFixed(1) : null;
+  const contamNegs = useMemo(
+    () => qc.samples.filter((s) => s.status === "neg-fail"),
+    [qc.samples]
+  );
+  const majorContamNegs = contamNegs.filter((s) => s.lociCalled >= 10 || s.mergedPairs >= 500).length;
+  const traceContamNegs = contamNegs.length - majorContamNegs;
+
+  const switchTab = (nextTab: RunSubTab) => {
+    patchView(
+      {
+        tab: nextTab,
+        expandedSample: nextTab === "samples" ? viewState.expandedSample : null,
+        expandedLocus: nextTab === "loci" ? viewState.expandedLocus : null,
+      },
+      "push"
+    );
+  };
 
   return (
     <div className={`run-workspace ${isTableTab ? "fill" : ""}`}>
-      {/* Run Header (compact single-line on table tabs to maximize vertical table space) */}
+      {/* Unified compact single-line Run Header on ALL tabs */}
       <div className="run-header-wrap">
         <div className="run-header-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-            {canGoBack && (
-              <button
-                type="button"
-                className="btn ghost sm"
-                style={{ padding: "4px 7px", marginLeft: -4 }}
-                onClick={onGoBack}
-                title="Go back to previous view (browser Back works too)"
-                aria-label="Go back to previous view"
-              >
-                <ArrowLeft size={14} /> Back
-              </button>
-            )}
             {editingName ? (
               <span className="run-title-edit">
                 <input
                   ref={nameInputRef}
                   type="text"
-                  className={`run-title-input ${isTableTab ? "compact-title" : ""}`}
+                  className="run-title-input compact-title"
                   aria-label="Run name"
                   value={draftName}
                   maxLength={120}
@@ -598,13 +687,13 @@ export function RunDetailView({
                 title="Click to rename run"
                 onClick={startRename}
               >
-                <span className={`page-title ${isTableTab ? "compact-title" : ""}`}>{run.name}</span>
+                <span className="page-title compact-title">{run.name}</span>
                 <Pencil size={12} className="run-title-pencil" aria-hidden="true" />
               </button>
             )}
             <span className={`pill ${verdictLabel.cls}`}>{verdictLabel.text}</span>
-            {isTableTab && issueReasons.length > 0 && (
-              <div style={{ position: "relative" }}>
+            {issueReasons.length > 0 && (
+              <div style={{ position: "relative" }} ref={issuesRef}>
                 <button
                   type="button"
                   className={`reason-chip ${issueReasons.some((r) => r.severity === "fail") ? "fail" : "warn"}`}
@@ -617,7 +706,7 @@ export function RunDetailView({
                   <ChevronDown size={11} />
                 </button>
                 {openPop === "issues" && (
-                  <div className="popover" style={{ left: 0, right: "auto", width: 340, gap: 6, padding: 10 }}>
+                  <div className="popover" style={{ left: 0, right: "auto", width: 356, gap: 6, padding: 10 }}>
                     <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--fg-2)" }}>
                       Verdict Reasons
                     </div>
@@ -644,14 +733,21 @@ export function RunDetailView({
                 )}
               </div>
             )}
-            {isTableTab && (
-              <span
-                className="compact-meta"
-                title={`${run.sampleNames.length} samples · ${run.panel.label} · Prior: ${run.prior ? run.prior.name : "None"}`}
-              >
-                {run.sampleNames.length} samples · {run.panel.label}
-              </span>
-            )}
+            <span
+              className="compact-meta"
+              title={[
+                `${run.sampleNames.length} samples`,
+                run.panel.label,
+                qc.detectedPlatforms?.length ? qc.detectedPlatforms.join(" / ") : null,
+                run.prior ? `Prior: ${run.prior.name}` : null,
+                formatDuration(run.timingsMs.total),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              {run.sampleNames.length} samples · {run.panel.label}
+              {run.prior ? ` · Prior: ${run.prior.name}` : ""}
+            </span>
           </div>
 
           <div className="actions-wrap" ref={actionsRef}>
@@ -663,7 +759,7 @@ export function RunDetailView({
             >
               <SlidersHorizontal size={13} />
               <span>
-                {activeQcProfile.name}
+                QC: {activeQcProfile.name}
                 {isModifiedBuiltIn ? "*" : ""}
               </span>
             </button>
@@ -824,9 +920,32 @@ export function RunDetailView({
             {openPop === "export" && (
               <div
                 className="popover"
-                style={{ width: 296, gap: 4, padding: 8 }}
+                style={{ width: 310, gap: 4, padding: 8 }}
                 onMouseLeave={() => setHoveredExport(null)}
               >
+                {rerunSummary.rows.length > 0 && (
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onMouseEnter={() => setHoveredExport("__rerun__")}
+                    onFocus={() => setHoveredExport("__rerun__")}
+                    onClick={() => exportRerunListTsv(rerunSummary.rows)}
+                  >
+                    <strong>Re-run Pick List (.tsv)</strong>
+                    <small>{rerunSummary.rows.length} samples</small>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pop-item"
+                  disabled={displayPassed === 0}
+                  onMouseEnter={() => setHoveredExport("__clean__")}
+                  onFocus={() => setHoveredExport("__clean__")}
+                  onClick={() => void handleDownloadCleanCalls()}
+                >
+                  <strong>Clean Allele Calls (.tsv)</strong>
+                  <small>{displayPassed} passing</small>
+                </button>
                 <button
                   type="button"
                   className="pop-item"
@@ -834,7 +953,7 @@ export function RunDetailView({
                   onFocus={() => setHoveredExport("__zip__")}
                   onClick={() => void handleDownloadZip()}
                 >
-                  <strong>Full Run Bundle (.zip)</strong>
+                  <span>Full Run Bundle (.zip)</span>
                   <small>{formatBytes(totalRawBytes)}</small>
                 </button>
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
@@ -860,60 +979,21 @@ export function RunDetailView({
                     fontSize: 11.5,
                     lineHeight: 1.4,
                     color: hoveredExport ? "var(--fg-2)" : "var(--fg-3)",
-                    minHeight: 48,
+                    minHeight: 44,
                   }}
                 >
                   {hoveredExport
                     ? describeOutputFile(hoveredExport)
-                    : "Hover any file to see what it contains."}
+                    : "Hover any export to see what it contains."}
                 </div>
               </div>
             )}
           </div>
         </div>
-
-        {!isTableTab && (
-          <div className="run-meta-line">
-            <span>{run.sampleNames.length} samples</span>
-            <span>·</span>
-            <span>{run.panel.label}</span>
-            {qc.detectedPlatforms && qc.detectedPlatforms.length > 0 && (
-              <>
-                <span>·</span>
-                <span>{qc.detectedPlatforms.join(" / ")}</span>
-              </>
-            )}
-            <span>·</span>
-            <span>Prior: {run.prior ? run.prior.name : "None"}</span>
-            <span>·</span>
-            <span>{formatDuration(run.timingsMs.total)}</span>
-            <span>·</span>
-            <span>{formatRelativeTime(run.updatedAt)}</span>
-          </div>
-        )}
-
-        {/* Self-explaining clickable verdict reasons (expanded on Overview; compact dropdown on table tabs) */}
-        {!isTableTab && reasons.length > 0 && (
-          <div className="verdict-reasons">
-            {reasons.map((r, idx) => (
-              <button
-                key={idx}
-                type="button"
-                className={`reason-chip ${r.severity}`}
-                disabled={!r.target}
-                onClick={() => r.target && applyReasonTarget(r.target)}
-              >
-                <span className={`reason-dot ${r.severity}`} />
-                <span>{r.text}</span>
-                {r.target && <ArrowRight size={11} style={{ opacity: 0.7 }} />}
-              </button>
-            ))}
-          </div>
-        )}
       </div>
 
-      {/* Mixed-run / mixed-chemistry calibration QC warning (shown on Overview) */}
-      {!isTableTab && (qc.mixedSequencingRuns || qc.mixedChemistry) && (
+      {/* Mixed-run / mixed-chemistry calibration QC warning (Overview only) */}
+      {sub === "qc" && (qc.mixedSequencingRuns || qc.mixedChemistry) && (
         <div className="alert-banner warn" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: "1 1 320px" }}>
             <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -948,14 +1028,14 @@ export function RunDetailView({
         </div>
       )}
 
-      {/* 3 Subtabs */}
-      <div className="subtabs" role="tablist" aria-label="Run QC views">
+      {/* 4 Subtabs */}
+      <div className="subtabs" role="tablist" aria-label="Run views">
         <button
           type="button"
           role="tab"
           aria-selected={sub === "qc"}
           className={`subtab ${sub === "qc" ? "active" : ""}`}
-          onClick={() => patchView({ tab: "qc" }, "push")}
+          onClick={() => switchTab("qc")}
         >
           Overview &amp; QC
         </button>
@@ -964,7 +1044,7 @@ export function RunDetailView({
           role="tab"
           aria-selected={sub === "samples"}
           className={`subtab ${sub === "samples" ? "active" : ""}`}
-          onClick={() => patchView({ tab: "samples" }, "push")}
+          onClick={() => switchTab("samples")}
         >
           Samples &amp; Calls ({qc.samples.length})
           {brushedSamples.size > 0 && (
@@ -978,7 +1058,7 @@ export function RunDetailView({
           role="tab"
           aria-selected={sub === "loci"}
           className={`subtab ${sub === "loci" ? "active" : ""}`}
-          onClick={() => patchView({ tab: "loci" }, "push")}
+          onClick={() => switchTab("loci")}
         >
           Loci ({qc.loci.length})
           {brushedLoci.size > 0 && (
@@ -987,23 +1067,32 @@ export function RunDetailView({
             </span>
           )}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sub === "processing"}
+          className={`subtab ${sub === "processing" ? "active" : ""}`}
+          onClick={() => switchTab("processing")}
+        >
+          Processing
+        </button>
       </div>
 
       {sub === "qc" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Clickable KPI Grid */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {/* 4 Clean KPI Cards (zero duplicate sublines; Pools replaces raw cross-talk hero) */}
           <div className="kpi-grid">
             <button
               type="button"
               className="kpi kpi-btn"
               onClick={() => jumpToSamplesFilter(displayPassed < displayTotal ? "review" : "all")}
-              title="Click to inspect samples needing review"
+              title="Click to inspect re-run candidates"
             >
               <div className="kpi-label">Sample Pass Rate</div>
               <div className="kpi-val">{displayPassRate.toFixed(1)}%</div>
               <div className={`kpi-sub ${passSubCls}`}>
-                {displayPassed} / {displayTotal} samples ≥{qcThresholds.samplePassLociPct}% loci &amp; ≥
-                {qcThresholds.sampleMinDepth}×
+                {displayPassed} / {displayTotal} clinical (≥{qcThresholds.samplePassLociPct}% &amp; ≥
+                {qcThresholds.sampleMinDepth}×)
               </div>
             </button>
 
@@ -1024,7 +1113,7 @@ export function RunDetailView({
               type="button"
               className="kpi kpi-btn"
               onClick={() => jumpToSamplesFilter("controls")}
-              title="Click to inspect negative and positive controls"
+              title="Click to triage negative and positive controls"
             >
               <div className="kpi-label">Controls</div>
               <div className="kpi-val">
@@ -1034,100 +1123,261 @@ export function RunDetailView({
               </div>
               <div className={`kpi-sub ${controlsFail ? "err" : controlsOk ? "ok" : "warn"}`}>
                 {qc.negTotal === 0 && qc.posTotal === 0
-                  ? "No neg/pos controls detected"
-                  : [
-                      qc.negTotal > 0 ? `${qc.negClean}/${qc.negTotal} neg clean` : null,
-                      qc.posTotal > 0 ? `${qc.posOk}/${qc.posTotal} pos ok` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+                  ? "No controls detected"
+                  : qc.posTotal > 0
+                    ? `${qc.negClean}/${qc.negTotal} neg · ${qc.posOk}/${qc.posTotal} pos`
+                    : qc.negClean === qc.negTotal
+                      ? "All negatives clean"
+                      : `${qc.negTotal - qc.negClean} contaminated`}
               </div>
             </button>
 
-            <button
-              type="button"
-              className="kpi kpi-btn"
-              onClick={() => jumpToSamplesFilter("flagged")}
-              title="Click to inspect samples with flagged calls"
-            >
-              <div className="kpi-label">Cross-talk &amp; Flags</div>
-              <div className="kpi-val" style={{ fontSize: crosstalkStatus === "not_run" ? 17 : 21 }}>
-                {crosstalkStatus === "not_run" ? (
-                  <span style={{ color: "var(--fg-3)" }}>Not run</span>
-                ) : crosstalkStatus === "assumed" ? (
-                  <span style={{ color: "var(--fg-2)", fontStyle: "italic" }}>
-                    ~{formatCrosstalkRate(qc.crosstalkRate)}
-                  </span>
-                ) : (
-                  formatCrosstalkRate(qc.crosstalkRate)
-                )}
-              </div>
-              <div className={`kpi-sub ${(qc.severeFlaggedCalls ?? 0) > 0 ? "warn" : ""}`}>
-                {crosstalkStatus === "not_run"
-                  ? flagSummaryText
-                  : crosstalkStatus === "assumed"
-                    ? `Assumed prior (no negs) · ${flagSummaryText}`
-                    : `Measured (${crosstalkNegs} neg${crosstalkNegs === 1 ? "" : "s"}) · ${flagSummaryText}`}
-              </div>
-            </button>
+            {mainPools.length > 1 ? (
+              <button
+                type="button"
+                className="kpi kpi-btn"
+                onClick={() => {
+                  const dropped = mainPools.find((p) => p.samplesWithDropout > 0);
+                  jumpToLociFilter(dropped ? { pool: dropped.pool } : {});
+                }}
+                title="Click to inspect primer pool performance in Loci"
+              >
+                <div className="kpi-label">Primer Pools</div>
+                <div className="kpi-val" style={{ fontSize: 17, lineHeight: 1.3 }}>
+                  {mainPools
+                    .slice(0, 2)
+                    .map((p) => `${p.pool} ${p.medianDepth.toLocaleString()}×`)
+                    .join(" · ")}
+                </div>
+                <div
+                  className={`kpi-sub ${
+                    mainPools.some((p) => p.samplesWithDropout > 0) ? "warn" : ""
+                  }`}
+                >
+                  {mainPools.some((p) => p.samplesWithDropout > 0)
+                    ? mainPools
+                        .filter((p) => p.samplesWithDropout > 0)
+                        .map((p) => `${p.pool} absent in ${p.samplesWithDropout} samples`)
+                        .join(" · ")
+                    : mainPools.map((p) => `${p.pool} ${100 - p.medianDropoutPct}% cov`).join(" · ")}
+                </div>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="kpi kpi-btn"
+                onClick={() => jumpToSamplesFilter("flagged")}
+                title="Click to inspect samples with flagged minor alleles"
+              >
+                <div className="kpi-label">Read Retention</div>
+                <div className="kpi-val">{keptRatePct ? `${keptRatePct}%` : "—"}</div>
+                <div className="kpi-sub">
+                  {qc.flaggedCalls > 0
+                    ? `${qc.flaggedCalls.toLocaleString()} minor artifact flags`
+                    : "No artifact flags"}
+                </div>
+              </button>
+            )}
           </div>
 
-          {/* Pool-level quick strip when panel has >1 pool */}
-          {qc.pools && qc.pools.length > 1 && (
-            <div className="pool-strip">
-              {qc.pools.map((p) => (
-                <button
-                  key={p.pool}
-                  type="button"
-                  className="pool-card"
-                  onClick={() => jumpToLociFilter({ pool: p.pool })}
-                  title={`View all ${p.lociCount} loci in pool ${p.pool}`}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <span style={{ fontWeight: 600, fontSize: 12.5 }}>Pool {p.pool}</span>
-                    <span style={{ fontFamily: "var(--f-mono)", fontSize: 11, color: "var(--fg-2)" }}>
-                      {p.lociCount} loci
+          {/* Actionable Lab Findings (one causal row per real decision — zero repetition) */}
+          {(rerunSummary.rows.length > 0 ||
+            contamNegs.length > 0 ||
+            (qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0) ||
+            (depthSkew && depthSkew.ratio >= 25) ||
+            (qc.speciesHits && qc.speciesHits.length > 0)) && (
+            <div className="card action-findings-card">
+              {qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0 && (
+                <div className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className="reason-dot warn" />
+                    <span>
+                      <strong>Pool dropout:</strong>{" "}
+                      {qc.systemicPoolDropouts
+                        .map((d) => `${d.pool} absent in ${d.count}/${d.total} samples`)
+                        .join(", ")}
+                      {mainPools.find((p) => !qc.systemicPoolDropouts?.some((d) => d.pool === p.pool))
+                        ? ` (${mainPools
+                            .filter((p) => !qc.systemicPoolDropouts?.some((d) => d.pool === p.pool))
+                            .map((p) => `${p.pool} healthy at ${p.medianDepth.toLocaleString()}×`)
+                            .join(", ")})`
+                        : ""}
                     </span>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "var(--fg-2)", fontFamily: "var(--f-mono)" }}>
-                    <span>{p.medianDepth.toLocaleString()}× med</span>
-                    <span>·</span>
-                    <span>{100 - p.medianDropoutPct}% cov</span>
-                    {p.samplesWithDropout > 0 && (
-                      <span className="pill warn" style={{ fontSize: 10, padding: "0 5px" }}>
-                        {p.samplesWithDropout} sample drop
-                      </span>
-                    )}
+                  <div className="action-finding-btns">
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() =>
+                        jumpToLociFilter({ pool: qc.systemicPoolDropouts![0]!.pool })
+                      }
+                    >
+                      View {qc.systemicPoolDropouts[0]!.pool} loci <ArrowRight size={11} />
+                    </button>
                   </div>
-                </button>
-              ))}
+                </div>
+              )}
+
+              {contamNegs.length > 0 && (
+                <div className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className="reason-dot fail" />
+                    <span>
+                      <strong>Controls:</strong> {contamNegs.length}/{qc.negTotal} negative controls contaminated
+                      {majorContamNegs > 0 || traceContamNegs > 0
+                        ? ` (${[
+                            majorContamNegs > 0 ? `${majorContamNegs} major` : null,
+                            traceContamNegs > 0 ? `${traceContamNegs} trace` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(", ")})`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="action-finding-btns">
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => jumpToSamplesFilter("controls")}
+                    >
+                      Triage controls <ArrowRight size={11} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {rerunSummary.rows.length > 0 && (
+                <div className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className="reason-dot warn" />
+                    <span>
+                      <strong>Re-run list:</strong> {rerunSummary.rows.length} clinical sample
+                      {rerunSummary.rows.length === 1 ? "" : "s"} (
+                      {[
+                        rerunSummary.counts["re-prep"] > 0
+                          ? `${rerunSummary.counts["re-prep"]} re-prep`
+                          : null,
+                        rerunSummary.counts["re-pool"] > 0
+                          ? `${rerunSummary.counts["re-pool"]} re-pool`
+                          : null,
+                        rerunSummary.counts["pool-repeat"] > 0
+                          ? `${rerunSummary.counts["pool-repeat"]} pool repeat`
+                          : null,
+                        rerunSummary.counts.partial > 0
+                          ? `${rerunSummary.counts.partial} partial`
+                          : null,
+                        rerunSummary.counts["re-extract"] > 0
+                          ? `${rerunSummary.counts["re-extract"]} contam`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                      )
+                    </span>
+                  </div>
+                  <div className="action-finding-btns">
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => jumpToSamplesFilter("review")}
+                    >
+                      Open list
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => exportRerunListTsv(rerunSummary.rows)}
+                    >
+                      <Download size={11} /> Export TSV
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {depthSkew && depthSkew.ratio >= 25 && (
+                <div className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className="reason-dot info" />
+                    <span>
+                      <strong>Pooling balance:</strong> P90/P10 depth ratio {Math.round(depthSkew.ratio).toLocaleString()}×
+                      ({depthSkew.p10.toLocaleString()}× to {depthSkew.p90.toLocaleString()}×) — top 10% of samples used{" "}
+                      {depthSkew.top10ReadSharePct}% of reads
+                    </span>
+                  </div>
+                  <div className="action-finding-btns">
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => jumpToSamplesFilter("all")}
+                    >
+                      Inspect depth <ArrowRight size={11} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {qc.speciesHits && qc.speciesHits.length > 0 && (
+                <div className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className="reason-dot info" />
+                    <span>
+                      <strong>Non-Pf species detected:</strong>{" "}
+                      {qc.speciesHits
+                        .slice(0, 3)
+                        .map((h) => `${h.locus.split("_")[0]} (${h.samplesCovered})`)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                  <div className="action-finding-btns">
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => jumpToLociFilter({ status: "species" })}
+                    >
+                      View species <ArrowRight size={11} />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          <div className={`overview-main-grid ${hasSpatialMap ? "has-plate" : ""}`}>
-            <PlateQcCard
-              runName={run.name}
-              samples={qc.samples}
-              poolNames={poolNames}
-              thresholds={qcThresholds}
-              brushedSamples={brushedSamples}
-              onChangeBrush={(next) => patchView({ brushedSamples: [...next] }, "none")}
-              onCommitBrush={(final) => patchView({ brushedSamples: [...final] }, "push")}
-              onAttachPlateMap={onAttachPlateMap}
-              onInspectSample={jumpToSample}
-              onInspectBrushed={jumpToBrushedSamples}
-              onViewUnmapped={() => jumpToSamplesFilter("unmapped")}
-              onExportSamples={(rows) => exportSamplesTsv(rows, "brushed")}
-            />
+          <PlateQcCard
+            runName={run.name}
+            samples={qc.samples}
+            poolNames={poolNames}
+            thresholds={qcThresholds}
+            brushedSamples={brushedSamples}
+            onChangeBrush={(next) => patchView({ brushedSamples: [...next] }, "none")}
+            onCommitBrush={(final) => patchView({ brushedSamples: [...final] }, "push")}
+            onAttachPlateMap={onAttachPlateMap}
+            onInspectSample={jumpToSample}
+            onInspectBrushed={jumpToBrushedSamples}
+            onViewUnmapped={() => jumpToSamplesFilter("unmapped")}
+            onExportSamples={(rows) => exportSamplesTsv(rows, "brushed")}
+          />
 
-            <FunnelCard
-              funnel={qc.funnel}
-              samples={qc.samples}
-              thresholds={qcThresholds}
-              onInspectSample={jumpToSample}
-            />
-          </div>
+          <FunnelCard
+            funnel={qc.funnel}
+            samples={qc.samples}
+            thresholds={qcThresholds}
+            onInspectSample={jumpToSample}
+          />
         </div>
+      )}
+
+      {sub === "processing" && (
+        <RunProgressView
+          progress={completedProgress}
+          queuedRuns={[]}
+          thresholds={qcThresholds}
+          completed
+          durationMs={run.timingsMs.total}
+          timingsMs={run.timingsMs}
+          onCancel={() => {}}
+          onRemoveQueued={() => {}}
+          onClearQueue={() => {}}
+        />
       )}
 
       {sub === "samples" && (
@@ -1138,17 +1388,18 @@ export function RunDetailView({
           query={viewState.sampleQuery}
           onQueryChange={(q) => patchView({ sampleQuery: q }, "replace")}
           filter={viewState.sampleFilter}
-          onFilterChange={(f) => patchView({ sampleFilter: f }, "push")}
+          onFilterChange={(f) => patchView({ sampleFilter: f, expandedSample: null }, "push")}
           brushedSamples={brushedSamples}
           onChangeBrush={(next) => patchView({ brushedSamples: [...next] }, "none")}
           onCommitBrush={(final) => patchView({ brushedSamples: [...final] }, "push")}
-          onSelectPoint={(s) =>
-            patchView({ brushedSamples: [s], expandedSample: s }, "push")
-          }
+          plotConfig={viewState.samplePlot}
+          onChangePlotConfig={(samplePlot) => patchView({ samplePlot }, "replace")}
           expandedSample={viewState.expandedSample}
           onExpandedSampleChange={(s) => patchView({ expandedSample: s }, "push")}
           onJumpToLocus={jumpToLocus}
           onExportSamples={exportSamplesTsv}
+          onExportRerunList={exportRerunListTsv}
+          onChangeRole={onUpdateSampleRole}
         />
       )}
 
@@ -1156,6 +1407,7 @@ export function RunDetailView({
         <LociTable
           loci={qc.loci}
           pools={qc.pools}
+          displayMap={sampleDisplayMap}
           thresholds={qcThresholds}
           query={viewState.locusQuery}
           onQueryChange={(q) => patchView({ locusQuery: q }, "replace")}
@@ -1166,12 +1418,12 @@ export function RunDetailView({
           brushedLoci={brushedLoci}
           onChangeBrush={(next) => patchView({ brushedLoci: [...next] }, "none")}
           onCommitBrush={(final) => patchView({ brushedLoci: [...final] }, "push")}
+          plotConfig={viewState.locusPlot}
+          onChangePlotConfig={(locusPlot) => patchView({ locusPlot }, "replace")}
           expandedLocus={viewState.expandedLocus}
           onExpandedLocusChange={(l) => patchView({ expandedLocus: l }, "push")}
-          onSelectPoint={(l) =>
-            patchView({ brushedLoci: [l], expandedLocus: l }, "push")
-          }
           onInspectSample={jumpToSample}
+          onViewDroppedInSamples={(samples) => jumpToBrushedSamples(new Set(samples))}
           onExportLoci={exportLociTsv}
         />
       )}

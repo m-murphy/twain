@@ -6,7 +6,7 @@
 //! | file | one row per | columns |
 //! |---|---|---|
 //! | `run.parquet` | run | run, pass1_version, twain_version, samples |
-//! | `sample.parquet` | sample | sample, input_pairs, dropped_no_fwd_primer, dropped_no_rev_primer, dropped_mismatched_primers, dropped_ambiguous_primer, demuxed_pairs, trimmed_readthrough, dropped_short, dropped_phix, filtered_pairs, nextseq_used, chemistry_source, platform, instrument_id, flowcell_id, sequencing_run, multiple_runs_in_file, pairs_in, pairs_merged, pairs_joined, pairs_dropped_short, pairs_dropped_overlap, pairs_dropped_n, pairs_dropped_ee, loci_with_reads, haplotypes |
+//! | `sample.parquet` | sample | sample, input_pairs, dropped_no_fwd_primer, dropped_no_rev_primer, dropped_mismatched_primers, dropped_ambiguous_primer, dropped_primer_dimer, demuxed_pairs, trimmed_readthrough, dropped_short, dropped_phix, filtered_pairs, nextseq_used, chemistry_source, platform, instrument_id, flowcell_id, sequencing_run, multiple_runs_in_file, pairs_in, pairs_merged, pairs_joined, pairs_dropped_short, pairs_dropped_overlap, pairs_dropped_n, pairs_dropped_ee, loci_with_reads, haplotypes |
 //! | `locus.parquet` | sample × locus | sample, locus, ref_len, pairs_in, pairs_merged, pairs_joined, pairs_dropped_short, pairs_dropped_overlap, pairs_dropped_n, pairs_dropped_ee, haplotypes |
 //! | `haplotype.parquet` | sample × locus × haplotype | sample, locus, hap, seq, pairs, pairs_resolved, ov_start, ov_end |
 //! | `span.parquet` | haplotype × overlap interval | sample, locus, hap, ov_start, ov_end, pairs |
@@ -453,6 +453,7 @@ impl Level1Writer {
                 ("dropped_no_rev_primer", U64, true),
                 ("dropped_mismatched_primers", U64, true),
                 ("dropped_ambiguous_primer", U64, true),
+                ("dropped_primer_dimer", U64, true),
                 ("demuxed_pairs", U64, true),
                 ("trimmed_readthrough", U64, true),
                 ("dropped_short", U64, true),
@@ -498,6 +499,7 @@ impl Level1Writer {
                 demux_u64(|d| d.dropped_no_rev_primer),
                 demux_u64(|d| d.dropped_mismatched_primers),
                 demux_u64(|d| d.dropped_ambiguous_primer),
+                demux_u64(|d| d.dropped_primer_dimer),
                 demux_u64(|d| d.demuxed_pairs),
                 demux_u64(|d| d.trimmed_readthrough),
                 demux_u64(|d| d.dropped_short),
@@ -1089,11 +1091,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let demux = SampleDemux {
             stats: crate::demux::DemuxStats {
-                input_pairs: 20,
+                input_pairs: 22,
                 dropped_no_fwd_primer: 1,
                 dropped_no_rev_primer: 2,
                 dropped_mismatched_primers: 3,
                 dropped_ambiguous_primer: 4,
+                dropped_primer_dimer: 2,
                 demuxed_pairs: 10,
                 trimmed_readthrough: 5,
                 dropped_short: 6,
@@ -1126,6 +1129,7 @@ mod tests {
             ("dropped_no_rev_primer", U64, true),
             ("dropped_mismatched_primers", U64, true),
             ("dropped_ambiguous_primer", U64, true),
+            ("dropped_primer_dimer", U64, true),
             ("demuxed_pairs", U64, true),
             ("trimmed_readthrough", U64, true),
             ("dropped_short", U64, true),
@@ -1157,6 +1161,7 @@ mod tests {
         let s = |name: &str| col::<StringArray>(&batch, name).unwrap().clone();
         let b = |name: &str| col::<BooleanArray>(&batch, name).unwrap().clone();
         assert_eq!(u("dropped_mismatched_primers").value(0), 3);
+        assert_eq!(u("dropped_primer_dimer").value(0), 2);
         assert_eq!(u("trimmed_readthrough").value(0), 5);
         assert_eq!(u("filtered_pairs").value(0), 3);
         assert!(b("nextseq_used").value(0));

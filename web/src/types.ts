@@ -15,8 +15,8 @@ export interface FastqMeta {
 /**
  * Per-sample demux + Pass-1 summary from the WASM (§C9), plus the sample name. Identities:
  * `input_pairs = dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers +
- * dropped_ambiguous_primer + demuxed_pairs`, `demuxed_pairs = dropped_short + dropped_phix +
- * filtered_pairs`, and `pairs_in = pairs_merged + pairs_joined + pairs_dropped_short +
+ * dropped_ambiguous_primer + dropped_primer_dimer + demuxed_pairs`, `demuxed_pairs = dropped_short +
+ * dropped_phix + filtered_pairs`, and `pairs_in = pairs_merged + pairs_joined + pairs_dropped_short +
  * pairs_dropped_overlap + pairs_dropped_n + pairs_dropped_ee`.
  */
 export interface DemuxSummary {
@@ -26,6 +26,7 @@ export interface DemuxSummary {
   dropped_no_rev_primer: number;
   dropped_mismatched_primers: number;
   dropped_ambiguous_primer: number;
+  dropped_primer_dimer: number;
   demuxed_pairs: number;
   trimmed_readthrough: number;
   dropped_short: number;
@@ -186,12 +187,33 @@ export interface LocusQcRow {
   passingCovered?: number;
   passingTotal?: number;
   passingDropoutPct?: number;
+  /** Consistent denominator used for both Coverage % and Dropouts display. */
+  effectiveCovered?: number;
+  effectiveTotal?: number;
+  effectiveDropouts?: number;
+  effectiveScope?: "passing" | "clinical";
+  /** True for non-Pf species identification markers (Pv, Pm, Po, Pk) that should not trigger Pf dropout alarms. */
+  isSpeciesMarker?: boolean;
   medianDepth: number;
   uniqueAlleles: number;
   status: "healthy" | "warn" | "low";
   statusLabel?: string;
   statusReason?: string;
   droppedSamples?: string[];
+}
+
+export type RerunAction = "re-prep" | "re-pool" | "pool-repeat" | "re-extract" | "partial";
+
+export interface SystemicPoolDropout {
+  pool: string;
+  count: number;
+  total: number;
+}
+
+export interface SpeciesMarkerHit {
+  locus: string;
+  samplesCovered: number;
+  medianDepth: number;
 }
 
 export interface PoolQcRow {
@@ -218,11 +240,12 @@ export interface QcVerdictReason {
     | { tab: "loci"; pool?: string; status?: "all" | "warn" | "low" };
 }
 
-/** Read-loss funnel (§C10). The six stages after `input` sum to `input` exactly. */
+/** Read-loss funnel (§C10). The seven stages after `input` sum to `input` exactly. */
 export interface FunnelTotals {
   input: number;
   kept: number; // pairs_merged + pairs_joined
   noPrimer: number; // dropped_no_fwd_primer + dropped_no_rev_primer
+  primerDimers: number; // dropped_primer_dimer
   primerMismatch: number; // dropped_mismatched_primers + dropped_ambiguous_primer
   shortOrPhix: number; // dropped_short + dropped_phix
   lowQuality: number; // pairs_dropped_ee + pairs_dropped_n
@@ -256,6 +279,8 @@ export interface RunQcSummary {
   detectedPlatforms?: string[];
   mixedChemistry?: boolean;
   mixedSequencingRuns?: boolean;
+  systemicPoolDropouts?: SystemicPoolDropout[];
+  speciesHits?: SpeciesMarkerHit[];
   pools?: PoolQcRow[];
   funnel: FunnelTotals;
   samples: SampleQcRow[];
@@ -302,6 +327,72 @@ export interface RunRecord {
   };
   peakWasmMemoryBytes: number;
   recallCount: number;
+  /** Final snapshot of the live telemetry dashboard, preserved so the Dashboard tab stays available after completion. */
+  telemetry?: LiveRunTelemetry;
+}
+
+export type LiveSampleStage = "queued" | "demuxing" | "demuxed" | "calling" | "called";
+
+export interface LiveSampleTelemetry {
+  sample: string;
+  role: SampleRole;
+  plate?: string;
+  well?: string;
+  totalBytes: number;
+  bytesRead: number;
+  stage: LiveSampleStage;
+  workerIdx: number | null;
+  inputPairs?: number;
+  keptPairs?: number;
+  mergeRate?: number;
+  lociWithReads?: number;
+  chemistry?: "2-colour" | "4-colour";
+  lociCalled?: number;
+  totalCalls?: number;
+  minorCalls?: number;
+  medianDepth?: number;
+  genomes?: number;
+  damage?: number;
+}
+
+export interface LiveWorkerSlot {
+  workerIdx: number;
+  sample: string | null;
+  well?: string;
+  phase: "idle" | "demux" | "calibrate" | "call" | "contam" | "annotate" | "saving";
+  progress: number; // 0..1
+  wasmBytes: number;
+}
+
+export interface LiveTracePoint {
+  elapsedSec: number;
+  inputPairs: number;
+  keptPairs: number;
+  mbps: number;
+}
+
+export interface LivePoolStat {
+  pool: string;
+  lociTotal: number;
+  samplesCalled: number;
+  meanCoveragePct: number;
+  medianDepth: number;
+}
+
+export interface LiveRunTelemetry {
+  targetCount: number;
+  poolNames: string[];
+  samples: LiveSampleTelemetry[];
+  workers: LiveWorkerSlot[];
+  funnel: FunnelTotals;
+  trace: LiveTracePoint[];
+  poolStats: LivePoolStat[];
+  demuxDone: number;
+  callDone: number;
+  detectedChemistry: string | null;
+  detectedPlatform: string | null;
+  lastCompletedSample: string | null;
+  isRecall: boolean;
 }
 
 export interface ActiveRunProgress {
@@ -319,12 +410,28 @@ export interface ActiveRunProgress {
   demuxRateMBps?: number | null;
   activeWorkers: number;
   peakWasmBytes: number;
+  telemetry?: LiveRunTelemetry;
+}
+
+export interface RemoteFastqFile {
+  kind: "basespace";
+  fileId: string;
+  name: string;
+  size: number;
+  apiBase: string;
+  accessToken: string;
+}
+
+export type FastqInput = File | RemoteFastqFile;
+
+export function isRemoteFastq(input: FastqInput): input is RemoteFastqFile {
+  return !(input instanceof File) && typeof input === "object" && input !== null && input.kind === "basespace";
 }
 
 export interface MatchedFastqPair {
   sample: string;
-  r1: File;
-  r2: File;
+  r1: FastqInput;
+  r2: FastqInput;
   totalBytes: number;
   detectedRole: SampleRole;
   detectedStrain?: string;

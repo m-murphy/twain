@@ -26,12 +26,13 @@ fn str_at(b: &RecordBatch, name: &str, i: usize) -> String {
     b.column_by_name(name).unwrap().as_any().downcast_ref::<StringArray>().unwrap().value(i).to_string()
 }
 
-const DEMUX_COLS: [&str; 10] = [
+const DEMUX_COLS: [&str; 11] = [
     "input_pairs",
     "dropped_no_fwd_primer",
     "dropped_no_rev_primer",
     "dropped_mismatched_primers",
     "dropped_ambiguous_primer",
+    "dropped_primer_dimer",
     "demuxed_pairs",
     "trimmed_readthrough",
     "dropped_short",
@@ -59,6 +60,7 @@ fn assert_identities(b: &RecordBatch, i: usize) {
             + c("dropped_no_rev_primer")
             + c("dropped_mismatched_primers")
             + c("dropped_ambiguous_primer")
+            + c("dropped_primer_dimer")
             + c("demuxed_pairs"),
         "{s}: demux identity"
     );
@@ -124,7 +126,7 @@ fn dummy_sample_counters() {
         for i in 0..b.num_rows() {
             let s = str_at(b, "sample", i);
             let got: Vec<u64> = DEMUX_COLS.iter().map(|n| u64_at(b, n, i)).collect();
-            assert_eq!(got, [11, 2, 0, 1, 0, 8, 0, 1, 0, 7], "{s}: {DEMUX_COLS:?}");
+            assert_eq!(got, [11, 2, 0, 1, 0, 0, 8, 0, 1, 0, 7], "{s}: {DEMUX_COLS:?}");
             assert_identities(b, i);
             // The fixture's headers start with the read name, so auto falls back to read content.
             let nextseq = b.column_by_name("nextseq_used").unwrap().as_any().downcast_ref::<BooleanArray>().unwrap();

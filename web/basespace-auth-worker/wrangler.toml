@@ -1,0 +1,8 @@
+name = "twain-basespace-auth"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+workers_dev = true
+
+[vars]
+ALLOWED_ORIGINS = "https://twain.eppi.center"
+ALLOW_LOOPBACK = "true"

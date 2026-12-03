@@ -74,7 +74,7 @@ Each `DemuxSummary` in `result.demuxSummaries` reports the read funnel for one s
 chemistry actually used (`nextseqUsed`, `chemistrySource`), and the instrument, flowcell, and
 sequencing run read from the FASTQ headers. The counters satisfy:
 
-- `inputPairs = droppedNoFwdPrimer + droppedNoRevPrimer + droppedMismatchedPrimers + droppedAmbiguousPrimer + demuxedPairs`
+- `inputPairs = droppedNoFwdPrimer + droppedNoRevPrimer + droppedMismatchedPrimers + droppedAmbiguousPrimer + droppedPrimerDimer + demuxedPairs`
 - `demuxedPairs = droppedShort + droppedPhix + filteredPairs`
 - `pairsIn = pairsMerged + pairsJoined + pairsDroppedShort + pairsDroppedOverlap + pairsDroppedN + pairsDroppedEe`
 

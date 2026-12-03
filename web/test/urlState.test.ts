@@ -59,5 +59,22 @@ describe("URL hash & history state routing", () => {
     expect(lib.hasExplicitHash).toBe(true);
     expect(lib.state.route.kind).toBe("library");
     expect(lib.depth).toBe(2);
+
+    // Backwards-compatible alias: tab=dashboard -> tab=processing
+    const legacy = parseAppLocation("#/run/run_123?tab=dashboard", null);
+    expect(legacy.state.runView.tab).toBe("processing");
+
+    // Plot config round-trip
+    const withPlot: AppUrlState = {
+      route: { kind: "run", runId: "run_123" },
+      runView: {
+        ...DEFAULT_RUN_VIEW,
+        tab: "loci",
+        locusPlot: { x: "medianDepth", y: "uniqueAlleles", colorBy: "pool", domainMode: "full" },
+      },
+    };
+    const plotHash = serializeAppHash(withPlot);
+    const parsedPlot = parseAppLocation(plotHash, null);
+    expect(appStateEquals(parsedPlot.state, withPlot)).toBe(true);
   });
 });

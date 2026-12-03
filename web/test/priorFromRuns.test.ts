@@ -33,7 +33,7 @@ function makeRun(overrides: Partial<RunRecord> = {}): RunRecord {
       flaggedCalls: 0,
       flagBreakdown: {},
       verdict: "pass",
-      funnel: { input: 1000, kept: 900, noPrimer: 30, primerMismatch: 10, shortOrPhix: 10, lowQuality: 25, unmerged: 25 },
+      funnel: { input: 1000, kept: 900, noPrimer: 30, primerDimers: 0, primerMismatch: 10, shortOrPhix: 10, lowQuality: 25, unmerged: 25 },
       samples: [],
       loci: [],
     },

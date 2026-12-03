@@ -1,8 +1,16 @@
 import type { AppRoute } from "../components/Sidebar";
 import type { SampleFilterPreset } from "../types";
 
-export type RunSubTab = "qc" | "samples" | "loci";
-export type LocusStatusFilter = "all" | "warn" | "low";
+export type RunSubTab = "qc" | "samples" | "loci" | "processing";
+export type LocusStatusFilter = "all" | "warn" | "low" | "species";
+export type PlotDomainMode = "fit" | "full";
+
+export interface PlotViewConfig {
+  x?: string;
+  y?: string;
+  colorBy?: string;
+  domainMode?: PlotDomainMode;
+}
 
 export interface RunViewState {
   tab: RunSubTab;
@@ -10,11 +18,13 @@ export interface RunViewState {
   sampleQuery: string;
   expandedSample: string | null;
   brushedSamples: string[];
+  samplePlot?: PlotViewConfig;
   locusQuery: string;
   locusPool: string;
   locusStatus: LocusStatusFilter;
   expandedLocus: string | null;
   brushedLoci: string[];
+  locusPlot?: PlotViewConfig;
 }
 
 export interface AppUrlState {
@@ -35,7 +45,32 @@ export const DEFAULT_RUN_VIEW: RunViewState = {
   brushedLoci: [],
 };
 
-const VALID_TABS = new Set<RunSubTab>(["qc", "samples", "loci"]);
+const VALID_TABS = new Set<RunSubTab>(["qc", "samples", "loci", "processing"]);
+
+function parseTabParam(raw: string | null): RunSubTab {
+  if (!raw) return "qc";
+  if (raw === "dashboard") return "processing"; // backwards-compatible alias
+  return VALID_TABS.has(raw as RunSubTab) ? (raw as RunSubTab) : "qc";
+}
+
+function plotConfigEquals(a?: PlotViewConfig, b?: PlotViewConfig): boolean {
+  return (
+    (a?.x ?? "") === (b?.x ?? "") &&
+    (a?.y ?? "") === (b?.y ?? "") &&
+    (a?.colorBy ?? "") === (b?.colorBy ?? "") &&
+    (a?.domainMode ?? "fit") === (b?.domainMode ?? "fit")
+  );
+}
+
+function normalizePlotConfig(c?: PlotViewConfig): PlotViewConfig | undefined {
+  if (!c) return undefined;
+  const out: PlotViewConfig = {};
+  if (c.x) out.x = c.x;
+  if (c.y) out.y = c.y;
+  if (c.colorBy) out.colorBy = c.colorBy;
+  if (c.domainMode === "full") out.domainMode = "full";
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 const VALID_SAMPLE_FILTERS = new Set<SampleFilterPreset>([
   "all",
   "review",
@@ -44,7 +79,7 @@ const VALID_SAMPLE_FILTERS = new Set<SampleFilterPreset>([
   "pool-dropout",
   "unmapped",
 ]);
-const VALID_LOCUS_STATUS = new Set<LocusStatusFilter>(["all", "warn", "low"]);
+const VALID_LOCUS_STATUS = new Set<LocusStatusFilter>(["all", "warn", "low", "species"]);
 
 function normalizeStringList(val: unknown): string[] {
   if (!Array.isArray(val)) return [];
@@ -76,7 +111,9 @@ export function runViewEquals(a: RunViewState, b: RunViewState): boolean {
     a.locusStatus === b.locusStatus &&
     a.expandedLocus === b.expandedLocus &&
     sameStringArray(a.brushedSamples, b.brushedSamples) &&
-    sameStringArray(a.brushedLoci, b.brushedLoci)
+    sameStringArray(a.brushedLoci, b.brushedLoci) &&
+    plotConfigEquals(a.samplePlot, b.samplePlot) &&
+    plotConfigEquals(a.locusPlot, b.locusPlot)
   );
 }
 
@@ -102,6 +139,14 @@ export function serializeAppHash(state: AppUrlState): string {
   if (runView.locusPool !== "all") params.set("pool", runView.locusPool);
   if (runView.locusStatus !== "all") params.set("lstatus", runView.locusStatus);
   if (runView.expandedLocus) params.set("locus", runView.expandedLocus);
+  if (runView.samplePlot?.x) params.set("spx", runView.samplePlot.x);
+  if (runView.samplePlot?.y) params.set("spy", runView.samplePlot.y);
+  if (runView.samplePlot?.colorBy) params.set("spc", runView.samplePlot.colorBy);
+  if (runView.samplePlot?.domainMode === "full") params.set("spd", "full");
+  if (runView.locusPlot?.x) params.set("lpx", runView.locusPlot.x);
+  if (runView.locusPlot?.y) params.set("lpy", runView.locusPlot.y);
+  if (runView.locusPlot?.colorBy) params.set("lpc", runView.locusPlot.colorBy);
+  if (runView.locusPlot?.domainMode === "full") params.set("lpd", "full");
   const qs = params.toString();
   return qs ? `${base}?${qs}` : base;
 }
@@ -167,22 +212,37 @@ export function parseAppLocation(
     } catch {
       // keep raw
     }
-    const rawTab = params.get("tab") as RunSubTab | null;
+    const rawTab = params.get("tab");
     const rawFilter = params.get("filter") as SampleFilterPreset | null;
     const rawLStatus = params.get("lstatus") as LocusStatusFilter | null;
 
+    const samplePlot = normalizePlotConfig({
+      x: params.get("spx") || undefined,
+      y: params.get("spy") || undefined,
+      colorBy: params.get("spc") || undefined,
+      domainMode: params.get("spd") === "full" ? "full" : undefined,
+    });
+    const locusPlot = normalizePlotConfig({
+      x: params.get("lpx") || undefined,
+      y: params.get("lpy") || undefined,
+      colorBy: params.get("lpc") || undefined,
+      domainMode: params.get("lpd") === "full" ? "full" : undefined,
+    });
+
     const runView: RunViewState = {
-      tab: rawTab && VALID_TABS.has(rawTab) ? rawTab : "qc",
+      tab: parseTabParam(rawTab),
       sampleFilter:
         rawFilter && VALID_SAMPLE_FILTERS.has(rawFilter) ? rawFilter : "all",
       sampleQuery: params.get("sq") ?? "",
       expandedSample: params.get("sample") || null,
       brushedSamples: normalizeStringList(payload.brushedSamples),
+      ...(samplePlot ? { samplePlot } : {}),
       locusQuery: params.get("lq") ?? "",
       locusPool: params.get("pool") || "all",
       locusStatus: rawLStatus && VALID_LOCUS_STATUS.has(rawLStatus) ? rawLStatus : "all",
       expandedLocus: params.get("locus") || null,
       brushedLoci: normalizeStringList(payload.brushedLoci),
+      ...(locusPlot ? { locusPlot } : {}),
     };
 
     return {

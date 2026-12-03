@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Download, FolderOpen, Layers, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Cloud, Download, FolderOpen, Layers, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
-import { matchFastqFiles, type FastqMatchResult } from "../lib/fastqMatch";
+import { matchFastqFiles, matchRemoteFastqFiles, type FastqMatchResult } from "../lib/fastqMatch";
+import { BaseSpaceBrowser } from "./BaseSpaceBrowser";
 import { formatBytes, triggerDownload } from "../lib/format";
 import { buildSampleSheetTemplate, parseSampleSheet, type ParsedSampleSheet } from "../lib/sampleSheet";
 import { detectWorkerHardware } from "../lib/workers";
@@ -19,6 +20,7 @@ import {
   type FastqMeta,
   type MatchedFastqPair,
   type PriorDbRecord,
+  type RemoteFastqFile,
   type RunOptions,
   type RunRecord,
   type SampleMeta,
@@ -94,8 +96,12 @@ export function NewRunView({
   const priorInputRef = useRef<HTMLInputElement>(null);
   const sheetInputRef = useRef<HTMLInputElement>(null);
 
+  const [sourceMode, setSourceMode] = useState<"local" | "basespace">(() =>
+    typeof window !== "undefined" && window.location.hash.startsWith("#bs_oauth=") ? "basespace" : "local"
+  );
   const [dragging, setDragging] = useState(false);
   const [match, setMatch] = useState<FastqMatchResult | null>(null);
+  const [matchSource, setMatchSource] = useState<"local" | "basespace" | null>(null);
   const [probedMeta, setProbedMeta] = useState<Record<string, FastqMeta> | null>(null);
   const [probing, setProbing] = useState(false);
   const [splitByRun, setSplitByRun] = useState(true);
@@ -175,14 +181,12 @@ export function NewRunView({
   const selfLeakWarning =
     selectedPrior && runName.trim() && selectedPrior.runs.some((r) => r.toLowerCase() === runName.trim().toLowerCase());
 
-  const handleFiles = (files: File[]) => {
-    setError(null);
-    const res = matchFastqFiles(files, options.negativePatterns);
-    if (res.pairs.length === 0) {
-      setError("No paired *_R1 / *_R2 FASTQ files were found in your selection.");
-      return;
-    }
+  const stageMatchedResult = (res: FastqMatchResult, source: "local" | "basespace", suggestedName?: string) => {
     setMatch(res);
+    setMatchSource(source);
+    if (suggestedName && !runNameManual) {
+      setRunName(suggestedName);
+    }
     setProbedMeta(null);
     setProbing(true);
     void probeFastqPairs(res.pairs, effectiveWorkers)
@@ -190,7 +194,7 @@ export function NewRunView({
         setProbedMeta(metaMap);
         // If exactly 1 canonical flowcell/run was detected and user hasn't typed a custom run name, suggest it
         const runs = [...new Set(Object.values(metaMap).map((m) => m.sequencing_run).filter((r): r is string => Boolean(r)))];
-        if (runs.length === 1 && !runNameManual) {
+        if (runs.length === 1 && !runNameManual && !suggestedName) {
           const clean = runs[0]!.replace(/:/g, "_");
           setRunName(clean);
         }
@@ -199,6 +203,26 @@ export function NewRunView({
         // Non-fatal: demux itself still runs per-file detection in Rust
       })
       .finally(() => setProbing(false));
+  };
+
+  const handleFiles = (files: File[]) => {
+    setError(null);
+    const res = matchFastqFiles(files, options.negativePatterns);
+    if (res.pairs.length === 0) {
+      setError("No paired *_R1 / *_R2 FASTQ files were found in your selection.");
+      return;
+    }
+    stageMatchedResult(res, "local");
+  };
+
+  const handleBaseSpaceFiles = (files: RemoteFastqFile[], suggestedRunName?: string) => {
+    setError(null);
+    const res = matchRemoteFastqFiles(files, options.negativePatterns);
+    if (res.pairs.length === 0) {
+      setError("No paired *_R1 / *_R2 FASTQ files were found in the selected BaseSpace datasets.");
+      return;
+    }
+    stageMatchedResult(res, "basespace", suggestedRunName);
   };
 
   const handleDrop = async (e: React.DragEvent) => {
@@ -338,6 +362,7 @@ export function NewRunView({
     // If we queued behind an active run (or submitted multiple split runs), reset staged files
     if (activeRunName || submissions.length > 1) {
       setMatch(null);
+      setMatchSource(null);
       setProbedMeta(null);
       setSheet(null);
       setSheetName("");
@@ -364,92 +389,122 @@ export function NewRunView({
         </div>
       </div>
 
-      {/* Dropzone */}
-      <div
-        className={`dropzone ${dragging ? "dragging" : ""}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={handleDrop}
-      >
-        <div style={{ fontWeight: 550, fontSize: 14 }}>
-          Drop a FASTQ folder or select paired R1 / R2 files
-        </div>
-        <div style={{ fontSize: 12.5, color: "var(--fg-2)", marginTop: 3 }}>
-          Matches <code>*_R1*.fastq.gz</code> &amp; <code>*_R2*.fastq.gz</code> automatically — streamed in chunks
-        </div>
-
-        <div className="dropzone-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => folderInputRef.current?.click()}
-          >
-            <FolderOpen size={14} /> Choose Folder
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => filesInputRef.current?.click()}
-          >
-            <Upload size={14} /> Choose Files
-          </button>
-        </div>
-
-        <input
-          ref={folderInputRef}
-          type="file"
-          multiple
-          webkitdirectory=""
-          style={{ display: "none" }}
-          onChange={(e) => e.target.files && handleFiles(Array.from(e.target.files))}
-        />
-        <input
-          ref={filesInputRef}
-          type="file"
-          multiple
-          accept=".gz,.fastq,.fq"
-          style={{ display: "none" }}
-          onChange={(e) => e.target.files && handleFiles(Array.from(e.target.files))}
-        />
-
-        {match && (
-          <div style={{ marginTop: 12, display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
-            <span className="pill ok">
-              ✓ {match.pairs.length} paired sample{match.pairs.length === 1 ? "" : "s"} ·{" "}
-              {formatBytes(match.totalBytes)}
-              {match.negCount > 0 ? ` · ${match.negCount} neg` : ""}
-              {match.posCount > 0 ? ` · ${match.posCount} pos` : ""}
-            </span>
-            {probing && (
-              <span style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
-                Detecting sequencing chemistry &amp; run IDs…
-              </span>
-            )}
-            {!probing && runGroups.length === 1 && runGroups[0] && (
-              <span className="pill brand">
-                {runGroups[0].platforms.size > 0
-                  ? [...runGroups[0].platforms].join(" / ")
-                  : "Chemistry auto"}
-                {" · "}
-                {runGroups[0].twoColourCount > 0 && runGroups[0].fourColourCount > 0
-                  ? "Mixed 2c/4c"
-                  : runGroups[0].twoColourCount > 0
-                    ? "2-colour (poly-G trim)"
-                    : "4-colour"}
-                {runGroups[0].key !== "__unknown__" ? ` · ${runGroups[0].label}` : ""}
-              </span>
-            )}
-            {match.orphans.length > 0 && (
-              <span style={{ fontSize: 11.5, color: "var(--warn)" }}>
-                {match.orphans.length} unpaired file{match.orphans.length === 1 ? "" : "s"} skipped ({match.orphans.slice(0, 2).join(", ")})
-              </span>
-            )}
-          </div>
-        )}
+      {/* Source switcher */}
+      <div className="source-tabs" role="tablist" aria-label="FASTQ source">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sourceMode === "local"}
+          className={`source-tab ${sourceMode === "local" ? "active" : ""}`}
+          onClick={() => setSourceMode("local")}
+        >
+          <FolderOpen size={13} /> Local Files
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sourceMode === "basespace"}
+          className={`source-tab ${sourceMode === "basespace" ? "active" : ""}`}
+          onClick={() => setSourceMode("basespace")}
+        >
+          <Cloud size={13} /> BaseSpace
+        </button>
       </div>
+
+      {sourceMode === "local" ? (
+        /* Dropzone */
+        <div
+          className={`dropzone ${dragging ? "dragging" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+        >
+          <div style={{ fontWeight: 550, fontSize: 14 }}>
+            Drop a FASTQ folder or select paired R1 / R2 files
+          </div>
+          <div style={{ fontSize: 12.5, color: "var(--fg-2)", marginTop: 3 }}>
+            Matches <code>*_R1*.fastq.gz</code> &amp; <code>*_R2*.fastq.gz</code> automatically — streamed in chunks
+          </div>
+
+          <div className="dropzone-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => folderInputRef.current?.click()}
+            >
+              <FolderOpen size={14} /> Choose Folder
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => filesInputRef.current?.click()}
+            >
+              <Upload size={14} /> Choose Files
+            </button>
+          </div>
+
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            webkitdirectory=""
+            style={{ display: "none" }}
+            onChange={(e) => e.target.files && handleFiles(Array.from(e.target.files))}
+          />
+          <input
+            ref={filesInputRef}
+            type="file"
+            multiple
+            accept=".gz,.fastq,.fq"
+            style={{ display: "none" }}
+            onChange={(e) => e.target.files && handleFiles(Array.from(e.target.files))}
+          />
+        </div>
+      ) : (
+        <BaseSpaceBrowser
+          onStageFiles={handleBaseSpaceFiles}
+          stagedCount={matchSource === "basespace" && match ? match.pairs.length : 0}
+        />
+      )}
+
+      {match && (
+        <div className="staged-summary">
+          <span className="pill ok">
+            ✓ {match.pairs.length} paired sample{match.pairs.length === 1 ? "" : "s"} ·{" "}
+            {formatBytes(match.totalBytes)}
+            {matchSource === "basespace" ? " · BaseSpace" : ""}
+            {match.negCount > 0 ? ` · ${match.negCount} neg` : ""}
+            {match.posCount > 0 ? ` · ${match.posCount} pos` : ""}
+          </span>
+          {probing && (
+            <span style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
+              Detecting sequencing chemistry &amp; run IDs…
+            </span>
+          )}
+          {!probing && runGroups.length === 1 && runGroups[0] && (
+            <span className="pill brand">
+              {runGroups[0].platforms.size > 0
+                ? [...runGroups[0].platforms].join(" / ")
+                : "Chemistry auto"}
+              {" · "}
+              {runGroups[0].twoColourCount > 0 && runGroups[0].fourColourCount > 0
+                ? "Mixed 2c/4c"
+                : runGroups[0].twoColourCount > 0
+                  ? "2-colour (poly-G trim)"
+                  : "4-colour"}
+              {runGroups[0].key !== "__unknown__" ? ` · ${runGroups[0].label}` : ""}
+            </span>
+          )}
+          {match.orphans.length > 0 && (
+            <span style={{ fontSize: 11.5, color: "var(--warn)" }}>
+              {match.orphans.length} unpaired file{match.orphans.length === 1 ? "" : "s"} skipped ({match.orphans.slice(0, 2).join(", ")})
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Multi-run detection callout (for clean per-run calibration) */}
       {!probing && hasMultipleRuns && (
@@ -840,8 +895,8 @@ export function NewRunView({
           {activeRunName
             ? `${activeRunName} is running${queuedCount > 0 ? ` (+${queuedCount} queued)` : ""} — new runs start automatically in order`
             : match
-              ? `Est. ~${estSeconds && estSeconds >= 60 ? `${Math.round(estSeconds / 60)} min` : `${estSeconds}s`} · ${Math.min(effectiveWorkers, match.pairs.length)} worker${Math.min(effectiveWorkers, match.pairs.length) === 1 ? "" : "s"} · local only`
-              : "Runs 100% locally in WebAssembly · zero uploads"}
+              ? `Est. ~${estSeconds && estSeconds >= 60 ? `${Math.round(estSeconds / 60)} min` : `${estSeconds}s`} · ${Math.min(effectiveWorkers, match.pairs.length)} worker${Math.min(effectiveWorkers, match.pairs.length) === 1 ? "" : "s"}`
+              : ""}
         </div>
         <button
           type="button"

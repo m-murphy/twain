@@ -89,6 +89,19 @@ pub struct MatchScratch {
     read_words: Vec<u64>,
 }
 
+impl MatchScratch {
+    /// Forward-primer hits from the most recent `PairMatcher::match_pair` call.
+    pub fn fwd_hits(&self) -> &[PrimerHit] {
+        &self.fwd_hits
+    }
+
+    /// Reverse-primer hits from the most recent `PairMatcher::match_pair` call (populated when
+    /// `fwd_hits` was non-empty).
+    pub fn rev_hits(&self) -> &[PrimerHit] {
+        &self.rev_hits
+    }
+}
+
 /// Bit 0 of every nibble.
 const NIBBLE_LSB: u64 = 0x1111_1111_1111_1111;
 const BASES_PER_WORD: usize = 16;
