@@ -1,7 +1,7 @@
 /**
  * Run checkpoint: the secret-free IndexedDB record for a run that has been queued or started but
  * whose run record isn't saved yet. Shapes and pure helpers live here; the normaliser that guards
- * reads and writes is `normalizeRunCheckpoint` in `storage/db.ts`, next to the other normalisers.
+ * reads and writes is `normalizeRunCheckpoint` in `storage/checkpointFormat.ts`.
  */
 import type { DemuxMateResult } from "../engine/worker";
 import {
@@ -19,6 +19,7 @@ import {
   type SampleSheetSourceRef,
 } from "../types";
 import { redactUrlForDisplay } from "./remote/presignedLinkStore";
+import { containsSecret } from "./secrets";
 
 export const CHECKPOINT_VERSION = 1;
 
@@ -114,6 +115,11 @@ export interface NewRunCheckpoint extends CheckpointBase {
   /** Summed across sessions. */
   demuxElapsedMs: number;
   localSource?: "directory-handle" | "files";
+  /**
+   * Why the run last failed in a tab (secret-free, one line; see `checkpointErrorMessage`). A failed
+   * run is `paused`, so it never auto-resumes; the card offers Resume (retry) and Discard.
+   */
+  lastError?: string;
 }
 
 export interface RecallCheckpoint extends CheckpointBase {
@@ -133,9 +139,14 @@ export type CheckpointEntry =
   | { ok: true; runId: string; checkpoint: RunCheckpoint }
   | { ok: false; runId: string; error: string };
 
+/** The file's path inside the folder it was picked or dropped from (`webkitRelativePath`), if any. */
+export function webkitRelativePathOf(file: File): string | undefined {
+  return file.webkitRelativePath || undefined;
+}
+
 /** Fingerprints a staged local `File` (name, size, mtime and its folder-relative path when known). */
 export function fingerprintLocalFile(file: File, relativePath?: string): LocalFileFingerprint {
-  const path = relativePath ?? (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+  const path = relativePath ?? webkitRelativePathOf(file);
   return {
     kind: "local",
     name: file.name,
@@ -214,7 +225,7 @@ export function newRunCheckpoint(args: NewRunCheckpointArgs): NewRunCheckpoint {
 }
 
 /** Records a sample's durable evidence; it stops counting as failed. */
-export function withCompleted(cp: RunCheckpoint, sample: string, done: CompletedSample, now: number): RunCheckpoint {
+export function withCompleted(cp: RunCheckpoint, sample: string, done: CompletedSample, now: number): NewRunCheckpoint {
   const c = requireNewRun(cp);
   return {
     ...c,
@@ -225,7 +236,7 @@ export function withCompleted(cp: RunCheckpoint, sample: string, done: Completed
 }
 
 /** Records a sample failure (replacing an earlier one for the same sample). */
-export function withFailed(cp: RunCheckpoint, sample: string, error: string, now: number): RunCheckpoint {
+export function withFailed(cp: RunCheckpoint, sample: string, error: string, now: number): NewRunCheckpoint {
   const c = requireNewRun(cp);
   return {
     ...c,
@@ -270,7 +281,7 @@ export function withStage(cp: RunCheckpoint, stage: CheckpointStage, now: number
  * Samples whose `.tpe1` turned out missing or damaged go back to remaining, and the run drops back
  * to Pass 1 so they are processed again.
  */
-export function withEvidenceMissing(cp: RunCheckpoint, samples: readonly string[], now: number): RunCheckpoint {
+export function withEvidenceMissing(cp: RunCheckpoint, samples: readonly string[], now: number): NewRunCheckpoint {
   const c = requireNewRun(cp);
   if (samples.length === 0) return c;
   const drop = new Set(samples);
@@ -287,8 +298,22 @@ export function resumeOf(cp: NewRunCheckpoint): RunResume {
   return { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs };
 }
 
+/** Moves to `status`; running again (`active`) clears an earlier failure. */
 export function withStatus(cp: RunCheckpoint, status: CheckpointStatus, now: number): RunCheckpoint {
+  if (status === "active" && cp.job === "new-run" && cp.lastError !== undefined) {
+    const { lastError: _cleared, ...rest } = cp;
+    return { ...rest, status, updatedAt: now };
+  }
   return { ...cp, status, updatedAt: now };
+}
+
+/**
+ * A run that failed in this tab: `paused` with the (secret-free) error, so it waits for the user
+ * (Resume retries it) instead of auto-resuming into the same failure on every open.
+ */
+export function withFailure(cp: RunCheckpoint, error: unknown, now: number): RunCheckpoint {
+  if (cp.job !== "new-run") return { ...cp, status: "paused", updatedAt: now };
+  return { ...cp, status: "paused", lastError: checkpointErrorMessage(error), updatedAt: now };
 }
 
 function requireNewRun(cp: RunCheckpoint): NewRunCheckpoint {
@@ -305,4 +330,22 @@ export function checkpointProgress(cp: RunCheckpoint): { completed: number; fail
     failed: cp.failedSamples.filter((f) => samples.has(f.sample)).length,
     total: cp.pairs.length,
   };
+}
+
+const MAX_ERROR_LENGTH = 300;
+const FALLBACK_ERROR = "The run failed.";
+
+/**
+ * A run failure as stored on its checkpoint: one line, URLs without their query string or
+ * fragment, nothing secret-looking, at most 300 characters. Idempotent.
+ */
+export function checkpointErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const line = raw
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, (url) => redactUrlForDisplay(url));
+  if (!line) return FALLBACK_ERROR;
+  if (containsSecret(line)) return "The run failed (the details were hidden because they contained a credential).";
+  return line.length > MAX_ERROR_LENGTH ? `${line.slice(0, MAX_ERROR_LENGTH - 1)}…` : line;
 }

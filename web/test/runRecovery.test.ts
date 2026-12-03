@@ -14,6 +14,7 @@ import {
   requirementMessage,
   resumedChip,
   type ReconnectRequirement,
+  type ResumeEnv,
 } from "../src/lib/runRecovery";
 import { withPresignedLinks, type NewRunCheckpoint } from "../src/lib/runCheckpoint";
 import { createPresignedLinkStore } from "../src/lib/remote/presignedLinkStore";
@@ -95,11 +96,20 @@ describe("checkpointStatusLabel", () => {
     expect(checkpointStatusLabel({ runId: "r", state: "running-elsewhere", checkpoint: cp }).chip).toBe("Running in another tab");
     expect(checkpointStatusLabel({ runId: "r", state: "paused", checkpoint: cp }).chip).toBe("Paused");
     expect(checkpointStatusLabel({ runId: "r", state: "queued", checkpoint: cp }).chip).toBe("Queued");
+    expect(checkpointStatusLabel({ runId: "r", state: "paused", checkpoint: { ...cp, lastError: "boom" } })).toEqual({ chip: "Failed", progress: "1/3 done" });
     expect(checkpointStatusLabel({ runId: "r", state: "unreadable", error: "x" })).toEqual({ chip: "Can't resume", progress: null });
   });
 });
 
 const local = { kind: "local" as const, name: "x", size: 1, lastModified: 1 };
+
+/** A browser with every capability (folder handles, every reconnect), online or not. */
+const env = (online: boolean, caps: Partial<Omit<ResumeEnv, "online">> = {}): ResumeEnv => ({
+  online,
+  directoryHandles: true,
+  reconnectable: new Set(["basespace", "gdrive", "s3"]),
+  ...caps,
+});
 
 describe("planResume", () => {
   const remote = (kind: RemoteFastqFile["kind"], name: string): RemoteFastqFile =>
@@ -132,7 +142,7 @@ describe("planResume", () => {
   it("an interrupted Pass 2 checkpoint needs nothing, whatever its sources, and resumes on its own", () => {
     const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "ena"], ["presigned"]);
     for (const online of [true, false]) {
-      expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online })).toEqual({
+      expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(online))).toEqual({
         completedCount: 5,
         totalCount: 6,
         remaining: [],
@@ -142,13 +152,22 @@ describe("planResume", () => {
     }
   });
 
+  it("never resumes a checkpoint on its own when nothing is left and nothing finished (every sample failed)", () => {
+    const c = cp("demux", [], ["local", "basespace", "gdrive", "s3", "presigned", "ena"]);
+    expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true))).toMatchObject({
+      remaining: [],
+      requirements: [],
+      auto: false,
+    });
+  });
+
   it("never resumes a paused Pass 2 checkpoint on its own", () => {
     const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "presigned", "ena"]);
-    expect(planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true }).auto).toBe(false);
+    expect(planResume({ runId: "r", state: "paused", checkpoint: c }, env(true)).auto).toBe(false);
   });
 
   it("a Pass 1 checkpoint lists one requirement per unmet source, covering only remaining samples", () => {
-    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: cp("demux", ["gdrive"], ["s3"]) }, { online: true });
+    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: cp("demux", ["gdrive"], ["s3"]) }, env(true));
     expect(plan).toEqual({
       completedCount: 1,
       totalCount: 6,
@@ -164,30 +183,50 @@ describe("planResume", () => {
 
   it("asks for folder permission instead of re-selecting when the folder's handle is stored", () => {
     const c = { ...cp("demux", ["basespace", "gdrive", "s3", "presigned", "ena"]), localSource: "directory-handle" as const };
-    expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true }).requirements).toEqual([
+    expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true)).requirements).toEqual([
       { kind: "local-permission", samples: ["local"] },
     ]);
   });
 
+  it("asks to re-select instead when this browser has no folder-handle API, even with a stored handle", () => {
+    const c = { ...cp("demux", ["basespace", "gdrive", "s3", "presigned", "ena"]), localSource: "directory-handle" as const };
+    expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true, { directoryHandles: false })).requirements).toEqual([
+      { kind: "local-reselect", samples: ["local"] },
+    ]);
+  });
+
+  it("a provider this browser can't reconnect blocks the resume instead of offering a dead button", () => {
+    const c = cp("demux", ["local", "basespace", "presigned", "ena"]);
+    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true, { reconnectable: new Set(["gdrive"]) }));
+    expect(plan.requirements).toEqual([
+      { kind: "reconnect", provider: "gdrive", samples: ["gdrive"] },
+      { kind: "blocked", reason: "reconnect-unavailable", provider: "s3" },
+    ]);
+    expect(plan.auto).toBe(false);
+    expect(blockedMessage({ kind: "blocked", reason: "reconnect-unavailable", provider: "s3" }, c)).toBe(
+      "this browser can't reconnect to S3, which the remaining samples download from"
+    );
+  });
+
   it("an interrupted ENA run in Pass 1 resumes on its own, and while offline it waits for the network", () => {
     const c = cp("demux", ["local", "basespace", "gdrive", "s3", "presigned"]);
-    const online = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true });
+    const online = planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true));
     expect(online).toMatchObject({ remaining: ["ena"], requirements: [], auto: true });
-    const offline = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: false });
+    const offline = planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(false));
     expect(offline).toMatchObject({ remaining: ["ena"], requirements: [{ kind: "online" }], auto: true });
-    expect(planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true }).auto).toBe(false);
+    expect(planResume({ runId: "r", state: "paused", checkpoint: c }, env(true)).auto).toBe(false);
   });
 
   it("S3 remaining samples need a reconnect before dispatch (the S3 resolver would fail them, not pause)", () => {
     const c = cp("demux", ["local", "basespace", "gdrive", "presigned", "ena"]);
-    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true });
+    const plan = planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true));
     expect(plan.requirements).toEqual([{ kind: "reconnect", provider: "s3", samples: ["s3"] }]);
     expect(plan.auto).toBe(false);
   });
 
   it("names the remaining samples' descriptors a provider must reconnect for, and labels the button", () => {
     const c = cp("demux", ["local", "gdrive", "presigned", "ena"]);
-    const plan = planResume({ runId: "r", state: "paused", checkpoint: c }, { online: true });
+    const plan = planResume({ runId: "r", state: "paused", checkpoint: c }, env(true));
     const [bs, s3] = plan.requirements.filter((r): r is ReconnectRequirement => r.kind === "reconnect");
     expect(bs).toEqual({ kind: "reconnect", provider: "basespace", samples: ["basespace"] });
     expect(reconnectDescriptors(c, bs!).map((d) => d.name)).toEqual(["basespace_1", "basespace_2"]);
@@ -201,7 +240,7 @@ describe("planResume", () => {
   it("a deleted custom panel or prior blocks the resume", () => {
     const c = cp("pass2", ["local", "basespace", "gdrive", "s3", "presigned", "ena"]);
     for (const reason of ["panel-missing", "prior-missing"] as const) {
-      expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, { online: true }, { blocked: reason })).toMatchObject({
+      expect(planResume({ runId: "r", state: "interrupted", checkpoint: c }, env(true), { blocked: reason })).toMatchObject({
         requirements: [{ kind: "blocked", reason }],
         auto: false,
       });
@@ -221,8 +260,8 @@ describe("resume card copy", () => {
     const e = entry("r");
     if (!e.ok || e.checkpoint.job !== "new-run") throw new Error("fixture");
     const cp = { ...e.checkpoint, panel: { ...e.checkpoint.panel, label: "My panel", isCustom: true }, prior: { id: "p1", name: "Lab prior", contentHash: "h" } };
-    expect(blockedMessage("panel-missing", cp)).toBe("the custom panel 'My panel' was deleted");
-    expect(blockedMessage("prior-missing", cp)).toBe("the prior 'Lab prior' was deleted");
+    expect(blockedMessage({ kind: "blocked", reason: "panel-missing" }, cp)).toBe("the custom panel 'My panel' was deleted");
+    expect(blockedMessage({ kind: "blocked", reason: "prior-missing" }, cp)).toBe("the prior 'Lab prior' was deleted");
     expect(requirementMessage({ kind: "reconnect", provider: "basespace", samples: ["a", "b"] })).toBe(
       "Reconnect BaseSpace to download the 2 remaining samples."
     );
@@ -290,10 +329,43 @@ describe("rebindLocal", () => {
     });
     // No paths on the files: matched by name and size.
     expect([...rebindLocal(localCp(), files, () => undefined).bound.keys()]).toEqual(["A", "B"]);
-    // Paths on both sides that don't agree (the folder was renamed): still matched by name and size.
-    expect([...rebindLocal(localCp(), files, (f) => `renamed/${f.name}`).bound.keys()]).toEqual(["A", "B"]);
     // No paths in the checkpoint.
     expect([...rebindLocal(localCp({ paths: false }), files, (f) => `run1/${f.name}`).bound.keys()]).toEqual(["A", "B"]);
+  });
+
+  it("when both sides have paths, matches by path only: no other same-named file is bound", () => {
+    const a1 = file("A_R1.fastq.gz", 10);
+    const a2 = file("A_R2.fastq.gz", 11);
+    const b1 = file("B_R1.fastq.gz", 20);
+    const b2 = file("B_R2.fastq.gz", 21);
+    const paths = new Map<File, string>([
+      [a1, "renamed/A/A_R1.fastq.gz"],
+      [a2, "renamed/A/A_R2.fastq.gz"],
+      [b1, "run1/B/B_R1.fastq.gz"],
+      [b2, "run1/B/B_R2.fastq.gz"],
+    ]);
+    const result = rebindLocal(localCp(), [...paths.keys()], (f) => paths.get(f));
+    // A's files sit at other paths (same names and sizes): missing, never bound by name.
+    expect([...result.bound.keys()]).toEqual(["B"]);
+    expect(result.missing).toEqual([
+      { sample: "A", mate: "r1", name: "A_R1.fastq.gz", size: 10 },
+      { sample: "A", mate: "r2", name: "A_R2.fastq.gz", size: 11 },
+    ]);
+    expect(result.sizeMismatch).toEqual([]);
+  });
+
+  it("a file at the stored path with another size is a size mismatch, even when a same-named file elsewhere has the right size", () => {
+    const atPath = file("A_R1.fastq.gz", 99);
+    const elsewhere = file("A_R1.fastq.gz", 10);
+    const a2 = file("A_R2.fastq.gz", 11);
+    const paths = new Map<File, string>([
+      [atPath, "run1/A/A_R1.fastq.gz"],
+      [elsewhere, "run1/old/A_R1.fastq.gz"],
+      [a2, "run1/A/A_R2.fastq.gz"],
+    ]);
+    const result = rebindLocal(localCp(), [...paths.keys()], (f) => paths.get(f));
+    expect(result.bound.has("A")).toBe(false);
+    expect(result.sizeMismatch).toEqual([{ sample: "A", mate: "r1", name: "A_R1.fastq.gz", size: 10, actualSize: 99 }]);
   });
 
   it("never binds a file whose size differs, and reports it apart from missing files", () => {
@@ -308,13 +380,14 @@ describe("rebindLocal", () => {
     const result = rebindLocal(localCp({ done: ["A"] }), [], () => undefined);
     expect(result.missing.map((m) => m.sample)).toEqual(["B", "B"]);
     const none = rebindLocal(localCp({ done: ["A"], failed: ["B"] }), [], () => undefined);
-    expect(none).toEqual({ bound: new Map(), missing: [], sizeMismatch: [] });
+    expect(none).toEqual({ kind: "local", bound: new Map(), missing: [], sizeMismatch: [] });
   });
 });
 
 describe("rebindSummary", () => {
   it("says how many samples were found and lists each missing or wrong-sized file", () => {
     const result = {
+      kind: "local" as const,
       bound: new Map([["A", { r1: new File([], "a"), r2: new File([], "b") }]]),
       missing: [{ sample: "B", mate: "r2" as const, name: "B_R2.fastq.gz", size: 21 }],
       sizeMismatch: [{ sample: "C", mate: "r1" as const, name: "C_R1.fastq.gz", size: 10, actualSize: 99 }],
@@ -325,7 +398,7 @@ describe("rebindSummary", () => {
       sizeMismatch: ["C_R1.fastq.gz (sample C) is 99 B, expected 10 B."],
       complete: false,
     });
-    expect(rebindSummary({ bound: new Map(), missing: [], sizeMismatch: [] }).complete).toBe(true);
+    expect(rebindSummary({ kind: "local", bound: new Map(), missing: [], sizeMismatch: [] }).complete).toBe(true);
   });
 });
 
@@ -433,6 +506,7 @@ describe("presignedRebindSummary", () => {
     const d = { kind: "presigned" as const, name: "a", size: 1, linkId: "l", displayUrl: "https://x/a" };
     expect(
       presignedRebindSummary({
+        kind: "presigned",
         bound: new Map([["A", { r1: d, r2: d }]]),
         missing: [{ sample: "B", mate: "r2", name: "B_R2.fastq.gz" }],
         duplicates: [{ sample: "C", mate: "r1", name: "C_R1.fastq.gz", count: 2 }],

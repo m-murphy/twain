@@ -105,6 +105,7 @@ describe("resuming without unfound samples", () => {
 describe("outstandingRebind", () => {
   it("drops missing and wrong-size files of samples already bound by an earlier selection", () => {
     const result: LocalRebindResult = {
+      kind: "local",
       bound: new Map([["L2", live("L2")]]),
       missing: [{ sample: "L1", mate: "r1", name: "L1_R1.fastq.gz", size: 3 }],
       sizeMismatch: [{ sample: "L3", mate: "r2", name: "L3_R2.fastq.gz", size: 4, actualSize: 9 }],
@@ -118,6 +119,7 @@ describe("outstandingRebind", () => {
 
   it("does the same for a re-paste: earlier-bound samples are no longer missing or duplicated", () => {
     const result: PresignedRebindResult = {
+      kind: "presigned",
       bound: new Map(),
       missing: [{ sample: "P1", mate: "r1", name: "P1_R1.fastq.gz" }],
       duplicates: [{ sample: "P1", mate: "r2", name: "P1_R2.fastq.gz", count: 2 }, { sample: "P2", mate: "r1", name: "P2_R1.fastq.gz", count: 2 }],

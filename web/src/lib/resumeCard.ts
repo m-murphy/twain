@@ -73,17 +73,28 @@ export function skipLabel(n: number, resumes: boolean): string {
  * samples bound before count as found, and their files are no longer reported missing, the wrong
  * size or pasted twice.
  */
-export function outstandingRebind<R extends LocalRebindResult | PresignedRebindResult>(result: R, state: ResumeCardState): R {
+export function outstandingRebind(result: LocalRebindResult, state: ResumeCardState): LocalRebindResult;
+export function outstandingRebind(result: PresignedRebindResult, state: ResumeCardState): PresignedRebindResult;
+export function outstandingRebind(
+  result: LocalRebindResult | PresignedRebindResult,
+  state: ResumeCardState
+): LocalRebindResult | PresignedRebindResult {
   const open = <T extends { sample: string }>(list: T[]) => list.filter((u) => !state.inputs.has(u.sample));
-  const out = { ...result, bound: new Map([...state.inputs, ...result.bound]), missing: open<R["missing"][number]>(result.missing) };
-  if ("sizeMismatch" in result) return { ...out, sizeMismatch: open(result.sizeMismatch) } as R;
-  return { ...out, duplicates: open(result.duplicates) } as R;
+  const bound = new Map([...state.inputs, ...result.bound]);
+  switch (result.kind) {
+    case "local":
+      return { ...result, bound, missing: open(result.missing), sizeMismatch: open(result.sizeMismatch) };
+    case "presigned":
+      return { ...result, bound, missing: open(result.missing), duplicates: open(result.duplicates) };
+  }
 }
 
 /** The card's button for a requirement; it says "& Resume" only when it meets the last one. */
 export function actionLabel(r: ResumeRequirement, plan: ResumePlan, state: ResumeCardState): string {
   const unmet = unmetSteps(plan, state);
-  const current = unmet.find((x) => x.kind === r.kind && (x.kind !== "reconnect" || x.provider === (r as ReconnectRequirement).provider));
+  const current = unmet.find(
+    (x) => x.kind === r.kind && (x.kind !== "reconnect" || (r.kind === "reconnect" && x.provider === r.provider))
+  );
   const last = unmet.length === 1 && current !== undefined;
   const n = current && "samples" in current ? current.samples.length : "samples" in r ? r.samples.length : 0;
   const remaining = `the remaining ${n} sample${n === 1 ? "" : "s"}`;

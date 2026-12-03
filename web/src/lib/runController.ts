@@ -36,7 +36,8 @@ import type {
   SampleSheetSourceRef,
 } from "../types";
 import { abortError, isAbortError } from "./abort";
-import type { LocalFolderSelection } from "./localFolder";
+import { directoryPicker, type LocalFolderSelection } from "./localFolder";
+import { getReconnect } from "./remote/reconnect";
 import {
   checkpointProgress,
   everyLocalMateHasPath,
@@ -45,6 +46,7 @@ import {
   resumeOf,
   withEvidenceMissing,
   withFailed,
+  withFailure,
   withPresignedLinks,
   type NewRunCheckpoint,
   type RecallCheckpoint,
@@ -55,9 +57,10 @@ import { LeaseHeldError, type RunLeases } from "./runLease";
 import {
   classifyCheckpoints,
   planResume,
-  type BlockedReason,
   type ClassifiedCheckpoint,
+  type MissingInputReason,
   type PlannableCheckpoint,
+  type RemoteProvider,
   type ResumeEnv,
   type ResumePlan,
   type ResumeRequirement,
@@ -119,8 +122,8 @@ export const FASTQ_NOT_FOUND_ON_RESUME = "FASTQ not found when resuming";
 
 /** Thrown by `resolveRun` when the checkpoint's custom panel or prior no longer exists. */
 export class RunInputsMissingError extends Error {
-  readonly reason: BlockedReason;
-  constructor(reason: BlockedReason, message: string) {
+  readonly reason: MissingInputReason;
+  constructor(reason: MissingInputReason, message: string) {
     super(message);
     this.name = "RunInputsMissingError";
     this.reason = reason;
@@ -173,6 +176,8 @@ export interface QueueEntry {
   checkpoint: RunCheckpoint;
   /** A request this session made for a stopped checkpoint (not itself a queued checkpoint). */
   request?: "resume" | "call-completed";
+  /** How it runs when it starts (see `QueuedRun.kind`). */
+  kind: QueuedRun["kind"];
   /** It can't start until the user meets `unmet` on its card; the jobs behind it go first. */
   needsInput: boolean;
   unmet: ResumeRequirement[];
@@ -208,6 +213,11 @@ export interface RunControllerDeps {
   resolveRun(checkpoint: NewRunCheckpoint): Promise<ResolvedRunInputs>;
   /** Defaults to `navigator.onLine` (true when unknown). */
   online?: () => boolean;
+  /**
+   * What this browser can do for a resume: the folder-handle API and the providers with a
+   * registered reconnect. Defaults to detecting both (`showDirectoryPicker`, the reconnect registry).
+   */
+  capabilities?: () => Omit<ResumeEnv, "online">;
   /** Resolves when the browser comes back online. Defaults to the window `online` event. */
   whenOnline?: (signal?: AbortSignal) => Promise<void>;
   /**
@@ -230,7 +240,10 @@ export interface RunController {
   recover(): Promise<ClassifiedCheckpoint[]>;
   /** Classifies the stored checkpoints without side effects (rechecks), leftovers omitted. */
   list(): Promise<ClassifiedCheckpoint[]>;
-  /** Deletes the run's OPFS directory, its checkpoint and directory handle. */
+  /**
+   * Deletes the run's checkpoint and directory handle, then its OPFS directory, under the run's
+   * lease (it throws `LeaseHeldError` when another tab holds the run).
+   */
   discard(runId: string): Promise<void>;
   /** Every checkpoint's run ID (unreadable ones included), for the orphan sweep and storage figure. */
   checkpointRunIds(): Promise<string[]>;
@@ -271,11 +284,26 @@ export interface RunController {
   next(): Promise<QueuedRun | null>;
   /**
    * The resume card's action: a queued checkpoint remembers `bindings` (it keeps its place); a
-   * paused or interrupted one is queued at the back with them.
+   * paused or interrupted one runs next in this tab (ahead of the queued checkpoints, behind only
+   * the run executing now) with them, and keeps its status until it starts. Releases a held queue.
    */
   requestResume(runId: string, bindings?: ResumeBindings): Promise<void>;
-  /** Cancel -> Call completed samples now for a stopped checkpoint, ahead of the queue. */
+  /** Cancel -> Call completed samples now for a stopped checkpoint, ahead of the queue. Releases a held queue. */
   requestCallCompleted(runId: string): void;
+  /**
+   * Whether a user Pause is holding this tab's queue: `next()` starts nothing until the user's next
+   * run action (a resume, a submission, Call completed samples now, or `releaseQueue()`). Memory only.
+   */
+  queueHeld(): boolean;
+  /** Holds the queue (a Pause does this itself). */
+  holdQueue(): void;
+  /** "Start queue": lets `next()` drain again. */
+  releaseQueue(): void;
+  /**
+   * Where startup sends the user: the oldest interrupted run that needs their input (network
+   * aside), else the first queued run that does; `null` when none does.
+   */
+  firstNeedingInput(): Promise<string | null>;
   /** Startup: interrupted runs that need nothing from the user go ahead of the queue (oldest first). */
   queueAutoResumes(): Promise<string[]>;
   /** Remove: drops a request, or discards a queued checkpoint. */
@@ -292,11 +320,12 @@ export function createRunController(deps: RunControllerDeps): RunController {
   const { store, leases, files } = deps;
   const now = deps.now ?? Date.now;
   const isOnline = () => (deps.online ? deps.online() : typeof navigator === "undefined" || navigator.onLine !== false);
-  const env = (): ResumeEnv => ({ online: isOnline() });
+  const capabilities = deps.capabilities ?? browserCapabilities;
+  const env = (): ResumeEnv => ({ online: isOnline(), ...capabilities() });
   const whenOnline = deps.whenOnline ?? windowOnline;
 
   /** Why the checkpoint's panel or prior can't be resolved, or `null` when both are there. */
-  const blockedReason = async (cp: NewRunCheckpoint): Promise<BlockedReason | null> => {
+  const blockedReason = async (cp: NewRunCheckpoint): Promise<MissingInputReason | null> => {
     try {
       await deps.resolveRun(cp);
       return null;
@@ -324,17 +353,29 @@ export function createRunController(deps: RunControllerDeps): RunController {
   const runWithCheckpoint = async (runId: string, args: Omit<ExecuteNewRunArgs, "checkpoint">) => {
     try {
       const outcome = await deps.runNewRun({ ...args, checkpoint: checkpointSink(store, runId) });
-      if (outcome.status === "paused") await store.setStatus(runId, "paused");
+      if (outcome.status === "paused") {
+        await store.setStatus(runId, "paused");
+        held = true;
+      }
       return outcome;
     } catch (err) {
       // Cancel: finished samples wait (paused, so nothing auto-resumes them) for the user's choice;
-      // with none there's nothing to choose. Any other failure keeps the checkpoint (interrupted).
+      // with none there's nothing to choose. Any other failure keeps the checkpoint as failed
+      // (paused with the error), so it never auto-resumes into the same failure.
       if (isAbortError(err)) {
         if ((await completedCount(runId)) > 0) await store.setStatus(runId, "paused");
         else await discardFiles(runId);
+      } else {
+        await recordFailure(runId, err);
       }
       throw err;
     }
+  };
+
+  /** Saves a failure on the run's checkpoint (paused + `lastError`); the caller rethrows `err`. */
+  const recordFailure = async (runId: string, err: unknown) => {
+    const entry = await store.get(runId);
+    if (entry?.ok) await store.put(withFailure(entry.checkpoint, err, now()));
   };
 
   const classify = async (): Promise<ClassifiedCheckpoint[]> => {
@@ -344,6 +385,22 @@ export function createRunController(deps: RunControllerDeps): RunController {
       deps.savedRunIds(),
     ]);
     return classifyCheckpoints(entries, { heldHere: leases.heldHere(), heldAnywhere, savedRunIds, now: now() });
+  };
+
+  /**
+   * Deletes `temp-fastq/` under every run directory no tab holds (partial downloads are never
+   * reused), plus `own`: the run this tab is about to resume under its own lease.
+   */
+  const cleanTempFastqs = async (classified: readonly ClassifiedCheckpoint[], own?: string) => {
+    const held = new Set([
+      ...((await leases.heldAnywhere()) ?? []),
+      ...leases.heldHere(),
+      ...classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId),
+    ]);
+    if (own) held.delete(own);
+    for (const runId of await files.listRunDirIds()) {
+      if (!held.has(runId)) await files.deleteRunTempFastqs(runId);
+    }
   };
 
   const completedCount = async (runId: string): Promise<number> => {
@@ -367,7 +424,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       const expected = Object.fromEntries(Object.entries(cp.completed).map(([s, d]) => [s, d.evidenceByteLength]));
       const damaged = await files.verifyRunEvidence(runId, expected);
       if (damaged.length > 0) {
-        cp = withEvidenceMissing(cp, damaged, now()) as NewRunCheckpoint;
+        cp = withEvidenceMissing(cp, damaged, now());
         await store.put(cp);
       }
       return { state: current.state, cp, lease };
@@ -388,18 +445,44 @@ export function createRunController(deps: RunControllerDeps): RunController {
       .map((c) => c.runId);
   };
 
+  /** The checkpoint (and its directory handle) goes first, then the run's OPFS files. */
   const discardFiles = async (runId: string) => {
-    await files.deleteRunFiles(runId);
     await store.delete(runId);
     forget(runId);
+    await files.deleteRunFiles(runId);
+  };
+
+  /** Discards a stopped run under its lease, so no tab starts it meanwhile (`LeaseHeldError` if one has). */
+  const discardLeased = async (runId: string) => {
+    const lease = await leases.acquire(runId);
+    try {
+      await discardFiles(runId);
+    } finally {
+      await lease.release();
+    }
+  };
+
+  /** Discards each run no tab holds; one another tab has just started is left to it. */
+  const discardEach = async (runIds: readonly string[]) => {
+    for (const runId of runIds) {
+      try {
+        await discardLeased(runId);
+      } catch (err) {
+        if (!(err instanceof LeaseHeldError)) throw err;
+      }
+    }
   };
 
   // Memory only: live inputs of jobs submitted in this tab, what resume cards supplied, and this
   // session's requests that go ahead of the queued checkpoints.
   const live = new Map<string, NewRunJob>();
   const supplied = new Map<string, ResumeBindings>();
-  const front: Array<{ runId: string; request: "resume" | "call-completed" }> = [];
+  // `user` requests (a card's Resume, Call completed samples now) run in this tab whoever owns the
+  // queue; startup auto-resumes are queue work and need the `twain-queue-owner` lock.
+  const front: Array<{ runId: string; request: "resume" | "call-completed"; by: "user" | "startup" }> = [];
   let releaseOwner: (() => void) | null = null;
+  // A user Pause holds this tab's queue (memory only) until the user's next run action.
+  let held = false;
   const mintRunId = deps.mintRunId ?? newRunId;
 
   const forget = (runId: string) => {
@@ -488,26 +571,34 @@ export function createRunController(deps: RunControllerDeps): RunController {
       let plan = await planFor(c);
       let unmet = unmetRequirements(plan.requirements, bindings);
       if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
-      // Only the network is missing: hold the lease and wait, never fail samples for it.
+      // Only the network is missing: hold the lease and wait, never fail samples for it. Pause
+      // (the soft stop) ends the wait too: the run is saved as paused and the lease released.
       while (unmet.length > 0) {
         onWaiting?.("network");
         try {
-          await whenOnline(hooks.signal);
+          await whenOnline(anySignal(hooks.signal, hooks.stopSignal));
+        } catch (err) {
+          if (!(isAbortError(err) && hooks.stopSignal?.aborted && !hooks.signal?.aborted)) throw err;
         } finally {
           onWaiting?.(null);
         }
         if (hooks.signal?.aborted) throw abortError();
+        if (hooks.stopSignal?.aborted) {
+          await store.setStatus(runId, "paused");
+          held = true;
+          return { status: "paused" };
+        }
         plan = await planFor(c);
         unmet = unmetRequirements(plan.requirements, bindings);
         if (unmet.some((r) => r.kind !== "online")) return { status: "needs-input", plan, unmet };
       }
       const { panel, prior } = await deps.resolveRun(cp);
       // Leftover partial downloads from the interrupted session are never reused.
-      await files.deleteRunTempFastqs(runId);
+      await cleanTempFastqs(await classify(), runId);
       const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
       const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
       if (skipped.length > 0 || repasted) {
-        for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now()) as NewRunCheckpoint;
+        for (const s of skipped) cp = withFailed(cp, s, FASTQ_NOT_FOUND_ON_RESUME, now());
         // Re-pasted links: only the fresh (secret-free) link ids and redacted URLs are stored.
         if (repasted && bindings.inputs) cp = withPresignedLinks(cp, bindings.inputs, now());
         await store.put(cp);
@@ -549,7 +640,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         return { status: "discarded" };
       }
       const { panel, prior } = await deps.resolveRun(cp);
-      await files.deleteRunTempFastqs(runId);
+      await cleanTempFastqs(await classify(), runId);
       if (cp.status !== "active") await store.setStatus(runId, "active");
       const outcome = await runWithCheckpoint(runId, {
         ...hooks,
@@ -613,13 +704,19 @@ export function createRunController(deps: RunControllerDeps): RunController {
         continue;
       }
       const unmet = f.request === "call-completed" ? [] : await unmetFor(c);
-      entries.push({ runId: c.runId, checkpoint: c.checkpoint, request: f.request, ...waiting(unmet) });
+      entries.push({
+        runId: c.runId,
+        checkpoint: c.checkpoint,
+        request: f.request,
+        kind: jobKind(c.checkpoint, f.request),
+        ...waiting(unmet),
+      });
     }
     for (const c of classified) {
       if (c.state !== "queued" || front.some((f) => f.runId === c.runId)) continue;
       const fresh = c.checkpoint.job === "new-run" && isFresh(c.checkpoint) && live.has(c.runId);
       const unmet = c.checkpoint.job === "recall" || fresh ? [] : await unmetFor(c);
-      entries.push({ runId: c.runId, checkpoint: c.checkpoint, ...waiting(unmet) });
+      entries.push({ runId: c.runId, checkpoint: c.checkpoint, kind: jobKind(c.checkpoint), ...waiting(unmet) });
     }
     return entries;
   };
@@ -628,15 +725,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     unmetRequirements((await planFor(c)).requirements, bindingsFor(c.runId));
 
   const takeJob = (e: QueueEntry): QueuedRun => {
-    const { runId, checkpoint: cp } = e;
-    const kind: QueuedRun["kind"] =
-      e.request === "call-completed"
-        ? "call-completed"
-        : cp.job === "recall"
-          ? "recall"
-          : !e.request && isFresh(cp)
-            ? "new-run"
-            : "resume";
+    const { runId, checkpoint: cp, kind } = e;
     return {
       runId,
       runName: cp.runName,
@@ -656,11 +745,11 @@ export function createRunController(deps: RunControllerDeps): RunController {
             if (outcome.status !== "needs-input") supplied.delete(runId);
             return outcome;
           } catch (err) {
-            // A queued run that fails before it starts shows as interrupted (like any failed run),
-            // so the drainer doesn't pick it again straight away.
-            const entry = await store.get(runId).catch(() => undefined);
-            if (!isAbortError(err) && entry?.ok && entry.checkpoint.status === "queued") {
-              await store.setStatus(runId, "active").catch(() => {});
+            // A queued run that fails before it starts shows as failed (like any failed run), so the
+            // drainer doesn't pick it again. Another tab holding it isn't a failure of the run.
+            if (!isAbortError(err) && !(err instanceof LeaseHeldError)) {
+              const entry = await store.get(runId);
+              if (entry?.ok && entry.checkpoint.status === "queued") await recordFailure(runId, err);
             }
             throw err;
           }
@@ -682,14 +771,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         await store.delete(c.runId);
         if (c.checkpoint && !c.checkpoint.options.keepEvidence) await files.deleteRunEvidence(c.runId);
       }
-      const held = new Set([
-        ...((await leases.heldAnywhere()) ?? []),
-        ...leases.heldHere(),
-        ...classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId),
-      ]);
-      for (const runId of await files.listRunDirIds()) {
-        if (!held.has(runId)) await files.deleteRunTempFastqs(runId);
-      }
+      await cleanTempFastqs(classified);
       return classified.filter((c) => c.state !== "saved");
     },
 
@@ -704,7 +786,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
           ? new Error("This run is running in this tab; cancel it instead.")
           : new LeaseHeldError(runId);
       }
-      await discardFiles(runId);
+      await discardLeased(runId);
     },
 
     async checkpointRunIds() {
@@ -730,6 +812,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     callCompleted: (runId, hooks) => exclusive(() => callCompletedRun(runId, hooks)),
 
     async submit(jobs) {
+      held = false;
       const first = await nextQueueOrder();
       const ids: string[] = [];
       for (const [i, submitted] of jobs.entries()) {
@@ -742,6 +825,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
     },
 
     async submitRecall(job) {
+      held = false;
       const runId = mintRunId();
       const t = now();
       await store.put({
@@ -763,35 +847,63 @@ export function createRunController(deps: RunControllerDeps): RunController {
     queue: () => queueEntries(),
 
     async next() {
-      if (!releaseOwner) {
-        releaseOwner = await leases.acquireQueueOwner();
-        if (!releaseOwner) return null;
+      if (held) return null;
+      for (const e of await queueEntries()) {
+        if (e.needsInput) continue;
+        const at = front.findIndex((f) => f.runId === e.runId);
+        // The user's own requests run here even while another tab drains the queue.
+        if (at < 0 || front[at]!.by !== "user") {
+          if (!releaseOwner) releaseOwner = await leases.acquireQueueOwner();
+          if (!releaseOwner) continue;
+        }
+        if (at >= 0) front.splice(at, 1);
+        return takeJob(e);
       }
-      const pick = (await queueEntries()).find((e) => !e.needsInput);
-      if (!pick) {
-        releaseOwner();
-        releaseOwner = null;
-        return null;
-      }
-      const at = front.findIndex((f) => f.runId === pick.runId);
-      if (at >= 0) front.splice(at, 1);
-      return takeJob(pick);
+      releaseOwner?.();
+      releaseOwner = null;
+      return null;
     },
 
     async requestResume(runId, bindings) {
+      held = false;
       if (bindings) supplied.set(runId, mergeBindings(supplied.get(runId), bindings));
       const current = (await classify()).find((c) => c.runId === runId);
       if (!current?.checkpoint) return;
+      // A stopped run resumes in this tab, next: its bindings never leave the tab, and its status
+      // stays paused or interrupted until it starts.
       if (current.state === "paused" || current.state === "interrupted") {
-        await store.put({ ...current.checkpoint, status: "queued", queueOrder: await nextQueueOrder(), updatedAt: now() });
+        removeRequest(runId);
+        front.unshift({ runId, request: "resume", by: "user" });
       }
     },
 
     requestCallCompleted(runId) {
+      held = false;
       if (!front.some((f) => f.runId === runId && f.request === "call-completed")) {
         removeRequest(runId);
-        front.unshift({ runId, request: "call-completed" });
+        front.unshift({ runId, request: "call-completed", by: "user" });
       }
+    },
+
+    queueHeld: () => held,
+
+    holdQueue() {
+      held = true;
+    },
+
+    releaseQueue() {
+      held = false;
+    },
+
+    async firstNeedingInput() {
+      const classified = await classify();
+      const interrupted = classified
+        .filter((c): c is PlannableCheckpoint => c.state === "interrupted" && c.checkpoint.job === "new-run")
+        .sort((a, b) => a.checkpoint.createdAt - b.checkpoint.createdAt);
+      for (const c of interrupted) {
+        if ((await unmetFor(c)).some((r) => r.kind !== "online")) return c.runId;
+      }
+      return (await queueEntries()).find((e) => e.needsInput && !e.request)?.runId ?? null;
     },
 
     async queueAutoResumes() {
@@ -800,27 +912,27 @@ export function createRunController(deps: RunControllerDeps): RunController {
         if (c.state === "interrupted" && c.checkpoint.job === "recall") await store.setStatus(c.runId, "queued");
       }
       const ids = (await autoResumable()).filter((id) => !front.some((f) => f.runId === id));
-      for (const runId of ids) front.push({ runId, request: "resume" });
+      for (const runId of ids) front.push({ runId, request: "resume", by: "startup" });
       return ids;
     },
 
     async removeQueued(runId) {
       if (removeRequest(runId)) return;
       const current = (await classify()).find((c) => c.runId === runId);
-      if (current?.state === "queued") await discardFiles(runId);
+      if (current?.state === "queued") await discardLeased(runId);
     },
 
     async clearQueue() {
       front.length = 0;
-      for (const c of await classify()) if (c.state === "queued") await discardFiles(c.runId);
+      await discardEach((await classify()).filter((c) => c.state === "queued").map((c) => c.runId));
     },
 
     async dropRecallsOf(targetRunId) {
-      for (const c of await classify()) {
-        if (c.state === "queued" && c.checkpoint.job === "recall" && c.checkpoint.targetRunId === targetRunId) {
-          await discardFiles(c.runId);
-        }
-      }
+      await discardEach(
+        (await classify())
+          .filter((c) => c.state === "queued" && c.checkpoint.job === "recall" && c.checkpoint.targetRunId === targetRunId)
+          .map((c) => c.runId)
+      );
     },
 
     async renameRecallsOf(targetRunId, runName) {
@@ -838,6 +950,13 @@ function isFresh(cp: RunCheckpoint): boolean {
   return cp.job === "new-run" && cp.stage === "demux" && Object.keys(cp.completed).length === 0 && cp.failedSamples.length === 0;
 }
 
+/** How a queue entry runs: a request as asked, a re-call, a queued run that never started, or a resume. */
+function jobKind(cp: RunCheckpoint, request?: QueueEntry["request"]): QueuedRun["kind"] {
+  if (request === "call-completed") return "call-completed";
+  if (cp.job === "recall") return "recall";
+  return !request && isFresh(cp) ? "new-run" : "resume";
+}
+
 function waiting(unmet: ResumeRequirement[]): Pick<QueueEntry, "needsInput" | "unmet"> {
   return { needsInput: unmet.some((r) => r.kind !== "online"), unmet };
 }
@@ -852,6 +971,28 @@ export function mergeBindings(a: ResumeBindings | undefined, b: ResumeBindings):
     ...(reconnected.length > 0 ? { reconnected } : {}),
     ...(skip.length > 0 ? { skip } : {}),
   };
+}
+
+const REMOTE_PROVIDERS: readonly RemoteProvider[] = ["basespace", "gdrive", "s3"];
+
+/** This browser's resume capabilities: the folder-handle API, and the providers whose reconnect is registered. */
+function browserCapabilities(): Omit<ResumeEnv, "online"> {
+  return {
+    directoryHandles: directoryPicker() !== null,
+    reconnectable: new Set(REMOTE_PROVIDERS.filter((p) => getReconnect(p) !== undefined)),
+  };
+}
+
+/** Aborts when either signal does (`undefined` when neither is given). */
+function anySignal(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  const given = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (given.length <= 1) return given[0];
+  const ac = new AbortController();
+  for (const s of given) {
+    if (s.aborted) ac.abort();
+    else s.addEventListener("abort", () => ac.abort(), { once: true });
+  }
+  return ac.signal;
 }
 
 /** Resolves on the window's next `online` event; rejects with an AbortError when `signal` aborts. */

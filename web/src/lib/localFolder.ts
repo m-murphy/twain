@@ -86,6 +86,11 @@ export async function rebindFromDirectoryHandle(
   return { status: "read", result: rebindLocal(cp, folder.files, (f) => folder.relativePaths.get(f)) };
 }
 
+/** A drop: one folder with its handle, or files (with their paths under a dropped folder, when known). */
+export type DroppedFiles =
+  | ({ kind: "folder" } & LocalFolderSelection)
+  | { kind: "files"; files: File[]; relativePaths: ReadonlyMap<File, string> };
+
 type HandleItem = DataTransferItem & { getAsFileSystemHandle?(): Promise<FileSystemHandle | null> };
 
 /**
@@ -94,9 +99,7 @@ type HandleItem = DataTransferItem & { getAsFileSystemHandle?(): Promise<FileSys
  * under the dropped folder when the browser reports one (Safari, Firefox). Call it from the drop
  * handler before awaiting anything: the items go dead after the event.
  */
-export async function readDroppedFiles(
-  dataTransfer: DataTransfer
-): Promise<LocalFolderSelection | { files: File[]; relativePaths: ReadonlyMap<File, string> }> {
+export async function readDroppedFiles(dataTransfer: DataTransfer): Promise<DroppedFiles> {
   const items = Array.from(dataTransfer.items ?? []);
   // Both calls must happen synchronously inside the drop event.
   const handles = items.map((i) => (i as HandleItem).getAsFileSystemHandle?.());
@@ -105,7 +108,7 @@ export async function readDroppedFiles(
 
   if (handles.length === 1 && handles[0]) {
     const handle = await handles[0].catch(() => null);
-    if (handle?.kind === "directory") return readDirectory(handle as FileSystemDirectoryHandle);
+    if (handle?.kind === "directory") return { kind: "folder", ...(await readDirectory(handle as FileSystemDirectoryHandle)) };
   }
 
   const files: File[] = [];
@@ -128,7 +131,7 @@ export async function readDroppedFiles(
 
   if (entries.length > 0) {
     for (const e of entries) await walkEntry(e);
-    return { files, relativePaths };
+    return { kind: "files", files, relativePaths };
   }
-  return { files: looseFiles, relativePaths };
+  return { kind: "files", files: looseFiles, relativePaths };
 }

@@ -9,6 +9,7 @@ import {
   providerLabel,
   reconnectDescriptors,
   requirementMessage,
+  type BlockedRequirement,
   type ClassifiedCheckpoint,
   type ReconnectRequirement,
   type ResumePlan,
@@ -43,7 +44,9 @@ function explanation(c: ClassifiedCheckpoint): string {
     case "interrupted":
       return "The tab running this closed before it finished. Finished samples are kept on this device.";
     case "paused":
-      return "Paused. Finished samples are kept on this device.";
+      return c.checkpoint.job === "new-run" && c.checkpoint.lastError
+        ? `Failed: ${c.checkpoint.lastError}. Finished samples are kept on this device; Resume tries the rest again.`
+        : "Paused. Finished samples are kept on this device.";
     case "queued":
       return "Waiting for the runs ahead of it.";
     case "unreadable":
@@ -105,7 +108,7 @@ export function CheckpointView({
     };
   }, [loadPlan, c.runId, cp?.updatedAt, resumable, networkTick]);
 
-  const blocked = plan?.requirements.find((r) => r.kind === "blocked");
+  const blocked = plan?.requirements.find((r): r is BlockedRequirement => r.kind === "blocked");
   const waitingForNetwork = Boolean(plan?.requirements.some((r) => r.kind === "online"));
   const userSteps = plan?.requirements.filter((r) => r.kind !== "online" && r.kind !== "blocked") ?? [];
   const canAct = Boolean(onResume) && resumable && plan !== null && !blocked;
@@ -119,8 +122,10 @@ export function CheckpointView({
     : undefined;
   const repasteStep = canAct && userSteps.some((r) => r.kind === "presigned-repaste");
   // Cancel offers the choice when there are finished samples to call (and their panel and prior exist).
+  // A missing reconnect only stops the remaining samples; the finished ones can still be called.
+  const callable = !blocked || blocked.reason === "reconnect-unavailable";
   const canCallCompleted =
-    Boolean(onCallCompleted) && resumable && cp?.job === "new-run" && plan !== null && !blocked && (progress?.completed ?? 0) > 0;
+    Boolean(onCallCompleted) && resumable && cp?.job === "new-run" && plan !== null && callable && (progress?.completed ?? 0) > 0;
   const reconnectKey = reconnects.map((r) => r.provider).join(",");
 
   /**
@@ -205,8 +210,11 @@ export function CheckpointView({
             ? "Queued. It can't start until you do the steps below; the runs behind it go first."
             : explanation(c)}
         </div>
-        {blocked && blocked.kind === "blocked" && cp && (
-          <div className="alert-banner err">Can't resume: {blockedMessage(blocked.reason, cp)}. You can only discard it.</div>
+        {blocked && cp && (
+          <div className="alert-banner err">
+            Can't resume: {blockedMessage(blocked, cp)}.{" "}
+            {canCallCompleted ? "You can call its finished samples now or discard it." : "You can only discard it."}
+          </div>
         )}
         {unmet.length > 0 && (
           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { normalizeDemuxSummary, normalizeFunnelTotals, normalizeRunCheckpoint, normalizeRunRecord } from "../src/storage/db";
+import { normalizeRunCheckpoint } from "../src/storage/checkpointFormat";
+import { normalizeDemuxSummary, normalizeFunnelTotals, normalizeRunRecord } from "../src/storage/db";
 import { DEFAULT_RUN_OPTIONS, type ExportReceipt, type InputSourceRecord, type RunImportOrigin, type RunRecord } from "../src/types";
 
 describe("legacy IndexedDB RunRecord normalization", () => {
@@ -405,6 +406,27 @@ describe("run checkpoint normaliser", () => {
     expect(cp.completed.S1!.demux.input_pairs).toBe(0);
     expect(cp.completed.S1!.mates).toHaveLength(1);
     expect(cp.failedSamples).toEqual([{ sample: "S2", error: "boom" }]);
+  });
+
+  it("keeps only the declared sample metadata fields", () => {
+    const sampleMeta = {
+      S1: { sample: "S1", well: "A1", role: "neg", density: 3, token: "tok", nested: { x: 1 } },
+      S2: { sample: "S2", role: "boss", density: "high", plate: 4 },
+      S3: { well: "A3" },
+    };
+    const cp = normalizeRunCheckpoint(base([pairOf(local)], { sampleMeta }));
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.sampleMeta).toEqual({ S1: { sample: "S1", well: "A1", role: "neg", density: 3 }, S2: { sample: "S2" } });
+  });
+
+  it("keeps a run's last error, and falls back to the defaults for mistyped options", () => {
+    const cp = normalizeRunCheckpoint(
+      base([pairOf(local)], { status: "paused", lastError: "Every sample failed to download", options: { minReads: "3", chemistry: "8colour", keepEvidence: true, extra: 1 } })
+    );
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.lastError).toBe("Every sample failed to download");
+    expect(cp.options).toEqual({ ...DEFAULT_RUN_OPTIONS, keepEvidence: true });
+    expect(normalizeRunCheckpoint(base([pairOf(local)], { lastError: 5 }))).not.toHaveProperty("lastError");
   });
 
   it("round-trips a queued re-call", () => {

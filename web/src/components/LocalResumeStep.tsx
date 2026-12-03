@@ -9,7 +9,7 @@ import {
 } from "../lib/localFolder";
 import { actionLabel, outstandingRebind, skipLabel, skipUnbound, unmetSteps, type ResumeCardState } from "../lib/resumeCard";
 import type { ResumeBindings } from "../lib/runController";
-import type { NewRunCheckpoint } from "../lib/runCheckpoint";
+import { webkitRelativePathOf, type NewRunCheckpoint } from "../lib/runCheckpoint";
 import { rebindLocal, rebindSummary, type LocalRebindResult, type ResumePlan, type ResumeRequirement } from "../lib/runRecovery";
 import { RebindResult } from "./RebindResult";
 
@@ -96,7 +96,7 @@ export function LocalResumeStep({
         cp,
         files,
         relativePaths
-          ? (f) => relativePaths.get(f) ?? ((f as File & { webkitRelativePath?: string }).webkitRelativePath || undefined)
+          ? (f) => relativePaths.get(f) ?? webkitRelativePathOf(f)
           : undefined
       )
     );

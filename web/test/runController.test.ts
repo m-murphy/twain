@@ -102,6 +102,7 @@ function tabOver(
     savedRunIds: async () => new Set([...saved, ...runner.saved]),
     resolveRun: async () => ({ panel, prior: null }),
     online: () => true,
+    capabilities: () => ({ directoryHandles: true, reconnectable: new Set(["basespace", "gdrive", "s3"]) }),
     ...extra,
   };
   return { controller: createRunController(deps), runner };
@@ -193,16 +194,54 @@ describe("run controller", () => {
     expect(fs.list("twain-pwa/runs")).toEqual([]);
   });
 
-  it("a run that fails keeps its checkpoint so it can be recovered", async () => {
+  it("a run that fails here keeps its checkpoint as paused with the error, so it never auto-resumes", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const { controller, runner } = tabOver(store, registry.tab());
     const done = controller.startNewRun(job("run_e"), { onProgress: () => {} });
     await tick();
-    runner.calls[0]!.fail(new Error("worker crashed"));
-    await expect(done).rejects.toThrow(/worker crashed/);
-    expect((await controller.list())[0]).toMatchObject({ runId: "run_e", state: "interrupted" });
+    runner.calls[0]!.fail(new Error("Every sample failed to download:\n https://bucket.example/x.fastq.gz?X-Amz-Signature=abc"));
+    await expect(done).rejects.toThrow(/Every sample failed/);
+    expect((await controller.list())[0]).toMatchObject({ runId: "run_e", state: "paused" });
+    expect(await stored(store, "run_e")).toMatchObject({
+      status: "paused",
+      lastError: "Every sample failed to download: https://bucket.example/x.fastq.gz",
+    });
     expect(registry.heldNames()).toEqual([]);
+
+    // After a reload it waits for the user instead of failing again on every open.
+    const reopened = tabOver(store, registry.tab());
+    await reopened.controller.recover();
+    expect(await reopened.controller.autoResumable()).toEqual([]);
+    expect(await reopened.controller.queueAutoResumes()).toEqual([]);
+  });
+
+  it("retrying a failed run clears its error once it runs again", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const enaJob = job("run_f", {
+      pairs: [
+        {
+          sample: "E1",
+          r1: { kind: "ena", name: "E1_1.fastq.gz", url: "https://ftp.sra.ebi.ac.uk/vol1/fastq/E1_1.fastq.gz", runAccession: "E1", mate: 1, size: 5 },
+          r2: { kind: "ena", name: "E1_2.fastq.gz", url: "https://ftp.sra.ebi.ac.uk/vol1/fastq/E1_2.fastq.gz", runAccession: "E1", mate: 2, size: 5 },
+          totalBytes: 10,
+          detectedRole: "sample",
+        },
+      ],
+    });
+    const { controller, runner } = tabOver(store, registry.tab());
+    const failed = controller.startNewRun(enaJob, { onProgress: () => {} });
+    await tick();
+    runner.calls[0]!.fail(new Error("calibrate failed"));
+    await expect(failed).rejects.toThrow();
+
+    const retry = controller.resume("run_f", { onProgress: () => {} });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(await stored(store, "run_f")).toMatchObject({ status: "active" });
+    expect(await stored(store, "run_f")).not.toHaveProperty("lastError");
+    await runner.calls[1]!.finish();
+    expect((await retry).status).toBe("completed");
   });
 });
 
@@ -272,6 +311,27 @@ describe("startup recovery", () => {
     await controller.discard("run_x");
     expect(await store.get("run_x")).toBeUndefined();
     expect(await store.getDirHandle("run_x")).toBeUndefined();
+    expect(fs.list("twain-pwa/runs")).toEqual([]);
+  });
+
+  it("Discard holds the run's lease and deletes the checkpoint before the evidence", async () => {
+    const store = createMemoryCheckpointStore();
+    await seed(store, "run_y");
+    await store.putDirHandle("run_y", fs.root);
+    const registry = memoryLockRegistry();
+    const seen: Array<{ checkpoint: boolean; handle: boolean; held: string[] }> = [];
+    const { controller } = tabOver(store, registry.tab(), new Set(), {
+      files: {
+        ...opfs,
+        deleteRunFiles: async (runId) => {
+          seen.push({ checkpoint: Boolean(await store.get(runId)), handle: Boolean(await store.getDirHandle(runId)), held: registry.heldNames() });
+          await opfs.deleteRunFiles(runId);
+        },
+      },
+    });
+    await controller.discard("run_y");
+    expect(seen).toEqual([{ checkpoint: false, handle: false, held: ["twain-run:run_y"] }]);
+    expect(registry.heldNames()).toEqual([]);
     expect(fs.list("twain-pwa/runs")).toEqual([]);
   });
 
@@ -455,6 +515,28 @@ describe("resuming interrupted Pass 1 runs", () => {
     expect(await done).toEqual({ status: "completed", record: record("run_ena") });
   });
 
+  it("before resuming, deletes temp FASTQs under every run directory no tab holds", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_a", ["E1", "E2"].map(enaPair), ["E1"]);
+    await interruptInPass1(store, registry, "run_b", ["E1", "E2"].map(enaPair), ["E1"]);
+    const busy = tabOver(store, registry.tab());
+    void busy.controller.startNewRun(job("run_live", { pairs: ["E1"].map(enaPair) }), { onProgress: () => {} });
+    await tick();
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    await controller.recover();
+    for (const id of ["run_a", "run_b", "run_live", "run_gone"]) fs.put(`twain-pwa/runs/${id}/temp-fastq/x.fastq.gz`, new Uint8Array(3));
+    void controller.resume("run_a", { onProgress: () => {} });
+    for (let i = 0; i < 5; i++) await tick();
+
+    expect(runner.calls.map((c) => c.args.runId)).toEqual(["run_a"]);
+    expect(fs.list("twain-pwa/runs/run_a")).toEqual(["evidence"]);
+    expect(fs.list("twain-pwa/runs/run_b")).toEqual(["evidence"]);
+    expect(fs.list("twain-pwa/runs/run_gone")).toEqual([]);
+    expect(fs.list("twain-pwa/runs/run_live")).toEqual(["temp-fastq"]);
+  });
+
   it("offline, an interrupted ENA run waits for the network under its lease and starts once online", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
@@ -501,6 +583,28 @@ describe("resuming interrupted Pass 1 runs", () => {
     await expect(done).rejects.toThrow(/cancelled/i);
     expect(await stored(store, "run_wait")).toBeDefined();
     expect(registry.heldNames()).toEqual([]);
+  });
+
+  it("pausing while waiting for the network saves it as paused and frees the lease", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    await interruptInPass1(store, registry, "run_hold", ["E1", "E2"].map(enaPair), ["E1"]);
+    const { controller, runner } = tabOver(store, registry.tab(), new Set(), {
+      online: () => false,
+      whenOnline: (signal) => new Promise<void>((_, reject) => signal?.addEventListener("abort", () => reject(abortError()))),
+    });
+    const stop = new AbortController();
+    const waiting: Array<string | null> = [];
+    const done = controller.resume("run_hold", { onProgress: () => {}, stopSignal: stop.signal, onWaiting: (w) => waiting.push(w) });
+    await tick();
+    expect(registry.heldNames()).toEqual(["twain-run:run_hold"]);
+    stop.abort();
+    expect(await done).toEqual({ status: "paused" });
+    expect(waiting).toEqual(["network", null]);
+    expect(runner.calls).toEqual([]);
+    expect(await stored(store, "run_hold")).toMatchObject({ status: "paused" });
+    expect(registry.heldNames()).toEqual([]);
+    expect(await controller.autoResumable()).toEqual([]);
   });
 
   it("a deleted custom panel or prior blocks the resume and leaves only Discard", async () => {
@@ -1244,28 +1348,119 @@ describe("the persisted queue", () => {
     expect(await store.list()).toEqual([]);
   });
 
-  it("resuming a paused run queues it at the back, and it stays queued across a reload", async () => {
+  it("a card's Resume runs in this tab ahead of the queued runs, and stays paused until it starts", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.submit([job("run_p"), enaJob("run_q"), enaJob("run_r")]);
+    const first = await tab.controller.next();
+    const stopped = first!.run({ onProgress: () => {} });
+    await tick();
+    tab.runner.calls[0]!.pause();
+    expect(await stopped).toEqual({ status: "paused" });
+
+    const reselected = new Map(job("run_p").pairs.map((p) => [p.sample, { r1: p.r1, r2: p.r2 }]));
+    await tab.controller.requestResume("run_p", { inputs: reselected });
+    // Nothing is persisted as queued: the bindings live in this tab only.
+    expect(await stored(store, "run_p")).toMatchObject({ status: "paused" });
+    expect((await tab.controller.queue()).map((q) => [q.runId, q.kind])).toEqual([
+      ["run_p", "resume"],
+      ["run_q", "new-run"],
+      ["run_r", "new-run"],
+    ]);
+    const next = await tab.controller.next();
+    expect(next).toMatchObject({ runId: "run_p", kind: "resume" });
+    void next!.run({ onProgress: () => {} });
+    await tick();
+    await tick();
+    expect(tab.runner.calls[1]!.args.pairs[0]!.r1).toBe(reselected.get("S1")!.r1);
+    expect(await stored(store, "run_p")).toMatchObject({ status: "active" });
+  });
+
+  it("another tab that owns the queue never takes a run this tab's card resumed", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const owner = tabOver(store, registry.tab());
+    const here = tabOver(store, registry.tab());
+    await owner.controller.submit([enaJob("run_q")]);
+    expect(await owner.controller.next()).toMatchObject({ runId: "run_q" });
+
+    // A paused local run: this tab re-selects its files and resumes it.
+    void here.controller.startNewRun(job("run_p"), { onProgress: () => {} });
+    await tick();
+    here.runner.calls[0]!.pause();
+    await tick();
+    const files = new Map(job("run_p").pairs.map((p) => [p.sample, { r1: p.r1, r2: p.r2 }]));
+    await here.controller.requestResume("run_p", { inputs: files });
+    expect((await owner.controller.queue()).map((q) => q.runId)).toEqual(["run_q"]);
+    // This tab runs it although the other tab owns the queue.
+    expect(await here.controller.next()).toMatchObject({ runId: "run_p", kind: "resume" });
+  });
+
+  it("a user Pause holds this tab's queue until the user acts again; a reload drains it", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const locks = registry.tab();
-    const tab1 = tabOver(store, locks);
-    await tab1.controller.submit([enaJob("run_p"), enaJob("run_q")]);
-    const first = await tab1.controller.next();
-    const stopped = first!.run({ onProgress: () => {} });
+    const tab = tabOver(store, locks);
+    await tab.controller.submit([enaJob("run_1"), enaJob("run_2"), enaJob("run_3")]);
+    const first = await tab.controller.next();
+    const stopped = first!.run({ onProgress: () => {}, stopSignal: new AbortController().signal });
     await tick();
-    tab1.runner.calls[0]!.pause();
-    expect(await stopped).toEqual({ status: "paused" });
+    tab.runner.calls[0]!.pause();
+    await stopped;
 
-    await tab1.controller.requestResume("run_p");
-    expect((await store.list()).map((e) => e.ok && [e.runId, e.checkpoint.status])).toEqual([
-      ["run_q", "queued"],
-      ["run_p", "queued"],
-    ]);
+    expect(tab.controller.queueHeld()).toBe(true);
+    expect(await tab.controller.next()).toBeNull();
+    expect((await tab.controller.queue()).map((q) => q.runId)).toEqual(["run_2", "run_3"]);
+    expect(tab.runner.calls).toHaveLength(1);
+
+    tab.controller.releaseQueue();
+    expect(tab.controller.queueHeld()).toBe(false);
+    expect(await drainOne(tab)).toBe("run_2");
+
+    // Submitting new runs is a run action too.
+    const again = await tab.controller.next();
+    const pausedAgain = again!.run({ onProgress: () => {} });
+    await tick();
+    tab.runner.calls.at(-1)!.pause();
+    await pausedAgain;
+    expect(await tab.controller.next()).toBeNull();
+    await tab.controller.submit([enaJob("run_4")]);
+    expect(tab.controller.queueHeld()).toBe(false);
+
+    // The hold is memory only: after a reload the queued runs drain.
+    tab.controller.holdQueue();
     locks.kill();
+    const reloaded = tabOver(store, registry.tab());
+    await reloaded.controller.recover();
+    expect(await drainOne(reloaded)).toBe("run_4");
+  });
 
-    const tab2 = tabOver(store, registry.tab());
-    await tab2.controller.recover();
-    expect([await drainOne(tab2), await drainOne(tab2)]).toEqual(["run_q", "run_p"]);
+  it("after a reload, names the interrupted run that needs the user first, else the first queued one", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    // A queued local run (its files die with the tab), a paused one and an interrupted one.
+    const queuedTab = registry.tab();
+    await tabOver(store, queuedTab).controller.submit([job("run_queued")]);
+    queuedTab.kill();
+    const pausedTab = tabOver(store, registry.tab());
+    const paused = pausedTab.controller.startNewRun(job("run_paused"), { onProgress: () => {} });
+    await tick();
+    pausedTab.runner.calls[0]!.pause();
+    await paused;
+    const crashedTab = registry.tab();
+    void tabOver(store, crashedTab).controller.startNewRun(job("run_crashed"), { onProgress: () => {} });
+    await tick();
+    crashedTab.kill();
+
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.recover();
+    expect(await tab.controller.firstNeedingInput()).toBe("run_crashed");
+    await tab.controller.discard("run_crashed");
+    // A paused run waits for the user by choice; the queued local run needs its files again.
+    expect(await tab.controller.firstNeedingInput()).toBe("run_queued");
+    await tab.controller.discard("run_queued");
+    expect(await tab.controller.firstNeedingInput()).toBeNull();
   });
 
   it("Call completed samples now goes ahead of queued jobs", async () => {
@@ -1292,7 +1487,7 @@ describe("the persisted queue", () => {
 });
 
 describe("the persisted queue, when a job fails before it starts", () => {
-  it("shows it as interrupted instead of picking it again", async () => {
+  it("shows it as failed (paused, with the error) instead of picking it again", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const locks = registry.tab();
@@ -1315,6 +1510,7 @@ describe("the persisted queue, when a job fails before it starts", () => {
     const next = await tab.controller.next();
     await expect(next!.run({ onProgress: () => {} })).rejects.toThrow(/catalog/);
     expect(await tab.controller.next()).toBeNull();
-    expect((await tab.controller.list()).map((c) => c.state)).toEqual(["interrupted"]);
+    expect((await tab.controller.list()).map((c) => c.state)).toEqual(["paused"]);
+    expect(await stored(store, "run_bad")).toMatchObject({ lastError: "panel catalog unavailable" });
   });
 });

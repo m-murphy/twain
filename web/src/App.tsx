@@ -24,7 +24,8 @@ import {
   type ResumeBindings,
 } from "./lib/runController";
 import type { LocalFolderSelection } from "./lib/localFolder";
-import { browserLockManager, createRunLeases, LEASE_RECHECK_MS } from "./lib/runLease";
+import { browserLockManager, createRunLeases } from "./lib/runLease";
+import { useRecheckWhile } from "./components/useRecheck";
 import { installLeaveGuard } from "./lib/runPause";
 import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
@@ -106,6 +107,16 @@ import type {
   SampleRole,
   SampleSheetSourceRef,
 } from "./types";
+
+/** Where the app lands when nothing else applies: the latest run, else New Run. */
+function defaultRoute(runs: readonly RunRecord[]): AppRoute {
+  return runs[0] ? { kind: "run", runId: runs[0].id } : { kind: "new-run" };
+}
+
+/** A failure notice: what didn't happen, and why. */
+function errorText(what: string, err: unknown): string {
+  return err instanceof Error && err.message ? `${what}: ${err.message}` : what;
+}
 
 function getInitialTheme(): "light" | "dark" {
   const saved = localStorage.getItem("twain-theme");
@@ -212,6 +223,8 @@ export function App() {
   const [activeRun, setActiveRun] = useState<ActiveRunProgress | null>(null);
   /** Jobs waiting their turn (queued checkpoints and this session's requests), in order. */
   const [queue, setQueue] = useState<QueueEntry[]>([]);
+  /** A Pause here holds the queue until the user's next run action (see `RunController.queueHeld`). */
+  const [queueHeld, setQueueHeld] = useState(false);
   const [drainTick, setDrainTick] = useState(0);
   const [storageInfo, setStorageInfo] = useState<TwainStorageBreakdown>({
     outputsBytes: 0,
@@ -329,7 +342,8 @@ export function App() {
   routeRef.current = route;
   navStateRef.current = navState;
   historyDepthRef.current = historyDepth;
-  queueLenRef.current = queue.filter((e) => !e.needsInput).length;
+  // A held queue starts nothing, so it counts as empty for where the app goes next.
+  queueLenRef.current = queueHeld ? 0 : queue.filter((e) => !e.needsInput).length;
 
   const commitNav = useCallback(
     (next: AppUrlState, mode: "push" | "replace" | "none" = "push") => {
@@ -411,6 +425,7 @@ export function App() {
       const info = await inspectTwainStorage(
         rList.map((r) => r.id),
         pList.map((p) => p.contentHash),
+        // Only the "Paused & interrupted runs" figure depends on this; without it that figure is 0.
         await controller.checkpointRunIds().catch(() => [])
       );
       setStorageInfo(info);
@@ -423,6 +438,7 @@ export function App() {
       const [listed, queued] = await Promise.all([controller.list(), controller.queue()]);
       setCheckpoints(listed);
       setQueue(queued);
+      setQueueHeld(controller.queueHeld());
     } catch {
       // IndexedDB unavailable; nothing to show
     }
@@ -535,12 +551,22 @@ export function App() {
         setPriors(p);
         setCustomPanels(cp);
         // Finish post-save cleanups, drop temp FASTQs no tab holds, and list what's left.
-        const recovered = await controller.recover().catch(() => [] as ClassifiedCheckpoint[]);
+        let recovered: ClassifiedCheckpoint[] = [];
+        try {
+          recovered = await controller.recover();
+        } catch (err) {
+          notify(errorText("Couldn't check for interrupted runs", err));
+        }
         setCheckpoints(recovered);
         setCheckpointsReady(true);
         // Interrupted runs that need nothing from the user continue one at a time, oldest first,
         // ahead of the queued runs; then the queue drains in its saved order.
-        const autoIds = await controller.queueAutoResumes().catch(() => [] as string[]);
+        let autoIds: string[] = [];
+        try {
+          autoIds = await controller.queueAutoResumes();
+        } catch (err) {
+          notify(errorText("Couldn't resume interrupted runs", err));
+        }
         if (autoIds.length > 0) {
           const name = recovered.find((c) => c.runId === autoIds[0])?.checkpoint?.runName ?? autoIds[0];
           notify(
@@ -549,36 +575,34 @@ export function App() {
               : `Resuming ${autoIds.length} interrupted runs, one at a time`
           );
         }
-        const queued = await controller.queue().catch(() => [] as QueueEntry[]);
+        let queued: QueueEntry[] = [];
+        let needsYou: string | null = null;
+        try {
+          queued = await controller.queue();
+          needsYou = await controller.firstNeedingInput();
+        } catch (err) {
+          notify(errorText("Couldn't read the run queue", err));
+        }
         setQueue(queued);
         const startsNow = queued.some((e) => !e.needsInput);
         drainReadyRef.current = true;
         setDrainTick((t) => t + 1);
         const current = parseAppLocation(window.location.hash, window.history.state);
-        const latest: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
-        const waitingFirst = queued.find((e) => e.needsInput);
-        if (startsNow && (!current.hasExplicitHash || current.state.route.kind === "running")) {
+        const shown = current.state.route;
+        const free = !current.hasExplicitHash || shown.kind === "running";
+        if (needsYou && free) {
+          // Land on the interrupted (else queued) run that needs the user, so its resume card shows.
+          navigateRoute({ kind: "checkpoint", runId: needsYou }, "replace");
+        } else if (startsNow && free) {
           navigateRoute({ kind: "running" }, "replace");
-        } else if (waitingFirst && (!current.hasExplicitHash || current.state.route.kind === "running")) {
-          // Nothing can start until the user acts: open the first queued run that needs them.
-          navigateRoute({ kind: "checkpoint", runId: waitingFirst.runId }, "replace");
         } else if (!current.hasExplicitHash) {
-          const defaultRoute: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
-          navigateRoute(defaultRoute, "replace");
-        } else if (
-          current.state.route.kind === "run" &&
-          !r.some((run) => run.id === (current.state.route as { kind: "run"; runId: string }).runId)
-        ) {
-          const fallback: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
-          navigateRoute(fallback, "replace");
-        } else if (current.state.route.kind === "running" && !runningRef.current) {
-          const fallback: AppRoute = r.length > 0 ? { kind: "run", runId: r[0]!.id } : { kind: "new-run" };
-          navigateRoute(fallback, "replace");
-        } else if (
-          current.state.route.kind === "checkpoint" &&
-          !recovered.some((c) => c.runId === (current.state.route as { kind: "checkpoint"; runId: string }).runId)
-        ) {
-          navigateRoute(latest, "replace");
+          navigateRoute(defaultRoute(r), "replace");
+        } else if (shown.kind === "run" && !r.some((run) => run.id === shown.runId)) {
+          navigateRoute(defaultRoute(r), "replace");
+        } else if (shown.kind === "running" && !runningRef.current) {
+          navigateRoute(defaultRoute(r), "replace");
+        } else if (shown.kind === "checkpoint" && !recovered.some((c) => c.runId === shown.runId)) {
+          navigateRoute(defaultRoute(r), "replace");
         } else {
           // Ensure initial history entry has canonical depth/state
           syncBrowserHistory(current.state, "replace", current.depth);
@@ -664,44 +688,22 @@ export function App() {
   useEffect(() => {
     if (!checkpointsReady || route.kind !== "checkpoint") return;
     if (checkpoints.some((c) => c.runId === route.runId)) return;
-    navigateRoute(runs[0] ? { kind: "run", runId: runs[0].id } : { kind: "new-run" }, "replace");
+    navigateRoute(defaultRoute(runs), "replace");
   }, [checkpointsReady, checkpoints, route, runs, navigateRoute]);
 
   // A run held by another tab: recheck on focus, on visibility and every 15 s, so it's offered for
   // recovery soon after that tab closes. Never auto-resumed.
-  const watchingElsewhere = checkpoints.some((c) => c.state === "running-elsewhere");
-  useEffect(() => {
-    if (!watchingElsewhere) return;
-    const recheck = () => {
-      if (document.visibilityState === "visible") void refreshCheckpoints();
-    };
-    const id = window.setInterval(recheck, LEASE_RECHECK_MS);
-    document.addEventListener("visibilitychange", recheck);
-    window.addEventListener("focus", recheck);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", recheck);
-      window.removeEventListener("focus", recheck);
-    };
-  }, [watchingElsewhere, refreshCheckpoints]);
+  useRecheckWhile(
+    checkpoints.some((c) => c.state === "running-elsewhere"),
+    () => void refreshCheckpoints()
+  );
 
   // Queued runs this tab isn't draining (another tab owns the queue, or held it when we looked):
   // look again on focus, on visibility and every 15 s, so the queue moves on when that tab closes.
-  const queueIdle = !activeRun && queue.some((e) => !e.needsInput);
-  useEffect(() => {
-    if (!queueIdle) return;
-    const recheck = () => {
-      if (document.visibilityState === "visible" && !runningRef.current) setDrainTick((t) => t + 1);
-    };
-    const id = window.setInterval(recheck, LEASE_RECHECK_MS);
-    document.addEventListener("visibilitychange", recheck);
-    window.addEventListener("focus", recheck);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", recheck);
-      window.removeEventListener("focus", recheck);
-    };
-  }, [queueIdle]);
+  // A queue held by a Pause here waits for the user instead.
+  useRecheckWhile(!activeRun && !queueHeld && queue.some((e) => !e.needsInput), () => {
+    if (!runningRef.current) setDrainTick((t) => t + 1);
+  });
 
   const resolvePanelForRun = useCallback(
     (run: RunRecord): MergedPanelPayload => {
@@ -717,30 +719,8 @@ export function App() {
     [customPanels]
   );
 
-  // FIFO Queue Drainer: executes exactly one worker pool at a time so peak WASM RAM stays flat. The
-  // controller picks the job (under the `twain-queue-owner` lock, skipping ones that wait for the
-  // user); this effect wires it to the UI.
-  useEffect(() => {
-    if (!drainReadyRef.current || runningRef.current) return;
-    runningRef.current = true;
-    void (async () => {
-      let job: QueuedRun | null = null;
-      try {
-        job = await controller.next();
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "Couldn't read the run queue");
-      }
-      if (!job) {
-        runningRef.current = false;
-        void refreshCheckpoints();
-        return;
-      }
-      await runQueuedJob(job);
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drainTick, controller]);
-
-  const runQueuedJob = async (job: QueuedRun) => {
+  /** Runs one job the controller took from the queue, wired to the progress view and notices. */
+  const runQueuedJob = useCallback(async (job: QueuedRun) => {
     void refreshCheckpoints();
     const ac = new AbortController();
     abortRef.current = ac;
@@ -753,7 +733,8 @@ export function App() {
     }
     const onPaused = () => {
       notify(`Paused ${job.runName}. Resume it from the sidebar when you're ready.`);
-      if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
+      // A Pause holds the queue too, so nothing else starts here: show the paused run's card.
+      if (routeRef.current.kind === "running" && (queueLenRef.current === 0 || controller.queueHeld())) {
         navigateRoute({ kind: "checkpoint", runId: job.runId }, "replace");
       }
     };
@@ -821,7 +802,7 @@ export function App() {
           const cp = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
           notify(
             first?.kind === "blocked" && cp
-              ? `${job.runName}: Can't resume: ${blockedMessage(first.reason, cp)}`
+              ? `${job.runName}: Can't resume: ${blockedMessage(first, cp)}`
               : `${job.runName} needs you to resume it: ${first ? requirementMessage(first) : "open it from the sidebar"}`
           );
           if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
@@ -837,17 +818,25 @@ export function App() {
         // Finished samples wait in a paused checkpoint for the choice; with none, nothing is asked.
         const choice = cancelChoicesRef.current.get(job.runId) ?? "discard";
         const completed = await controller.completedCount(job.runId).catch(() => 0);
+        let settled = true;
         if (choice === "call-completed" && completed > 0) {
           controller.requestCallCompleted(job.runId);
         } else {
-          await controller.discard(job.runId).catch(() => {});
+          try {
+            await controller.discard(job.runId);
+          } catch (discardErr) {
+            settled = false;
+            notify(errorText(`Cancelled ${job.runName}, but couldn't discard it (Discard it from the sidebar)`, discardErr));
+          }
           await refreshStorage();
         }
-        notify(
-          pausedNow
-            ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow, choice, completed })
-            : cancelledMessage({ runName: job.runName, choice, completed })
-        );
+        if (settled) {
+          notify(
+            pausedNow
+              ? cancelledWhilePausedMessage({ runName: job.runName, paused: pausedNow, choice, completed })
+              : cancelledMessage({ runName: job.runName, choice, completed })
+          );
+        }
       } else {
         notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
       }
@@ -864,10 +853,32 @@ export function App() {
       runningRef.current = false;
       setActiveRun(null);
       setDrainTick((t) => t + 1);
-      // A failed run keeps its checkpoint and now shows as interrupted.
+      // A failed run keeps its checkpoint, paused with the error ("Failed: …" on its card).
       void refreshCheckpoints();
     }
-  };
+  }, [controller, notify, navigateRoute, commitNav, refreshStorage, refreshCheckpoints]);
+
+  // FIFO Queue Drainer: executes exactly one worker pool at a time so peak WASM RAM stays flat. The
+  // controller picks the job (under the `twain-queue-owner` lock, skipping ones that wait for the
+  // user); this effect wires it to the UI.
+  useEffect(() => {
+    if (!drainReadyRef.current || runningRef.current) return;
+    runningRef.current = true;
+    void (async () => {
+      let job: QueuedRun | null = null;
+      try {
+        job = await controller.next();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Couldn't read the run queue");
+      }
+      if (!job) {
+        runningRef.current = false;
+        void refreshCheckpoints();
+        return;
+      }
+      await runQueuedJob(job);
+    })();
+  }, [drainTick, controller, notify, refreshCheckpoints, runQueuedJob]);
 
   /** Cancel: asks first when the executing run has finished samples, otherwise cancels at once. */
   const handleCancelRun = useCallback(async () => {
@@ -897,11 +908,13 @@ export function App() {
   const executingHere = activeRun !== null;
   useEffect(() => (executingHere ? installLeaveGuard(window) : undefined), [executingHere]);
 
-  const startableCount = queue.filter((e) => !e.needsInput).length;
+  const startableCount = queueLenRef.current;
+  /** Queued runs a Pause here is holding back. */
+  const heldCount = queueHeld ? queue.filter((e) => !e.needsInput).length : 0;
   // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
   useEffect(() => {
     if (route.kind === "running" && !activeRun && startableCount === 0 && !runningRef.current) {
-      navigateRoute(runs[0] ? { kind: "run", runId: runs[0].id } : { kind: "new-run" }, "replace");
+      navigateRoute(defaultRoute(runs), "replace");
     }
   }, [route.kind, activeRun, startableCount, runs, navigateRoute]);
 
@@ -922,13 +935,13 @@ export function App() {
             needsInput: e.needsInput,
           };
         }
-        const suffix = e.request === "call-completed" ? " (call completed samples)" : e.request === "resume" ? " (resume)" : "";
+        const suffix = e.kind === "call-completed" ? " (call completed samples)" : e.request === "resume" ? " (resume)" : "";
         return {
           queueId: e.runId,
           runId: e.runId,
           kind: "new-run",
           runName: `${cp.runName}${suffix}`,
-          sampleCount: e.request === "call-completed" ? Object.keys(cp.completed).length : cp.pairs.length,
+          sampleCount: e.kind === "call-completed" ? Object.keys(cp.completed).length : cp.pairs.length,
           panelLabel: cp.panel.label,
           priorLabel: cp.prior ? cp.prior.name : "No prior",
           needsInput: e.needsInput,
@@ -1132,20 +1145,38 @@ export function App() {
 
   const handleRemoveQueued = useCallback(
     async (queueId: string) => {
-      await controller.removeQueued(queueId).catch(() => {});
+      let removed = true;
+      try {
+        await controller.removeQueued(queueId);
+      } catch (err) {
+        removed = false;
+        notify(errorText("Couldn't remove it from the queue", err));
+      }
       await refreshCheckpoints();
       await refreshStorage();
-      notify("Removed from queue");
+      if (removed) notify("Removed from queue");
     },
     [notify, controller, refreshCheckpoints, refreshStorage]
   );
 
   const handleClearQueue = useCallback(async () => {
-    await controller.clearQueue().catch(() => {});
+    let cleared = true;
+    try {
+      await controller.clearQueue();
+    } catch (err) {
+      cleared = false;
+      notify(errorText("Couldn't clear the queue", err));
+    }
     await refreshCheckpoints();
     await refreshStorage();
-    notify("Cleared queued runs");
+    if (cleared) notify("Cleared queued runs");
   }, [notify, controller, refreshCheckpoints, refreshStorage]);
+
+  /** "Start queue": the queue a Pause held drains again. */
+  const handleStartQueue = useCallback(() => {
+    controller.releaseQueue();
+    void kickQueue();
+  }, [controller, kickQueue]);
 
   const handleAttachPlateMap = useCallback(
     async (run: RunRecord, file: File) => {
@@ -1234,11 +1265,15 @@ export function App() {
       const updated: RunRecord = { ...target, name };
       await saveRun(updated);
       setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
-      await controller.renameRecallsOf(runId, name).catch(() => {});
+      try {
+        await controller.renameRecallsOf(runId, name);
+        notify(`Renamed run to ${name}`);
+      } catch (err) {
+        notify(errorText(`Renamed run to ${name}, but its queued re-calls kept the old name`, err));
+      }
       void refreshCheckpoints();
-      notify(`Renamed run to ${name}`);
     },
-    [notify]
+    [notify, controller, refreshCheckpoints]
   );
 
   const handleRecordExport = useCallback(async (runId: string, receipt: ExportReceipt) => {
@@ -1253,17 +1288,23 @@ export function App() {
     async (runId: string) => {
       await deleteRunRecord(runId);
       await deleteRunFiles(runId);
-      await controller.dropRecallsOf(runId).catch(() => {});
+      let recallsDropped = true;
+      try {
+        await controller.dropRecallsOf(runId);
+      } catch (err) {
+        recallsDropped = false;
+        notify(errorText("Run deleted, but its queued re-calls couldn't be removed", err));
+      }
       void refreshCheckpoints();
       const nextRuns = runsRef.current.filter((r) => r.id !== runId);
       setRuns(nextRuns);
       if (route.kind === "run" && route.runId === runId) {
-        navigateRoute(nextRuns[0] ? { kind: "run", runId: nextRuns[0].id } : { kind: "new-run" }, "replace");
+        navigateRoute(defaultRoute(nextRuns), "replace");
       }
       await refreshStorage(nextRuns);
-      notify("Run deleted from local storage");
+      if (recallsDropped) notify("Run deleted from local storage");
     },
-    [route, notify, refreshStorage, navigateRoute]
+    [route, notify, refreshStorage, navigateRoute, controller, refreshCheckpoints]
   );
 
   const handlePruneRunEvidence = useCallback(
@@ -1324,14 +1365,20 @@ export function App() {
   );
 
   /**
-   * The resume card's action: a paused or interrupted checkpoint joins the back of the queue; a
-   * queued one keeps its place and can now start. The controller verifies and plans it first.
+   * The resume card's action: a paused or interrupted checkpoint runs next in this tab (after the
+   * run executing now); a queued one keeps its place and can now start. The controller verifies and
+   * plans it when it starts.
    */
   const handleResumeCheckpoint = useCallback(
     async (runId: string, bindings?: ResumeBindings) => {
       const cp = checkpoints.find((c) => c.runId === runId)?.checkpoint;
       if (cp?.job !== "new-run") return;
-      await controller.requestResume(runId, bindings).catch((err) => notify(err instanceof Error ? err.message : String(err)));
+      try {
+        await controller.requestResume(runId, bindings);
+      } catch (err) {
+        notify(errorText(`Couldn't resume ${cp.runName}`, err));
+        return;
+      }
       await kickQueue();
       navigateRoute({ kind: "running" });
     },
@@ -1385,6 +1432,7 @@ export function App() {
   }, [notify, refreshStorage, navigateRoute]);
 
   const handleClearAllData = useCallback(async () => {
+    // Clearing the database below removes the queued checkpoints anyway.
     await controller.clearQueue().catch(() => {});
     await clearAllTwainOpfs();
     await clearAllTwainDb();
@@ -1571,6 +1619,18 @@ export function App() {
             </div>
           )}
 
+          {heldCount > 0 && !activeRun && (
+            <div className="alert-banner info" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+              <span>
+                <strong>Queue paused.</strong> {heldCount} queued run{heldCount === 1 ? "" : "s"} won't start until you
+                resume a run or start the queue.
+              </span>
+              <button type="button" className="btn primary sm" onClick={handleStartQueue}>
+                Start queue
+              </button>
+            </div>
+          )}
+
           <ViewErrorBoundary
             resetKey={
               route.kind === "run" ? `run:${route.runId}` : route.kind === "checkpoint" ? `checkpoint:${route.runId}` : route.kind
@@ -1598,7 +1658,12 @@ export function App() {
               <div style={{ fontSize: 13, color: "var(--fg-2)" }}>
                 This run downloads from ENA. It continues on its own once your browser is back online.
               </div>
-              <div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {pausable && (
+                  <button type="button" className="btn sm" disabled={pausing} onClick={handlePauseRun}>
+                    {pausing ? "Pausing…" : "Pause"}
+                  </button>
+                )}
                 <button type="button" className="btn danger sm" onClick={() => void handleCancelRun()}>
                   Cancel
                 </button>
