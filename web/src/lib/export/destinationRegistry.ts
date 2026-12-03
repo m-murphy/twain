@@ -1,0 +1,108 @@
+import type { ExportReceipt, RunRecord } from "../../types";
+import {
+  buildRunExportBundle,
+  type RunBundleReader,
+  type RunExportEntry,
+  type RunExportOptions,
+  type RunExportSource,
+} from "./bundle";
+
+export interface ExportProgress {
+  /** Entries finished so far. */
+  done: number;
+  total: number;
+  /** Entry being written. */
+  path: string;
+}
+
+export interface ExportContext {
+  run: RunRecord;
+  onProgress: (p: ExportProgress) => void;
+  signal: AbortSignal;
+  notify: (msg: string) => void;
+  /** Hands a finished file to the browser (Run Detail passes `triggerDownload`). */
+  download: (blob: Blob, fileName: string) => void;
+}
+
+/**
+ * One export destination. Add a module to `./destinations/` whose default export implements
+ * this, and the Run Detail Export menu lists it; nothing else needs editing.
+ */
+export interface ExportDestinationPlugin<D = unknown> {
+  id: string;
+  label: string;
+  /** Sort key in the Export menu; ZIP download is 0. */
+  order: number;
+  /** One-line description shown when the menu item is hovered. */
+  description: string;
+  available(run: RunRecord): boolean;
+  /** Asks the user where to export (folder picker, prefix, …). `null` means cancelled. */
+  choose(run: RunRecord): Promise<D | null> | D | null;
+  /** Which files the bundle holds for this destination. */
+  bundleOptions(run: RunRecord, destination: D): RunExportOptions;
+  /** Writes the bundle's entries in order (manifest last) and returns what the run should remember. */
+  export(bundle: RunExportEntry[], destination: D, ctx: ExportContext): Promise<ExportReceipt>;
+}
+
+type PluginModule = { default: ExportDestinationPlugin<any> };
+
+const modules = import.meta.glob<PluginModule>("./destinations/*.ts", { eager: true });
+
+const DESTINATIONS: ExportDestinationPlugin<unknown>[] = Object.values(modules)
+  .map((m) => m.default)
+  .sort((a, b) => a.order - b.order || a.label.localeCompare(b.label));
+
+/** Every registered destination, in menu order. */
+export function listExportDestinations(): ExportDestinationPlugin<unknown>[] {
+  return DESTINATIONS;
+}
+
+export interface RunExportRequest {
+  source: RunExportSource;
+  reader: RunBundleReader;
+  notify: (msg: string) => void;
+  download: (blob: Blob, fileName: string) => void;
+  onProgress?: (p: ExportProgress) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Runs one destination end to end: choose, build the bundle, export. Failures are reported
+ * through `notify`; returns the receipt, or `null` when cancelled or failed.
+ */
+export async function runExportDestination<D>(
+  plugin: ExportDestinationPlugin<D>,
+  request: RunExportRequest
+): Promise<ExportReceipt | null> {
+  const { run } = request.source;
+  try {
+    const destination = await plugin.choose(run);
+    if (destination === null) return null;
+    const bundle = buildRunExportBundle(
+      request.source,
+      plugin.bundleOptions(run, destination),
+      request.reader
+    );
+    return await plugin.export(bundle, destination, {
+      run,
+      notify: request.notify,
+      download: request.download,
+      onProgress: request.onProgress ?? (() => {}),
+      signal: request.signal ?? new AbortController().signal,
+    });
+  } catch (err) {
+    request.notify(err instanceof Error ? err.message : `${plugin.label} export failed`);
+    return null;
+  }
+}
+
+/** The newest receipt for each non-ZIP provider, in order of first appearance. */
+export function latestReceiptsByProvider(exports: ExportReceipt[] | undefined): ExportReceipt[] {
+  const latest = new Map<string, ExportReceipt>();
+  for (const r of exports ?? []) {
+    if (r.provider === "zip") continue;
+    const prev = latest.get(r.provider);
+    if (!prev || Date.parse(r.exportedAt) >= Date.parse(prev.exportedAt)) latest.set(r.provider, r);
+  }
+  return [...latest.values()];
+}

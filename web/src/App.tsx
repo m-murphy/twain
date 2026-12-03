@@ -72,6 +72,7 @@ import {
 import type {
   ActiveRunProgress,
   CustomPanelRecord,
+  ExportReceipt,
   MatchedFastqPair,
   PriorDbRecord,
   QueuedRunSummary,
@@ -953,6 +954,14 @@ export function App() {
     [notify]
   );
 
+  const handleRecordExport = useCallback(async (runId: string, receipt: ExportReceipt) => {
+    const target = runsRef.current.find((r) => r.id === runId);
+    if (!target) return;
+    const updated: RunRecord = { ...target, exports: [...(target.exports ?? []), receipt] };
+    await saveRun(updated);
+    setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
+  }, []);
+
   const handleDeleteRun = useCallback(
     async (runId: string) => {
       await deleteRunRecord(runId);
@@ -1253,6 +1262,7 @@ export function App() {
               onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onRecall={(priorId, opts) => handleEnqueueRecall(selectedRun, priorId, opts)}
               onRenameRun={(id, name) => void handleRenameRun(id, name)}
+              onRecordExport={(id, receipt) => void handleRecordExport(id, receipt)}
               onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}
               onUpdateSampleRole={(sample, role) => void handleUpdateSampleRole(selectedRun, sample, role)}
               onDeleteRun={(id) => void handleDeleteRun(id)}

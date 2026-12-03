@@ -1,6 +1,9 @@
+import { assertSecretFree } from "../lib/export/manifest";
 import type {
   CustomPanelRecord,
   DemuxSummary,
+  ExportProvider,
+  ExportReceipt,
   FunnelTotals,
   PriorDbRecord,
   RunRecord,
@@ -84,6 +87,45 @@ function normalizeSampleSheetSources(raw: unknown): SampleSheetSourceRef[] | und
   ).map((s) => ({ ...s, rowsMatched: finiteNum(s.rowsMatched) }));
 }
 
+const EXPORT_PROVIDERS: ReadonlySet<string> = new Set<ExportProvider>(["zip", "gdrive", "s3", "presigned"]);
+
+function isSecretFree(value: unknown): boolean {
+  try {
+    assertSecretFree(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keeps only the declared `ExportReceipt` fields, so nothing a destination stashed by mistake
+ * (a token, a signed link) is kept. Returns `null` for anything that isn't a receipt.
+ */
+export function normalizeExportReceipt(raw: unknown): ExportReceipt | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.provider !== "string" || !EXPORT_PROVIDERS.has(r.provider)) return null;
+  if (typeof r.destinationId !== "string" || typeof r.exportedAt !== "string") return null;
+  const receipt: ExportReceipt = {
+    provider: r.provider as ExportProvider,
+    destinationId: r.destinationId,
+    destinationLabel: typeof r.destinationLabel === "string" ? r.destinationLabel : r.destinationId,
+    exportedAt: r.exportedAt,
+    includedEvidence: Boolean(r.includedEvidence),
+    files: Array.isArray(r.files)
+      ? r.files
+          .filter((f): f is Record<string, unknown> => !!f && typeof f === "object")
+          .map((f) => ({ path: String(f.path ?? ""), bytes: finiteNum(f.bytes), ok: Boolean(f.ok) }))
+      : [],
+    partial: Boolean(r.partial),
+  };
+  if (typeof r.webUrl === "string" && isSecretFree(r.webUrl)) {
+    receipt.webUrl = r.webUrl;
+  }
+  return receipt;
+}
+
 /** Migrates legacy IndexedDB `RunRecord` objects safely on read. */
 export function normalizeRunRecord(run: RunRecord): RunRecord {
   const demuxSummaries = Array.isArray(run.demuxSummaries)
@@ -98,13 +140,19 @@ export function normalizeRunRecord(run: RunRecord): RunRecord {
   const sampleMeta = run.sampleMeta && typeof run.sampleMeta === "object" ? run.sampleMeta : {};
   const sampleSheetSources = normalizeSampleSheetSources(run.sampleSheetSources);
   const { sampleSheetSources: _raw, ...rest } = run;
-  return {
+  const normalized: RunRecord = {
     ...rest,
     sampleMeta,
     demuxSummaries,
     qc,
     ...(sampleSheetSources ? { sampleSheetSources } : {}),
   };
+  if (run.exports !== undefined) {
+    normalized.exports = Array.isArray(run.exports)
+      ? run.exports.map(normalizeExportReceipt).filter((r): r is ExportReceipt => r !== null)
+      : [];
+  }
+  return normalized;
 }
 
 const DB_NAME = "twain-pwa-db";
