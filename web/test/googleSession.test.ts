@@ -106,13 +106,17 @@ describe("Google session: connect", () => {
 
   it("rejects with a popup-blocked reason when the browser blocks the popup", async () => {
     const t = setup([new IdentityGatewayError("popup_failed_to_open", "Failed to open popup window")]);
-    await expect(t.session.connect()).rejects.toMatchObject({ name: "GoogleConnectError", reason: "popup-blocked" });
+    await expect(t.session.connect()).rejects.toMatchObject({
+      name: "GoogleConnectError",
+      reason: "popup-blocked",
+      message: expect.stringMatching(/allow popups/i),
+    });
     expect(t.session.profile()).toBeNull();
   });
 
   it("rejects with a cancelled reason when the user closes the popup", async () => {
     const t = setup([new IdentityGatewayError("popup_closed", "Popup window closed")]);
-    await expect(t.session.connect()).rejects.toMatchObject({ reason: "cancelled" });
+    await expect(t.session.connect()).rejects.toMatchObject({ reason: "cancelled", message: expect.stringMatching(/cancelled/i) });
   });
 
   it("rejects as denied when the user unticks Drive access on the consent screen", async () => {
