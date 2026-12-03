@@ -1,0 +1,176 @@
+/**
+ * Main-thread dispatch loop for work that may read remote FASTQs. Just before each dispatch it runs
+ * the resolvers' credential refresh hook and turns descriptors into fetch plans, so workers only
+ * ever receive plans (and local `File`s). It also owns the pause/resume behaviour:
+ *
+ * - `CredentialError("needs-user-gesture")` stops new dispatches, lets in-flight items finish, and
+ *   reports `paused { providerKind, message, resume() }`. `resume()` re-runs the hook and continues
+ *   the remaining queue; completed items are never redone.
+ * - `CredentialError("expired" | "rejected")` fails only that item.
+ * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
+ */
+import { isRemoteFastq, type FastqInput, type RemoteFastqFile } from "../types";
+import { isCredentialError, type CredentialError, type FetchPlan } from "../lib/remote/fetchPlan";
+import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
+import type { ResolvePurpose } from "../lib/remote/resolver";
+
+export interface PausedState {
+  providerKind: string;
+  message: string;
+  resume(): void;
+}
+
+/** What a worker may receive for one FASTQ input. */
+export type DispatchInput = File | FetchPlan;
+
+export interface DispatchContext {
+  slot: number;
+  /** Inputs in the same order as `inputsOf(item)`, remote ones replaced by fetch plans. */
+  inputs: DispatchInput[];
+  /** Re-resolves input `index` (hook + resolver) for a worker retry. */
+  freshPlan(index: number): Promise<FetchPlan>;
+  signal: AbortSignal;
+}
+
+export type DispatchResult<R> = { ok: true; value: R } | { ok: false; error: Error };
+
+export interface DispatchOptions<T, R> {
+  items: readonly T[];
+  concurrency: number;
+  registry: ResolverRegistry;
+  purpose: ResolvePurpose;
+  inputsOf(item: T): readonly FastqInput[];
+  run(item: T, ctx: DispatchContext): Promise<R>;
+  signal?: AbortSignal;
+  onPause?(state: PausedState | null): void;
+  /**
+   * When false, `needs-user-gesture` fails the item instead of pausing (for best-effort work such
+   * as the New Run probe, which has no pause UI). Default true.
+   */
+  pauseOnUserGesture?: boolean;
+  /** Extra errors (besides expired/rejected credentials) that fail only the item. */
+  isSampleFailure?(err: unknown): boolean;
+}
+
+function abortError(): DOMException {
+  return new DOMException("Run cancelled", "AbortError");
+}
+
+function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+function needsGesture(err: unknown): err is CredentialError {
+  return isCredentialError(err) && err.reason === "needs-user-gesture";
+}
+
+export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): Promise<DispatchResult<R>[]> {
+  const { items, registry, purpose } = opts;
+  const controller = new AbortController();
+  const outer = opts.signal;
+  const onOuterAbort = () => controller.abort();
+  if (outer?.aborted) controller.abort();
+  outer?.addEventListener("abort", onOuterAbort, { once: true });
+  const signal = controller.signal;
+
+  const results = new Array<DispatchResult<R>>(items.length);
+  const queue = items.map((_, i) => i);
+  let pause: { state: PausedState; released: Promise<void> } | null = null;
+
+  const enterPause = (err: CredentialError) => {
+    if (pause) return;
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const state: PausedState = {
+      providerKind: err.kind,
+      message: err.message,
+      resume: () => {
+        if (pause?.state !== state) return;
+        pause = null;
+        opts.onPause?.(null);
+        release();
+      },
+    };
+    pause = { state, released };
+    opts.onPause?.(state);
+  };
+
+  const waitWhilePaused = async () => {
+    while (pause) {
+      const current = pause;
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) return reject(abortError());
+        const onAbort = () => reject(abortError());
+        signal.addEventListener("abort", onAbort, { once: true });
+        void current.released.then(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+    }
+    if (signal.aborted) throw abortError();
+  };
+
+  const resolveOne = async (d: RemoteFastqFile): Promise<FetchPlan> => {
+    await registry.refreshBeforeDispatch([d], { signal });
+    return registry.resolve(d, { purpose, signal });
+  };
+
+  const prepare = async (item: T): Promise<DispatchInput[]> => {
+    const inputs = opts.inputsOf(item);
+    const remotes = inputs.filter(isRemoteFastq);
+    if (remotes.length > 0) await registry.refreshBeforeDispatch(remotes, { signal });
+    const out: DispatchInput[] = [];
+    for (const input of inputs) {
+      out.push(isRemoteFastq(input) ? await registry.resolve(input, { purpose, signal }) : input);
+    }
+    return out;
+  };
+
+  const slotLoop = async (slot: number) => {
+    while (true) {
+      await waitWhilePaused();
+      const idx = queue.shift();
+      if (idx === undefined) return;
+      const item = items[idx]!;
+      try {
+        const inputs = await prepare(item);
+        const all = opts.inputsOf(item);
+        const value = await opts.run(item, {
+          slot,
+          inputs,
+          signal,
+          freshPlan: (i) => {
+            const d = all[i];
+            if (!d || !isRemoteFastq(d)) return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
+            return resolveOne(d);
+          },
+        });
+        results[idx] = { ok: true, value };
+      } catch (err) {
+        if (signal.aborted || isAbort(err)) throw abortError();
+        if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
+          queue.unshift(idx);
+          enterPause(err);
+          continue;
+        }
+        if (isCredentialError(err) || opts.isSampleFailure?.(err)) {
+          results[idx] = { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+
+  try {
+    const active = Math.max(1, Math.min(opts.concurrency, items.length));
+    await Promise.all(Array.from({ length: active }, (_, slot) => slotLoop(slot)));
+    return results;
+  } catch (err) {
+    controller.abort();
+    throw err;
+  } finally {
+    outer?.removeEventListener("abort", onOuterAbort);
+  }
+}

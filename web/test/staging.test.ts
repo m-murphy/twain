@@ -1,0 +1,61 @@
+import { describe, expect, it } from "vitest";
+import { matchStagePayload } from "../src/sources/staging";
+import type { EnaRemoteFastq, GDriveRemoteFastq } from "../src/types";
+
+const ena = (run: string, mate: 1 | 2, size: number): EnaRemoteFastq => ({
+  kind: "ena",
+  name: `${run}_${mate}.fastq.gz`,
+  size,
+  url: `https://ftp.sra.ebi.ac.uk/vol1/fastq/${run}/${run}_${mate}.fastq.gz`,
+  runAccession: run,
+  mate,
+});
+
+describe("matchStagePayload", () => {
+  it("pairs files by name, like the local and BaseSpace matchers", () => {
+    const g = (name: string, size: number): GDriveRemoteFastq => ({ kind: "gdrive", fileId: name, name, size });
+    const res = matchStagePayload(
+      { files: [g("A_R1.fastq.gz", 10), g("A_R2.fastq.gz", 12), g("B-NTC_R1.fastq.gz", 1)], sourceLabel: "Drive" },
+      ["ntc"]
+    );
+    expect(res.pairs.map((p) => p.sample)).toEqual(["A"]);
+    expect(res.orphans).toEqual(["B-NTC_R1.fastq.gz"]);
+    expect(res.totalBytes).toBe(22);
+  });
+
+  it("takes explicit pairs as given, bypassing name-based pairing, and keeps chemistryHint", () => {
+    // Names that would never pair by filename rules.
+    const r1 = { ...ena("SRR9", 1, 100), name: "weird-one.fastq.gz" };
+    const r2 = { ...ena("SRR9", 2, 50), name: "other-name.fq.gz" };
+    const neg = { ...ena("SRR8", 1, 5) };
+    const res = matchStagePayload(
+      {
+        pairs: [
+          { sample: "Patient-7", r1, r2, chemistryHint: "2colour" },
+          { sample: "plate1-NEG", r1: neg, r2: ena("SRR8", 2, 5) },
+        ],
+        sourceLabel: "ENA",
+      },
+      ["neg"]
+    );
+    expect(res.pairs).toEqual([
+      { sample: "Patient-7", r1, r2, totalBytes: 150, detectedRole: "sample", chemistryHint: "2colour" },
+      {
+        sample: "plate1-NEG",
+        r1: neg,
+        r2: ena("SRR8", 2, 5),
+        totalBytes: 10,
+        detectedRole: "neg",
+      },
+    ]);
+    expect(res.negCount).toBe(1);
+    expect(res.totalBytes).toBe(160);
+    expect(res.orphans).toEqual([]);
+  });
+
+  it("treats unknown remote sizes as zero bytes", () => {
+    const r1 = { ...ena("SRR1", 1, 0), size: null };
+    const res = matchStagePayload({ pairs: [{ sample: "S", r1, r2: ena("SRR1", 2, 7) }], sourceLabel: "ENA" });
+    expect(res.pairs[0]!.totalBytes).toBe(7);
+  });
+});

@@ -1,3 +1,4 @@
+import type { TempFastqSink, TempFastqWriter } from "../lib/remote/fetchPipeline";
 const ROOT_DIR = "twain-pwa";
 
 function toBlobPart(input: Uint8Array): BlobPart {
@@ -353,67 +354,59 @@ export async function sweepOrphanedTwainStorage(
 }
 
 /**
- * Streams an HTTP `Response` body directly to a temporary OPFS file under
- * `runs/<runId>/temp-fastq/` without holding the entire `.fastq.gz` in RAM,
- * returning a disk-backed `File` ready for `FileReaderSync` streaming.
+ * The OPFS temp-FASTQ slot for one mate under `runs/<runId>/temp-fastq/`, used by the remote
+ * fetch pipeline to stream a download to disk without holding the `.fastq.gz` in RAM. `open()`
+ * truncates and (re)starts the file; `close()` returns a disk-backed `File` for `FileReaderSync`.
  */
-export async function streamResponseToTempFastq(
-  runId: string,
-  sample: string,
-  mate: 1 | 2,
-  response: Response,
-  onChunk?: (bytesWritten: number) => void
-): Promise<File> {
+export function tempFastqWriter(runId: string, sample: string, mate: 1 | 2): TempFastqWriter {
   const fileName = `${safeFileKey(sample)}_R${mate}.fastq.gz`;
-  const dir = await getDir(["runs", runId, "temp-fastq"], true);
-  const handle = await dir.getFileHandle(fileName, { create: true });
-
-  if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer());
-    await writeFileHandle(handle, buf);
-    onChunk?.(buf.byteLength);
-    return handle.getFile();
-  }
-
-  const reader = response.body.getReader();
-  if (typeof handle.createSyncAccessHandle === "function") {
-    const sync = await handle.createSyncAccessHandle();
-    try {
-      sync.truncate(0);
-      let offset = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          const view = new Uint8Array(value.buffer as ArrayBuffer, value.byteOffset, value.byteLength);
-          sync.write(view, { at: offset });
-          offset += value.byteLength;
-          onChunk?.(value.byteLength);
-        }
+  return {
+    async open() {
+      const dir = await getDir(["runs", runId, "temp-fastq"], true);
+      const handle = await dir.getFileHandle(fileName, { create: true });
+      if (typeof handle.createSyncAccessHandle === "function") {
+        const sync = await handle.createSyncAccessHandle();
+        sync.truncate(0);
+        let offset = 0;
+        let open = true;
+        return {
+          write(chunk) {
+            const view = new Uint8Array(chunk.buffer as ArrayBuffer, chunk.byteOffset, chunk.byteLength);
+            sync.write(view, { at: offset });
+            offset += chunk.byteLength;
+          },
+          async close() {
+            if (open) {
+              open = false;
+              sync.flush();
+              sync.close();
+            }
+            return handle.getFile();
+          },
+          abort() {
+            if (open) {
+              open = false;
+              sync.close();
+            }
+          },
+        } satisfies TempFastqSink;
       }
-      sync.flush();
-    } finally {
-      sync.close();
-    }
-    return handle.getFile();
-  }
-
-  const writable = await handle.createWritable();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        await writable.write(toBlobPart(value));
-        onChunk?.(value.byteLength);
-      }
-    }
-    await writable.close();
-  } catch (err) {
-    await writable.abort().catch(() => {});
-    throw err;
-  }
-  return handle.getFile();
+      const writable = await handle.createWritable();
+      return {
+        async write(chunk) {
+          await writable.write(toBlobPart(chunk));
+        },
+        async close() {
+          await writable.close();
+          return handle.getFile();
+        },
+        async abort() {
+          await writable.abort().catch(() => {});
+        },
+      };
+    },
+    delete: () => deleteTempFastq(runId, sample, mate),
+  };
 }
 
 export async function deleteTempFastq(runId: string, sample: string, mate: 1 | 2): Promise<void> {

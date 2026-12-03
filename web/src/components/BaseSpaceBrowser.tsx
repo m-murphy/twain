@@ -28,10 +28,10 @@ import {
   type BaseSpaceSession,
 } from "../lib/basespace";
 import { formatBytes } from "../lib/format";
-import type { RemoteFastqFile } from "../types";
+import type { BaseSpaceRemoteFastq } from "../types";
 
 interface BaseSpaceBrowserProps {
-  onStageFiles: (files: RemoteFastqFile[], suggestedRunName?: string) => void;
+  onStageFiles: (files: BaseSpaceRemoteFastq[], suggestedRunName?: string) => void;
   stagedCount: number;
 }
 
@@ -360,7 +360,12 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
         session.apiBase,
         projectToken,
         ids,
-        (done, total) => setStagingProgress(`Fetching FASTQ metadata (${done} / ${total})…`)
+        (done, total) => setStagingProgress(`Fetching FASTQ metadata (${done} / ${total})…`),
+        8,
+        {
+          projectId: selectedProject.id,
+          appSessionIds: Object.fromEntries(datasets.map((d) => [d.id, d.appSessionId])),
+        }
       );
       if (files.length === 0) {
         setError("No .fastq.gz files were found inside the selected datasets.");

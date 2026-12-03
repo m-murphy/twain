@@ -25,15 +25,21 @@ import init, {
   WasmContamBuilder,
 } from "@twain-wasm";
 import {
-  deleteTempFastq,
   readEvidenceBlob,
   readPriorSnapshotText,
-  streamResponseToTempFastq,
+  tempFastqWriter,
   writeEvidenceBlob,
   writeRunOutputText,
 } from "../storage/opfs";
-import { resolvePresignedFileUrl } from "../lib/basespace";
-import { isRemoteFastq, type FastqInput, type RemoteFastqFile } from "../types";
+import {
+  CredentialError,
+  isCredentialError,
+  scrubUrls,
+  type CredentialErrorReason,
+  type FetchPlan,
+  type MateVerification,
+} from "../lib/remote/fetchPlan";
+import { RemoteFetchError, probeRemoteFastq, withRemoteTempFastqs, type RemoteMate } from "../lib/remote/fetchPipeline";
 
 let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
 let wasmMem: WebAssembly.Memory | null = null;
@@ -68,49 +74,87 @@ function makeBlobChunkReader(
   };
 }
 
-const PROBE_RANGE_BYTES = 256 * 1024;
+/** A FASTQ input as the worker receives it: a local `File` or a main-thread-resolved fetch plan. */
+export type WorkerFastqInput = File | FetchPlan;
 
-async function fetchRemoteProbeBlob(remote: RemoteFastqFile): Promise<Blob> {
-  const s3Url = await resolvePresignedFileUrl(remote.apiBase, remote.accessToken, remote.fileId);
-  const headers: Record<string, string> = {};
-  if (remote.size === 0 || remote.size > PROBE_RANGE_BYTES) {
-    headers["Range"] = `bytes=0-${PROBE_RANGE_BYTES - 1}`;
-  }
-  const res = await fetch(s3Url, { method: "GET", headers });
-  if (!res.ok && res.status !== 206) {
-    throw new Error(`Failed to probe BaseSpace FASTQ (${remote.name}, HTTP ${res.status}).`);
-  }
-  const buf = await res.arrayBuffer();
-  return new Blob([buf]);
+function isFetchPlan(input: WorkerFastqInput): input is FetchPlan {
+  return !(input instanceof Blob) && typeof (input as FetchPlan).url === "string";
 }
 
-async function downloadRemoteFastqToTemp(
-  runId: string,
-  sample: string,
-  mate: 1 | 2,
-  remote: RemoteFastqFile,
-  onChunk?: (bytesWritten: number) => void
-): Promise<File> {
-  const s3Url = await resolvePresignedFileUrl(remote.apiBase, remote.accessToken, remote.fileId);
-  const res = await fetch(s3Url, { method: "GET" });
-  if (!res.ok) {
-    throw new Error(`Failed to download ${remote.name} from BaseSpace S3 (HTTP ${res.status}).`);
+/** Per-mate verification in the demux reply (local files report their size, unverified). */
+export interface DemuxMateResult extends MateVerification {
+  mate: 1 | 2;
+  remote: boolean;
+}
+
+/** Worker → runner request for a fresh plan before a retry (the only remote-specific message). */
+export interface PlanRequestMessage {
+  id: number;
+  planRequest: true;
+  requestId: number;
+  /** 0 = R1, 1 = R2. */
+  index: number;
+}
+
+/** Runner → worker control messages (no `id` reply expected). */
+export type WorkerControlMessage =
+  | { type: "plan_reply"; requestId: number; plan?: FetchPlan; error?: SerializedWorkerError }
+  | { type: "cancel"; targetId: number };
+
+export interface SerializedWorkerError {
+  message: string;
+  errorName?: string;
+  credentialKind?: string;
+  credentialReason?: CredentialErrorReason;
+}
+
+function serializeError(err: unknown): SerializedWorkerError {
+  const message = scrubUrls(err instanceof Error ? err.message : String(err));
+  if (isCredentialError(err)) {
+    return { message, errorName: "CredentialError", credentialKind: err.kind, credentialReason: err.reason };
   }
-  return streamResponseToTempFastq(runId, sample, mate, res, onChunk);
+  if (err instanceof RemoteFetchError) return { message, errorName: "RemoteFetchError" };
+  if (err instanceof DOMException && err.name === "AbortError") return { message, errorName: "AbortError" };
+  return { message };
+}
+
+function deserializeError(e: SerializedWorkerError): Error {
+  if (e.errorName === "CredentialError" && e.credentialKind && e.credentialReason) {
+    return new CredentialError(e.credentialKind, e.credentialReason, e.message);
+  }
+  if (e.errorName === "AbortError") return new DOMException(e.message, "AbortError");
+  return new Error(e.message);
+}
+
+let nextPlanRequestId = 1;
+const pendingPlanRequests = new Map<number, { resolve: (p: FetchPlan) => void; reject: (e: Error) => void }>();
+const requestControllers = new Map<number, AbortController>();
+
+function requestFreshPlan(id: number, index: number): Promise<FetchPlan> {
+  return new Promise((resolve, reject) => {
+    const requestId = nextPlanRequestId++;
+    pendingPlanRequests.set(requestId, { resolve, reject });
+    const msg: PlanRequestMessage = { id, planRequest: true, requestId, index };
+    self.postMessage(msg);
+  });
+}
+
+function pipelineDeps(signal: AbortSignal, onBytes?: (delta: number) => void) {
+  return { fetch: self.fetch.bind(self), signal, onBytes };
 }
 
 export type PwaWorkerPayload =
   | {
       type: "probe_fastq";
       sample: string;
-      r1: FastqInput;
+      r1: WorkerFastqInput;
     }
   | {
       type: "demux";
       runId: string;
       sample: string;
-      r1: FastqInput;
-      r2: FastqInput;
+      r1: WorkerFastqInput;
+      r2: WorkerFastqInput;
       ampliconInfo: string;
       referenceFasta: string;
       optionsJson: string;
@@ -185,15 +229,39 @@ export type PwaWorkerPayload =
 
 export type PwaWorkerRequest = PwaWorkerPayload & { id: number };
 
-self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
-  const msg = ev.data;
+self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage>) => {
+  const data = ev.data;
+  if (!("id" in data)) {
+    if (data.type === "plan_reply") {
+      const pending = pendingPlanRequests.get(data.requestId);
+      if (!pending) return;
+      pendingPlanRequests.delete(data.requestId);
+      if (data.plan) pending.resolve(data.plan);
+      else pending.reject(deserializeError(data.error ?? { message: "No fresh fetch plan" }));
+    } else if (data.type === "cancel") {
+      requestControllers.get(data.targetId)?.abort();
+    }
+    return;
+  }
+  const msg = data;
   const { id } = msg;
+  const controller = new AbortController();
+  requestControllers.set(id, controller);
   try {
     await ensureInit();
     const t0 = performance.now();
 
     if (msg.type === "probe_fastq") {
-      const probeBlob = isRemoteFastq(msg.r1) ? await fetchRemoteProbeBlob(msg.r1) : msg.r1;
+      const probeBlob = isFetchPlan(msg.r1)
+        ? new Blob([
+            toArrayBuffer(
+              await probeRemoteFastq(msg.r1, {
+                ...pipelineDeps(controller.signal),
+                requestFreshPlan: () => requestFreshPlan(id, 0),
+              })
+            ),
+          ])
+        : msg.r1;
       const metaJson = probe_fastq_meta(makeBlobChunkReader(probeBlob), msg.sample);
       self.postMessage({
         id,
@@ -206,9 +274,9 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
     }
 
     if (msg.type === "demux") {
-      const r1Remote = isRemoteFastq(msg.r1) ? msg.r1 : null;
-      const r2Remote = isRemoteFastq(msg.r2) ? msg.r2 : null;
-      const hasRemote = Boolean(r1Remote || r2Remote);
+      const demux = msg;
+      const inputs = [demux.r1, demux.r2] as const;
+      const hasRemote = inputs.some(isFetchPlan);
 
       let bytesRead = 0;
       let lastReport = performance.now();
@@ -217,65 +285,78 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
         const now = performance.now();
         if (now - lastReport >= 250) {
           lastReport = now;
-          self.postMessage({ id, progress: true, bytesRead, wasmMemoryBytes: wasmBytes() });
+          self.postMessage({ id, progress: true, bytesRead: Math.max(0, bytesRead), wasmMemoryBytes: wasmBytes() });
         }
       };
 
-      // When streaming from BaseSpace S3, download both mates to temporary OPFS files
-      // (first 50% of reported byte progress), run WASM demux from OPFS (second 50%),
-      // and immediately delete the raw temp FASTQs in `finally`.
-      let r1File: File | null = null;
-      let r2File: File | null = null;
-      try {
-        if (r1Remote || r2Remote) {
-          const [f1, f2] = await Promise.all([
-            r1Remote
-              ? downloadRemoteFastqToTemp(msg.runId, msg.sample, 1, r1Remote, (d) =>
-                  reportProgress(d * 0.5)
-                )
-              : Promise.resolve(msg.r1 as File),
-            r2Remote
-              ? downloadRemoteFastqToTemp(msg.runId, msg.sample, 2, r2Remote, (d) =>
-                  reportProgress(d * 0.5)
-                )
-              : Promise.resolve(msg.r2 as File),
-          ]);
-          r1File = f1;
-          r2File = f2;
-        } else {
-          r1File = msg.r1 as File;
-          r2File = msg.r2 as File;
-        }
-
+      const runDemux = async (files: [Blob, Blob], verification: DemuxMateResult[]) => {
         const demuxWeight = hasRemote ? 0.5 : 1.0;
         const reportDemuxChunk = (delta: number) => reportProgress(delta * demuxWeight);
-
         const out = demux_and_merge_stream(
-          makeBlobChunkReader(r1File, reportDemuxChunk),
-          makeBlobChunkReader(r2File, reportDemuxChunk),
-          msg.sample,
-          msg.ampliconInfo,
-          msg.referenceFasta,
-          msg.optionsJson
+          makeBlobChunkReader(files[0], reportDemuxChunk),
+          makeBlobChunkReader(files[1], reportDemuxChunk),
+          demux.sample,
+          demux.ampliconInfo,
+          demux.referenceFasta,
+          demux.optionsJson
         );
         try {
           const bytes = out.evidence_bytes;
           const summaryJson = out.summary_json;
-          await writeEvidenceBlob(msg.runId, msg.sample, bytes);
+          await writeEvidenceBlob(demux.runId, demux.sample, bytes);
           self.postMessage({
             id,
             ok: true,
             summaryJson,
+            mates: verification,
             wasmMemoryBytes: wasmBytes(),
             ms: performance.now() - t0,
           });
         } finally {
           out.free();
         }
-      } finally {
-        if (r1Remote) await deleteTempFastq(msg.runId, msg.sample, 1);
-        if (r2Remote) await deleteTempFastq(msg.runId, msg.sample, 2);
+      };
+
+      const localResult = (mate: 1 | 2, f: Blob): DemuxMateResult => ({
+        mate,
+        remote: false,
+        bytes: f.size,
+        bytesVerified: false,
+        md5Verified: false,
+      });
+
+      if (!hasRemote) {
+        const [f1, f2] = inputs as readonly [File, File];
+        await runDemux([f1, f2], [localResult(1, f1), localResult(2, f2)]);
+        return;
       }
+
+      // Remote mates stream to temporary OPFS files (first 50% of byte progress), WASM demux reads
+      // them back (second 50%), and every temp FASTQ is deleted in `finally` whatever the outcome.
+      const remoteIdx = [0, 1].filter((i) => isFetchPlan(inputs[i]!));
+      const mates: RemoteMate[] = remoteIdx.map((i) => ({
+        plan: inputs[i] as FetchPlan,
+        writer: tempFastqWriter(demux.runId, demux.sample, (i + 1) as 1 | 2),
+        requestFreshPlan: () => requestFreshPlan(id, i),
+      }));
+      await withRemoteTempFastqs(
+        mates,
+        pipelineDeps(controller.signal, (d) => reportProgress(d * 0.5)),
+        async (downloaded, verifications) => {
+          const files = inputs.map((input) => input) as [Blob | FetchPlan, Blob | FetchPlan];
+          const results: DemuxMateResult[] = [];
+          for (const i of [0, 1]) {
+            const k = remoteIdx.indexOf(i);
+            if (k >= 0) {
+              files[i] = downloaded[k]!;
+              results.push({ mate: (i + 1) as 1 | 2, remote: true, ...verifications[k]! });
+            } else {
+              results.push(localResult((i + 1) as 1 | 2, files[i] as Blob));
+            }
+          }
+          await runDemux(files as [Blob, Blob], results);
+        }
+      );
       return;
     }
 
@@ -484,7 +565,13 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest>) => {
       return;
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    self.postMessage({ id, ok: false, error: message });
+    const e = serializeError(err);
+    self.postMessage({ id, ok: false, error: e.message, errorInfo: e });
+  } finally {
+    requestControllers.delete(id);
   }
 };
+
+function toArrayBuffer(u: Uint8Array): ArrayBuffer {
+  return u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
+}

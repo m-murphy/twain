@@ -12,6 +12,11 @@ import {
   readRunOutputText,
   requestPersistentStorage,
 } from "../storage/opfs";
+import {
+  isRemoteFastq,
+  normalizeRemoteFastq,
+  type FastqInput,
+} from "../types";
 import type {
   ActiveRunProgress,
   CallSummary,
@@ -26,7 +31,18 @@ import type {
   RunRecord,
   SampleMeta,
 } from "../types";
-import type { PwaWorkerPayload } from "./worker";
+import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
+import { CredentialError } from "../lib/remote/fetchPlan";
+import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
+import type {
+  DemuxMateResult,
+  PlanRequestMessage,
+  PwaWorkerPayload,
+  SerializedWorkerError,
+  WorkerControlMessage,
+} from "./worker";
+
+export type { PausedState } from "./remoteDispatch";
 
 const WORKER_RECYCLE_BYTES = 160 * 1024 * 1024; // recycle worker if WASM memory > 160 MB
 
@@ -34,8 +50,12 @@ interface WorkerReply {
   id: number;
   ok?: boolean;
   progress?: boolean;
+  planRequest?: boolean;
+  requestId?: number;
+  index?: number;
   bytesRead?: number;
   error?: string;
+  errorInfo?: SerializedWorkerError;
   wasmMemoryBytes?: number;
   ms?: number;
   [key: string]: unknown;
@@ -50,6 +70,7 @@ class ManagedWorker {
       resolve: (r: WorkerReply) => void;
       reject: (e: Error) => void;
       onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void;
+      remote?: RemoteSendOptions;
     }
   >();
 
@@ -62,6 +83,10 @@ class ManagedWorker {
     w.onmessage = (ev: MessageEvent<WorkerReply>) => {
       const p = this.pending.get(ev.data.id);
       if (!p) return;
+      if (ev.data.planRequest) {
+        this.answerPlanRequest(w, ev.data as unknown as PlanRequestMessage, p.remote);
+        return;
+      }
       if (ev.data.progress) {
         p.onProgress?.(
           Number(ev.data.bytesRead ?? 0),
@@ -71,7 +96,7 @@ class ManagedWorker {
       }
       this.pending.delete(ev.data.id);
       if (ev.data.ok) p.resolve(ev.data);
-      else p.reject(new Error(ev.data.error ?? "Worker failed"));
+      else p.reject(workerError(ev.data));
     };
     w.onerror = (err) => {
       for (const p of this.pending.values()) {
@@ -82,14 +107,39 @@ class ManagedWorker {
     return w;
   }
 
+  /** Answers a worker's fresh-plan request through the same resolver path as the dispatch. */
+  private answerPlanRequest(w: Worker, req: PlanRequestMessage, remote: RemoteSendOptions | undefined): void {
+    const reply = (msg: WorkerControlMessage) => {
+      if (this.worker === w) w.postMessage(msg);
+    };
+    if (!remote) {
+      reply({ type: "plan_reply", requestId: req.requestId, error: { message: "No resolver available for retry" } });
+      return;
+    }
+    remote.freshPlan(req.index).then(
+      (plan) => reply({ type: "plan_reply", requestId: req.requestId, plan }),
+      (err: unknown) => reply({ type: "plan_reply", requestId: req.requestId, error: serializeForWorker(err) })
+    );
+  }
+
   send(
     req: PwaWorkerPayload,
-    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void
+    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void,
+    remote?: RemoteSendOptions
   ): Promise<WorkerReply> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
-      this.pending.set(id, { resolve, reject, onProgress });
-      this.worker.postMessage({ id, ...req });
+      this.pending.set(id, { resolve, reject, onProgress, remote });
+      const w = this.worker;
+      w.postMessage({ id, ...req });
+      if (remote?.signal) {
+        const onAbort = () => {
+          const cancel: WorkerControlMessage = { type: "cancel", targetId: id };
+          if (this.worker === w) w.postMessage(cancel);
+        };
+        if (remote.signal.aborted) onAbort();
+        else remote.signal.addEventListener("abort", onAbort, { once: true });
+      }
     });
   }
 
@@ -105,6 +155,44 @@ class ManagedWorker {
   }
 }
 
+/** Fresh-plan + cancellation hooks for a worker request that reads remote FASTQs. */
+interface RemoteSendOptions {
+  freshPlan: DispatchContext["freshPlan"];
+  signal?: AbortSignal;
+}
+
+function serializeForWorker(err: unknown): SerializedWorkerError {
+  const message = err instanceof Error ? err.message : String(err);
+  if (err instanceof CredentialError) {
+    return { message, errorName: "CredentialError", credentialKind: err.kind, credentialReason: err.reason };
+  }
+  return { message };
+}
+
+/** Rebuilds a worker error, keeping the types the dispatch loop cares about. */
+function workerError(reply: WorkerReply): Error {
+  const info = reply.errorInfo;
+  const message = info?.message ?? reply.error ?? "Worker failed";
+  if (info?.errorName === "CredentialError" && info.credentialKind && info.credentialReason) {
+    return new CredentialError(info.credentialKind, info.credentialReason, message);
+  }
+  if (info?.errorName === "AbortError") return new DOMException(message, "AbortError");
+  const e = new Error(message);
+  if (info?.errorName === "RemoteFetchError") e.name = "RemoteFetchError";
+  return e;
+}
+
+/** Drops legacy secret fields (BaseSpace `accessToken`) from any remote inputs before dispatch. */
+function normalizePairInputs(pair: MatchedFastqPair): MatchedFastqPair {
+  const norm = (x: FastqInput) => (isRemoteFastq(x) ? normalizeRemoteFastq(x) : x);
+  return { ...pair, r1: norm(pair.r1), r2: norm(pair.r2) };
+}
+
+/** Remote download failures (sanitised, already retried) fail only their sample. */
+function isRemoteFetchFailure(err: unknown): boolean {
+  return err instanceof Error && err.name === "RemoteFetchError";
+}
+
 class Pool {
   readonly workers: ManagedWorker[];
   peakWasmBytes = 0;
@@ -117,15 +205,20 @@ class Pool {
     index: number,
     req: PwaWorkerPayload,
     allowRecycle = false,
-    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void
+    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void,
+    remote?: RemoteSendOptions
   ): Promise<WorkerReply> {
     const mw = this.workers[index % this.workers.length]!;
-    const reply = await mw.send(req, (bytesRead, memBytes) => {
-      if (typeof memBytes === "number" && memBytes > this.peakWasmBytes) {
-        this.peakWasmBytes = memBytes;
-      }
-      onProgress?.(bytesRead, memBytes);
-    });
+    const reply = await mw.send(
+      req,
+      (bytesRead, memBytes) => {
+        if (typeof memBytes === "number" && memBytes > this.peakWasmBytes) {
+          this.peakWasmBytes = memBytes;
+        }
+        onProgress?.(bytesRead, memBytes);
+      },
+      remote
+    );
     const mem = Number(reply.wasmMemoryBytes ?? 0);
     if (mem > this.peakWasmBytes) this.peakWasmBytes = mem;
     if (allowRecycle && mem > WORKER_RECYCLE_BYTES) {
@@ -318,20 +411,34 @@ export function buildDemuxOptionsJson(opts: RunOptions): string {
  */
 export async function probeFastqPairs(
   pairs: readonly MatchedFastqPair[],
-  workerCount = 4
+  workerCount = 4,
+  registry: ResolverRegistry = resolverRegistry
 ): Promise<Record<string, FastqMeta>> {
   if (pairs.length === 0) return {};
   const pool = new Pool(Math.min(Math.max(1, workerCount), pairs.length, 4));
   try {
-    const results = await pool.mapParallel(pairs, undefined, async (pair, _idx, wi) => {
-      const reply = await pool.runOn(wi, {
-        type: "probe_fastq",
-        sample: pair.sample,
-        r1: pair.r1,
-      });
-      return [pair.sample, JSON.parse(String(reply.metaJson)) as FastqMeta] as const;
+    // Probing is best-effort: a sample whose probe fails (including one whose provider needs the
+    // user to re-authorise) is simply left out, and demux re-detects chemistry per file.
+    const results = await dispatchWithResolvers({
+      items: pairs.map(normalizePairInputs),
+      concurrency: pool.workers.length,
+      registry,
+      purpose: "probe",
+      pauseOnUserGesture: false,
+      isSampleFailure: () => true,
+      inputsOf: (pair) => [pair.r1],
+      run: async (pair, ctx) => {
+        const reply = await pool.runOn(
+          ctx.slot,
+          { type: "probe_fastq", sample: pair.sample, r1: ctx.inputs[0]! },
+          false,
+          undefined,
+          { freshPlan: ctx.freshPlan, signal: ctx.signal }
+        );
+        return [pair.sample, JSON.parse(String(reply.metaJson)) as FastqMeta] as const;
+      },
     });
-    return Object.fromEntries(results);
+    return Object.fromEntries(results.flatMap((r) => (r.ok ? [r.value] : [])));
   } finally {
     pool.terminate();
   }
@@ -372,10 +479,15 @@ export interface ExecuteNewRunArgs {
   options: RunOptions;
   signal?: AbortSignal;
   onProgress: (p: ActiveRunProgress) => void;
+  /** Called with the paused state when a provider needs the user to re-authorise, and `null` on resume. */
+  onPause?: (state: PausedState | null) => void;
+  /** Defaults to the plug-in resolver directory. */
+  resolvers?: ResolverRegistry;
 }
 
 export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord> {
-  const { runName, pairs, panel, prior, sampleMeta, options, signal, onProgress } = args;
+  const { runName, panel, prior, sampleMeta, options, signal, onProgress } = args;
+  let pairs = args.pairs.map(normalizePairInputs);
   const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const startedAt = Date.now();
   const tStart = performance.now();
@@ -463,17 +575,31 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
 
     emit("demux", 0, pairs.length, 1, `Starting ${pairs.length} samples across ${workerCount} workers…`, null, 0, true);
 
-    const demuxByOrigIdx = new Array<DemuxSummary>(pairs.length);
-    await pool.mapParallel(indexedScheduled, signal, async ({ pair, origIdx }, _idx, wi) => {
+    const demuxByOrigIdx = new Array<DemuxSummary | undefined>(pairs.length);
+    // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample.
+    // Input-source provenance (shared-foundation ticket 05) records these on the run.
+    const mateVerification: Record<string, DemuxMateResult[]> = {};
+    const demuxResults = await dispatchWithResolvers({
+      items: indexedScheduled,
+      concurrency: workerCount,
+      registry: args.resolvers ?? resolverRegistry,
+      purpose: "download",
+      signal,
+      onPause: args.onPause,
+      isSampleFailure: isRemoteFetchFailure,
+      inputsOf: ({ pair }) => [pair.r1, pair.r2],
+      run: async ({ pair, origIdx }, ctx) => {
+      const wi = ctx.slot;
       telemetry.startDemux(pair.sample, wi);
+      try {
       const reply = await pool.runOn(
         wi,
         {
           type: "demux",
           runId,
           sample: pair.sample,
-          r1: pair.r1,
-          r2: pair.r2,
+          r1: ctx.inputs[0]!,
+          r2: ctx.inputs[1]!,
           ampliconInfo: panel.ampliconInfo,
           referenceFasta: panel.referenceFasta,
           optionsJson: demuxOptsJson,
@@ -498,7 +624,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
             snap.etaSeconds,
             snap.demuxRateMBps
           );
-        }
+        },
+        { freshPlan: ctx.freshPlan, signal: ctx.signal }
       );
       const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
       inFlightBytes[wi] = 0;
@@ -522,8 +649,30 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
         demuxDone === pairs.length
       );
       demuxByOrigIdx[origIdx] = parsed;
+      if (Array.isArray(reply.mates)) mateVerification[pair.sample] = reply.mates as DemuxMateResult[];
+      } catch (err) {
+        inFlightBytes[wi] = 0;
+        telemetry.failDemux(pair.sample, wi);
+        throw err;
+      }
+      },
     });
-    const demuxSummaries = demuxByOrigIdx;
+    const failedSamples = indexedScheduled.flatMap(({ pair }, i) => {
+      const r = demuxResults[i];
+      return r && !r.ok ? [{ sample: pair.sample, error: r.error.message }] : [];
+    });
+    if (failedSamples.length > 0) {
+      if (failedSamples.length === pairs.length) {
+        throw new Error(
+          `Every sample failed to download: ${failedSamples[0]!.sample}: ${failedSamples[0]!.error}`
+        );
+      }
+      const failed = new Set(failedSamples.map((f) => f.sample));
+      const keep = pairs.map((p) => !failed.has(p.sample));
+      pairs = pairs.filter((_, i) => keep[i]);
+      for (let i = demuxByOrigIdx.length - 1; i >= 0; i--) if (!keep[i]) demuxByOrigIdx.splice(i, 1);
+    }
+    const demuxSummaries = demuxByOrigIdx as DemuxSummary[];
     const tDemux = performance.now() - tDemux0;
 
     if (signal?.aborted) throw new DOMException("Run cancelled", "AbortError");
@@ -654,6 +803,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<RunRecord>
       recallCount: 0,
       telemetry: telemetry.snapshot(Date.now(), null, true),
     };
+    if (failedSamples.length > 0) record.failedSamples = failedSamples;
 
     await saveRun(record);
     emit("saving", 1, 1, 100, "Complete", 0);

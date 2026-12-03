@@ -329,6 +329,8 @@ export interface RunRecord {
   recallCount: number;
   /** Final snapshot of the live telemetry dashboard, preserved so the Dashboard tab stays available after completion. */
   telemetry?: LiveRunTelemetry;
+  /** Samples left out because their remote FASTQs couldn't be fetched (sanitised messages). */
+  failedSamples?: { sample: string; error: string }[];
 }
 
 export type LiveSampleStage = "queued" | "demuxing" | "demuxed" | "calling" | "called";
@@ -413,19 +415,104 @@ export interface ActiveRunProgress {
   telemetry?: LiveRunTelemetry;
 }
 
-export interface RemoteFastqFile {
+/** Provider kinds a remote FASTQ descriptor can name. Every kind is declared up front so provider
+ * branches add resolver and source-tab files without editing this union. */
+export const REMOTE_FASTQ_KINDS = ["basespace", "presigned", "s3", "gdrive", "ena"] as const;
+export type RemoteFastqKind = (typeof REMOTE_FASTQ_KINDS)[number];
+
+export type ChemistryHint = "2colour" | "4colour";
+
+/**
+ * Shared fields of every remote FASTQ descriptor. Descriptors are secret-free and
+ * `structuredClone`-safe: credentials (tokens, keys, signed URLs) live in main-thread sessions or
+ * stores and are only turned into short-lived fetch plans by a resolver just before dispatch.
+ */
+interface RemoteFastqBase {
+  name: string;
+  /** Byte size, or `null` when the provider doesn't report one. */
+  size: number | null;
+  expectedMd5?: string;
+  chemistryHint?: ChemistryHint;
+  /** Non-secret attributes recorded in provenance. */
+  sourceAttributes?: Record<string, string>;
+}
+
+export interface BaseSpaceRemoteFastq extends RemoteFastqBase {
   kind: "basespace";
   fileId: string;
-  name: string;
-  size: number;
   apiBase: string;
-  accessToken: string;
+  projectId?: string;
+  datasetId?: string;
+  appSessionId?: string;
 }
+
+export interface PresignedRemoteFastq extends RemoteFastqBase {
+  kind: "presigned";
+  /** Key into the main-thread, memory-only presigned link store. */
+  linkId: string;
+  /** The link with its query string and fragment removed. */
+  displayUrl: string;
+}
+
+export interface S3RemoteFastq extends RemoteFastqBase {
+  kind: "s3";
+  connectionId: string;
+  endpointHost: string;
+  bucket: string;
+  key: string;
+  region: string;
+  addressing: "virtual" | "path";
+}
+
+export interface GDriveRemoteFastq extends RemoteFastqBase {
+  kind: "gdrive";
+  fileId: string;
+  resourceKey?: string;
+  parentId?: string;
+}
+
+export interface EnaRemoteFastq extends RemoteFastqBase {
+  kind: "ena";
+  /** Public HTTPS URL on `ftp.sra.ebi.ac.uk`. */
+  url: string;
+  runAccession: string;
+  mate: 1 | 2;
+}
+
+export type RemoteFastqFile =
+  | BaseSpaceRemoteFastq
+  | PresignedRemoteFastq
+  | S3RemoteFastq
+  | GDriveRemoteFastq
+  | EnaRemoteFastq;
 
 export type FastqInput = File | RemoteFastqFile;
 
+const REMOTE_KIND_SET: ReadonlySet<string> = new Set(REMOTE_FASTQ_KINDS);
+
 export function isRemoteFastq(input: FastqInput): input is RemoteFastqFile {
-  return !(input instanceof File) && typeof input === "object" && input !== null && input.kind === "basespace";
+  if (typeof File !== "undefined" && input instanceof File) return false;
+  return (
+    typeof input === "object" &&
+    input !== null &&
+    typeof (input as { kind?: unknown }).kind === "string" &&
+    REMOTE_KIND_SET.has((input as { kind: string }).kind)
+  );
+}
+
+/** Byte size of a local or remote FASTQ input, treating an unknown remote size as 0. */
+export function fastqInputSize(input: FastqInput): number {
+  return input.size ?? 0;
+}
+
+/**
+ * Normalises a remote descriptor that may predate the secret-free shape. Legacy BaseSpace objects
+ * (for example a queued submission held in memory) carried `accessToken`; it is dropped here.
+ */
+export function normalizeRemoteFastq<T extends RemoteFastqFile>(input: T | (T & { accessToken?: unknown })): T {
+  if (!("accessToken" in input)) return input;
+  const { accessToken: _dropped, ...rest } = input as T & { accessToken?: unknown };
+  return rest as T;
 }
 
 export interface MatchedFastqPair {
@@ -435,6 +522,8 @@ export interface MatchedFastqPair {
   totalBytes: number;
   detectedRole: SampleRole;
   detectedStrain?: string;
+  /** Provider-supplied chemistry hint, carried through staging unchanged. */
+  chemistryHint?: ChemistryHint;
 }
 
 export interface QueuedRunSummary {

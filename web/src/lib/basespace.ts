@@ -1,4 +1,4 @@
-import type { RemoteFastqFile } from "../types";
+import type { BaseSpaceRemoteFastq } from "../types";
 
 export const DEFAULT_BASESPACE_AUTH_WORKER =
   "https://twain-basespace-auth.cloudflare-35b.workers.dev";
@@ -44,6 +44,16 @@ export const BASESPACE_REGIONS: readonly BaseSpaceRegion[] = [
 ];
 
 const HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*basespace\.illumina\.com$/i;
+
+/** True when `apiBase` is an HTTPS BaseSpace API origin (`*.basespace.illumina.com`). */
+export function isBaseSpaceApiBase(apiBase: string): boolean {
+  try {
+    const u = new URL(apiBase);
+    return u.protocol === "https:" && HOST_RE.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Normalizes a custom / Enterprise BaseSpace host (e.g. `myorg.basespace.illumina.com`)
@@ -469,9 +479,11 @@ export async function fetchDatasetFastqFiles(
   token: string,
   datasetIds: readonly string[],
   onProgress?: (doneDatasets: number, totalDatasets: number) => void,
-  concurrency = 8
-): Promise<RemoteFastqFile[]> {
-  const files: RemoteFastqFile[] = [];
+  concurrency = 8,
+  context: { projectId?: string; appSessionIds?: Record<string, string | null> } = {}
+): Promise<BaseSpaceRemoteFastq[]> {
+  const { projectId, appSessionIds } = context;
+  const files: BaseSpaceRemoteFastq[] = [];
   let cursor = 0;
   let done = 0;
   const total = datasetIds.length;
@@ -494,14 +506,18 @@ export async function fetchDatasetFastqFiles(
           for (const f of items) {
             if (!f.Id || !f.Name) continue;
             if (!/\.(fastq|fq)(\.gz)?$/i.test(f.Name)) continue;
-            files.push({
+            const file: BaseSpaceRemoteFastq = {
               kind: "basespace",
               fileId: String(f.Id),
               name: String(f.Name),
               size: Number(f.Size ?? 0),
               apiBase,
-              accessToken: token,
-            });
+              datasetId: dsId,
+            };
+            if (projectId) file.projectId = projectId;
+            const appSessionId = appSessionIds?.[dsId];
+            if (appSessionId) file.appSessionId = appSessionId;
+            files.push(file);
           }
           const displayed = page.Paging?.DisplayedCount ?? items.length;
           const pageTotal = page.Paging?.TotalCount;
@@ -516,24 +532,4 @@ export async function fetchDatasetFastqFiles(
   );
 
   return files;
-}
-
-/**
- * Resolves a fresh presigned S3 download URL for a BaseSpace file ID.
- * Safe to call from both the main thread and dedicated Web Workers.
- */
-export async function resolvePresignedFileUrl(
-  apiBase: string,
-  accessToken: string,
-  fileId: string
-): Promise<string> {
-  const meta = await bsApiGet<{ HrefContent?: string }>(
-    apiBase,
-    accessToken,
-    `/v2/files/${encodeURIComponent(fileId)}/content?redirect=meta`
-  );
-  if (!meta.HrefContent) {
-    throw new Error(`BaseSpace did not return a download URL for file ${fileId}.`);
-  }
-  return meta.HrefContent;
 }

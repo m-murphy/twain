@@ -30,7 +30,7 @@ describe("Remote BaseSpace FASTQ pairing", () => {
       name,
       size,
       apiBase: "https://api.basespace.illumina.com",
-      accessToken: "tok",
+      projectId: "p1",
     });
 
     const files = [

@@ -1,0 +1,321 @@
+/**
+ * Provider-agnostic remote FASTQ pipeline, run inside the worker. It receives fetch plans only and
+ * imports no provider code. Responsibilities: a 256 KiB `Range` probe, streamed download into the
+ * OPFS temp FASTQ, bounded retries with a fresh plan per retry, size and MD5 verification,
+ * `AbortSignal` cancellation, sanitised errors, and temp-file deletion.
+ */
+import { Md5 } from "./md5";
+import { scrubUrls, stripQuery, type FetchPlan, type MateVerification } from "./fetchPlan";
+
+export const PROBE_BYTES = 256 * 1024;
+export const MAX_ATTEMPTS = 3;
+const BACKOFF_BASE_MS = 500;
+const BACKOFF_CAP_MS = 8000;
+
+/** One open temp file. `close()` returns the finished file for demux. */
+export interface TempFastqSink {
+  write(chunk: Uint8Array): void | Promise<void>;
+  close(): Promise<Blob>;
+  /** Releases the file without finishing it (before a retry, delete, or abort). */
+  abort?(): void | Promise<void>;
+}
+
+/** The OPFS temp-FASTQ slot for one mate. `open()` (re)starts it at byte 0. */
+export interface TempFastqWriter {
+  open(): Promise<TempFastqSink>;
+  delete(): Promise<void>;
+}
+
+export interface PipelineDeps {
+  fetch: typeof fetch;
+  signal?: AbortSignal;
+  /** Asks the runner for a fresh plan before a retry (the previous one may have expired). */
+  requestFreshPlan: () => Promise<FetchPlan>;
+  /** Byte progress; negative when a failed attempt's bytes are discarded. */
+  onBytes?: (delta: number) => void;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
+}
+
+export type RemoteFetchFailure = "http" | "network" | "size" | "md5";
+
+/** A sanitised download failure: display name, status and query-free URL only. Never headers. */
+export class RemoteFetchError extends Error {
+  readonly displayName: string;
+  readonly status: number | null;
+  readonly url: string;
+  readonly failure: RemoteFetchFailure;
+  readonly retryable: boolean;
+  /** Sanitised reason without the display name or URL, e.g. `HTTP 503`. */
+  readonly detail: string;
+  attempts: number;
+
+  constructor(args: {
+    plan: FetchPlan;
+    failure: RemoteFetchFailure;
+    detail: string;
+    status?: number | null;
+    retryable: boolean;
+    attempts?: number;
+  }) {
+    const url = stripQuery(args.plan.url);
+    super(`${args.plan.displayName}: ${scrubUrls(args.detail)} (${url})`);
+    this.name = "RemoteFetchError";
+    this.displayName = args.plan.displayName;
+    this.status = args.status ?? null;
+    this.url = url;
+    this.failure = args.failure;
+    this.retryable = args.retryable;
+    this.detail = scrubUrls(args.detail);
+    this.attempts = args.attempts ?? 1;
+  }
+}
+
+function abortError(): DOMException {
+  return new DOMException("Run cancelled", "AbortError");
+}
+
+function isAbort(err: unknown, signal?: AbortSignal): boolean {
+  return Boolean(signal?.aborted) || (err instanceof DOMException && err.name === "AbortError");
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(abortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function backoffMs(attempt: number, random: () => number): number {
+  const ceiling = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (attempt - 1));
+  return Math.round(ceiling * (0.5 + random() * 0.5));
+}
+
+function httpError(plan: FetchPlan, status: number): RemoteFetchError {
+  const retryable = status === 429 || status >= 500;
+  return new RemoteFetchError({ plan, failure: "http", status, detail: `HTTP ${status}`, retryable });
+}
+
+async function openResponse(plan: FetchPlan, deps: PipelineDeps, extraHeaders?: Record<string, string>): Promise<Response> {
+  if (deps.signal?.aborted) throw abortError();
+  let res: Response;
+  try {
+    res = await deps.fetch(plan.url, {
+      method: "GET",
+      headers: { ...(plan.headers ?? {}), ...(extraHeaders ?? {}) },
+      signal: deps.signal,
+    });
+  } catch (err) {
+    if (isAbort(err, deps.signal)) throw abortError();
+    const detail = err instanceof Error ? `network error (${err.message})` : "network error";
+    throw new RemoteFetchError({ plan, failure: "network", detail, retryable: true });
+  }
+  if (!res.ok) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore
+    }
+    throw httpError(plan, res.status);
+  }
+  return res;
+}
+
+/** Runs `attempt` up to `MAX_ATTEMPTS` times, fetching a fresh plan before each retry. */
+async function withRetries<T>(
+  first: FetchPlan,
+  deps: PipelineDeps,
+  attempt: (plan: FetchPlan) => Promise<T>
+): Promise<T> {
+  const sleep = deps.sleep ?? defaultSleep;
+  const random = deps.random ?? Math.random;
+  let plan = first;
+  for (let n = 1; ; n++) {
+    try {
+      return await attempt(plan);
+    } catch (err) {
+      if (isAbort(err, deps.signal)) throw abortError();
+      if (!(err instanceof RemoteFetchError)) throw err;
+      err.attempts = n;
+      if (!err.retryable) throw err;
+      if (n >= MAX_ATTEMPTS) {
+        throw new RemoteFetchError({
+          plan,
+          failure: err.failure,
+          status: err.status,
+          detail: `${err.detail}; gave up after ${n} attempts`,
+          retryable: false,
+          attempts: n,
+        });
+      }
+      await sleep(backoffMs(n, random), deps.signal);
+      const fresh = await deps.requestFreshPlan();
+      plan = { ...fresh, expected: fresh.expected ?? first.expected };
+    }
+  }
+}
+
+/** Reads the first 256 KiB of a remote FASTQ with a `Range` request. */
+export async function probeRemoteFastq(plan: FetchPlan, deps: PipelineDeps): Promise<Uint8Array> {
+  return withRetries(plan, deps, async (p) => {
+    const res = await openResponse(p, deps, { Range: `bytes=0-${PROBE_BYTES - 1}` });
+    const out = new Uint8Array(PROBE_BYTES);
+    let len = 0;
+    if (!res.body) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      return buf.slice(0, PROBE_BYTES);
+    }
+    const reader = res.body.getReader();
+    try {
+      while (len < PROBE_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const take = Math.min(value.byteLength, PROBE_BYTES - len);
+        out.set(value.subarray(0, take), len);
+        len += take;
+      }
+    } catch (err) {
+      if (isAbort(err, deps.signal)) throw abortError();
+      throw new RemoteFetchError({ plan: p, failure: "network", detail: "connection lost", retryable: true });
+    } finally {
+      // A server that ignored `Range` would otherwise keep streaming the whole file.
+      void reader.cancel().catch(() => {});
+    }
+    return out.slice(0, len);
+  });
+}
+
+/**
+ * Streams a remote FASTQ into its temp file, verifying size (and MD5 when `expected.md5` is set).
+ * On failure or abort the temp file is deleted before the error propagates; on success the caller
+ * owns the file and must delete it (see `withRemoteTempFastqs`).
+ */
+export async function downloadRemoteFastq(
+  plan: FetchPlan,
+  writer: TempFastqWriter,
+  deps: PipelineDeps
+): Promise<{ file: Blob; verification: MateVerification }> {
+  try {
+    return await withRetries(plan, deps, async (p) => {
+      const expectedMd5 = p.expected?.md5?.toLowerCase();
+      const md5 = expectedMd5 ? new Md5() : null;
+      let bytes = 0;
+      const sink = await writer.open();
+      let file: Blob;
+      try {
+        const res = await openResponse(p, deps);
+        const write = async (chunk: Uint8Array) => {
+          if (chunk.byteLength === 0) return;
+          await sink.write(chunk);
+          md5?.update(chunk);
+          bytes += chunk.byteLength;
+          deps.onBytes?.(chunk.byteLength);
+        };
+        if (res.body) {
+          const reader = res.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              await write(value);
+            }
+          } catch (err) {
+            void reader.cancel().catch(() => {});
+            if (isAbort(err, deps.signal)) throw abortError();
+            throw new RemoteFetchError({ plan: p, failure: "network", detail: "connection lost mid-download", retryable: true });
+          }
+        } else {
+          await write(new Uint8Array(await res.arrayBuffer()));
+        }
+        file = await sink.close();
+      } catch (err) {
+        deps.onBytes?.(-bytes);
+        await Promise.resolve(sink.abort?.()).catch(() => {});
+        throw err;
+      }
+
+      const expectedBytes = p.expected?.bytes;
+      if (typeof expectedBytes === "number" && expectedBytes > 0 && bytes !== expectedBytes) {
+        deps.onBytes?.(-bytes);
+        throw new RemoteFetchError({
+          plan: p,
+          failure: "size",
+          detail: `downloaded ${bytes} bytes, expected ${expectedBytes} bytes`,
+          retryable: true,
+        });
+      }
+      const digest = md5?.digestHex();
+      if (expectedMd5 && digest !== expectedMd5) {
+        deps.onBytes?.(-bytes);
+        throw new RemoteFetchError({
+          plan: p,
+          failure: "md5",
+          detail: `MD5 mismatch (got ${digest}, expected ${expectedMd5})`,
+          retryable: true,
+        });
+      }
+      const verification: MateVerification = {
+        bytes,
+        bytesVerified: typeof expectedBytes === "number" && expectedBytes > 0,
+        md5Verified: Boolean(expectedMd5),
+      };
+      if (digest) verification.md5 = digest;
+      return { file, verification };
+    });
+  } catch (err) {
+    await writer.delete().catch(() => {});
+    throw err;
+  }
+}
+
+export interface RemoteMate {
+  plan: FetchPlan;
+  writer: TempFastqWriter;
+  requestFreshPlan: () => Promise<FetchPlan>;
+}
+
+/**
+ * Downloads every mate in parallel, hands the files to `use`, and deletes all temp files in
+ * `finally`, whatever the outcome. One mate failing aborts the others.
+ */
+export async function withRemoteTempFastqs<T>(
+  mates: readonly RemoteMate[],
+  deps: Omit<PipelineDeps, "requestFreshPlan">,
+  use: (files: Blob[], verifications: MateVerification[]) => Promise<T>
+): Promise<T> {
+  const local = new AbortController();
+  const onOuterAbort = () => local.abort();
+  if (deps.signal?.aborted) local.abort();
+  deps.signal?.addEventListener("abort", onOuterAbort, { once: true });
+  try {
+    const results = await Promise.all(
+      mates.map((m) =>
+        downloadRemoteFastq(m.plan, m.writer, { ...deps, signal: local.signal, requestFreshPlan: m.requestFreshPlan }).catch(
+          (err) => {
+            local.abort();
+            throw err;
+          }
+        )
+      )
+    ).catch(async (err) => {
+      // Promise.all rejects on the first failure; report the root cause, not a sibling's abort.
+      if (deps.signal?.aborted) throw abortError();
+      throw err;
+    });
+    return await use(
+      results.map((r) => r.file),
+      results.map((r) => r.verification)
+    );
+  } finally {
+    deps.signal?.removeEventListener("abort", onOuterAbort);
+    await Promise.all(mates.map((m) => m.writer.delete().catch(() => {})));
+  }
+}

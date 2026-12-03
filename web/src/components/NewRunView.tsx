@@ -1,8 +1,9 @@
 import { useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Cloud, Download, FolderOpen, Layers, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Download, Layers, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
-import { matchFastqFiles, matchRemoteFastqFiles, type FastqMatchResult } from "../lib/fastqMatch";
-import { BaseSpaceBrowser } from "./BaseSpaceBrowser";
+import type { FastqMatchResult } from "../lib/fastqMatch";
+import { matchStagePayload, type StagePayload } from "../sources/staging";
+import { fastqSourceTabs } from "../sources/sourceTabs";
 import { formatBytes, triggerDownload } from "../lib/format";
 import { buildSampleSheetTemplate, parseSampleSheet, type ParsedSampleSheet } from "../lib/sampleSheet";
 import { detectWorkerHardware } from "../lib/workers";
@@ -20,7 +21,6 @@ import {
   type FastqMeta,
   type MatchedFastqPair,
   type PriorDbRecord,
-  type RemoteFastqFile,
   type RunOptions,
   type RunRecord,
   type SampleMeta,
@@ -47,39 +47,6 @@ interface NewRunViewProps {
   onStartRuns: (submissions: RunSubmission[]) => void;
 }
 
-async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
-  const items = Array.from(dataTransfer.items ?? []);
-  const files: File[] = [];
-
-  async function walkEntry(entry: FileSystemEntry): Promise<void> {
-    if (entry.isFile) {
-      const f = await new Promise<File>((resolve, reject) =>
-        (entry as FileSystemFileEntry).file(resolve, reject)
-      );
-      files.push(f);
-    } else if (entry.isDirectory) {
-      const reader = (entry as FileSystemDirectoryEntry).createReader();
-      let batch: FileSystemEntry[] = [];
-      do {
-        batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        for (const child of batch) await walkEntry(child);
-      } while (batch.length > 0);
-    }
-  }
-
-  const entries = items
-    .map((i) => i.webkitGetAsEntry?.())
-    .filter((e): e is FileSystemEntry => Boolean(e));
-
-  if (entries.length > 0) {
-    for (const e of entries) await walkEntry(e);
-    return files;
-  }
-  return Array.from(dataTransfer.files);
-}
-
 export function NewRunView({
   runs,
   priors,
@@ -91,17 +58,15 @@ export function NewRunView({
   onSaveCustomPanel,
   onStartRuns,
 }: NewRunViewProps) {
-  const folderInputRef = useRef<HTMLInputElement>(null);
-  const filesInputRef = useRef<HTMLInputElement>(null);
   const priorInputRef = useRef<HTMLInputElement>(null);
   const sheetInputRef = useRef<HTMLInputElement>(null);
 
-  const [sourceMode, setSourceMode] = useState<"local" | "basespace">(() =>
-    typeof window !== "undefined" && window.location.hash.startsWith("#bs_oauth=") ? "basespace" : "local"
+  const [sourceMode, setSourceMode] = useState<string>(
+    () => (fastqSourceTabs.find((t) => t.autoSelect?.()) ?? fastqSourceTabs[0])?.id ?? "local"
   );
-  const [dragging, setDragging] = useState(false);
   const [match, setMatch] = useState<FastqMatchResult | null>(null);
-  const [matchSource, setMatchSource] = useState<"local" | "basespace" | null>(null);
+  /** Plug-in id and label of the source tab the staged pairs came from. */
+  const [matchSource, setMatchSource] = useState<{ id: string; label: string } | null>(null);
   const [probedMeta, setProbedMeta] = useState<Record<string, FastqMeta> | null>(null);
   const [probing, setProbing] = useState(false);
   const [splitByRun, setSplitByRun] = useState(true);
@@ -181,7 +146,7 @@ export function NewRunView({
   const selfLeakWarning =
     selectedPrior && runName.trim() && selectedPrior.runs.some((r) => r.toLowerCase() === runName.trim().toLowerCase());
 
-  const stageMatchedResult = (res: FastqMatchResult, source: "local" | "basespace", suggestedName?: string) => {
+  const stageMatchedResult = (res: FastqMatchResult, source: { id: string; label: string }, suggestedName?: string) => {
     setMatch(res);
     setMatchSource(source);
     if (suggestedName && !runNameManual) {
@@ -205,35 +170,19 @@ export function NewRunView({
       .finally(() => setProbing(false));
   };
 
-  const handleFiles = (files: File[]) => {
+  /** The one staging callback every FASTQ source tab uses. */
+  const handleStage = (sourceId: string, payload: StagePayload) => {
     setError(null);
-    const res = matchFastqFiles(files, options.negativePatterns);
+    const res = matchStagePayload(payload, options.negativePatterns);
     if (res.pairs.length === 0) {
-      setError("No paired *_R1 / *_R2 FASTQ files were found in your selection.");
+      setError(
+        sourceId === "local"
+          ? "No paired *_R1 / *_R2 FASTQ files were found in your selection."
+          : `No paired *_R1 / *_R2 FASTQ files were found in the ${payload.sourceLabel} selection.`
+      );
       return;
     }
-    stageMatchedResult(res, "local");
-  };
-
-  const handleBaseSpaceFiles = (files: RemoteFastqFile[], suggestedRunName?: string) => {
-    setError(null);
-    const res = matchRemoteFastqFiles(files, options.negativePatterns);
-    if (res.pairs.length === 0) {
-      setError("No paired *_R1 / *_R2 FASTQ files were found in the selected BaseSpace datasets.");
-      return;
-    }
-    stageMatchedResult(res, "basespace", suggestedRunName);
-  };
-
-  const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragging(false);
-    try {
-      const files = await readDroppedFiles(e.dataTransfer);
-      handleFiles(files);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to read dropped files.");
-    }
+    stageMatchedResult(res, { id: sourceId, label: payload.sourceLabel }, payload.suggestedRunName);
   };
 
   const handlePriorUpload = async (file: File) => {
@@ -389,93 +338,45 @@ export function NewRunView({
         </div>
       </div>
 
-      {/* Source switcher */}
+      {/* Source switcher (tabs come from the src/sources/tabs/ plug-in directory) */}
       <div className="source-tabs" role="tablist" aria-label="FASTQ source">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sourceMode === "local"}
-          className={`source-tab ${sourceMode === "local" ? "active" : ""}`}
-          onClick={() => setSourceMode("local")}
-        >
-          <FolderOpen size={13} /> Local Files
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sourceMode === "basespace"}
-          className={`source-tab ${sourceMode === "basespace" ? "active" : ""}`}
-          onClick={() => setSourceMode("basespace")}
-        >
-          <Cloud size={13} /> BaseSpace
-        </button>
+        {fastqSourceTabs.map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={sourceMode === t.id}
+              className={`source-tab ${sourceMode === t.id ? "active" : ""}`}
+              onClick={() => setSourceMode(t.id)}
+            >
+              {Icon && <Icon size={13} />} {t.label}
+            </button>
+          );
+        })}
       </div>
 
-      {sourceMode === "local" ? (
-        /* Dropzone */
-        <div
-          className={`dropzone ${dragging ? "dragging" : ""}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={handleDrop}
-        >
-          <div style={{ fontWeight: 550, fontSize: 14 }}>
-            Drop a FASTQ folder or select paired R1 / R2 files
-          </div>
-          <div style={{ fontSize: 12.5, color: "var(--fg-2)", marginTop: 3 }}>
-            Matches <code>*_R1*.fastq.gz</code> &amp; <code>*_R2*.fastq.gz</code> automatically — streamed in chunks
-          </div>
-
-          <div className="dropzone-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => folderInputRef.current?.click()}
-            >
-              <FolderOpen size={14} /> Choose Folder
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => filesInputRef.current?.click()}
-            >
-              <Upload size={14} /> Choose Files
-            </button>
-          </div>
-
-          <input
-            ref={folderInputRef}
-            type="file"
-            multiple
-            webkitdirectory=""
-            style={{ display: "none" }}
-            onChange={(e) => e.target.files && handleFiles(Array.from(e.target.files))}
-          />
-          <input
-            ref={filesInputRef}
-            type="file"
-            multiple
-            accept=".gz,.fastq,.fq"
-            style={{ display: "none" }}
-            onChange={(e) => e.target.files && handleFiles(Array.from(e.target.files))}
-          />
-        </div>
-      ) : (
-        <BaseSpaceBrowser
-          onStageFiles={handleBaseSpaceFiles}
-          stagedCount={matchSource === "basespace" && match ? match.pairs.length : 0}
-        />
-      )}
+      {fastqSourceTabs
+        .filter((t) => t.id === sourceMode)
+        .map((t) => {
+          const Tab = t.component;
+          return (
+            <Tab
+              key={t.id}
+              onStage={(payload) => handleStage(t.id, payload)}
+              onError={setError}
+              stagedCount={matchSource?.id === t.id && match ? match.pairs.length : 0}
+            />
+          );
+        })}
 
       {match && (
         <div className="staged-summary">
           <span className="pill ok">
             ✓ {match.pairs.length} paired sample{match.pairs.length === 1 ? "" : "s"} ·{" "}
             {formatBytes(match.totalBytes)}
-            {matchSource === "basespace" ? " · BaseSpace" : ""}
+            {matchSource && matchSource.id !== "local" ? ` · ${matchSource.label}` : ""}
             {match.negCount > 0 ? ` · ${match.negCount} neg` : ""}
             {match.posCount > 0 ? ` · ${match.posCount} pos` : ""}
           </span>

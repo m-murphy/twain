@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+import { CredentialError } from "../src/lib/remote/fetchPlan";
+import { buildResolverRegistry, resolverRegistry } from "../src/lib/remote/resolverRegistry";
+import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
+import type { BaseSpaceSession } from "../src/lib/basespace";
+import type { BaseSpaceRemoteFastq } from "../src/types";
+
+const desc: BaseSpaceRemoteFastq = {
+  kind: "basespace",
+  fileId: "F1",
+  name: "S1_L001_R1_001.fastq.gz",
+  size: 1234,
+  apiBase: "https://api.basespace.illumina.com",
+  projectId: "P1",
+};
+
+function session(tokens: Record<string, string>): BaseSpaceSession {
+  return {
+    regionId: "us",
+    webBase: "https://basespace.illumina.com",
+    apiBase: "https://api.basespace.illumina.com",
+    browseToken: "browse",
+    user: { id: "u", name: "U", email: "", isWorkgroup: false },
+    projectTokens: tokens,
+  };
+}
+
+function metaFetch(status = 200) {
+  const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fn = (async (url: RequestInfo | URL, init: RequestInit = {}) => {
+    calls.push({ url: String(url), headers: { ...(init.headers as Record<string, string>) } });
+    return new Response(
+      status === 200 ? JSON.stringify({ HrefContent: "https://s3.amazonaws.com/b/k?X-Amz-Signature=S" }) : "{}",
+      { status }
+    );
+  }) as typeof fetch;
+  return { fn, calls };
+}
+
+describe("resolver registry", () => {
+  it("discovers the BaseSpace resolver from the plug-in directory", () => {
+    expect(resolverRegistry.kinds()).toContain("basespace");
+  });
+
+  it("names the missing resolver for an unregistered kind", () => {
+    const reg = buildResolverRegistry([]);
+    expect(() => reg.get("ena")).toThrow(/No resolver for `ena`/);
+    expect(() => reg.get("ena")).toThrow(/resolvers\/ena\.ts/);
+  });
+
+  it("rejects duplicate registrations", () => {
+    const r = createBaseSpaceResolver({ getSession: () => null });
+    expect(() => buildResolverRegistry([r, r])).toThrow(/basespace/);
+  });
+});
+
+describe("BaseSpace resolver", () => {
+  it("resolves a presigned plan with the session's per-project token", async () => {
+    const f = metaFetch();
+    const r = createBaseSpaceResolver({ getSession: () => session({ P1: "proj-tok" }), fetch: f.fn });
+    const p = await r.resolve(desc, { purpose: "download" });
+    expect(f.calls[0]!.url).toBe("https://api.basespace.illumina.com/v2/files/F1/content?redirect=meta");
+    expect(f.calls[0]!.headers["x-access-token"]).toBe("proj-tok");
+    expect(p).toEqual({
+      url: "https://s3.amazonaws.com/b/k?X-Amz-Signature=S",
+      expected: { bytes: 1234 },
+      displayName: "S1_L001_R1_001.fastq.gz",
+    });
+    expect(JSON.stringify(p)).not.toContain("proj-tok");
+  });
+
+  it("needs a user gesture when there is no session or project token", async () => {
+    const none = createBaseSpaceResolver({ getSession: () => null, fetch: metaFetch().fn });
+    const err = await none.resolve(desc, { purpose: "probe" }).catch((e) => e);
+    expect(err).toBeInstanceOf(CredentialError);
+    expect(err.reason).toBe("needs-user-gesture");
+    const noTok = createBaseSpaceResolver({ getSession: () => session({}), fetch: metaFetch().fn });
+    await expect(noTok.refreshBeforeDispatch!([desc], {})).rejects.toMatchObject({ reason: "needs-user-gesture" });
+    const ok = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: metaFetch().fn });
+    await expect(ok.refreshBeforeDispatch!([desc], {})).resolves.toBeUndefined();
+  });
+
+  it("maps 401 to expired and 403 to rejected", async () => {
+    for (const [status, reason] of [
+      [401, "expired"],
+      [403, "rejected"],
+    ] as const) {
+      const r = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: metaFetch(status).fn });
+      await expect(r.resolve(desc, { purpose: "download" })).rejects.toMatchObject({ kind: "basespace", reason });
+    }
+  });
+
+  it("refuses to send a token to a non-BaseSpace API host", async () => {
+    const f = metaFetch();
+    const r = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: f.fn });
+    await expect(r.resolve({ ...desc, apiBase: "https://evil.example.com" }, { purpose: "download" })).rejects.toThrow(
+      /BaseSpace/
+    );
+    expect(f.calls).toHaveLength(0);
+  });
+});

@@ -1,4 +1,4 @@
-import type { FastqInput, MatchedFastqPair, RemoteFastqFile, SampleRole } from "../types";
+import { fastqInputSize, type FastqInput, type MatchedFastqPair, type RemoteFastqFile, type SampleRole } from "../types";
 
 const FASTQ_EXT = /\.(fastq|fq)(\.gz)?$/i;
 const POSITIVE_PATTERNS: Array<{ re: RegExp; strain: string }> = [
@@ -96,7 +96,7 @@ export function matchFastqInputs(
       const det = detectRoleFromName(sample, negativePatterns);
       if (det.role === "neg") negCount += 1;
       if (det.role === "pos") posCount += 1;
-      const bytes = slot.r1.size + slot.r2.size;
+      const bytes = fastqInputSize(slot.r1) + fastqInputSize(slot.r2);
       totalBytes += bytes;
       pairs.push({
         sample,
@@ -121,6 +121,7 @@ export function matchFastqFiles(
   return matchFastqInputs(files, negativePatterns);
 }
 
+/** Pairs remote FASTQ descriptors of any provider kind by file name. */
 export function matchRemoteFastqFiles(
   files: RemoteFastqFile[],
   negativePatterns: string[] = ["neg", "blank", "water", "ntc"]

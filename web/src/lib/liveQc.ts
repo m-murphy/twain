@@ -264,6 +264,22 @@ export class LiveTelemetryCollector {
     }
   }
 
+  /** A sample that failed to download/demux: back to `queued` (it won't be called) and free the slot. */
+  failDemux(sample: string, workerIdx: number): void {
+    const entry = this.sampleMap.get(sample);
+    if (entry) {
+      entry.stage = "queued";
+      entry.bytesRead = 0;
+    }
+    const slot = this.workers[workerIdx % this.workers.length];
+    if (slot && slot.sample === sample) {
+      slot.sample = null;
+      slot.well = undefined;
+      slot.phase = "idle";
+      slot.progress = 0;
+    }
+  }
+
   setSingleWorkerPhase(
     phase: "calibrate" | "contam" | "annotate" | "saving",
     label: string | null = null,

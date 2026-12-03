@@ -6,7 +6,7 @@ import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
-import { compilePriorFromRuns, executeNewRun, executeRecallRun } from "./engine/runner";
+import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
 import { inspectPriorDb } from "./lib/priorDb";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
 import {
@@ -234,6 +234,8 @@ export function App() {
   }));
 
   const abortRef = useRef<AbortController | null>(null);
+  /** Set while the active run waits for the user to re-authorise a remote provider. */
+  const [pausedRun, setPausedRun] = useState<PausedState | null>(null);
   const runningRef = useRef(false);
   const runsRef = useRef<RunRecord[]>(runs);
   const priorsRef = useRef<PriorDbRecord[]>(priors);
@@ -574,11 +576,17 @@ export function App() {
             options: job.options,
             signal: ac.signal,
             onProgress: (p) => setActiveRun(p),
+            onPause: setPausedRun,
           });
           const nextRuns = [record, ...runsRef.current];
           setRuns(nextRuns);
           await refreshStorage(nextRuns);
-          notify(`${record.name} complete (${record.sampleNames.length} samples)`);
+          const failed = record.failedSamples?.length ?? 0;
+          notify(
+            failed > 0
+              ? `${record.name} complete (${record.sampleNames.length} samples; ${failed} failed to download: ${record.failedSamples![0]!.error})`
+              : `${record.name} complete (${record.sampleNames.length} samples)`
+          );
           if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
             commitNav(
               { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
@@ -619,6 +627,7 @@ export function App() {
         }
       } finally {
         abortRef.current = null;
+        setPausedRun(null);
         runningRef.current = false;
         setActiveRun(null);
         setDrainTick((t) => t + 1);
@@ -1211,6 +1220,18 @@ export function App() {
               onSaveCustomPanel={handleSaveCustomPanel}
               onStartRuns={handleEnqueueRuns}
             />
+          )}
+
+          {route.kind === "running" && activeRun && pausedRun && (
+            <div className="alert-banner warn" role="status" style={{ justifyContent: "space-between", gap: 12 }}>
+              <span>
+                <strong>Paused — {pausedRun.providerKind} needs you to re-authorise.</strong> {pausedRun.message} Samples
+                already in progress will finish; completed samples are kept.
+              </span>
+              <button type="button" className="btn sm" onClick={() => pausedRun.resume()}>
+                Resume
+              </button>
+            </div>
           )}
 
           {route.kind === "running" && activeRun && (
