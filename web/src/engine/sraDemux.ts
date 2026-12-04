@@ -4,8 +4,9 @@
  * fresh plans, abort, streaming MD5, `Content-Length` check), demux it from OPFS, check the spot
  * count against ENA's `read_count`, write the `.tpe1`, and delete the temp file in `finally`.
  *
- * Every failure except an abort becomes an `OdpTransportError` carrying its fallback reason. Until
- * the ENA fallback lands, the runner fails the sample with it.
+ * A reader `corrupt` error downloads and reads the file once more before giving up. Every failure
+ * except an abort becomes an `OdpTransportError` carrying its fallback reason, on which the runner
+ * requeues the sample as ENA FASTQ.
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { parseDemuxSummary } from "../lib/demuxSummary";
@@ -80,51 +81,77 @@ export interface SraDemuxResult {
   container: ContainerVerification;
 }
 
+/** Downloads of one `.sra` when the reader finds it corrupt: the second copy may be clean. */
+const CORRUPT_ATTEMPTS = 2;
+
+function isCorruptReadError(err: unknown): boolean {
+  return err instanceof Error && err.name === "SraUnsupportedError" && odpFailureReason(err) === "corrupt";
+}
+
 export async function demuxSraDownload(args: DemuxSraArgs): Promise<SraDemuxResult> {
-  const { plan, writer, pipeline } = args;
-  const half = (d: number) => args.onBytes?.(d * 0.5);
+  const { plan, writer } = args;
   try {
-    const { file, verification } = await downloadRemoteFastq(
-      plan,
-      writer,
-      { ...pipeline, onBytes: half },
-      { alwaysMd5: true, verifyContentLength: true }
-    );
-    const out = await args.demux(file, file.size, half);
-    try {
-      const summary = parseDemuxSummary(args.sample, out.summaryJson);
-      const sra = summary.sra;
-      if (!sra) throw new Error(`${plan.displayName}: the demux summary has no sra section`);
-      if (args.expectedSpots !== undefined && sra.spots !== args.expectedSpots) {
-        throw new OdpTransportError(
-          "spot-count-mismatch",
-          `${plan.displayName}: ${sra.spots} spots, but ENA reports ${args.expectedSpots} reads`
-        );
-      }
-      const evidenceByteLength = await args.writeEvidence(out.evidenceBytes);
-      return {
-        summaryJson: out.summaryJson,
-        evidenceByteLength,
-        container: {
-          ...verification,
-          md5Verified: false,
-          crcVerified: sra.blob_checksum === "crc32" || sra.blob_checksum === "md5",
-          blobChecksum: sra.blob_checksum,
-          spots: sra.spots,
-          schema: sra.schema,
-          qualityColumn: sra.quality_column,
-        },
+    for (let attempt = 1; ; attempt++) {
+      // This attempt's progress, taken back if a corrupt read sends it round again.
+      let reported = 0;
+      const half = (d: number) => {
+        reported += d * 0.5;
+        args.onBytes?.(d * 0.5);
       };
-    } finally {
-      out.free();
+      try {
+        return await downloadAndDemux(args, half);
+      } catch (err) {
+        if (attempt >= CORRUPT_ATTEMPTS || !isCorruptReadError(err) || args.pipeline.signal?.aborted) throw err;
+        args.onBytes?.(-reported);
+        await writer.delete().catch(() => {});
+      }
     }
   } catch (err) {
-    if (pipeline.signal?.aborted || isAbortError(err)) throw abortError();
+    if (args.pipeline.signal?.aborted || isAbortError(err)) throw abortError();
     if (err instanceof OdpTransportError) throw err;
     const message = err instanceof Error ? err.message : String(err);
     const reason = odpFailureReason(err);
     throw new OdpTransportError(reason, message.includes(plan.displayName) ? message : `${plan.displayName}: ${message}`);
   } finally {
     await writer.delete().catch(() => {});
+  }
+}
+
+/** One download of the `.sra` and one demux of it; any failure propagates as thrown. */
+async function downloadAndDemux(args: DemuxSraArgs, half: (delta: number) => void): Promise<SraDemuxResult> {
+  const { plan, writer, pipeline } = args;
+  const { file, verification } = await downloadRemoteFastq(
+    plan,
+    writer,
+    { ...pipeline, onBytes: half },
+    { alwaysMd5: true, verifyContentLength: true }
+  );
+  const out = await args.demux(file, file.size, half);
+  try {
+    const summary = parseDemuxSummary(args.sample, out.summaryJson);
+    const sra = summary.sra;
+    if (!sra) throw new Error(`${plan.displayName}: the demux summary has no sra section`);
+    if (args.expectedSpots !== undefined && sra.spots !== args.expectedSpots) {
+      throw new OdpTransportError(
+        "spot-count-mismatch",
+        `${plan.displayName}: ${sra.spots} spots, but ENA reports ${args.expectedSpots} reads`
+      );
+    }
+    const evidenceByteLength = await args.writeEvidence(out.evidenceBytes);
+    return {
+      summaryJson: out.summaryJson,
+      evidenceByteLength,
+      container: {
+        ...verification,
+        md5Verified: false,
+        crcVerified: sra.blob_checksum === "crc32" || sra.blob_checksum === "md5",
+        blobChecksum: sra.blob_checksum,
+        spots: sra.spots,
+        schema: sra.schema,
+        qualityColumn: sra.quality_column,
+      },
+    };
+  } finally {
+    out.free();
   }
 }

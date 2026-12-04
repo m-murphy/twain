@@ -118,6 +118,72 @@ describe("demuxSraDownload", () => {
     expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
   });
 
+  describe("a corrupt .sra", () => {
+    const corrupt = () => Object.assign(new Error("corrupt: blob 3 checksum mismatch"), { name: "SraUnsupportedError" });
+    const countingFetch = () => {
+      const calls = { n: 0 };
+      const fetch = (async () => {
+        calls.n += 1;
+        return new Response(SRA, { status: 200, headers: { "Content-Length": String(SRA.byteLength) } });
+      }) as typeof fetch;
+      return { calls, fetch };
+    };
+
+    it("downloads the file once more and succeeds when the second copy reads cleanly", async () => {
+      const { calls, fetch } = countingFetch();
+      const good = fakeDemux();
+      let demuxCalls = 0;
+      let total = 0;
+      const { fs, args, evidence } = setup({
+        pipeline: { fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} },
+        onBytes: (d) => (total += d),
+        demux: async (file, size, onChunk) => {
+          demuxCalls += 1;
+          onChunk(size / 2); // read half the file before hitting the bad blob
+          if (demuxCalls === 1) throw corrupt();
+          return good(file, size, onChunk);
+        },
+      });
+      const result = await demuxSraDownload(args);
+      expect(calls.n).toBe(2);
+      expect(demuxCalls).toBe(2);
+      expect(result.container.bytes).toBe(SRA.byteLength);
+      expect(evidence).toHaveLength(1);
+      // The failed attempt's progress is taken back, so the bar ends where one clean pass would.
+      expect(total).toBe(SRA.byteLength * 0.5 + (SRA.byteLength / 2) * 0.5);
+      expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
+    });
+
+    it("falls back as corrupt when the retried download is corrupt too, with no evidence written", async () => {
+      const { calls, fetch } = countingFetch();
+      const { fs, args, evidence } = setup({
+        pipeline: { fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} },
+        demux: async () => {
+          throw corrupt();
+        },
+      });
+      const err = await demuxSraDownload(args).catch((e) => e);
+      expect(err).toBeInstanceOf(OdpTransportError);
+      expect(err.reason).toBe("corrupt");
+      expect(calls.n).toBe(2);
+      expect(evidence).toEqual([]);
+      expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
+    });
+
+    it("doesn't retry other reader errors", async () => {
+      const { calls, fetch } = countingFetch();
+      const { args } = setup({
+        pipeline: { fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} },
+        demux: async () => {
+          throw Object.assign(new Error("unsupported-codec: izip"), { name: "SraUnsupportedError" });
+        },
+      });
+      const err = await demuxSraDownload(args).catch((e) => e);
+      expect(err.reason).toBe("unsupported-codec");
+      expect(calls.n).toBe(1);
+    });
+  });
+
   it("a run that isn't in ODP fails as not-in-odp without a temp file left", async () => {
     const { fs, args } = setup({
       pipeline: { fetch: (async () => new Response("no", { status: 404 })) as typeof fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} },
