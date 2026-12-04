@@ -95,6 +95,9 @@ async function openResponse(plan: FetchPlan, deps: PipelineDeps, extraHeaders?: 
       headers: { ...(plan.headers ?? {}), ...(extraHeaders ?? {}) },
       // FASTQs are read once and can be gigabytes: keep them out of the browser's HTTP disk cache.
       cache: "no-store",
+      // Storage hosts never learn which twain page fetched a file. Set per request: a page-wide
+      // no-referrer policy would break Google Picker API keys restricted by HTTP referrer.
+      referrerPolicy: "no-referrer",
       signal: deps.signal,
     });
   } catch (err) {

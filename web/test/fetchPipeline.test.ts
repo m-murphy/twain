@@ -142,6 +142,17 @@ describe("downloadRemoteFastq", () => {
     expect(inits.map((i) => i.cache)).toEqual(["no-store"]);
   });
 
+  it("sends no Referer to the storage host, on downloads and probes", async () => {
+    const inits: RequestInit[] = [];
+    const record = (init: RequestInit) => {
+      inits.push(init);
+      return new Response(BODY, { status: 200 });
+    };
+    await downloadRemoteFastq(plan(), fakeWriter().writer, deps(fakeFetch([record])));
+    await probeRemoteFastq(plan(), deps(fakeFetch([record])));
+    expect(inits.map((i) => i.referrerPolicy)).toEqual(["no-referrer", "no-referrer"]);
+  });
+
   it("reports bytesVerified false when no expected size is known", async () => {
     const f = fakeFetch([200]);
     const res = await downloadRemoteFastq(plan({ expected: undefined }), fakeWriter().writer, deps(f));
