@@ -35,6 +35,7 @@ mod crc32;
 mod cursor;
 mod error;
 mod io;
+mod izip;
 mod kar;
 mod md5;
 mod meta;

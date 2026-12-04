@@ -592,6 +592,13 @@ fn fixture_2025_stream_equals_ena_fastq() {
     golden_stream("SRR33216516");
 }
 
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn fixture_2020_stream_equals_ena_fastq() {
+    golden_stream("SRR11867614");
+}
+
 // ---- pairs: the read stream -------------------------------------------------------------------
 
 type Pair = (String, String, String, String, String, String);
@@ -698,6 +705,88 @@ fn columns_with_different_blob_boundaries_pair_up() {
         spec.blob_rows_by_column.insert(col.into(), rows);
     }
     assert_pairs(&spec);
+}
+
+/// 2020-style spots: mates of different lengths that vary from spot to spot.
+fn varied_lengths(spots: usize) -> RunSpec {
+    let mut spec = RunSpec::paired(spots, 40);
+    for (i, spot) in spec.spots.iter_mut().enumerate() {
+        let (a, b) = (5 + (i * 7) % 31, 3 + (i * 11) % 37);
+        spot[0].bases.truncate(a);
+        spot[0].quals.truncate(a);
+        spot[1].bases.truncate(b);
+        spot[1].quals.truncate(b);
+    }
+    spec.per_row_lengths = true;
+    spec.quality_column = Some("QUALITY".into());
+    spec
+}
+
+const IZIP_FORMS: [Izip; 10] = [
+    Izip::Plain,
+    Izip::Offset,
+    Izip::DeltaPos,
+    Izip::DeltaNeg,
+    Izip::DeltaBoth,
+    Izip::Linear,
+    Izip::TwoSeries,
+    Izip::V0Zipped,
+    Izip::V0Packed,
+    Izip::V0PackedZipped,
+];
+
+#[test]
+fn per_row_lengths_that_differ_between_neighbours() {
+    let mut spec = varied_lengths(45);
+    spec.rows_per_blob = 16; // the last blob has 13 rows; READ_LEN/READ_START have their own
+    spec.blob_rows_by_column.insert("READ_START".into(), 20);
+    let got = read_pairs(spec.build(), "SRR1").unwrap();
+    assert_eq!(got, expected_pairs(&spec, "SRR1"));
+    assert_ne!(got[0].1.len(), got[0].4.len());
+    assert_ne!(got[0].1.len(), got[1].1.len());
+}
+
+#[test]
+fn izip_spot_descriptor_in_every_stored_form() {
+    for form in IZIP_FORMS {
+        let mut spec = varied_lengths(45);
+        spec.rows_per_blob = 16;
+        spec.blob_rows_by_column.insert("READ_START".into(), 40); // 40 + a 5-row blob irzip skips
+        spec.spot_descriptor_encoding = Encoding::Izip(form);
+        assert_eq!(read_pairs(spec.build(), "SRR1"), Ok(expected_pairs(&spec, "SRR1")), "{form:?}");
+        // Identical neighbouring spots: the decoded integers are per data record, not per row.
+        let mut spec = deduped(spec);
+        spec.per_row_lengths = true;
+        assert_eq!(read_pairs(spec.build(), "SRR1"), Ok(expected_pairs(&spec, "SRR1")), "{form:?} deduplicated");
+    }
+}
+
+#[test]
+fn izip_line_segment_form_is_an_unsupported_codec() {
+    let mut spec = varied_lengths(12);
+    spec.spot_descriptor_encoding = Encoding::Izip(Izip::V0LineSegments);
+    let err = read_pairs(spec.build(), "SRR1").unwrap_err();
+    assert!(matches!(&err, SraError::UnsupportedCodec { column, codec } if column == "READ_LEN" && codec.contains("izip")), "{err:?}");
+}
+
+#[test]
+fn zero_length_per_row_mate() {
+    let mut spec = varied_lengths(12);
+    spec.spots[5][1].bases.clear();
+    spec.spots[5][1].quals.clear();
+    spec.spot_descriptor_encoding = Encoding::Izip(Izip::DeltaBoth);
+    let err = read_pairs(spec.build(), "SRR1").unwrap_err();
+    assert!(matches!(&err, SraError::UnsupportedLayout { detail } if detail.contains("spot 6")), "{err:?}");
+}
+
+#[test]
+fn unknown_spot_descriptor_codec_names_the_column() {
+    let mut ar = varied_lengths(6).archive();
+    replace_column_md(&mut ar, "READ_LEN", "INSDC:coord:len", Some("<INSDC:coord:len>fzip_encoding#1"));
+    assert_eq!(
+        err_of(ar.build()),
+        SraError::UnsupportedCodec { column: "READ_LEN".into(), codec: "<INSDC:coord:len>fzip_encoding#1".into() }
+    );
 }
 
 /// Real loads store identical neighbouring rows once and write version-1 page maps.
