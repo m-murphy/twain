@@ -216,7 +216,7 @@ export function LibraryView({
           </div>
 
           <div className="version-item">
-            <div className="version-label">WASM Engine</div>
+            <div className="version-label">Engine</div>
             <div className="version-val">
               <code>twain v{BUILD_INFO.engineVersion}</code>
             </div>

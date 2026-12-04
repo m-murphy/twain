@@ -6,10 +6,29 @@ import { NewRunView, type RunSubmission } from "./components/NewRunView";
 import { RunDetailView } from "./components/RunDetailView";
 import { RunProgressView } from "./components/RunProgressView";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
-import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
+import {
+  compilePriorFromRuns,
+  executeNewRun,
+  executeReannotateRun,
+  executeRecallRun,
+  projectRunExport,
+  type PausedState,
+  type ProjectRunOptions,
+} from "./engine/runner";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
+import {
+  BUILTIN_EXPORT_PROFILES,
+  createCustomExportProfile,
+  getAllExportProfiles,
+  loadExportProfileStore,
+  normalizeExportSettings,
+  saveExportProfileStore,
+  type ExportProfile,
+  type ExportProfileSettings,
+  type ExportProfileStore,
+} from "./lib/exportProfiles";
 import {
   BUILTIN_QC_PROFILES,
   getActiveProfile,
@@ -42,6 +61,7 @@ import {
 } from "./lib/version";
 import {
   buildCustomPanelPayload,
+  buildEmbeddedPanel,
   normalizeCustomAmpliconInfo,
   resolvePresetPanel,
   type MergedPanelPayload,
@@ -188,6 +208,13 @@ export function App() {
   const activeQcProfile = useMemo(() => getActiveProfile(qcProfileStore), [qcProfileStore]);
   const qcThresholds = useMemo(() => getEffectiveThresholds(qcProfileStore), [qcProfileStore]);
 
+  const [exportProfileStore, setExportProfileStore] = useState<ExportProfileStore>(() => loadExportProfileStore());
+  const exportProfiles = useMemo(() => getAllExportProfiles(exportProfileStore), [exportProfileStore]);
+
+  useEffect(() => {
+    saveExportProfileStore(exportProfileStore);
+  }, [exportProfileStore]);
+
   // Runs with verdicts dynamically evaluated against the active global QC profile (keeps Sidebar dots in sync!)
   const evaluatedRuns = useMemo(
     () =>
@@ -211,6 +238,7 @@ export function App() {
   const runView = navState.runView;
 
   const [activeRun, setActiveRun] = useState<ActiveRunProgress | null>(null);
+  const [reannotatingRunId, setReannotatingRunId] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueuedJob[]>([]);
   const [drainTick, setDrainTick] = useState(0);
   const [storageInfo, setStorageInfo] = useState<TwainStorageBreakdown>({
@@ -551,6 +579,9 @@ export function App() {
           throw new Error(`Custom panel '${run.panel.label}' is no longer in local storage.`);
         }
         return buildCustomPanelPayload(found);
+      }
+      if (run.panel.pools && run.panel.pools.length > 0) {
+        return buildEmbeddedPanel(run.panel.pools, run.panel.id, run.panel.label);
       }
       return resolvePresetPanel(run.panel.id);
     },
@@ -947,6 +978,33 @@ export function App() {
     [qcThresholds, notify]
   );
 
+  const handleReannotateRun = useCallback(
+    async (run: RunRecord) => {
+      if (reannotatingRunId) return;
+      setReannotatingRunId(run.id);
+      try {
+        const panel = resolvePanelForRun(run);
+        const updated = await executeReannotateRun(run, panel);
+        setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        void refreshStorage();
+        notify(`Annotated "${updated.name}" with rich variants & drug-resistance calls`);
+      } catch (err) {
+        notify(`Re-annotation failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setReannotatingRunId(null);
+      }
+    },
+    [reannotatingRunId, resolvePanelForRun, refreshStorage, notify]
+  );
+
+  const handleRunProjection = useCallback(
+    async (run: RunRecord, opts: ProjectRunOptions) => {
+      const panel = resolvePanelForRun(run);
+      return projectRunExport(run, panel, opts);
+    },
+    [resolvePanelForRun]
+  );
+
   const handleRenameRun = useCallback(
     async (runId: string, rawName: string) => {
       const name = rawName.trim();
@@ -1126,6 +1184,48 @@ export function App() {
     notify(`Reset '${activeQcProfile.name}' to defaults`);
   }, [activeQcProfile.name, notify]);
 
+  const handleSelectExportProfile = useCallback((profileId: string) => {
+    setExportProfileStore((prev) => ({ ...prev, activeProfileId: profileId }));
+  }, []);
+
+  const handleSaveNewExportProfile = useCallback(
+    (name: string, settings: ExportProfileSettings, description?: string): ExportProfile => {
+      const created = createCustomExportProfile(name, settings, description);
+      setExportProfileStore((prev) => ({
+        activeProfileId: created.id,
+        customProfiles: [created, ...prev.customProfiles],
+      }));
+      return created;
+    },
+    []
+  );
+
+  const handleUpdateExportProfile = useCallback(
+    (id: string, patch: { name?: string; description?: string; settings?: ExportProfileSettings }) => {
+      setExportProfileStore((prev) => ({
+        ...prev,
+        customProfiles: prev.customProfiles.map((p) => {
+          if (p.id !== id) return p;
+          return {
+            ...p,
+            name: patch.name !== undefined ? patch.name.trim() || p.name : p.name,
+            description: patch.description !== undefined ? patch.description.trim() || undefined : p.description,
+            settings: patch.settings !== undefined ? normalizeExportSettings(patch.settings) : p.settings,
+          };
+        }),
+      }));
+    },
+    []
+  );
+
+  const handleDeleteExportProfile = useCallback((id: string) => {
+    setExportProfileStore((prev) => ({
+      activeProfileId:
+        prev.activeProfileId === id ? BUILTIN_EXPORT_PROFILES[0]!.id : prev.activeProfileId,
+      customProfiles: prev.customProfiles.filter((p) => p.id !== id),
+    }));
+  }, []);
+
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
   const pageWidth =
     route.kind === "run" || route.kind === "running"
@@ -1283,6 +1383,15 @@ export function App() {
               onResetQcProfile={handleResetQcProfile}
               onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onRecall={(priorId, opts) => handleEnqueueRecall(selectedRun, priorId, opts)}
+              reannotating={reannotatingRunId === selectedRun.id}
+              onReannotate={() => void handleReannotateRun(selectedRun)}
+              onRunProjection={(opts) => handleRunProjection(selectedRun, opts)}
+              exportProfiles={exportProfiles}
+              activeExportProfileId={exportProfileStore.activeProfileId}
+              onSelectExportProfile={handleSelectExportProfile}
+              onSaveNewExportProfile={handleSaveNewExportProfile}
+              onUpdateExportProfile={handleUpdateExportProfile}
+              onDeleteExportProfile={handleDeleteExportProfile}
               onRenameRun={(id, name) => void handleRenameRun(id, name)}
               onRecordExport={(id, receipt) => void handleRecordExport(id, receipt)}
               onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}

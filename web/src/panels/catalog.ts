@@ -1,4 +1,4 @@
-import { EMBEDDED_POOLS } from "./embeddedData";
+import { EMBEDDED_CDS_TSV, EMBEDDED_MARKERS_TSV, EMBEDDED_POOLS } from "./embeddedData";
 import type { CustomPanelRecord, PanelSelection } from "../types";
 
 export interface PoolInfo {
@@ -104,6 +104,12 @@ export const PANEL_PRESETS: PanelPreset[] = [
 export interface MergedPanelPayload {
   ampliconInfo: string;
   referenceFasta: string;
+  /** Pre-computed TRF tandem-repeat mask FASTA (only loci with masked 'N' bases), if any. */
+  trfMaskFasta?: string;
+  /** Drug-resistance marker coordinates (`principal_resistance_marker_info_table.tsv`), if available. */
+  markersTsv?: string;
+  /** PlasmoDB 3D7 CDS exon coordinates (`cds.tsv`) for novel mutation scanning & exon-aware frameshifts. */
+  cdsTsv?: string;
   targetCount: number;
   duplicateCount: number;
   locusToPool: Record<string, string>;
@@ -190,6 +196,7 @@ export function buildEmbeddedPanel(
   let targetIdx = 0;
   const rowsByTarget = new Map<string, { cols: string[]; pools: string[] }>();
   const fastaByTarget = new Map<string, { header: string; seq: string }>();
+  const trfByTarget = new Map<string, { header: string; seq: string }>();
   let duplicateCount = 0;
 
   for (const poolId of poolIds) {
@@ -225,6 +232,14 @@ export function buildEmbeddedPanel(
         fastaByTarget.set(entry.id, { header: entry.header, seq: entry.seq });
       }
     }
+
+    if (raw.trfMaskFasta) {
+      for (const entry of parseFastaEntries(raw.trfMaskFasta)) {
+        if (entry.id && !trfByTarget.has(entry.id)) {
+          trfByTarget.set(entry.id, { header: entry.header, seq: entry.seq });
+        }
+      }
+    }
   }
 
   const outHeader = [...(canonicalHeader ?? ["target_name", "fwd_primer", "rev_primer"]), "pool"];
@@ -242,9 +257,17 @@ export function buildEmbeddedPanel(
     fastaLines.push(entry.header, entry.seq);
   }
 
+  const trfLines: string[] = [];
+  for (const entry of trfByTarget.values()) {
+    trfLines.push(entry.header, entry.seq);
+  }
+
   return {
     ampliconInfo: ampLines.join("\n") + "\n",
     referenceFasta: fastaLines.join("\n") + "\n",
+    trfMaskFasta: trfLines.length > 0 ? trfLines.join("\n") + "\n" : undefined,
+    markersTsv: EMBEDDED_MARKERS_TSV || undefined,
+    cdsTsv: EMBEDDED_CDS_TSV || undefined,
     targetCount: rowsByTarget.size,
     duplicateCount,
     locusToPool,

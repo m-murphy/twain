@@ -342,6 +342,22 @@ pub struct AnnotateProvenance {
     pub params: AnnotateParamsProvenance,
 }
 
+/// Rich canonical annotation provenance recorded when `annotate_rich` (native exact-period
+/// HP/STR variant typing + optional AA/CDS calling + MAD4HatTeR-like projection) ran instead of
+/// legacy v1 TRF/homopolymer N-masking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RichAnnotateProvenance {
+    pub input: String,
+    pub alignment_threshold: f64,
+    pub hp_min_run: usize,
+    pub str_min_copies_p2: usize,
+    pub str_min_copies: usize,
+    pub str_max_period: usize,
+    pub markers: Option<FileDigest>,
+    pub cds: Option<FileDigest>,
+    pub default_projection: String,
+}
+
 /// Unified end-to-end provenance record for in-memory / WASM plate runs (`twain-ts`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlateProvenance {
@@ -353,6 +369,9 @@ pub struct PlateProvenance {
     pub pass1: Pass1ParamsProvenance,
     pub call: CallParamsProvenance,
     pub annotate: Option<AnnotateParamsProvenance>,
+    /// Present when rich canonical annotation ran (omitted on v1 runs so v1 provenance stays byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_annotate: Option<RichAnnotateProvenance>,
     /// Where each sample's FASTQs came from (set only by the web app via WASM; the native CLI never
     /// sets it, so native and parity output stay byte-identical).
     #[serde(default, skip_serializing_if = "Option::is_none")]

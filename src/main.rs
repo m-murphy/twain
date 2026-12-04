@@ -261,6 +261,102 @@ enum Command {
         #[arg(long)]
         intermediates: Option<PathBuf>,
     },
+    /// Rich lossless annotation from `calls.tsv` (writes `haplotypes.tsv`, `alleles.tsv`, and
+    /// optionally `tracts.tsv` with native exact-period HP/STR variant typing and `core_asv`).
+    AnnotateRich {
+        /// Called alleles table from Pass 2 / contam (`calls.tsv`).
+        #[arg(long)]
+        calls: PathBuf,
+        /// Targeted reference FASTA (one record per target_name).
+        #[arg(long)]
+        reference: PathBuf,
+        /// Amplicon table with target_name (and optional pool / insert_start / insert_end columns).
+        #[arg(long)]
+        amplicon_info: PathBuf,
+        /// Minimum alignment score for `aln_status = ok` (lower-scoring rows are kept as `low_score`).
+        #[arg(long, default_value_t = 60.0)]
+        alignment_threshold: f64,
+        /// Minimum homopolymer run length (p = 1) in reference to define an HP tract.
+        #[arg(long, default_value_t = 5)]
+        hp_min_run: usize,
+        /// Minimum copy count for dinucleotide (p = 2) STR tracts.
+        #[arg(long, default_value_t = 4)]
+        str_min_copies_p2: usize,
+        /// Minimum copy count for p = 3..=str_max_period STR tracts.
+        #[arg(long, default_value_t = 3)]
+        str_min_copies: usize,
+        /// Maximum repeat period (inclusive) classified as STR.
+        #[arg(long, default_value_t = 6)]
+        str_max_period: usize,
+        /// Also write `tracts.tsv` listing all detected reference repeat tracts.
+        #[arg(long)]
+        emit_tracts: bool,
+        /// Optional drug-resistance marker table (e.g. `panel/principal_resistance_marker_info_table.tsv`)
+        /// to emit `aa_calls.tsv` and `aa_haplotypes.tsv`.
+        #[arg(long)]
+        markers: Option<PathBuf>,
+        /// Optional CDS exon coordinate table (e.g. `panel/cds.tsv`) to emit `aa_variants.tsv`
+        /// (novel nonsynonymous/stop/frameshift scanning) and exon-aware frameshift detection.
+        #[arg(long)]
+        cds: Option<PathBuf>,
+        /// Output directory for `haplotypes.tsv`, `alleles.tsv`, and optional AA tables.
+        #[arg(short = 'o', long)]
+        out_dir: PathBuf,
+    },
+    /// Filter and project canonical `annotate-rich` outputs (`haplotypes.tsv`, `alleles.tsv`,
+    /// `aa_calls.tsv`) into filtered allele or drug-resistance tables.
+    Export {
+        /// Directory containing `haplotypes.tsv`, `alleles.tsv` (and `aa_calls.tsv` for resistance).
+        #[arg(long)]
+        from: PathBuf,
+        /// Output table: `alleles` (default) or `resistance`.
+        #[arg(long, default_value = "alleles")]
+        table: String,
+        /// Allele repeat-handling mode: `core` (default, HP/STR-reverted), `exact` (full ASV),
+        /// or `masked` (MAD4HatTeR TRF + homopolymer N-masking; requires `--reference`).
+        /// For standalone legacy v1.0 annotation on DADA2 clusters, use `twain annotate`.
+        #[arg(long, default_value = "core")]
+        collapse: String,
+        /// Filter policy preset: `default`, `strict`, or `none`.
+        #[arg(long, default_value = "default")]
+        policy: String,
+        /// Optional comma-separated columns (`source` or `source:header`, e.g. `sample:sampleID,locus,allele_id:allele,reads`).
+        #[arg(long)]
+        columns: Option<String>,
+        /// Disable TRF tandem-repeat masking when `--collapse masked`.
+        #[arg(long)]
+        no_trf_mask: bool,
+        /// Homopolymer length threshold (`> N` bp masked) when `--collapse masked` (default 5; 0 disables).
+        #[arg(long)]
+        homopolymer_threshold: Option<i64>,
+        /// Keep `aln_status = junction` rows in addition to `ok`.
+        #[arg(long)]
+        keep_junction: bool,
+        /// Comma-separated additional flag tokens to drop (e.g. `damage,single_read_site`).
+        #[arg(long)]
+        drop_flags: Option<String>,
+        /// Comma-separated flag tokens to keep even if dropped by the preset (e.g. `stutter`).
+        #[arg(long)]
+        keep_flags: Option<String>,
+        /// Override post-collapse minimum reads per allele.
+        #[arg(long)]
+        min_reads: Option<i64>,
+        /// Override post-collapse minimum share per allele (0..1).
+        #[arg(long)]
+        min_share: Option<f64>,
+        /// Override post-collapse minimum total reads per `(sample, locus)`.
+        #[arg(long)]
+        min_locus_reads: Option<i64>,
+        /// Optional TRF mask FASTA (used with `--collapse masked`; missing loci are auto-computed).
+        #[arg(long)]
+        trf_mask: Option<PathBuf>,
+        /// Reference FASTA (required with `--collapse masked`).
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// Output directory for projected tables and `export.json`.
+        #[arg(short = 'o', long)]
+        out_dir: PathBuf,
+    },
     /// Call alleles from the demultiplexed store or archived Level-1 Parquet (replaces DADA2).
     ///
     /// Pass 1 merges each read pair into one haplotype (with overlap spans and resolved
@@ -793,6 +889,213 @@ fn main() -> Result<()> {
                 out_dir,
                 intermediates,
             })
+        }
+        Command::AnnotateRich {
+            calls,
+            reference,
+            amplicon_info,
+            alignment_threshold,
+            hp_min_run,
+            str_min_copies_p2,
+            str_min_copies,
+            str_max_period,
+            emit_tracts,
+            markers,
+            cds,
+            out_dir,
+        } => {
+            let (summary, aa_summary) = annotate::rich::run(&annotate::rich::CliRichOptions {
+                calls,
+                reference,
+                amplicon_info,
+                markers,
+                cds,
+                out_dir,
+                emit_tracts,
+                rich: annotate::rich::RichOptions {
+                    alignment_threshold,
+                    hp_min_run,
+                    str_min_copies_p2,
+                    str_min_copies,
+                    str_max_period,
+                },
+            })?;
+            eprintln!(
+                "annotated {} allele rows ({} unique haplotypes -> {} core haplotypes; unstable={}, repeat_complex={})",
+                summary.total_allele_rows,
+                summary.unique_haplotypes,
+                summary.unique_core_haplotypes,
+                summary.core_unstable_count,
+                summary.repeat_complex_count
+            );
+            if let Some(aa) = aa_summary {
+                eprintln!(
+                    "amino acids: {} marker calls across {} covered markers, {} phased haplotypes, {} CDS variants ({} novel nonsyn/stop/indel)",
+                    aa.aa_call_rows,
+                    aa.covered_markers,
+                    aa.aa_haplotype_rows,
+                    aa.aa_variant_rows,
+                    aa.novel_nonsyn_rows
+                );
+            }
+            Ok(())
+        }
+        Command::Export {
+            from,
+            table,
+            collapse,
+            policy,
+            columns,
+            no_trf_mask,
+            homopolymer_threshold,
+            keep_junction,
+            drop_flags,
+            keep_flags,
+            min_reads,
+            min_share,
+            min_locus_reads,
+            trf_mask,
+            reference,
+            out_dir,
+        } => {
+            use annotate::project::{
+                project_alleles_with_mask, project_resistance_summary, CollapseMode, ColumnSpec,
+                FilterPolicy, PolicyPreset,
+            };
+            let table_lc = table.to_ascii_lowercase();
+            if table_lc != "alleles" && table_lc != "resistance" {
+                anyhow::bail!("unknown --table '{table}' (expected alleles or resistance)");
+            }
+
+            let preset = match policy.to_ascii_lowercase().as_str() {
+                "default" => PolicyPreset::Default,
+                "strict" => PolicyPreset::Strict,
+                "none" => PolicyPreset::None,
+                other => anyhow::bail!("unknown --policy '{other}' (expected default, strict, or none)"),
+            };
+            let collapse_mode = match collapse.to_ascii_lowercase().as_str() {
+                "core" => CollapseMode::Core,
+                "exact" => CollapseMode::Exact,
+                "masked" => CollapseMode::Masked,
+                "compat" => anyhow::bail!(
+                    "`--collapse compat` has been removed from `twain export`; use `--collapse masked` for composable MAD4HatTeR N-masking or `twain annotate` for standalone v1.0 DADA2 cluster postprocessing"
+                ),
+                other => anyhow::bail!("unknown --collapse '{other}' (expected core, exact, or masked)"),
+            };
+
+            let mut fp = FilterPolicy::from_preset(preset, collapse_mode);
+            if keep_junction {
+                fp.set_keep_junction(true);
+            }
+            if no_trf_mask {
+                fp.mask_tandem_repeats = false;
+            }
+            if let Some(hp) = homopolymer_threshold {
+                fp.homopolymer_threshold = if hp <= 0 { None } else { Some(hp) };
+            }
+            if let Some(cols_arg) = columns {
+                fp.columns = cols_arg
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|spec| match spec.split_once(':') {
+                        Some((src, hdr)) if !hdr.trim().is_empty() => {
+                            ColumnSpec::aliased(src.trim(), hdr.trim())
+                        }
+                        _ => ColumnSpec::plain(spec),
+                    })
+                    .collect();
+            }
+            if let Some(df) = drop_flags {
+                for tok in df.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    fp.drop_flags.insert(tok.to_string());
+                }
+            }
+            if let Some(kf) = keep_flags {
+                for tok in kf.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if tok == "stutter" {
+                        fp.drop_uncollapsed_stutter = false;
+                    }
+                    fp.keep_flags.insert(tok.to_string());
+                }
+            }
+            if let Some(v) = min_reads {
+                fp.min_reads = v;
+            }
+            if let Some(v) = min_share {
+                fp.min_share = v;
+            }
+            if let Some(v) = min_locus_reads {
+                fp.min_locus_reads = v;
+            }
+
+            std::fs::create_dir_all(&out_dir)?;
+            let report = if table_lc == "resistance" {
+                let aa_calls_path = from.join("aa_calls.tsv");
+                let aa_calls = std::fs::read_to_string(&aa_calls_path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", aa_calls_path.display()))?;
+                let (tsv, rep) = project_resistance_summary(&aa_calls, &fp)?;
+                std::fs::write(out_dir.join("resistance_summary.tsv"), tsv)?;
+                rep
+            } else {
+                let alleles_path = from.join("alleles.tsv");
+                let haps_path = from.join("haplotypes.tsv");
+                let alleles = std::fs::read_to_string(&alleles_path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", alleles_path.display()))?;
+                let haps = std::fs::read_to_string(&haps_path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", haps_path.display()))?;
+                let ref_str = reference
+                    .as_ref()
+                    .map(|p| std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display())))
+                    .transpose()?;
+                let trf_str = trf_mask
+                    .as_ref()
+                    .map(|p| std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display())))
+                    .transpose()?;
+                let proj = project_alleles_with_mask(
+                    &alleles,
+                    &haps,
+                    ref_str.as_deref(),
+                    trf_str.as_deref(),
+                    &fp,
+                )?;
+                match collapse_mode {
+                    CollapseMode::Masked => {
+                        std::fs::write(out_dir.join("allele_data.txt"), proj.uncollapsed_tsv)?;
+                        std::fs::write(out_dir.join("allele_data_collapsed.txt"), proj.primary_tsv)?;
+                    }
+                    CollapseMode::Core => {
+                        std::fs::write(out_dir.join("alleles_core_uncollapsed.tsv"), proj.uncollapsed_tsv)?;
+                        std::fs::write(out_dir.join("alleles_core.tsv"), proj.primary_tsv)?;
+                    }
+                    CollapseMode::Exact => {
+                        std::fs::write(out_dir.join("alleles_exact.tsv"), proj.primary_tsv)?;
+                    }
+                }
+                proj.report
+            };
+            let export_meta = serde_json::json!({
+                "table": table_lc,
+                "policy": fp,
+                "report": report,
+            });
+            std::fs::write(
+                out_dir.join("export.json"),
+                serde_json::to_string_pretty(&export_meta)? + "\n",
+            )?;
+            eprintln!(
+                "exported {} ({:?}): {} -> {} rows (dropped: aln_status={}, flags={:?}, min_reads={}, min_share={}, min_locus_reads={})",
+                table_lc,
+                collapse_mode,
+                report.input_rows,
+                report.output_rows,
+                report.dropped_aln_status,
+                report.dropped_by_flag,
+                report.dropped_min_reads,
+                report.dropped_min_share,
+                report.dropped_min_locus_reads
+            );
+            Ok(())
         }
     }
 }
