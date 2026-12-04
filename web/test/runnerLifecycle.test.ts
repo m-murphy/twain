@@ -776,6 +776,49 @@ describe("ENA runs via AWS Open Data (.sra)", () => {
     });
   });
 
+  it("Pause during an ODP download: a failed attempt neither completes nor falls back, and Resume replans it through ODP", async () => {
+    const store = createMemoryCheckpointStore();
+    const pairs = accs.map(enaPair);
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_odp", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    const stop = new AbortController();
+    const gates = new Map<string, () => void>();
+    demuxOverride = async (msg) => {
+      await new Promise<void>((r) => gates.set(String(msg.sample), r));
+      // accs[0]'s download drops after Pause; accs[1]'s finishes (Pause lets in-flight work end).
+      return msg.sample === accs[0] ? odpFailure(accs[0]!, "proxy-unavailable") : { ok: true, ...reply(msg) };
+    };
+    const done = executeNewRun({
+      runId: "run_odp", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry, sraProxyBaseUrl: PROXY,
+      checkpoint: checkpointSink(store, "run_odp"), stopSignal: stop.signal,
+    });
+    await until(() => expect([...gates.keys()]).toEqual([accs[0], accs[1]]));
+    stop.abort();
+    gates.get(accs[0]!)!();
+    gates.get(accs[1]!)!();
+    expect(await done).toEqual({ status: "paused" });
+    expect(workerMessages.map((m) => `${m.type}:${m.sample}`)).toEqual([`demux-sra:${accs[0]}`, `demux-sra:${accs[1]}`]);
+    const e = await store.get("run_odp");
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    expect(Object.keys(e.checkpoint.completed)).toEqual([accs[1]]);
+    expect(e.checkpoint.failedSamples).toEqual([]);
+
+    workerMessages = [];
+    demuxOverride = null;
+    const resumed = await odpRun({ pairs: e.checkpoint.pairs, resume: resumeOf(e.checkpoint), options: { ...options, workers: 1 } });
+    expect(workerMessages.filter((m) => m.type.startsWith("demux")).map((m) => `${m.type}:${m.sample}`)).toEqual([
+      `demux-sra:${accs[0]}`,
+      `demux-sra:${accs[2]}`,
+      `demux-sra:${accs[3]}`,
+    ]);
+    expect(resumed.inputSources!.every((s) => s.attributes.transport === "aws-odp-sra" && !s.attributes.fallback_reason)).toBe(true);
+  });
+
   it("checkpoints a fallback sample's reason, and a resume keeps it in provenance", async () => {
     const store = createMemoryCheckpointStore();
     const pairs = accs.map(enaPair);
