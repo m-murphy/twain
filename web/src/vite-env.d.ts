@@ -4,6 +4,8 @@
 interface ImportMetaEnv {
   readonly VITE_ANALYTICS_URL?: string;
   readonly VITE_EXTRA_CONNECT_ORIGINS?: string;
+  /** Base URL of the `sra-odp-proxy` Worker. Unset means no AWS Open Data fast path. */
+  readonly VITE_SRA_PROXY_URL?: string;
 }
 
 interface ImportMeta {
@@ -33,6 +35,6 @@ interface ImportMetaEnv {
 }
 
 declare module "virtual:twain-csp" {
-  /** The deployed CSP `connect-src` sources (registry plus `VITE_EXTRA_CONNECT_ORIGINS`). */
+  /** The deployed CSP `connect-src` sources (registry plus `VITE_EXTRA_CONNECT_ORIGINS` and the analytics and SRA proxy origins). */
   export const connectSrc: readonly string[];
 }
