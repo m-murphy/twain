@@ -22,9 +22,10 @@
 use crate::call::{self, LocusEvidence, Pass1Params, Pass1Totals};
 use crate::chemistry::{self, ChemistryMode, FastqMetadata};
 use crate::derep::{Derep, PairTable};
-use crate::fastq::{mate_id, Reader, Record};
+use crate::fastq::{Reader, Record};
 use crate::filter::PhixIndex;
 use crate::iupac;
+use crate::pairs::{FastqPairSource, PairSource};
 use crate::panel::Panel;
 use crate::primers::{MatchScratch, PairMatch, PairMatcher, PrimerErrors};
 use crate::provenance::{
@@ -257,26 +258,19 @@ impl DemuxContext {
     }
 }
 
-/// Peeks read 1 (or up to `PROBE_READS` when `mode == Auto` and the FASTQ header lacks a known
-/// instrument prefix) to resolve per-file 2-colour vs. 4-colour chemistry and sequencing run ID,
+/// Peeks pair 1 (or up to `PROBE_READS` pairs when `mode == Auto` and the R1 header lacks a
+/// known instrument prefix) to resolve 2-colour vs. 4-colour chemistry and sequencing run ID,
 /// returning the resolved `FastqMetadata` and the buffered pairs to replay before streaming.
-fn resolve_pair_stream_chemistry(
+fn resolve_pair_stream_chemistry<S: PairSource + ?Sized>(
     mode: ChemistryMode,
-    rd1: &mut Reader,
-    rd2: &mut Reader,
-    label1: &str,
-    label2: &str,
-) -> Result<(FastqMetadata, Vec<(Record, Record)>, Option<Vec<u8>>)> {
+    source: &mut S,
+) -> Result<(FastqMetadata, Vec<(Record, Record)>)> {
     let mut a = Record::default();
     let mut b = Record::default();
-    let (m1, m2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
-    match (m1, m2) {
-        (false, false) => return Ok((chemistry::resolve_metadata(mode, None, &[]), Vec::new(), None)),
-        (true, true) => {}
-        _ => bail!("{label1} and {label2} have different numbers of reads"),
+    if !source.next_pair(&mut a, &mut b)? {
+        return Ok((chemistry::resolve_metadata(mode, None, &[]), Vec::new()));
     }
     let header = chemistry::parse_header(&a.head);
-    let first_run_prefix = chemistry::run_prefix_bytes(&a.head).map(|p| p.to_vec());
     let need_content =
         mode == ChemistryMode::Auto && header.as_ref().and_then(|h| h.is_two_colour).is_none();
 
@@ -285,18 +279,16 @@ fn resolve_pair_stream_chemistry(
 
     if !need_content {
         let meta = chemistry::resolve_metadata(mode, header.as_ref(), &[]);
-        return Ok((meta, buffered, first_run_prefix));
+        return Ok((meta, buffered));
     }
 
     while buffered.len() < chemistry::PROBE_READS {
         let mut na = Record::default();
         let mut nb = Record::default();
-        let (more1, more2) = (rd1.next_into(&mut na)?, rd2.next_into(&mut nb)?);
-        match (more1, more2) {
-            (false, false) => break,
-            (true, true) => buffered.push((na, nb)),
-            _ => bail!("{label1} and {label2} have different numbers of reads"),
+        if !source.next_pair(&mut na, &mut nb)? {
+            break;
         }
+        buffered.push((na, nb));
     }
 
     let slices: Vec<(&[u8], &[u8])> = buffered
@@ -304,7 +296,7 @@ fn resolve_pair_stream_chemistry(
         .map(|(r1, _)| (r1.seq.as_slice(), r1.qual.as_slice()))
         .collect();
     let meta = chemistry::resolve_metadata(mode, header.as_ref(), &slices);
-    Ok((meta, buffered, first_run_prefix))
+    Ok((meta, buffered))
 }
 
 fn validate_sample_id(sample: &str, origin: &str) -> Result<()> {
@@ -564,19 +556,17 @@ fn check_phred33(min: u8, max: u8) -> Result<()> {
     Ok(())
 }
 
-/// The one read loop: chemistry resolution, mate-ID and Phred+33 checks, multiple-run detection,
-/// `preprocess_pair`, tallying, and pushes into per-target `Derep`/`PairTable`. Used by both
-/// `process_sample` (files) and `demux_to_evidence` (streams).
-fn demux_pairs(
+/// The one read loop: chemistry resolution, Phred+33 check, `preprocess_pair`, tallying, and
+/// pushes into per-target `Derep`/`PairTable`. Used by both `process_sample` (files) and
+/// `demux_pair_source_to_evidence` (streams). Read-count and mate-ID checks and multiple-run
+/// detection belong to the pair source.
+fn demux_pairs<S: PairSource + ?Sized>(
     ctx: &DemuxContext,
     p: &PreprocessParams,
-    rd1: &mut Reader,
-    rd2: &mut Reader,
-    label1: &str,
-    label2: &str,
+    source: &mut S,
     dereps: &mut [AmpliconDerep],
 ) -> Result<SampleDemux> {
-    let (mut meta, buffered, first_run_prefix) = resolve_pair_stream_chemistry(p.chemistry, rd1, rd2, label1, label2)?;
+    let (mut meta, buffered) = resolve_pair_stream_chemistry(p.chemistry, source)?;
     let two_colour = meta.nextseq_used;
     let mut buffered_iter = buffered.into_iter();
     let (mut a, mut b) = (Record::default(), Record::default());
@@ -588,27 +578,8 @@ fn demux_pairs(
         if let Some((ba, bb)) = buffered_iter.next() {
             a = ba;
             b = bb;
-        } else {
-            let (more1, more2) = (rd1.next_into(&mut a)?, rd2.next_into(&mut b)?);
-            match (more1, more2) {
-                (false, false) => break,
-                (true, true) => {}
-                _ => bail!("{label1} and {label2} have different numbers of reads"),
-            }
-        }
-        if !meta.multiple_runs_in_file {
-            if let (Some(ref exp), Some(cur)) = (&first_run_prefix, chemistry::run_prefix_bytes(&a.head)) {
-                if cur != exp.as_slice() {
-                    meta.multiple_runs_in_file = true;
-                }
-            }
-        }
-        if mate_id(&a.head) != mate_id(&b.head) {
-            bail!(
-                "read names differ between mates: {} vs {}",
-                String::from_utf8_lossy(&a.head),
-                String::from_utf8_lossy(&b.head)
-            );
+        } else if !source.next_pair(&mut a, &mut b)? {
+            break;
         }
         stats.input_pairs += 1;
         if stats.input_pairs <= QUAL_CHECK_READS {
@@ -665,6 +636,7 @@ fn demux_pairs(
     if stats.input_pairs < QUAL_CHECK_READS && stats.input_pairs > 0 {
         check_phred33(qual_min, qual_max)?;
     }
+    meta.multiple_runs_in_file |= source.multiple_runs();
     debug_assert!(stats.is_consistent());
     Ok(SampleDemux { stats, meta })
 }
@@ -696,16 +668,13 @@ fn process_sample(
 ) -> Result<(Option<Vec<LocusEvidence>>, SampleDemux)> {
     let sample = job.sample.as_str();
     let mut dereps = ctx.new_dereps();
-    let (mut rd1, mut rd2) = (Reader::open(&job.r1)?, Reader::open(&job.r2)?);
-    let demux = demux_pairs(
-        ctx,
-        cfg.params,
-        &mut rd1,
-        &mut rd2,
-        &job.r1.display().to_string(),
-        &job.r2.display().to_string(),
-        &mut dereps,
-    )?;
+    let mut source = FastqPairSource::new(
+        Reader::open(&job.r1)?,
+        Reader::open(&job.r2)?,
+        job.r1.display().to_string(),
+        job.r2.display().to_string(),
+    );
+    let demux = demux_pairs(ctx, cfg.params, &mut source, &mut dereps)?;
 
     let evidence = match cfg.derep_dir {
         None => cfg.emit_evidence.then(|| ctx.evidence(sample, dereps, cfg.params)),
@@ -1104,17 +1073,48 @@ pub fn demux_to_evidence(
     reference_fasta: Option<&str>,
     params: &PreprocessParams,
 ) -> Result<(Vec<LocusEvidence>, DemuxSummary)> {
+    let ctx = stream_context(amplicon_info_tsv, reference_fasta, params)?;
+    let (label1, label2) = (format!("{sample}_R1"), format!("{sample}_R2"));
+    let rd1 = Reader::from_reader(r1, &label1)?;
+    let rd2 = Reader::from_reader(r2, &label2)?;
+    let mut source = FastqPairSource::new(rd1, rd2, label1, label2);
+    demux_with_context(&ctx, &mut source, sample, params)
+}
+
+/// `demux_to_evidence` over any `PairSource`: the same read pairs give the same evidence and
+/// summary whatever they were read from.
+pub fn demux_pair_source_to_evidence(
+    source: &mut dyn PairSource,
+    sample: &str,
+    amplicon_info_tsv: &str,
+    reference_fasta: Option<&str>,
+    params: &PreprocessParams,
+) -> Result<(Vec<LocusEvidence>, DemuxSummary)> {
+    let ctx = stream_context(amplicon_info_tsv, reference_fasta, params)?;
+    demux_with_context(&ctx, source, sample, params)
+}
+
+fn stream_context(
+    amplicon_info_tsv: &str,
+    reference_fasta: Option<&str>,
+    params: &PreprocessParams,
+) -> Result<DemuxContext> {
     params.validate()?;
     let mut panel = Panel::from_tsv_str(amplicon_info_tsv, "amplicon_info")?;
     if let Some(fasta) = reference_fasta {
         panel = panel.with_reference_str(fasta)?;
     }
-    let ctx = DemuxContext::new(panel, params)?;
-    let (label1, label2) = (format!("{sample}_R1"), format!("{sample}_R2"));
-    let mut rd1 = Reader::from_reader(r1, &label1)?;
-    let mut rd2 = Reader::from_reader(r2, &label2)?;
+    DemuxContext::new(panel, params)
+}
+
+fn demux_with_context(
+    ctx: &DemuxContext,
+    source: &mut dyn PairSource,
+    sample: &str,
+    params: &PreprocessParams,
+) -> Result<(Vec<LocusEvidence>, DemuxSummary)> {
     let mut dereps = ctx.new_dereps();
-    let demux = demux_pairs(&ctx, params, &mut rd1, &mut rd2, &label1, &label2, &mut dereps)?;
+    let demux = demux_pairs(ctx, params, source, &mut dereps)?;
     let ev = ctx.evidence(sample, dereps, params);
     let pass1 = Pass1Totals::from_evidence(&ev);
     Ok((ev, DemuxSummary { demux, pass1 }))
@@ -1246,8 +1246,9 @@ mod tests {
         e.finish().unwrap()
     }
 
-    #[test]
-    fn file_and_stream_paths_agree() {
+    /// A synthetic two-target panel and 120 read pairs (on-target, read-through, off-target,
+    /// chimeric), as `(amplicon_info_tsv, pairs)`.
+    fn synthetic_pairs() -> (String, Vec<(Record, Record)>) {
         let f1 = random_seq(20, 1);
         let r1p = random_seq(20, 2);
         let f2 = random_seq(20, 3);
@@ -1263,16 +1264,16 @@ mod tests {
             String::from_utf8_lossy(&f2),
             String::from_utf8_lossy(&r2p),
         );
-        let mut fq1 = String::new();
-        let mut fq2 = String::new();
-        let mut n = 0;
+        let mut pairs = Vec::new();
         let mut push = |m1: Vec<u8>, m2: Vec<u8>, q: u8| {
+            let n = pairs.len();
             let (m1, m2) = (&m1[..m1.len().min(150)], &m2[..m2.len().min(150)]);
-            let q1: String = (0..m1.len()).map(|i| if i % 37 == 5 { q as char } else { 'I' }).collect();
-            let q2: String = (0..m2.len()).map(|i| if i % 41 == 7 { q as char } else { 'F' }).collect();
-            fq1.push_str(&format!("@r{n} 1:N:0:A\n{}\n+\n{q1}\n", String::from_utf8_lossy(m1)));
-            fq2.push_str(&format!("@r{n} 2:N:0:A\n{}\n+\n{q2}\n", String::from_utf8_lossy(m2)));
-            n += 1;
+            let q1 = (0..m1.len()).map(|i| if i % 37 == 5 { q } else { b'I' }).collect();
+            let q2 = (0..m2.len()).map(|i| if i % 41 == 7 { q } else { b'F' }).collect();
+            pairs.push((
+                Record { head: format!("r{n} 1:N:0:A").into_bytes(), seq: m1.to_vec(), qual: q1 },
+                Record { head: format!("r{n} 2:N:0:A").into_bytes(), seq: m2.to_vec(), qual: q2 },
+            ));
         };
         let pair = |f: &[u8], ins: &[u8], r: &[u8]| {
             let m1 = [f, ins, &rc(r), adapter].concat();
@@ -1289,6 +1290,28 @@ mod tests {
             let (_, c2) = pair(&f2, &ins2, &r2p);
             push(c1, c2, b'I'); // chimera
         }
+        (tsv, pairs)
+    }
+
+    /// Renders one mate of `pairs` as FASTQ text.
+    fn fastq_text(pairs: &[(Record, Record)], mate: usize) -> String {
+        let mut out = String::new();
+        for (a, b) in pairs {
+            let r = if mate == 1 { a } else { b };
+            out.push_str(&format!(
+                "@{}\n{}\n+\n{}\n",
+                String::from_utf8_lossy(&r.head),
+                String::from_utf8_lossy(&r.seq),
+                String::from_utf8_lossy(&r.qual)
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn file_and_stream_paths_agree() {
+        let (tsv, pairs) = synthetic_pairs();
+        let (fq1, fq2) = (fastq_text(&pairs, 1), fastq_text(&pairs, 2));
 
         let dir = std::env::temp_dir().join(format!("twain_demux_parity_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1329,6 +1352,41 @@ mod tests {
         assert_eq!(call::encode_evidence(&file_ev).unwrap(), call::encode_evidence(&stream_ev).unwrap());
         assert_eq!(summary.pass1, Pass1Totals::from_evidence(&file_ev));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replays pre-built read pairs, standing in for a non-FASTQ source such as SRA.
+    struct MemPairs(std::vec::IntoIter<(Record, Record)>);
+
+    impl PairSource for MemPairs {
+        fn next_pair(&mut self, r1: &mut Record, r2: &mut Record) -> Result<bool> {
+            let Some((a, b)) = self.0.next() else { return Ok(false) };
+            (*r1, *r2) = (a, b);
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn in_memory_pair_source_matches_gzip_fastq() {
+        let (tsv, pairs) = synthetic_pairs();
+        let (g1, g2) = (gz(&fastq_text(&pairs, 1)), gz(&fastq_text(&pairs, 2)));
+        let params = PreprocessParams::default();
+
+        let (fq_ev, fq_sum) = demux_to_evidence(
+            Box::new(std::io::Cursor::new(g1)),
+            Box::new(std::io::Cursor::new(g2)),
+            "S",
+            &tsv,
+            None,
+            &params,
+        )
+        .unwrap();
+        let (mem_ev, mem_sum) =
+            demux_pair_source_to_evidence(&mut MemPairs(pairs.into_iter()), "S", &tsv, None, &params).unwrap();
+
+        assert_eq!(fq_sum.demux.stats.input_pairs, 120);
+        assert_eq!(call::encode_evidence(&fq_ev).unwrap(), call::encode_evidence(&mem_ev).unwrap());
+        // The WASM summary JSON is a pure projection of `DemuxSummary` plus the evidence length.
+        assert_eq!(fq_sum, mem_sum);
     }
 
     #[test]

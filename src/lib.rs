@@ -10,6 +10,7 @@ pub mod filter;
 pub mod iupac;
 #[cfg(feature = "native")]
 pub mod level1;
+pub mod pairs;
 pub mod panel;
 pub mod pass2;
 pub mod primers;
