@@ -332,7 +332,7 @@ describe("ENA downloads through the runner", () => {
     });
   }
 
-  it("keeps at most 3 samples downloading from ftp.sra.ebi.ac.uk, and reports 3 active workers", async () => {
+  it("keeps at most 1 sample downloading from ftp.sra.ebi.ac.uk, and reports 1 active worker", async () => {
     let inFlight = 0;
     let peak = 0;
     demuxOverride = async (msg) => {
@@ -345,8 +345,8 @@ describe("ENA downloads through the runner", () => {
     };
     const active = { demux: new Set<number>(), later: new Set<number>() };
     const record = await enaRun(enaPairs, 8, (p) => active[p.phase === "demux" ? "demux" : "later"].add(p.activeWorkers));
-    expect(peak).toBe(3);
-    expect([...active.demux]).toEqual([3]);
+    expect(peak).toBe(1);
+    expect([...active.demux]).toEqual([1]);
     // Calling isn't network-bound, so it still uses the whole pool.
     expect([...active.later]).toEqual([8]);
     expect(record.sampleNames).toEqual(accs);
@@ -989,13 +989,22 @@ describe("pausing a run (soft stop)", () => {
   });
 
   it("waits for every in-flight sample before returning paused", async () => {
-    const store = await freshStore("run_pause2");
+    const localPairs = ["S1", "S2", "S3"].map((s) =>
+      pair(s, new File(["r1"], `${s}_R1.fastq.gz`), new File(["r2"], `${s}_R2.fastq.gz`))
+    );
+    const store = createMemoryCheckpointStore();
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_pause2", runName: "R", status: "active", queueOrder: 1, now: 1, pairs: localPairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
     const stop = new AbortController();
     const gates: Array<() => void> = [];
     demuxOverride = (msg) => new Promise((resolve) => gates.push(() => resolve(ok(msg))));
     let settled = false;
     const done = executeNewRun({
-      runId: "run_pause2", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      runId: "run_pause2", runName: "R", pairs: localPairs, panel, prior: null, sampleMeta: {},
       options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry,
       checkpoint: checkpointSink(store, "run_pause2"), stopSignal: stop.signal,
     }).finally(() => (settled = true));
@@ -1100,10 +1109,13 @@ describe("hard cancel while a worker request is in flight", () => {
   }
 
   it("cancelling during Pass 1 settles with an AbortError and stops every worker", async () => {
+    const localPairs = ["S1", "S2", "S3"].map((s) =>
+      pair(s, new File(["r1"], `${s}_R1.fastq.gz`), new File(["r2"], `${s}_R2.fastq.gz`))
+    );
     const cancel = new AbortController();
     demuxOverride = () => new Promise(() => {}); // the worker is busy and never answers on its own
     const done = executeNewRun({
-      runId: "run_c1", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+      runId: "run_c1", runName: "R", pairs: localPairs, panel, prior: null, sampleMeta: {},
       options: { ...options, workers: 2 }, onProgress: () => {}, resolvers: enaRegistry, signal: cancel.signal,
     });
     await settle();

@@ -5,7 +5,7 @@ const ENA = "https://ftp.sra.ebi.ac.uk";
 
 describe("cappedConcurrency", () => {
   it("caps an all-ENA run at 3 samples", () => {
-    expect(cappedConcurrency([[ENA, ENA], [ENA, ENA]], 8, DOWNLOAD_ORIGIN_LIMITS)).toBe(3);
+    expect(cappedConcurrency([[ENA, ENA], [ENA, ENA]], 8, DOWNLOAD_ORIGIN_LIMITS)).toBe(1);
     expect(cappedConcurrency([[ENA, ENA]], 1, DOWNLOAD_ORIGIN_LIMITS)).toBe(1);
   });
 

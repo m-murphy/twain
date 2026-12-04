@@ -1,7 +1,8 @@
 /**
- * Per-origin concurrency limits for remote downloads, counted in samples. A browser opens about 6
- * HTTP/1.1 connections per host and each paired sample opens 2, so a host without HTTP/2 serves
- * about 3 samples at a time; more just leaves workers waiting in the browser's connection queue.
+ * Per-origin concurrency limits for remote downloads, counted in samples. ENA's FASTQ host
+ * (`ftp.sra.ebi.ac.uk`) is HTTP/1.1 and aggressively rate-limits / drops connections per IP when
+ * many streams open at once, so capping at 1 paired sample (2 concurrent mate streams: R1 + R2)
+ * avoids connection drops and lets each sample complete sooner for live QC.
  * Origins without a limit are unlimited.
  */
 import { isRemoteFastq, type FastqInput } from "../types";
@@ -11,8 +12,8 @@ import { ENA_FASTQ_ORIGIN } from "../lib/ena/endpoints";
 /** Maximum samples in flight per origin (`https://host[:port]`). */
 export type OriginLimits = Readonly<Record<string, number>>;
 
-/** Samples in flight at once from ENA's FASTQ host, which is HTTP/1.1. */
-export const ENA_FASTQ_SAMPLE_LIMIT = 3;
+/** Samples in flight at once from ENA's FASTQ host (1 sample = 2 mate connections: R1 + R2). */
+export const ENA_FASTQ_SAMPLE_LIMIT = 1;
 
 /** Limits for the download dispatch: ENA's FASTQ host is HTTP/1.1. */
 export const DOWNLOAD_ORIGIN_LIMITS: OriginLimits = { [ENA_FASTQ_ORIGIN]: ENA_FASTQ_SAMPLE_LIMIT };
