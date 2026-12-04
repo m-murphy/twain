@@ -209,7 +209,7 @@ export function Sidebar({
               {updateAvailable && <span className="sidebar-update-pill" style={{ marginLeft: 4 }}>Update</span>}
             </button>
           )}
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+          <div className="sidebar-footer-actions">
             <button
               type="button"
               className="btn ghost sm"
@@ -218,7 +218,7 @@ export function Sidebar({
               title="Privacy & anonymous usage counts"
               aria-label="Privacy and anonymous usage counts"
             >
-              <ShieldCheck size={13} />
+              <ShieldCheck size={13} aria-hidden="true" />
             </button>
             <button
               className="btn ghost sm"
@@ -227,7 +227,7 @@ export function Sidebar({
               title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
               aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
             >
-              {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+              {theme === "dark" ? <Sun size={13} aria-hidden="true" /> : <Moon size={13} aria-hidden="true" />}
             </button>
           </div>
         </div>

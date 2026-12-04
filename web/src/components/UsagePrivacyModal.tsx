@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CloudOff, Eye, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useUsageTransparency, type UsageStatus } from "../analytics";
 
@@ -49,21 +49,48 @@ function statusMeta(status: UsageStatus): { label: string; pillClass: string; de
   }
 }
 
-export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
-  const { status, entries, queuedCount, queuedRecords, currentSession, setEnabled, flushNow } =
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function UsagePrivacyDialogContent({ onClose }: { onClose: () => void }) {
+  const { status, online, entries, queuedCount, queuedRecords, currentSession, setEnabled, flushNow } =
     useUsageTransparency();
   const [inspectTab, setInspectTab] = useState<"session" | "log" | "queue">("session");
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (!open) return;
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      previouslyFocused?.focus();
+    };
+  }, [onClose]);
 
   const meta = statusMeta(status);
   const canToggle =
@@ -72,22 +99,34 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Privacy and anonymous usage counts"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-dialog" style={{ maxWidth: 680 }}>
+      <div
+        ref={dialogRef}
+        className="modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="usage-privacy-title"
+        style={{ maxWidth: 680 }}
+      >
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <ShieldCheck size={17} style={{ color: "var(--brand)" }} />
-            <div style={{ fontWeight: 650, fontSize: 15 }}>Privacy &amp; Anonymous Usage Counts</div>
+            <ShieldCheck size={17} aria-hidden="true" style={{ color: "var(--brand)" }} />
+            <div id="usage-privacy-title" style={{ fontWeight: 650, fontSize: 15 }}>
+              Privacy &amp; Anonymous Usage Counts
+            </div>
             <span className={`pill ${meta.pillClass}`}>{meta.label}</span>
           </div>
-          <button type="button" className="btn ghost sm" onClick={onClose} aria-label="Close">
-            <X size={15} />
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className="btn ghost sm"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <X size={15} aria-hidden="true" />
           </button>
         </div>
 
@@ -100,6 +139,7 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
             {canToggle && (
               <button
                 type="button"
+                aria-pressed={status.state === "on"}
                 className={`btn sm ${status.state === "on" ? "" : "primary"}`}
                 onClick={() => setEnabled(status.state !== "on")}
                 style={{ flexShrink: 0 }}
@@ -117,9 +157,9 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
                 <li>Run outcomes (completed, failed, cancelled) &amp; run kind (new, re-call, re-annotate)</li>
                 <li>Built-in panel IDs (custom panels recorded only as <code>custom</code>)</li>
                 <li>Input source category (local, BaseSpace, etc.) &amp; sequencing platform class</li>
-                <li>Aggregate sample, read-pair, locus, call, and runtime totals</li>
+                <li>Aggregate sample, read-pair, locus, call, and runtime totals (completed new runs only)</li>
                 <li>Tabs viewed, export formats used, and closed-list error codes</li>
-                <li>Country code derived by Cloudflare at the edge (stored only as daily country counts)</li>
+                <li>Country code derived by Cloudflare at the edge (stored only as daily country counts; offline-queued records are dated and geolocated when synced online)</li>
               </ul>
             </div>
 
@@ -139,13 +179,13 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
           {queuedCount > 0 && (
             <div className="alert-banner info" style={{ justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <CloudOff size={14} />
+                <CloudOff size={14} aria-hidden="true" />
                 <strong>{queuedCount}</strong> sanitized record{queuedCount === 1 ? "" : "s"} queued while
                 offline (will send automatically when back online).
               </span>
-              {status.state === "on" && typeof navigator !== "undefined" && navigator.onLine && (
+              {status.state === "on" && online && (
                 <button type="button" className="btn sm" onClick={flushNow}>
-                  <RefreshCw size={12} /> Send now
+                  <RefreshCw size={12} aria-hidden="true" /> Send now
                 </button>
               )}
             </div>
@@ -154,12 +194,14 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
-                <Eye size={14} style={{ color: "var(--fg-2)" }} />
+                <Eye size={14} aria-hidden="true" style={{ color: "var(--fg-2)" }} />
                 Inspect exact payloads
               </div>
-              <div style={{ display: "inline-flex", gap: 4 }}>
+              <div role="tablist" aria-label="Payload inspector tabs" style={{ display: "inline-flex", gap: 4 }}>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={inspectTab === "session"}
                   className={`btn sm ${inspectTab === "session" ? "primary" : "ghost"}`}
                   onClick={() => setInspectTab("session")}
                 >
@@ -167,6 +209,8 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={inspectTab === "log"}
                   className={`btn sm ${inspectTab === "log" ? "primary" : "ghost"}`}
                   onClick={() => setInspectTab("log")}
                 >
@@ -174,6 +218,8 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={inspectTab === "queue"}
                   className={`btn sm ${inspectTab === "queue" ? "primary" : "ghost"}`}
                   onClick={() => setInspectTab("queue")}
                 >
@@ -239,4 +285,9 @@ export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
       </div>
     </div>
   );
+}
+
+export function UsagePrivacyModal({ open, onClose }: UsagePrivacyModalProps) {
+  if (!open) return null;
+  return <UsagePrivacyDialogContent onClose={onClose} />;
 }

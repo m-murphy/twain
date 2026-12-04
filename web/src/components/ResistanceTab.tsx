@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { usageAnalytics } from "../analytics";
 import { triggerDownload } from "../lib/format";
 import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
 import { readRunOutputText } from "../storage/opfs";
@@ -481,6 +482,7 @@ export function ResistanceTab({
       new Blob([text], { type: "text/tab-separated-values;charset=utf-8" }),
       `${run.name}_${entry.fileName}`
     );
+    usageAnalytics.recordExport("resistance-output", "download");
   };
 
   if (!resEntry) {

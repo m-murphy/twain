@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createHandler, type UsageWorkerEnv } from "../src/index";
+import { createHandler, resolveAllowedOrigin, type UsageWorkerEnv } from "../src/index";
 import { createPayloadFilter, normalizeCountry } from "../src/facts";
 import allowed from "../src/allowed-facts.json";
 
@@ -8,7 +8,7 @@ interface BoundQuery {
   args: unknown[];
 }
 
-function makeFakeDb() {
+function makeFakeDb(options: { throwOnBatch?: boolean } = {}) {
   const batches: BoundQuery[][] = [];
   const db = {
     prepare(sql: string) {
@@ -19,6 +19,9 @@ function makeFakeDb() {
       };
     },
     async batch(stmts: D1PreparedStatement[]) {
+      if (options.throwOnBatch) {
+        throw new Error("D1 batch limit exceeded");
+      }
       batches.push(stmts as unknown as BoundQuery[]);
       return [];
     },
@@ -29,18 +32,32 @@ function makeFakeDb() {
 function makeRequest(
   method: string,
   body?: string,
-  country?: string,
+  options: { country?: string; origin?: string | null; contentLength?: string } = {},
 ): Request {
+  const headers: Record<string, string> = {
+    "Content-Type": "text/plain;charset=UTF-8",
+  };
+  if (options.origin !== null) {
+    headers["Origin"] = options.origin ?? "https://twain.eppi.center";
+  }
+  if (options.contentLength !== undefined) {
+    headers["Content-Length"] = options.contentLength;
+  }
   const req = new Request("https://twain-usage.example.workers.dev/", {
     method,
     body: method === "POST" ? body : undefined,
-    headers: { "Content-Type": "text/plain;charset=UTF-8" },
+    headers,
   });
-  if (country !== undefined) {
-    Object.defineProperty(req, "cf", { value: { country }, configurable: true });
+  if (options.country !== undefined) {
+    Object.defineProperty(req, "cf", { value: { country: options.country }, configurable: true });
   }
   return req;
 }
+
+const DEFAULT_ENV = {
+  ALLOWED_ORIGINS: "https://twain.eppi.center",
+  ALLOW_LOOPBACK: "true",
+};
 
 describe("twain-usage worker", () => {
   const handler = createHandler(
@@ -48,24 +65,64 @@ describe("twain-usage worker", () => {
     () => new Date("2026-12-03T18:00:00.000Z"),
   );
 
-  it("rejects non-POST methods with 405 and CORS header", async () => {
+  it("enforces ALLOWED_ORIGINS and ALLOW_LOOPBACK", () => {
+    expect(resolveAllowedOrigin("https://twain.eppi.center", DEFAULT_ENV)).toEqual({
+      allowed: true,
+      corsOrigin: "https://twain.eppi.center",
+    });
+    expect(resolveAllowedOrigin("http://localhost:5173", DEFAULT_ENV)).toEqual({
+      allowed: true,
+      corsOrigin: "http://localhost:5173",
+    });
+    expect(resolveAllowedOrigin("https://evil.example", DEFAULT_ENV)).toEqual({
+      allowed: false,
+      corsOrigin: null,
+    });
+    expect(resolveAllowedOrigin(null, DEFAULT_ENV)).toEqual({
+      allowed: false,
+      corsOrigin: null,
+    });
+  });
+
+  it("rejects non-POST methods with 405 and disallowed origins with 403", async () => {
     const { db, batches } = makeFakeDb();
-    const res = await handler.fetch(makeRequest("GET"), { DB: db } as UsageWorkerEnv);
-    expect(res.status).toBe(405);
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    const res405 = await handler.fetch(makeRequest("GET"), { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv);
+    expect(res405.status).toBe(405);
+    expect(res405.headers.get("Access-Control-Allow-Origin")).toBe("https://twain.eppi.center");
+    expect(res405.headers.get("Vary")).toBe("Origin");
+
+    const res403 = await handler.fetch(
+      makeRequest("POST", "{}", { origin: "https://evil.example" }),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
+    expect(res403.status).toBe(403);
+    expect(res403.headers.get("Access-Control-Allow-Origin")).toBeNull();
     expect(batches).toHaveLength(0);
   });
 
-  it("rejects invalid JSON and oversized payloads with 400", async () => {
+  it("rejects invalid JSON with 400 and oversized payloads with 413", async () => {
     const { db } = makeFakeDb();
-    const badJson = await handler.fetch(makeRequest("POST", "{not-json"), { DB: db } as UsageWorkerEnv);
+    const badJson = await handler.fetch(
+      makeRequest("POST", "{not-json"),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
     expect(badJson.status).toBe(400);
 
-    const huge = await handler.fetch(makeRequest("POST", "x".repeat(40_000)), { DB: db } as UsageWorkerEnv);
-    expect(huge.status).toBe(400);
+    const declaredHuge = await handler.fetch(
+      makeRequest("POST", "{}", { contentLength: "50000" }),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
+    expect(declaredHuge.status).toBe(413);
+
+    // Multi-byte UTF-8 > 32 KiB even when UTF-16 length < 32768
+    const multibyteHuge = await handler.fetch(
+      makeRequest("POST", "🧬".repeat(10_000)),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
+    expect(multibyteHuge.status).toBe(413);
   });
 
-  it("stores single visit record with country from request.cf without reading headers", async () => {
+  it("stores single visit record with country from request.cf and matched CORS origin", async () => {
     const { db, batches } = makeFakeDb();
     const body = JSON.stringify({
       v: 1,
@@ -75,9 +132,12 @@ describe("twain-usage worker", () => {
       displayMode: "standalone",
       online: true,
     });
-    const res = await handler.fetch(makeRequest("POST", body, "UG"), { DB: db } as UsageWorkerEnv);
+    const res = await handler.fetch(
+      makeRequest("POST", body, { country: "UG" }),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
     expect(res.status).toBe(204);
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://twain.eppi.center");
     expect(batches).toHaveLength(1);
     const args = batches[0]!.map((q) => q.args);
     expect(args).toContainEqual(["2026-12-03", "kind", "visit", 1]);
@@ -85,9 +145,9 @@ describe("twain-usage worker", () => {
     expect(args).toContainEqual(["2026-12-03", "geo.visit_country", "UG", 1]);
   });
 
-  it("aggregates batched offline records into minimal D1 upserts for both counts and totals", async () => {
+  it("aggregates batched completed new-runs and ignores throughput totals / geo.run_country on recalls", async () => {
     const { db, batches } = makeFakeDb();
-    const runRecord = {
+    const newRun = {
       v: 1,
       kind: "run",
       app: "0.1.0",
@@ -97,7 +157,7 @@ describe("twain-usage worker", () => {
       source: "local",
       panel: "preset:d1.1+r1.2",
       chemistry: "2colour",
-      platform: "miseq",
+      platform: "miniseq",
       verdict: "pass",
       samplesBucket: "50-99",
       readPairsBucket: "1m-10m",
@@ -120,21 +180,64 @@ describe("twain-usage worker", () => {
         "run.elapsedSec": 120,
       },
     };
-    const body = JSON.stringify({ v: 1, batch: [runRecord, runRecord] });
-    const res = await handler.fetch(makeRequest("POST", body, "gh"), { DB: db } as UsageWorkerEnv);
+    const forgedRecall = {
+      ...newRun,
+      runKind: "recall",
+      totals: {
+        "run.samples": 96, // must be dropped!
+        "recall.elapsedSec": 8,
+      },
+    };
+    const body = JSON.stringify({ v: 1, batch: [newRun, forgedRecall] });
+    const res = await handler.fetch(
+      makeRequest("POST", body, { country: "gh" }),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
     expect(res.status).toBe(204);
     expect(batches).toHaveLength(1);
 
     const countQueries = batches[0]!.filter((q) => q.sql.includes("INTO counts"));
     const totalQueries = batches[0]!.filter((q) => q.sql.includes("INTO totals"));
 
-    expect(countQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "kind", "run", 2]);
-    expect(countQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "panel", "preset:d1.1+r1.2", 2]);
-    expect(countQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "geo.run_country", "GH", 2]);
+    expect(countQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "geo.run_country", "GH", 1]);
+    expect(totalQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "run.samples", 96, 1]);
+    expect(totalQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "recall.elapsedSec", 8, 1]);
+  });
 
-    // 2 runs x 96 samples = 192 total across n=2 observations
-    expect(totalQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "run.samples", 192, 2]);
-    expect(totalQueries.map((q) => q.args)).toContainEqual(["2026-12-03", "run.readPairs", 10_000_000, 2]);
+  it("handles D1 batch failures with 503 + CORS headers and safely rejects deeply nested payloads", async () => {
+    const { db } = makeFakeDb({ throwOnBatch: true });
+    const visitBody = JSON.stringify({
+      v: 1,
+      kind: "visit",
+      app: "0.1.0",
+      engine: "0.2.0",
+      displayMode: "browser",
+      online: true,
+    });
+    const res503 = await handler.fetch(
+      makeRequest("POST", visitBody, { country: "US" }),
+      { ...DEFAULT_ENV, DB: db } as UsageWorkerEnv,
+    );
+    expect(res503.status).toBe(503);
+    expect(res503.headers.get("Access-Control-Allow-Origin")).toBe("https://twain.eppi.center");
+
+    // Deeply nested array in views should never crash or stack-overflow
+    const { db: okDb } = makeFakeDb();
+    let nested: unknown = "library";
+    for (let i = 0; i < 60; i++) nested = [nested];
+    const nestedSession = JSON.stringify({
+      v: 1,
+      kind: "session",
+      app: "0.1.0",
+      engine: "0.2.0",
+      views: nested,
+      durationBucket: "0-1m",
+    });
+    const resNested = await handler.fetch(
+      makeRequest("POST", nestedSession, { country: "US" }),
+      { ...DEFAULT_ENV, DB: okDb } as UsageWorkerEnv,
+    );
+    expect(resNested.status).toBe(204);
   });
 
   it("normalizes missing or special Cloudflare country codes to unknown", () => {

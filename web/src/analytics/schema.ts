@@ -32,6 +32,10 @@ export interface AllowedFacts {
   readonly values: Readonly<Record<string, readonly string[]>>;
   readonly patterns: Readonly<Record<string, string>>;
   readonly totals: Readonly<Record<string, number>>;
+  /** Per-kind scalar keys (arrays rejected). */
+  readonly scalarFields: Readonly<Record<string, readonly string[]>>;
+  /** Per-kind array keys (deduplicated per record). */
+  readonly arrayFields: Readonly<Record<string, readonly string[]>>;
 }
 
 const BOOLS = ["true", "false"] as const;
@@ -67,9 +71,41 @@ export function buildAllowedFacts(): AllowedFacts {
       errors: [...ERROR_CODES],
     },
     patterns: {
-      app: "^\\d+\\.\\d+\\.\\d+$",
-      engine: "^\\d+\\.\\d+\\.\\d+$",
+      app: "^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$",
+      engine: "^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$",
     },
     totals: { ...NUMERIC_TOTAL_LIMITS },
+    scalarFields: {
+      visit: ["v", "kind", "app", "engine", "displayMode", "online"],
+      run: [
+        "v",
+        "kind",
+        "app",
+        "engine",
+        "runKind",
+        "outcome",
+        "source",
+        "panel",
+        "chemistry",
+        "platform",
+        "verdict",
+        "samplesBucket",
+        "readPairsBucket",
+        "durationBucket",
+        "passRateBucket",
+        "usedPrior",
+        "usedSampleSheet",
+        "usedPlateMap",
+        "contamination",
+        "annotate",
+        "keepEvidence",
+      ],
+      session: ["v", "kind", "app", "engine", "durationBucket"],
+    },
+    arrayFields: {
+      visit: [],
+      run: [],
+      session: ["views", "exports", "exportDestinations", "actions", "errors"],
+    },
   };
 }

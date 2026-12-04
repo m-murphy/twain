@@ -28,10 +28,10 @@ Deploy `web/dist/` to any static host (Cloudflare Pages, Netlify, S3 + CloudFron
 
 ## Privacy and Content Security Policy
 
-twain runs entirely in the browser. There is no twain backend that receives your data.
+twain runs entirely in the browser. No sequencing reads, alleles, sample names, or lab metadata ever leave your device unless you explicitly export them.
 
 - **Data flows in only from sources you choose:** local files you pick, or a remote source you sign in to or paste a link for (BaseSpace, S3-compatible presigned URLs, Google Drive, ENA).
-- **Data flows out only to destinations you pick:** a ZIP download, or an export destination you choose and authorise. Nothing is uploaded by default.
+- **Data flows out only to destinations you pick:** a ZIP download, or an export destination you choose and authorise. No lab data is uploaded by default. (Official builds on `twain.eppi.center` optionally send opt-out anonymous usage counts; see [Anonymous usage counts](#anonymous-usage-counts-optional) below.)
 
 ### BaseSpace access
 

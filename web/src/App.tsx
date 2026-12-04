@@ -205,6 +205,7 @@ export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
+  const [initialRouteResolved, setInitialRouteResolved] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("twain-sidebar-collapsed") === "true";
@@ -492,14 +493,15 @@ export function App() {
     usageAnalytics.init();
   }, []);
 
-  // Track which top-level views and run tabs users visit
+  // Track which top-level views and run tabs users visit (wait until initial route settles)
   useEffect(() => {
+    if (!initialRouteResolved) return;
     if (route.kind === "run") {
       usageAnalytics.recordView(`run:${runView.tab}`);
     } else {
       usageAnalytics.recordView(route.kind);
     }
-  }, [route.kind, runView.tab]);
+  }, [initialRouteResolved, route.kind, runView.tab]);
 
   useEffect(() => {
     void (async () => {
@@ -529,6 +531,8 @@ export function App() {
       } catch (err) {
         usageAnalytics.recordError("storage-init-failed");
         notify(err instanceof Error ? err.message : "Failed to initialize local storage");
+      } finally {
+        setInitialRouteResolved(true);
       }
     })();
 
@@ -632,6 +636,7 @@ export function App() {
 
     void (async () => {
       let recallTarget: RunRecord | undefined;
+      let runRecorded = false;
       try {
         if (job.kind === "new-run") {
           const record = await executeNewRun({
@@ -646,10 +651,11 @@ export function App() {
             onProgress: (p) => setActiveRun(p),
             onPause: setPausedRun,
           });
+          runRecorded = true;
           usageAnalytics.recordCompletedRun(record, "new-run");
           const nextRuns = [record, ...runsRef.current];
           setRuns(nextRuns);
-          await refreshStorage(nextRuns);
+          await refreshStorage(nextRuns).catch(() => undefined);
           const failed = record.failedSamples?.length ?? 0;
           notify(
             failed > 0
@@ -679,9 +685,14 @@ export function App() {
             signal: ac.signal,
             onProgress: (p) => setActiveRun(p),
           });
-          usageAnalytics.recordCompletedRun(updated, "recall");
+          runRecorded = true;
+          usageAnalytics.recordCompletedRun(
+            updated,
+            "recall",
+            Math.max(0, (Date.now() - runStartedAt) / 1000),
+          );
           setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-          await refreshStorage();
+          await refreshStorage().catch(() => undefined);
           notify(`Re-called ${updated.name} (${prior ? prior.name : "neutral prior"})`);
           if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
             commitNav(
@@ -692,40 +703,42 @@ export function App() {
         }
       } catch (err) {
         const cancelled = isAbortError(err);
-        const elapsedSec = Math.max(0, (Date.now() - runStartedAt) / 1000);
-        if (job.kind === "new-run") {
-          const providers = job.pairs.map((p) => (isRemoteFastq(p.r1) ? p.r1.kind : "local"));
-          const metaValues = Object.values(job.sampleMeta);
-          usageAnalytics.recordRunEvent({
-            runKind: "new-run",
-            outcome: cancelled ? "cancelled" : "failed",
-            source: classifyInputSources(providers),
-            panel: classifyPanel(job.panel.selection),
-            samples: job.pairs.length,
-            loci: job.panel.targetCount,
-            elapsedSec,
-            usedPrior: Boolean(job.prior),
-            usedSampleSheet: (job.sampleSheetSources?.length ?? 0) > 0 || metaValues.length > 0,
-            usedPlateMap: metaValues.some((m) => Boolean(m.well)),
-            contamination: job.options.contamination,
-            annotate: job.options.annotate,
-            keepEvidence: job.options.keepEvidence,
-          });
-        } else {
-          const providers = (recallTarget?.inputSources ?? []).map((s) => s.provider);
-          usageAnalytics.recordRunEvent({
-            runKind: "recall",
-            outcome: cancelled ? "cancelled" : "failed",
-            source: classifyInputSources(providers),
-            panel: classifyPanel(recallTarget?.panel),
-            samples: job.sampleCount,
-            loci: recallTarget?.panel.targetCount ?? 0,
-            elapsedSec,
-            usedPrior: Boolean(job.priorId),
-            contamination: job.options.contamination,
-            annotate: job.options.annotate,
-            keepEvidence: job.options.keepEvidence,
-          });
+        if (!runRecorded) {
+          const elapsedSec = Math.max(0, (Date.now() - runStartedAt) / 1000);
+          if (job.kind === "new-run") {
+            const providers = job.pairs.map((p) => (isRemoteFastq(p.r1) ? p.r1.kind : "local"));
+            const metaValues = Object.values(job.sampleMeta);
+            usageAnalytics.recordRunEvent({
+              runKind: "new-run",
+              outcome: cancelled ? "cancelled" : "failed",
+              source: classifyInputSources(providers),
+              panel: classifyPanel(job.panel.selection),
+              samples: job.pairs.length,
+              loci: job.panel.targetCount,
+              elapsedSec,
+              usedPrior: Boolean(job.prior),
+              usedSampleSheet: (job.sampleSheetSources?.length ?? 0) > 0 || metaValues.length > 0,
+              usedPlateMap: metaValues.some((m) => Boolean(m.well)),
+              contamination: job.options.contamination,
+              annotate: job.options.annotate,
+              keepEvidence: job.options.keepEvidence,
+            });
+          } else {
+            const providers = (recallTarget?.inputSources ?? []).map((s) => s.provider);
+            usageAnalytics.recordRunEvent({
+              runKind: "recall",
+              outcome: cancelled ? "cancelled" : "failed",
+              source: classifyInputSources(providers),
+              panel: classifyPanel(recallTarget?.panel),
+              samples: job.sampleCount,
+              loci: recallTarget?.panel.targetCount ?? 0,
+              elapsedSec,
+              usedPrior: Boolean(job.priorId),
+              contamination: job.options.contamination,
+              annotate: job.options.annotate,
+              keepEvidence: job.options.keepEvidence,
+            });
+          }
         }
         if (cancelled) {
           notify(`Cancelled ${job.runName}`);
@@ -776,90 +789,100 @@ export function App() {
 
   const handleUploadPrior = useCallback(
     async (file: File): Promise<PriorDbRecord> => {
-      const text = await file.text();
-      const parsed = await inspectPriorDb(text);
-      if (parsed.rowCount === 0) {
-        throw new Error("No allele rows found in db.tsv file.");
+      try {
+        const text = await file.text();
+        const parsed = await inspectPriorDb(text);
+        if (parsed.rowCount === 0) {
+          throw new Error("No allele rows found in db.tsv file.");
+        }
+        const existing = priors.find((p) => p.contentHash === parsed.contentHash);
+        if (existing) {
+          notify(`Prior '${existing.name}' is already saved locally`);
+          return existing;
+        }
+        const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, text);
+        const record: PriorDbRecord = {
+          id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name.replace(/\.(tsv|txt)$/i, ""),
+          fileName: file.name,
+          contentHash: parsed.contentHash,
+          rowCount: parsed.rowCount,
+          byteSize: file.size,
+          compressedBytes,
+          runs: parsed.runs,
+          headerLines: parsed.headerLines,
+          createdAt: Date.now(),
+        };
+        await savePriorRecord(record);
+        const nextPriors = [record, ...priorsRef.current];
+        priorsRef.current = nextPriors;
+        setPriors(nextPriors);
+        await refreshStorage(undefined, nextPriors);
+        usageAnalytics.recordAction("prior-uploaded");
+        notify(`Imported ${record.name} (${record.rowCount.toLocaleString()} alleles)`);
+        return record;
+      } catch (err) {
+        usageAnalytics.recordError("prior-upload-failed");
+        throw err;
       }
-      const existing = priors.find((p) => p.contentHash === parsed.contentHash);
-      if (existing) {
-        notify(`Prior '${existing.name}' is already saved locally`);
-        return existing;
-      }
-      const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, text);
-      const record: PriorDbRecord = {
-        id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name.replace(/\.(tsv|txt)$/i, ""),
-        fileName: file.name,
-        contentHash: parsed.contentHash,
-        rowCount: parsed.rowCount,
-        byteSize: file.size,
-        compressedBytes,
-        runs: parsed.runs,
-        headerLines: parsed.headerLines,
-        createdAt: Date.now(),
-      };
-      await savePriorRecord(record);
-      const nextPriors = [record, ...priorsRef.current];
-      priorsRef.current = nextPriors;
-      setPriors(nextPriors);
-      await refreshStorage(undefined, nextPriors);
-      usageAnalytics.recordAction("prior-uploaded");
-      notify(`Imported ${record.name} (${record.rowCount.toLocaleString()} alleles)`);
-      return record;
     },
     [priors, notify, refreshStorage]
   );
 
   const handleBuildPriorFromRuns = useCallback(
     async (runIds: string[], customName?: string): Promise<PriorDbRecord> => {
-      const selected = runIds
-        .map((id) => runsRef.current.find((r) => r.id === id))
-        .filter((r): r is RunRecord => Boolean(r));
-      if (selected.length === 0) {
-        throw new Error("Select at least one completed run to build a prior.");
+      try {
+        const selected = runIds
+          .map((id) => runsRef.current.find((r) => r.id === id))
+          .filter((r): r is RunRecord => Boolean(r));
+        if (selected.length === 0) {
+          throw new Error("Select at least one completed run to build a prior.");
+        }
+        const dbTsv = await compilePriorFromRuns(selected);
+        const parsed = await inspectPriorDb(dbTsv);
+        if (parsed.rowCount === 0) {
+          throw new Error(
+            "Selected run(s) had no qualifying loci/alleles (requires ≥100 pairs per locus)."
+          );
+        }
+        const existing = priorsRef.current.find((p) => p.contentHash === parsed.contentHash);
+        if (existing) {
+          notify(`Using existing prior '${existing.name}' (${existing.rowCount.toLocaleString()} alleles)`);
+          return existing;
+        }
+        const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, dbTsv);
+        const defaultName =
+          selected.length === 1
+            ? `Prior: ${selected[0]!.name}`
+            : selected.length === 2
+              ? `Prior: ${selected[0]!.name} + ${selected[1]!.name}`
+              : `Prior: ${selected[0]!.name} + ${selected.length - 1} runs`;
+        const name = customName?.trim() || defaultName;
+        const byteSize = new TextEncoder().encode(dbTsv).byteLength;
+        const record: PriorDbRecord = {
+          id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          fileName: `${name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.db.tsv`,
+          contentHash: parsed.contentHash,
+          rowCount: parsed.rowCount,
+          byteSize,
+          compressedBytes,
+          runs: parsed.runs.length > 0 ? parsed.runs : selected.map((r) => r.name),
+          headerLines: parsed.headerLines,
+          createdAt: Date.now(),
+        };
+        await savePriorRecord(record);
+        const nextPriors = [record, ...priorsRef.current];
+        priorsRef.current = nextPriors;
+        setPriors(nextPriors);
+        await refreshStorage(undefined, nextPriors);
+        usageAnalytics.recordAction("prior-built-from-runs");
+        notify(`Built '${record.name}' (${record.rowCount.toLocaleString()} alleles from ${selected.length} run${selected.length === 1 ? "" : "s"})`);
+        return record;
+      } catch (err) {
+        usageAnalytics.recordError("prior-build-failed");
+        throw err;
       }
-      const dbTsv = await compilePriorFromRuns(selected);
-      const parsed = await inspectPriorDb(dbTsv);
-      if (parsed.rowCount === 0) {
-        throw new Error(
-          "Selected run(s) had no qualifying loci/alleles (requires ≥100 pairs per locus)."
-        );
-      }
-      const existing = priorsRef.current.find((p) => p.contentHash === parsed.contentHash);
-      if (existing) {
-        notify(`Using existing prior '${existing.name}' (${existing.rowCount.toLocaleString()} alleles)`);
-        return existing;
-      }
-      const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, dbTsv);
-      const defaultName =
-        selected.length === 1
-          ? `Prior: ${selected[0]!.name}`
-          : selected.length === 2
-            ? `Prior: ${selected[0]!.name} + ${selected[1]!.name}`
-            : `Prior: ${selected[0]!.name} + ${selected.length - 1} runs`;
-      const name = customName?.trim() || defaultName;
-      const byteSize = new TextEncoder().encode(dbTsv).byteLength;
-      const record: PriorDbRecord = {
-        id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        fileName: `${name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.db.tsv`,
-        contentHash: parsed.contentHash,
-        rowCount: parsed.rowCount,
-        byteSize,
-        compressedBytes,
-        runs: parsed.runs.length > 0 ? parsed.runs : selected.map((r) => r.name),
-        headerLines: parsed.headerLines,
-        createdAt: Date.now(),
-      };
-      await savePriorRecord(record);
-      const nextPriors = [record, ...priorsRef.current];
-      priorsRef.current = nextPriors;
-      setPriors(nextPriors);
-      await refreshStorage(undefined, nextPriors);
-      usageAnalytics.recordAction("prior-built-from-runs");
-      notify(`Built '${record.name}' (${record.rowCount.toLocaleString()} alleles from ${selected.length} run${selected.length === 1 ? "" : "s"})`);
-      return record;
     },
     [notify, refreshStorage]
   );
@@ -878,20 +901,25 @@ export function App() {
 
   const handleSaveCustomPanel = useCallback(
     async (name: string, ampliconInfo: string, referenceFasta: string): Promise<CustomPanelRecord> => {
-      const norm = normalizeCustomAmpliconInfo(ampliconInfo, name);
-      const record: CustomPanelRecord = {
-        id: `custom:${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        targetCount: norm.targetCount,
-        ampliconInfo: norm.tsv,
-        referenceFasta,
-        createdAt: Date.now(),
-      };
-      await saveCustomPanelRecord(record);
-      setCustomPanels((prev) => [record, ...prev]);
-      usageAnalytics.recordAction("custom-panel-saved");
-      notify(`Saved custom panel '${name}' (${norm.targetCount} loci)`);
-      return record;
+      try {
+        const norm = normalizeCustomAmpliconInfo(ampliconInfo, name);
+        const record: CustomPanelRecord = {
+          id: `custom:${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          targetCount: norm.targetCount,
+          ampliconInfo: norm.tsv,
+          referenceFasta,
+          createdAt: Date.now(),
+        };
+        await saveCustomPanelRecord(record);
+        setCustomPanels((prev) => [record, ...prev]);
+        usageAnalytics.recordAction("custom-panel-saved");
+        notify(`Saved custom panel '${name}' (${norm.targetCount} loci)`);
+        return record;
+      } catch (err) {
+        usageAnalytics.recordError("custom-panel-failed");
+        throw err;
+      }
     },
     [notify]
   );
@@ -1064,7 +1092,11 @@ export function App() {
       try {
         const panel = resolvePanelForRun(run);
         const updated = await executeReannotateRun(run, panel);
-        usageAnalytics.recordCompletedRun(updated, "reannotate");
+        usageAnalytics.recordCompletedRun(
+          updated,
+          "reannotate",
+          Math.max(0, (Date.now() - startedAt) / 1000),
+        );
         setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
         void refreshStorage();
         notify(`Annotated "${updated.name}" with rich variants & drug-resistance calls`);
@@ -1201,6 +1233,7 @@ export function App() {
   const handleClearAllData = useCallback(async () => {
     await clearAllTwainOpfs();
     await clearAllTwainDb();
+    usageAnalytics.clearOfflineQueue();
     setRuns([]);
     setPriors([]);
     setCustomPanels([]);

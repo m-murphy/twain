@@ -57,6 +57,21 @@ export interface VisitRecord {
   readonly online: boolean;
 }
 
+export type RunUsageTotals =
+  | {
+      readonly "run.samples": number;
+      readonly "run.samplesPassed": number;
+      readonly "run.failedSamples": number;
+      readonly "run.readPairs": number;
+      readonly "run.mergedPairs": number;
+      readonly "run.loci": number;
+      readonly "run.calls": number;
+      readonly "run.elapsedSec": number;
+    }
+  | { readonly "recall.elapsedSec": number }
+  | { readonly "reannotate.elapsedSec": number }
+  | Record<string, never>;
+
 export interface RunUsageRecord {
   readonly v: typeof PAYLOAD_VERSION;
   readonly kind: "run";
@@ -79,16 +94,7 @@ export interface RunUsageRecord {
   readonly contamination: boolean;
   readonly annotate: boolean;
   readonly keepEvidence: boolean;
-  readonly totals: {
-    readonly "run.samples": number;
-    readonly "run.samplesPassed": number;
-    readonly "run.failedSamples": number;
-    readonly "run.readPairs": number;
-    readonly "run.mergedPairs": number;
-    readonly "run.loci": number;
-    readonly "run.calls": number;
-    readonly "run.elapsedSec": number;
-  };
+  readonly totals: RunUsageTotals;
 }
 
 export interface SessionUsageRecord {
@@ -110,7 +116,7 @@ export interface SessionUsageRecord {
 
 export type UsageRecord = VisitRecord | RunUsageRecord | SessionUsageRecord;
 
-const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const SEMVER_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 const DISPLAY_SET = new Set<string>(DISPLAY_MODES);
 const RUN_KIND_SET = new Set<string>(RUN_KINDS);
 const RUN_OUTCOME_SET = new Set<string>(RUN_OUTCOMES);
@@ -141,6 +147,15 @@ export function clampTotal(key: NumericTotalKey, raw: unknown): number {
   return Math.min(NUMERIC_TOTAL_LIMITS[key], Math.round(n));
 }
 
+/** Normalizes chemistry labels (`"2-colour"`, `"2colour"`, `"4-colour"`, `"4colour"`). */
+export function classifyChemistry(raw: unknown): UsageChemistry {
+  if (typeof raw !== "string") return "unknown";
+  const normalized = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (normalized === "2colour" || normalized === "2color") return "2colour";
+  if (normalized === "4colour" || normalized === "4color") return "4colour";
+  return pick(raw, CHEM_SET, "unknown");
+}
+
 /** Maps a PanelSelection onto the closed PANEL_IDS list (custom panels become "custom"). */
 export function classifyPanel(selection: Pick<PanelSelection, "id" | "pools" | "isCustom"> | null | undefined): string {
   if (!selection) return "other";
@@ -155,16 +170,22 @@ export function classifyPanel(selection: Pick<PanelSelection, "id" | "pools" | "
   return "other";
 }
 
-/** Maps a sequencing platform label onto the closed SEQUENCING_PLATFORMS list. */
+/**
+ * Maps a sequencing platform label onto the closed SEQUENCING_PLATFORMS list.
+ * Order matters: `miniseq` and `hiseq` contain `iseq` as a substring and must
+ * be matched before `iseq`.
+ */
 export function classifyPlatform(raw: unknown): UsagePlatform {
   if (typeof raw !== "string" || !raw.trim()) return "unknown";
   const lower = raw.toLowerCase();
+  if (lower.includes("miniseq")) return "miniseq";
+  if (lower.includes("hiseq")) return "hiseq";
   if (lower.includes("miseq")) return "miseq";
   if (lower.includes("nextseq")) return "nextseq";
   if (lower.includes("novaseq")) return "novaseq";
   if (lower.includes("iseq")) return "iseq";
-  if (lower.includes("miniseq")) return "miniseq";
-  if (lower.includes("hiseq")) return "hiseq";
+  if (lower.includes("aviti") || lower.includes("element")) return "aviti";
+  if (lower.includes("mgi") || lower.includes("dnbseq") || lower.includes("bgiseq")) return "mgi";
   return "other";
 }
 
@@ -249,6 +270,9 @@ export interface RunUsageInput {
 }
 
 export function buildRunRecord(input: RunUsageInput): RunUsageRecord {
+  const runKind = pick<RunUsageKind>(input.runKind, RUN_KIND_SET, "new-run");
+  const outcome = pick<RunOutcome>(input.outcome, RUN_OUTCOME_SET, "failed");
+
   const samples = clampTotal("run.samples", input.samples);
   const samplesPassed = Math.min(samples, clampTotal("run.samplesPassed", input.samplesPassed));
   const clinicalTotal = clampTotal("run.samples", input.clinicalTotal);
@@ -262,16 +286,43 @@ export function buildRunRecord(input: RunUsageInput): RunUsageRecord {
   const calls = clampTotal("run.calls", input.calls);
   const elapsedSec = clampTotal("run.elapsedSec", input.elapsedSec);
 
+  // Only completed new runs add to cumulative sample/read/call throughput totals
+  // so re-calls, re-annotations, failed runs, and cancellations never double-count
+  // or skew averages.
+  let totals: RunUsageTotals = {};
+  if (outcome === "complete") {
+    if (runKind === "new-run") {
+      totals = {
+        "run.samples": samples,
+        "run.samplesPassed": samplesPassed,
+        "run.failedSamples": failedSamples,
+        "run.readPairs": readPairs,
+        "run.mergedPairs": mergedPairs,
+        "run.loci": loci,
+        "run.calls": calls,
+        "run.elapsedSec": elapsedSec,
+      };
+    } else if (runKind === "recall") {
+      totals = {
+        "recall.elapsedSec": clampTotal("recall.elapsedSec", input.elapsedSec),
+      };
+    } else if (runKind === "reannotate") {
+      totals = {
+        "reannotate.elapsedSec": clampTotal("reannotate.elapsedSec", input.elapsedSec),
+      };
+    }
+  }
+
   return {
     v: PAYLOAD_VERSION,
     kind: "run",
     app: sanitizeVersion(input.app),
     engine: sanitizeVersion(input.engine),
-    runKind: pick(input.runKind, RUN_KIND_SET, "new-run"),
-    outcome: pick(input.outcome, RUN_OUTCOME_SET, "failed"),
+    runKind,
+    outcome,
     source: pick(input.source, SOURCE_SET, "other"),
     panel: pick(input.panel, PANEL_SET, "other"),
-    chemistry: pick(input.chemistry, CHEM_SET, "unknown"),
+    chemistry: classifyChemistry(input.chemistry),
     platform: pick(input.platform, PLATFORM_SET, "unknown"),
     verdict: pick(input.verdict, VERDICT_SET, "unknown"),
     samplesBucket: sampleCountBucket(samples),
@@ -284,16 +335,7 @@ export function buildRunRecord(input: RunUsageInput): RunUsageRecord {
     contamination: Boolean(input.contamination),
     annotate: Boolean(input.annotate),
     keepEvidence: Boolean(input.keepEvidence),
-    totals: {
-      "run.samples": samples,
-      "run.samplesPassed": samplesPassed,
-      "run.failedSamples": failedSamples,
-      "run.readPairs": readPairs,
-      "run.mergedPairs": mergedPairs,
-      "run.loci": loci,
-      "run.calls": calls,
-      "run.elapsedSec": elapsedSec,
-    },
+    totals,
   };
 }
 
@@ -303,6 +345,7 @@ export function summarizeCompletedRun(
   runKind: RunUsageKind,
   appVersion: string,
   engineVersion: string,
+  elapsedSecOverride?: number,
 ): RunUsageRecord {
   const inputPairs =
     run.qc?.funnel?.input ??
@@ -333,6 +376,10 @@ export function summarizeCompletedRun(
   const usedSampleSheet =
     (run.sampleSheetSources?.length ?? 0) > 0 || metaValues.length > 0;
   const usedPlateMap = metaValues.some((m) => Boolean(m.well));
+  const elapsedSec =
+    elapsedSecOverride !== undefined && Number.isFinite(elapsedSecOverride)
+      ? elapsedSecOverride
+      : (run.timingsMs?.total ?? 0) / 1000;
 
   return buildRunRecord({
     app: appVersion,
@@ -341,7 +388,7 @@ export function summarizeCompletedRun(
     outcome: run.status === "completed" ? "complete" : "failed",
     source: classifyInputSources(providers),
     panel: classifyPanel(run.panel),
-    chemistry: detectedChem === "2colour" || detectedChem === "4colour" ? detectedChem : "unknown",
+    chemistry: classifyChemistry(detectedChem),
     platform: classifyPlatform(rawPlatform),
     verdict: run.qc?.verdict ?? "unknown",
     samples: run.sampleNames.length,
@@ -352,7 +399,7 @@ export function summarizeCompletedRun(
     mergedPairs,
     loci: run.panel?.targetCount ?? 0,
     calls: totalCalls,
-    elapsedSec: (run.timingsMs?.total ?? 0) / 1000,
+    elapsedSec,
     usedPrior: Boolean(run.prior),
     usedSampleSheet,
     usedPlateMap,

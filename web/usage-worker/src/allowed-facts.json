@@ -77,6 +77,8 @@
       "iseq",
       "miniseq",
       "hiseq",
+      "aviti",
+      "mgi",
       "other",
       "unknown"
     ],
@@ -167,10 +169,13 @@
       "studio:alleles:exact",
       "studio:alleles:masked",
       "studio:resistance",
+      "resistance-output",
       "clean-calls",
       "rerun-list",
       "samples-tsv",
       "loci-tsv",
+      "plate-map-template",
+      "sample-sheet-template",
       "single-file",
       "remote"
     ],
@@ -213,8 +218,8 @@
     ]
   },
   "patterns": {
-    "app": "^\\d+\\.\\d+\\.\\d+$",
-    "engine": "^\\d+\\.\\d+\\.\\d+$"
+    "app": "^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$",
+    "engine": "^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$"
   },
   "totals": {
     "run.samples": 50000,
@@ -225,7 +230,60 @@
     "run.loci": 50000,
     "run.calls": 50000000,
     "run.elapsedSec": 86400,
+    "recall.elapsedSec": 86400,
+    "reannotate.elapsedSec": 86400,
     "session.durationSec": 86400,
     "session.exports": 1000
+  },
+  "scalarFields": {
+    "visit": [
+      "v",
+      "kind",
+      "app",
+      "engine",
+      "displayMode",
+      "online"
+    ],
+    "run": [
+      "v",
+      "kind",
+      "app",
+      "engine",
+      "runKind",
+      "outcome",
+      "source",
+      "panel",
+      "chemistry",
+      "platform",
+      "verdict",
+      "samplesBucket",
+      "readPairsBucket",
+      "durationBucket",
+      "passRateBucket",
+      "usedPrior",
+      "usedSampleSheet",
+      "usedPlateMap",
+      "contamination",
+      "annotate",
+      "keepEvidence"
+    ],
+    "session": [
+      "v",
+      "kind",
+      "app",
+      "engine",
+      "durationBucket"
+    ]
+  },
+  "arrayFields": {
+    "visit": [],
+    "run": [],
+    "session": [
+      "views",
+      "exports",
+      "exportDestinations",
+      "actions",
+      "errors"
+    ]
   }
 }

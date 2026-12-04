@@ -47,7 +47,10 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: ts/pnpm-lock.yaml
+          cache-dependency-path: |
+            ts/pnpm-lock.yaml
+            web/pnpm-lock.yaml
+            web/usage-worker/pnpm-lock.yaml
 
       - name: Install twain-ts dependencies
         run: pnpm --dir ts install --frozen-lockfile
@@ -60,3 +63,18 @@ jobs:
 
       - name: Run twain-ts tests
         run: pnpm --dir ts test
+
+      - name: Install web and usage worker dependencies
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web/usage-worker install --frozen-lockfile
+
+      - name: Run web tests and typecheck
+        run: |
+          pnpm --dir web test
+          pnpm --dir web typecheck
+
+      - name: Run usage worker tests and typecheck
+        run: |
+          pnpm --dir web/usage-worker typecheck
+          pnpm --dir web/usage-worker test

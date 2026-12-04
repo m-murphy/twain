@@ -7,6 +7,10 @@
   "preview_urls": false,
   // Keep Workers Logs off and do not enable Logpush so request IPs are never stored.
   "observability": { "enabled": false },
+  "vars": {
+    "ALLOWED_ORIGINS": "https://twain.eppi.center",
+    "ALLOW_LOOPBACK": "true"
+  },
   "d1_databases": [
     {
       "binding": "DB",

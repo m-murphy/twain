@@ -53,6 +53,8 @@ export const SEQUENCING_PLATFORMS = [
   "iseq",
   "miniseq",
   "hiseq",
+  "aviti",
+  "mgi",
   "other",
   "unknown",
 ] as const;
@@ -85,10 +87,13 @@ export const EXPORT_KINDS = [
   "studio:alleles:exact",
   "studio:alleles:masked",
   "studio:resistance",
+  "resistance-output",
   "clean-calls",
   "rerun-list",
   "samples-tsv",
   "loci-tsv",
+  "plate-map-template",
+  "sample-sheet-template",
   "single-file",
   "remote",
 ] as const;
@@ -198,6 +203,8 @@ export const NUMERIC_TOTAL_LIMITS = {
   "run.loci": 50_000,
   "run.calls": 50_000_000,
   "run.elapsedSec": 86_400,
+  "recall.elapsedSec": 86_400,
+  "reannotate.elapsedSec": 86_400,
   "session.durationSec": 86_400,
   "session.exports": 1_000,
 } as const;

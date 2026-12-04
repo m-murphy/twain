@@ -41,7 +41,7 @@ export async function sendViaFetch(options: {
       cache: "no-store",
     });
     if (res.ok) return "sent";
-    // 400/413/405 are permanent client/payload mismatches — don't loop forever.
+    // 400/403/405/413 are permanent client/payload mismatches — don't loop forever.
     if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
       return "drop";
     }
@@ -51,16 +51,39 @@ export async function sendViaFetch(options: {
   }
 }
 
-/** Best-effort synchronous unload send via sendBeacon (returns true if queued by browser). */
-export function sendViaBeacon(options: {
+/**
+ * Best-effort unload send. Prefers `fetch(..., { keepalive: true, credentials:
+ * "omit", referrerPolicy: "no-referrer" })` so cookies and referrers are never
+ * sent, falling back to `sendBeacon` only when `fetch` is unavailable.
+ */
+export function sendOnUnload(options: {
   readonly url: string;
-  readonly records: readonly UsageRecord[];
+  readonly record: UsageRecord;
+  readonly fetchFn: FetchSender | undefined;
   readonly sendBeacon: BeaconSender | undefined;
 }): boolean {
-  const { url, records, sendBeacon } = options;
-  if (records.length === 0 || !sendBeacon) return false;
+  const { url, record, fetchFn, sendBeacon } = options;
+  const body = encodePayload([record]);
+  if (fetchFn) {
+    try {
+      void fetchFn(url, {
+        method: "POST",
+        body,
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        keepalive: true,
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        mode: "cors",
+        cache: "no-store",
+      }).catch(() => undefined);
+      return true;
+    } catch {
+      // Fall through to sendBeacon.
+    }
+  }
+  if (!sendBeacon) return false;
   try {
-    return sendBeacon(url, encodePayload(records)) === true;
+    return sendBeacon(url, body) === true;
   } catch {
     return false;
   }

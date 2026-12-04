@@ -17,15 +17,27 @@ Two D1 tables ([migrations/0001_counts.sql](migrations/0001_counts.sql)):
   `samplesBucket`, `views`, `exports`, `actions`, `errors`, `geo.visit_country`,
   `geo.run_country`).
 - `totals (day, metric, total, n)` — daily cumulative numeric sums + observation
-  counts (`run.samples`, `run.samplesPassed`, `run.readPairs`, `run.mergedPairs`,
-  `run.loci`, `run.calls`, `run.elapsedSec`, `session.durationSec`,
-  `session.exports`).
+  counts. `run.*` throughput totals (`run.samples`, `run.samplesPassed`,
+  `run.failedSamples`, `run.readPairs`, `run.mergedPairs`, `run.loci`,
+  `run.calls`, `run.elapsedSec`) and `geo.run_country` are recorded **only**
+  for completed `new-run` executions so re-calls, re-annotations, failed runs,
+  and cancellations never double-count or skew averages. Re-call and
+  re-annotation durations are tracked separately (`recall.elapsedSec`,
+  `reannotate.elapsedSec`), alongside `session.durationSec` (active foreground
+  time) and `session.exports`.
 
-The Worker never reads IP addresses, `User-Agent`, `Accept-Language`, `Referer`,
-or cookies. It reads only Cloudflare's edge `request.cf.country` (2-letter ISO
-country code) for aggregate country-level reach on `visit` and `run` records.
-Every field is checked against [src/allowed-facts.json](src/allowed-facts.json),
-which is generated from `web/src/analytics/vocabulary.ts`.
+The Worker enforces `ALLOWED_ORIGINS` (`https://twain.eppi.center`, plus
+localhost when `ALLOW_LOOPBACK = "true"`), never reads IP addresses,
+`User-Agent`, `Accept-Language`, `Referer`, or cookies, and reads only
+Cloudflare's edge `request.cf.country` (2-letter ISO code derived at the edge
+without storing IPs) for aggregate country-level reach. Every field is checked
+against [src/allowed-facts.json](src/allowed-facts.json), which is generated
+from `web/src/analytics/vocabulary.ts`.
+
+> **Offline attribution note:** Records queued while the installed PWA is
+> offline are dated and attributed to the country of the network from which
+> they are later flushed. For labs that run offline for days or weeks, daily
+> series will reflect the sync day rather than the execution day.
 
 ## One-time Cloudflare setup
 
@@ -120,10 +132,9 @@ pnpm exec wrangler d1 execute twain-usage --remote --command "
 
 ## Updating the schema
 
-Whenever `web/src/analytics/vocabulary.ts` changes, `web/test/analyticsSchema.test.ts`
-will fail until `src/allowed-facts.json` is updated to match `buildAllowedFacts()`.
-Run the web test suite to verify the client and Worker allowlists agree:
+Whenever `web/src/analytics/vocabulary.ts` changes, regenerate
+`src/allowed-facts.json` and run tests:
 
 ```bash
-pnpm --dir web test
+pnpm --dir web sync:analytics && pnpm --dir web test
 ```

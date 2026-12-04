@@ -4,6 +4,7 @@ import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
 import type { FastqMatchResult } from "../lib/fastqMatch";
 import { matchStagePayload, type StagePayload } from "../sources/staging";
 import { fastqSourceTabs } from "../sources/sourceTabs";
+import { usageAnalytics } from "../analytics";
 import { formatBytes, triggerDownload } from "../lib/format";
 import { buildSampleSheetTemplate } from "../lib/sampleSheet";
 import {
@@ -246,6 +247,7 @@ export function NewRunView({
     if (!match) return;
     const tsv = buildSampleSheetTemplate(match.pairs, sheetMerge.metaBySample);
     triggerDownload(new Blob([tsv], { type: "text/tab-separated-values" }), `${runName || "run"}_sample_sheet.tsv`);
+    usageAnalytics.recordExport("sample-sheet-template", "download");
   };
 
   const handleSubmit = async () => {

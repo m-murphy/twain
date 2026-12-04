@@ -4,6 +4,9 @@
  * - Opt-out by default when `VITE_ANALYTICS_URL` is set at build time
  * - Respects Global Privacy Control and Do Not Track
  * - Queues sanitized records in localStorage while offline and flushes when online
+ * - Serializes queue drains across tabs with Web Locks (when available) and
+ *   uses per-item queue IDs so concurrent enqueues or opt-outs are never clobbered
+ * - Tracks visible foreground duration (pausing while tab is hidden)
  * - Keeps an in-memory transparency log so users can inspect exact JSON records
  */
 import { useEffect, useState } from "react";
@@ -24,13 +27,18 @@ import {
   type UsageRecord,
 } from "./payload";
 import {
-  MAX_BATCH_SIZE,
+  QUEUE_STORAGE_KEY,
   clearQueuedRecords,
   enqueueRecords,
+  readQueuedItems,
   readQueuedRecords,
-  writeQueuedRecords,
+  recordQueuedFailures,
+  removeQueuedByIds,
+  sliceNextBatch,
 } from "./queue";
 import {
+  NOTICE_DISMISSED_KEY,
+  PREFERENCE_KEY,
   computeUsageStatus,
   parseAnalyticsDestination,
   readNoticeDismissed,
@@ -42,7 +50,7 @@ import {
   type UsageStatus,
 } from "./status";
 import {
-  sendViaBeacon,
+  sendOnUnload,
   sendViaFetch,
   type BeaconSender,
   type FetchSender,
@@ -62,6 +70,11 @@ export interface TransparencyEntry {
   readonly record: UsageRecord;
 }
 
+export type QueueLockRunner = <T>(
+  name: string,
+  fn: () => Promise<T>,
+) => Promise<T | undefined>;
+
 export interface UsageEnvironment {
   readonly destinationUrl: string | undefined;
   readonly appVersion: string;
@@ -69,21 +82,25 @@ export interface UsageEnvironment {
   readonly storage: PreferenceStorage | undefined;
   readonly getPrivacySignals: () => PrivacySignals | undefined;
   readonly isOnline: () => boolean;
+  readonly isVisible?: () => boolean;
   readonly isStandalone: () => boolean;
   readonly now: () => number;
   readonly sendBeacon: BeaconSender | undefined;
   readonly fetchFn: FetchSender | undefined;
+  readonly withLock?: QueueLockRunner;
   readonly addListener?: (
     target: "window" | "document",
     event: string,
-    handler: () => void,
+    handler: (ev?: unknown) => void,
   ) => () => void;
 }
 
 const MAX_LOG_ENTRIES = 40;
+const QUEUE_LOCK_NAME = "twain-usage-queue";
 
 interface SessionAccumulator {
-  startedAt: number;
+  activeMs: number;
+  visibleSince: number | null;
   dirty: boolean;
   views: Set<UsageView>;
   exports: Set<UsageExportKind>;
@@ -93,9 +110,10 @@ interface SessionAccumulator {
   exportCount: number;
 }
 
-function createAccumulator(nowMs: number): SessionAccumulator {
+function createAccumulator(nowMs: number, visible: boolean): SessionAccumulator {
   return {
-    startedAt: nowMs,
+    activeMs: 0,
+    visibleSince: visible ? nowMs : null,
     dirty: false,
     views: new Set(),
     exports: new Set(),
@@ -124,7 +142,34 @@ export class UsageAnalytics {
     this.destination = parseAnalyticsDestination(env.destinationUrl);
     this.optedOut = readOptOut(env.storage);
     this.noticeDismissed = readNoticeDismissed(env.storage);
-    this.session = createAccumulator(env.now());
+    this.session = createAccumulator(env.now(), this.isDocumentVisible());
+  }
+
+  private isDocumentVisible(): boolean {
+    if (this.env.isVisible) return this.env.isVisible();
+    if (typeof document !== "undefined") return document.visibilityState !== "hidden";
+    return true;
+  }
+
+  private pauseForegroundTimer(): void {
+    if (this.session.visibleSince !== null) {
+      this.session.activeMs += Math.max(0, this.env.now() - this.session.visibleSince);
+      this.session.visibleSince = null;
+    }
+  }
+
+  private resumeForegroundTimer(): void {
+    if (this.session.visibleSince === null) {
+      this.session.visibleSince = this.env.now();
+    }
+  }
+
+  private currentActiveSec(): number {
+    const running =
+      this.session.visibleSince !== null
+        ? Math.max(0, this.env.now() - this.session.visibleSince)
+        : 0;
+    return (this.session.activeMs + running) / 1000;
   }
 
   getStatus(): UsageStatus {
@@ -158,8 +203,14 @@ export class UsageAnalytics {
     this.emit();
   }
 
+  /** Clears queued offline records without changing the user's opt-out preference. */
+  clearOfflineQueue(): void {
+    clearQueuedRecords(this.env.storage);
+    this.emit();
+  }
+
   getQueuedCount(): number {
-    return readQueuedRecords(this.env.storage).length;
+    return readQueuedItems(this.env.storage).length;
   }
 
   getQueuedRecords(): readonly UsageRecord[] {
@@ -171,7 +222,6 @@ export class UsageAnalytics {
   }
 
   previewCurrentSession(): SessionUsageRecord {
-    const durationSec = Math.max(0, (this.env.now() - this.session.startedAt) / 1000);
     return buildSessionRecord({
       app: this.env.appVersion,
       engine: this.env.engineVersion,
@@ -180,7 +230,7 @@ export class UsageAnalytics {
       exportDestinations: [...this.session.exportDestinations],
       actions: [...this.session.actions],
       errors: [...this.session.errors],
-      durationSec,
+      durationSec: this.currentActiveSec(),
       exportCount: this.session.exportCount,
     });
   }
@@ -217,11 +267,8 @@ export class UsageAnalytics {
     this.initialized = true;
 
     const status = this.getStatus();
-    if (status.state === "off") {
-      // Clear any leftover offline records if GPC/DNT or opt-out is now active.
-      if (status.reason !== "not-configured") {
-        clearQueuedRecords(this.env.storage);
-      }
+    if (status.state === "off" && status.reason !== "not-configured") {
+      clearQueuedRecords(this.env.storage);
     }
 
     const visit = buildVisitRecord({
@@ -230,28 +277,51 @@ export class UsageAnalytics {
       displayMode: this.env.isStandalone() ? "standalone" : "browser",
       online: this.env.isOnline(),
     });
+    // dispatch() drains any pre-existing offline queue once the visit succeeds.
     void this.dispatch(visit);
-
-    if (status.state === "on" && this.env.isOnline()) {
-      void this.flushQueue();
-    }
 
     if (this.env.addListener) {
       this.cleanups.push(
         this.env.addListener("window", "online", () => {
+          this.emit();
           void this.flushQueue();
         }),
       );
       this.cleanups.push(
+        this.env.addListener("window", "offline", () => {
+          this.emit();
+        }),
+      );
+      this.cleanups.push(
+        this.env.addListener("window", "storage", (ev) => {
+          const key = (ev as { key?: string | null } | undefined)?.key;
+          if (
+            key === null ||
+            key === undefined ||
+            key === PREFERENCE_KEY ||
+            key === NOTICE_DISMISSED_KEY ||
+            key === QUEUE_STORAGE_KEY
+          ) {
+            this.optedOut = readOptOut(this.env.storage);
+            this.noticeDismissed = readNoticeDismissed(this.env.storage);
+            this.emit();
+          }
+        }),
+      );
+      this.cleanups.push(
         this.env.addListener("document", "visibilitychange", () => {
-          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-            this.flushSession({ preferBeacon: true });
+          if (this.isDocumentVisible()) {
+            this.resumeForegroundTimer();
+          } else {
+            this.pauseForegroundTimer();
+            this.flushSession({ preferUnload: true });
           }
         }),
       );
       this.cleanups.push(
         this.env.addListener("window", "pagehide", () => {
-          this.flushSession({ preferBeacon: true });
+          this.pauseForegroundTimer();
+          this.flushSession({ preferUnload: true });
         }),
       );
     }
@@ -283,9 +353,14 @@ export class UsageAnalytics {
       fetchFn: this.env.fetchFn,
     });
 
+    // Re-check status after await: if the user opted out while in flight, do not re-queue.
+    if (this.getStatus().state !== "on") {
+      this.appendLog(record, outcome === "sent" ? "sent" : "suppressed");
+      return;
+    }
+
     if (outcome === "sent") {
       this.appendLog(record, "sent");
-      // Opportunistically drain any earlier offline records while network works.
       if (this.getQueuedCount() > 0) {
         void this.flushQueue();
       }
@@ -293,37 +368,45 @@ export class UsageAnalytics {
       enqueueRecords(this.env.storage, [record]);
       this.appendLog(record, "queued");
     } else {
-      // Dropped due to 4xx schema/client mismatch.
       this.appendLog(record, "suppressed");
     }
   }
 
-  async flushQueue(): Promise<void> {
+  private async runDrainLoop(): Promise<void> {
     if (this.flushingQueue) return;
     const status = this.getStatus();
     if (status.state !== "on" || !this.env.isOnline()) return;
 
-    const queued = readQueuedRecords(this.env.storage);
-    if (queued.length === 0) return;
-
     this.flushingQueue = true;
     try {
-      let remaining = [...queued];
-      while (remaining.length > 0 && this.getStatus().state === "on" && this.env.isOnline()) {
-        const batch = remaining.slice(0, MAX_BATCH_SIZE);
+      while (this.getStatus().state === "on" && this.env.isOnline()) {
+        const items = readQueuedItems(this.env.storage);
+        if (items.length === 0) break;
+        const batch = sliceNextBatch(items);
+        if (batch.length === 0) break;
+        const batchIds = new Set(batch.map((item) => item.id));
+
         const outcome = await sendViaFetch({
           url: status.url,
-          records: batch,
+          records: batch.map((item) => item.record),
           fetchFn: this.env.fetchFn,
         });
-        if (outcome === "retry") {
+
+        // If user opted out while request was in flight, ensure queue stays cleared.
+        if (this.getStatus().state !== "on") {
+          clearQueuedRecords(this.env.storage);
           break;
         }
-        remaining = remaining.slice(batch.length);
-        writeQueuedRecords(this.env.storage, remaining);
+
+        if (outcome === "retry") {
+          recordQueuedFailures(this.env.storage, batchIds);
+          break;
+        }
+
+        removeQueuedByIds(this.env.storage, batchIds);
         if (outcome === "sent") {
-          for (const rec of batch) {
-            this.appendLog(rec, "sent");
+          for (const item of batch) {
+            this.appendLog(item.record, "sent");
           }
         }
       }
@@ -331,6 +414,18 @@ export class UsageAnalytics {
       this.flushingQueue = false;
       this.emit();
     }
+  }
+
+  async flushQueue(): Promise<void> {
+    if (this.flushingQueue) return;
+    if (this.getStatus().state !== "on" || !this.env.isOnline()) return;
+    if (this.getQueuedCount() === 0) return;
+
+    if (this.env.withLock) {
+      await this.env.withLock(QUEUE_LOCK_NAME, () => this.runDrainLoop());
+      return;
+    }
+    await this.runDrainLoop();
   }
 
   recordView(view: unknown): void {
@@ -383,13 +478,18 @@ export class UsageAnalytics {
     }
   }
 
-  recordCompletedRun(run: RunRecord, runKind: RunUsageKind): void {
+  recordCompletedRun(
+    run: RunRecord,
+    runKind: RunUsageKind,
+    elapsedSecOverride?: number,
+  ): void {
     try {
       const record = summarizeCompletedRun(
         run,
         runKind,
         this.env.appVersion,
         this.env.engineVersion,
+        elapsedSecOverride,
       );
       void this.dispatch(record);
     } catch {
@@ -410,12 +510,12 @@ export class UsageAnalytics {
     }
   }
 
-  flushSession(options: { preferBeacon?: boolean } = {}): void {
+  flushSession(options: { preferUnload?: boolean; preferBeacon?: boolean } = {}): void {
     try {
       if (!this.session.dirty) return;
       const record = this.previewCurrentSession();
-      // Reset immediately so long-lived tabs don't double-report earlier activity.
-      this.session = createAccumulator(this.env.now());
+      // Reset accumulator immediately; if currently hidden, timer stays paused until visible again.
+      this.session = createAccumulator(this.env.now(), this.isDocumentVisible());
 
       const status = this.getStatus();
       if (status.state !== "on") {
@@ -429,22 +529,18 @@ export class UsageAnalytics {
         return;
       }
 
-      if (options.preferBeacon) {
-        const queued = readQueuedRecords(this.env.storage);
-        const batch = [...queued.slice(0, MAX_BATCH_SIZE - 1), record];
-        const sent = sendViaBeacon({
+      if (options.preferUnload || options.preferBeacon) {
+        // Never dequeue offline records on an unconfirmed unload send; send only this session record.
+        const sent = sendOnUnload({
           url: status.url,
-          records: batch,
+          record,
+          fetchFn: this.env.fetchFn,
           sendBeacon: this.env.sendBeacon,
         });
         if (sent) {
-          if (queued.length > 0) {
-            writeQueuedRecords(this.env.storage, queued.slice(batch.length - 1));
-          }
           this.appendLog(record, "sent");
           return;
         }
-        // Beacon refused or unavailable — save to queue so next load flushes it.
         enqueueRecords(this.env.storage, [record]);
         this.appendLog(record, "queued");
         return;
@@ -466,6 +562,21 @@ function getBrowserStorage(): PreferenceStorage | undefined {
   }
 }
 
+function createBrowserLockRunner(): QueueLockRunner | undefined {
+  if (
+    typeof navigator === "undefined" ||
+    !("locks" in navigator) ||
+    typeof navigator.locks?.request !== "function"
+  ) {
+    return undefined;
+  }
+  return async <T>(name: string, fn: () => Promise<T>): Promise<T | undefined> =>
+    navigator.locks.request(name, { ifAvailable: true }, async (lock) => {
+      if (!lock) return undefined;
+      return fn();
+    });
+}
+
 function createBrowserEnvironment(): UsageEnvironment {
   return {
     destinationUrl: import.meta.env.VITE_ANALYTICS_URL,
@@ -477,10 +588,15 @@ function createBrowserEnvironment(): UsageEnvironment {
       const nav = navigator as Navigator & { globalPrivacyControl?: unknown };
       return {
         globalPrivacyControl: nav.globalPrivacyControl,
-        doNotTrack: nav.doNotTrack ?? (typeof window !== "undefined" ? (window as Window & { doNotTrack?: unknown }).doNotTrack : undefined),
+        doNotTrack:
+          nav.doNotTrack ??
+          (typeof window !== "undefined"
+            ? (window as Window & { doNotTrack?: unknown }).doNotTrack
+            : undefined),
       };
     },
     isOnline: () => (typeof navigator !== "undefined" ? navigator.onLine : true),
+    isVisible: () => (typeof document !== "undefined" ? document.visibilityState !== "hidden" : true),
     isStandalone: () => isStandalonePwa(),
     now: () => Date.now(),
     sendBeacon:
@@ -488,11 +604,19 @@ function createBrowserEnvironment(): UsageEnvironment {
         ? navigator.sendBeacon.bind(navigator)
         : undefined,
     fetchFn: typeof fetch === "function" ? fetch.bind(globalThis) : undefined,
+    withLock: createBrowserLockRunner(),
     addListener: (target, event, handler) => {
-      const obj = target === "window" ? (typeof window !== "undefined" ? window : null) : (typeof document !== "undefined" ? document : null);
+      const obj =
+        target === "window"
+          ? typeof window !== "undefined"
+            ? window
+            : null
+          : typeof document !== "undefined"
+            ? document
+            : null;
       if (!obj) return () => {};
-      obj.addEventListener(event, handler);
-      return () => obj.removeEventListener(event, handler);
+      obj.addEventListener(event, handler as EventListener);
+      return () => obj.removeEventListener(event, handler as EventListener);
     },
   };
 }
@@ -527,6 +651,7 @@ export function useUsageNotice(): {
 
 export function useUsageTransparency(): {
   status: UsageStatus;
+  online: boolean;
   entries: readonly TransparencyEntry[];
   queuedCount: number;
   queuedRecords: readonly UsageRecord[];
@@ -540,6 +665,7 @@ export function useUsageTransparency(): {
   }, []);
   return {
     status: usageAnalytics.getStatus(),
+    online: typeof navigator !== "undefined" ? navigator.onLine : true,
     entries: usageAnalytics.getTransparencyLog(),
     queuedCount: usageAnalytics.getQueuedCount(),
     queuedRecords: usageAnalytics.getQueuedRecords(),

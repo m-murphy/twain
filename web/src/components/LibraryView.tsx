@@ -300,6 +300,7 @@ export function LibraryView({
             {(usageStatus.state === "on" || usageStatus.reason === "opted-out") && (
               <button
                 type="button"
+                aria-pressed={usageStatus.state === "on"}
                 className="btn sm"
                 onClick={() => setUsageEnabled(usageStatus.state !== "on")}
               >
