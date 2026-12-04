@@ -1,0 +1,117 @@
+/* Shared export dialogs (presigned PUT, S3 prefix). */
+.xd-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 8vh 16px 16px;
+  background: rgba(15, 23, 42, 0.32);
+  overflow-y: auto;
+}
+.xd-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: 84vh;
+  border: 1px solid var(--bd);
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+  color: var(--fg);
+  box-shadow: var(--shadow-lg);
+  outline: none;
+}
+.xd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--bd);
+}
+.xd-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+.xd-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  overflow-y: auto;
+  min-height: 0;
+  font-size: 12.5px;
+}
+.xd-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--bd);
+}
+.xd-foot .xd-foot-note {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.xd-list {
+  border: 1px solid var(--bd);
+  border-radius: var(--r-sm);
+  max-height: 300px;
+  overflow-y: auto;
+}
+.xd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--bd);
+  font-size: 12px;
+}
+.xd-row:last-child {
+  border-bottom: none;
+}
+.xd-row .xd-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+.xd-row .xd-meta {
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.xd-row.disabled {
+  color: var(--fg-3);
+}
+.xd-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.xd-notice {
+  font-size: 12px;
+}
+.xd-notice ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+.xd-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-sub);
+  overflow: hidden;
+}
+.xd-progress > div {
+  height: 100%;
+  background: var(--brand);
+  transition: width 0.2s ease;
+}

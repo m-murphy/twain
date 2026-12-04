@@ -1,3 +1,6 @@
+/** Prior demux throughput per worker: ~5.5 MiB compressed FASTQ/s (empirical WASM median on MADHatTeR). */
+export const DEMUX_PRIOR_BYTES_PER_SEC = 5.5 * 1024 * 1024;
+
 export type PipelinePhase = "demux" | "calibrate" | "call" | "contam" | "annotate" | "saving";
 
 export interface EtaSnapshot {
@@ -21,6 +24,7 @@ export class BatchEtaTracker {
   private readonly totalDemuxBytes: number;
   private readonly sampleCount: number;
   private readonly workerCount: number;
+  private readonly demuxWorkerCount: number;
   private readonly hasPriorDb: boolean;
   private readonly runContam: boolean;
   private readonly runAnnotate: boolean;
@@ -29,6 +33,8 @@ export class BatchEtaTracker {
   private demuxStartMs: number;
   private callStartMs: number | null = null;
   private demuxBytesDone = 0;
+  /** Bytes an earlier session already demuxed (a resume): done, but not part of this session's rate. */
+  private readonly baselineBytes: number;
   private demuxSamplesDone = 0;
   private evidenceBytesSoFar = 0;
   private totalEvidenceBytes: number | null = null;
@@ -39,19 +45,28 @@ export class BatchEtaTracker {
     totalDemuxBytes: number;
     sampleCount: number;
     workerCount: number;
+    /** Workers that can demux at once when downloads are capped below the pool; defaults to `workerCount`. */
+    demuxWorkerCount?: number;
     hasPriorDb: boolean;
     runContam: boolean;
     runAnnotate: boolean;
     nowMs?: number;
+    /** What earlier sessions finished, on a resume. Counted as done; this session's rate excludes it. */
+    alreadyDone?: { bytes: number; samples: number; evidenceBytes: number };
   }) {
     this.totalDemuxBytes = Math.max(1, opts.totalDemuxBytes);
     this.sampleCount = Math.max(1, opts.sampleCount);
     this.workerCount = Math.max(1, opts.workerCount);
+    this.demuxWorkerCount = Math.max(1, Math.min(this.workerCount, opts.demuxWorkerCount ?? this.workerCount));
     this.hasPriorDb = opts.hasPriorDb;
     this.runContam = opts.runContam;
     this.runAnnotate = opts.runAnnotate;
     this.startMs = opts.nowMs ?? performance.now();
     this.demuxStartMs = this.startMs;
+    this.baselineBytes = Math.min(this.totalDemuxBytes, Math.max(0, opts.alreadyDone?.bytes ?? 0));
+    this.demuxBytesDone = this.baselineBytes;
+    this.demuxSamplesDone = opts.alreadyDone?.samples ?? 0;
+    this.evidenceBytesSoFar = opts.alreadyDone?.evidenceBytes ?? 0;
   }
 
   /** Expected Pass-2 stage durations (seconds) based on measured WASM benchmarks. */
@@ -87,7 +102,7 @@ export class BatchEtaTracker {
   private smoothEta(rawSeconds: number, nowMs: number): number | null {
     const clamped = Math.max(0, rawSeconds);
     // Avoid flashing a noisy number in the very first 600ms
-    if (nowMs - this.startMs < 600 && this.demuxBytesDone < 2 * 1024 * 1024) {
+    if (nowMs - this.startMs < 600 && this.sessionBytes() < 2 * 1024 * 1024) {
       return null;
     }
     if (this.smoothedEta === null) {
@@ -97,6 +112,10 @@ export class BatchEtaTracker {
       this.smoothedEta = this.smoothedEta * 0.65 + clamped * 0.35;
     }
     return Math.ceil(this.smoothedEta);
+  }
+
+  private sessionBytes(): number {
+    return this.demuxBytesDone - this.baselineBytes;
   }
 
   private monoPercent(raw: number): number {
@@ -117,12 +136,11 @@ export class BatchEtaTracker {
     this.evidenceBytesSoFar = args.evidenceBytesSoFar;
 
     const elapsedS = Math.max(0.05, (now - this.demuxStartMs) / 1000);
-    // Prior throughput: ~5.5 MB compressed/s/worker (empirical WASM median on MADHatTeR)
-    const priorRateBps = 5.5 * 1024 * 1024 * this.workerCount;
+    const priorRateBps = DEMUX_PRIOR_BYTES_PER_SEC * this.demuxWorkerCount;
     // Bayesian blend: prior worth 6 MB * workers so tiny initial reads don't spike ETA
-    const priorBytes = 6 * 1024 * 1024 * this.workerCount;
+    const priorBytes = 6 * 1024 * 1024 * this.demuxWorkerCount;
     const priorTime = priorBytes / priorRateBps;
-    const effectiveRateBps = (this.demuxBytesDone + priorBytes) / (elapsedS + priorTime);
+    const effectiveRateBps = (this.sessionBytes() + priorBytes) / (elapsedS + priorTime);
 
     const remBytes = Math.max(0, this.totalDemuxBytes - this.demuxBytesDone);
     const remDemuxS = remBytes / Math.max(100_000, effectiveRateBps);
@@ -135,8 +153,8 @@ export class BatchEtaTracker {
 
     const rawPct = (doneS / totalEstS) * 98;
     const measuredMBps =
-      elapsedS >= 0.4 && this.demuxBytesDone > 0
-        ? this.demuxBytesDone / (1024 * 1024) / elapsedS
+      elapsedS >= 0.4 && this.sessionBytes() > 0
+        ? this.sessionBytes() / (1024 * 1024) / elapsedS
         : null;
 
     return {

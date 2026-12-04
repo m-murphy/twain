@@ -4,7 +4,8 @@ import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
 import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { defineResolver } from "../src/lib/remote/resolver";
-import type { FastqInput, GDriveRemoteFastq } from "../src/types";
+import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
+import type { EnaRemoteFastq, FastqInput, GDriveRemoteFastq } from "../src/types";
 
 const d = (name: string): GDriveRemoteFastq => ({ kind: "gdrive", fileId: name, name, size: 1 });
 type Item = { sample: string; inputs: FastqInput[] };
@@ -128,6 +129,8 @@ describe("dispatchWithResolvers", () => {
     expect(paused).not.toBeNull();
     expect(paused!.providerKind).toBe("gdrive");
     expect(paused!.message).toMatch(/Reconnect Google Drive/);
+    // What reconnecting must make readable: the paused sample's descriptors from that provider.
+    expect(paused!.descriptors).toEqual(items[2]!.inputs);
     expect(ran).toEqual(["A", "B"]); // nothing new dispatched
 
     // In-flight B still completes while paused.
@@ -246,6 +249,99 @@ describe("dispatchWithResolvers", () => {
     expect(signals.length).toBeGreaterThan(0);
     expect(signals.every((s) => s?.aborted)).toBe(true);
     expect(workerSignals.every((s) => s.aborted)).toBe(true);
+  });
+
+  it("soft stop dispatches nothing new, lets in-flight items finish, and returns the rest as not run", async () => {
+    const { registry } = fakeResolver();
+    const gates = new Map<string, ReturnType<typeof deferred>>();
+    const ran: string[] = [];
+    const items = ["A", "B", "C", "D", "E"].map(item);
+    for (const it of items) gates.set(it.sample, deferred());
+    const stop = new AbortController();
+    let settled = false;
+    const done = dispatchWithResolvers({
+      items,
+      concurrency: 2,
+      registry,
+      purpose: "download",
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        ran.push(it.sample);
+        await gates.get(it.sample)!.promise;
+        return it.sample;
+      },
+    }).finally(() => (settled = true));
+    await tick();
+    gates.get("A")!.resolve();
+    await tick();
+    await tick();
+    expect(ran).toEqual(["A", "B", "C"]);
+
+    stop.abort();
+    await tick();
+    expect(settled).toBe(false); // B and C still in flight
+    gates.get("B")!.resolve();
+    gates.get("C")!.resolve();
+    const results = await done;
+    expect(ran).toEqual(["A", "B", "C"]);
+    expect(results).toEqual([
+      { ok: true, value: "A" },
+      { ok: true, value: "B" },
+      { ok: true, value: "C" },
+      { ok: false, notRun: true },
+      { ok: false, notRun: true },
+    ]);
+  });
+
+  it("soft stop before the first dispatch runs nothing", async () => {
+    const { registry, log } = fakeResolver();
+    const stop = new AbortController();
+    stop.abort();
+    const results = await dispatchWithResolvers({
+      items: ["A", "B"].map(item),
+      concurrency: 2,
+      registry,
+      purpose: "download",
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => it.sample,
+    });
+    expect(results).toEqual([
+      { ok: false, notRun: true },
+      { ok: false, notRun: true },
+    ]);
+    expect(log).toEqual([]);
+  });
+
+  it("soft stop during a credential pause returns instead of waiting for resume()", async () => {
+    const { registry, state } = fakeResolver();
+    const stop = new AbortController();
+    const pauseEvents: Array<PausedState | null> = [];
+    const done = dispatchWithResolvers({
+      items: ["A", "B", "C"].map(item),
+      concurrency: 1,
+      registry,
+      purpose: "download",
+      stopSignal: stop.signal,
+      onPause: (p) => pauseEvents.push(p),
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        state.mode = "gesture";
+        return it.sample;
+      },
+    });
+    await tick();
+    await tick();
+    expect(pauseEvents.at(-1)).not.toBeNull();
+    stop.abort();
+    const results = await done;
+    expect(results).toEqual([
+      { ok: true, value: "A" },
+      { ok: false, notRun: true },
+      { ok: false, notRun: true },
+    ]);
+    expect(pauseEvents.at(-1)).toBeNull();
   });
 
   it("reports an unregistered kind by naming the missing resolver", async () => {
@@ -374,3 +470,156 @@ describe("dispatchWithResolvers: resolver failures", () => {
   });
 });
 
+describe("dispatchWithResolvers: per-origin concurrency cap", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const enaMate = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 10,
+  });
+  const enaItem = (acc: string): Item => ({ sample: acc, inputs: [enaMate(acc, 1), enaMate(acc, 2)] });
+  const local = (s: string): Item => ({
+    sample: s,
+    inputs: [new File(["x"], `${s}_R1.fq.gz`), new File(["x"], `${s}_R2.fq.gz`)],
+  });
+  const registry = buildResolverRegistry([createEnaResolver()]);
+  const accs = Array.from({ length: 8 }, (_, i) => `SRR10000${i}`);
+
+  /** Runs every item through a worker that holds each sample for a few ticks, tracking peaks. */
+  async function peaks(items: Item[], extra: { concurrency: number; originLimits?: Record<string, number> }) {
+    let ena = 0;
+    let all = 0;
+    const peak = { ena: 0, all: 0 };
+    const results = await dispatchWithResolvers({
+      items,
+      registry,
+      purpose: "download",
+      ...extra,
+      inputsOf: (it) => it.inputs,
+      run: async (it, ctx) => {
+        const isEna = ctx.inputs.some((x) => !(x instanceof File) && x.url.startsWith(ENA));
+        all += 1;
+        if (isEna) ena += 1;
+        peak.all = Math.max(peak.all, all);
+        peak.ena = Math.max(peak.ena, ena);
+        for (let i = 0; i < 3; i++) await tick();
+        all -= 1;
+        if (isEna) ena -= 1;
+        return it.sample;
+      },
+    });
+    return { results, peak };
+  }
+
+  it("keeps at most `limit` samples from a capped origin in flight, and completes them all", async () => {
+    const { results, peak } = await peaks(accs.map(enaItem), { concurrency: 6, originLimits: { [ENA]: 3 } });
+    expect(results.map((r) => (r.ok ? r.value : null))).toEqual(accs);
+    expect(peak.ena).toBe(3);
+  });
+
+  it("is unlimited by default", async () => {
+    const { peak } = await peaks(accs.map(enaItem), { concurrency: 6 });
+    expect(peak.ena).toBe(6);
+  });
+
+  it("doesn't cap local inputs or other origins", async () => {
+    const items = [...accs.slice(0, 4).map(enaItem), local("L1"), local("L2"), local("L3")];
+    const { results, peak } = await peaks(items, { concurrency: 6, originLimits: { [ENA]: 2 } });
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(peak.ena).toBe(2);
+    expect(peak.all).toBeGreaterThan(2);
+  });
+
+  it("rejects with AbortError when cancelled while a slot waits for its origin", async () => {
+    const ac = new AbortController();
+    const gate = deferred();
+    const run = dispatchWithResolvers({
+      items: accs.slice(0, 3).map(enaItem),
+      concurrency: 3,
+      registry,
+      purpose: "download",
+      originLimits: { [ENA]: 1 },
+      signal: ac.signal,
+      inputsOf: (it) => it.inputs,
+      run: async () => {
+        await gate.promise;
+        return 1;
+      },
+    });
+    await tick();
+    ac.abort();
+    gate.resolve();
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("Pause wakes slots parked on a full origin: they start nothing and their items come back notRun", async () => {
+    const stop = new AbortController();
+    const gates = new Map(accs.map((a) => [a, deferred()]));
+    const started: string[] = [];
+    let settled = false;
+    const run = dispatchWithResolvers({
+      items: accs.map(enaItem),
+      concurrency: 8,
+      registry,
+      purpose: "download",
+      originLimits: { [ENA]: 2 },
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        started.push(it.sample);
+        await gates.get(it.sample)!.promise;
+        return it.sample;
+      },
+    }).finally(() => (settled = true));
+    for (let i = 0; i < 5; i++) await tick();
+    // Two in flight, six slots parked in the origin limiter.
+    expect(started).toEqual(accs.slice(0, 2));
+
+    stop.abort();
+    for (let i = 0; i < 5; i++) await tick();
+    // Freeing the origin after Pause doesn't let a parked slot start a download.
+    gates.get(accs[0]!)!.resolve();
+    for (let i = 0; i < 5; i++) await tick();
+    expect(started).toEqual(accs.slice(0, 2));
+    expect(settled).toBe(false); // still waiting on the second in-flight sample
+    gates.get(accs[1]!)!.resolve();
+    const results = await run;
+    expect(started).toEqual(accs.slice(0, 2));
+    expect(results.slice(0, 2)).toEqual([
+      { ok: true, value: accs[0] },
+      { ok: true, value: accs[1] },
+    ]);
+    expect(results.slice(2)).toEqual(Array(6).fill({ ok: false, notRun: true }));
+  });
+
+  it("Pause settles as soon as in-flight work ends, without draining parked slots one by one", async () => {
+    const stop = new AbortController();
+    const gate = deferred();
+    const started: string[] = [];
+    const run = dispatchWithResolvers({
+      items: accs.map(enaItem),
+      concurrency: 8,
+      registry,
+      purpose: "download",
+      originLimits: { [ENA]: 3 },
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        started.push(it.sample);
+        await gate.promise;
+        return it.sample;
+      },
+    });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(started).toHaveLength(3);
+    stop.abort();
+    gate.resolve();
+    const results = await run;
+    expect(started).toHaveLength(3);
+    expect(results.filter((r) => r.ok)).toHaveLength(3);
+    expect(results.filter((r) => !r.ok && r.notRun)).toHaveLength(5);
+  });
+});

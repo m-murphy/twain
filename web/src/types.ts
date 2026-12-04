@@ -362,7 +362,7 @@ export interface RunRecord {
   /** Final snapshot of the live telemetry dashboard, preserved so the Dashboard tab stays available after completion. */
   telemetry?: LiveRunTelemetry;
   /** Samples left out because their remote FASTQs couldn't be fetched (sanitised messages). */
-  failedSamples?: { sample: string; error: string }[];
+  failedSamples?: { sample: string; error: string; retryable?: boolean }[];
   /** Receipts of exports to destinations, oldest first. Absent on runs never exported. */
   exports?: ExportReceipt[];
   /** Set when this run was reconstructed from another device's `twain_run.json`. */
@@ -440,6 +440,8 @@ export interface LiveSampleTelemetry {
   mergeRate?: number;
   lociWithReads?: number;
   chemistry?: "2-colour" | "4-colour";
+  /** Where the chemistry came from, e.g. "ENA instrument_model: Illumina NextSeq 500". */
+  chemistrySource?: string;
   lociCalled?: number;
   totalCalls?: number;
   minorCalls?: number;
@@ -504,6 +506,8 @@ export interface ActiveRunProgress {
   activeWorkers: number;
   peakWasmBytes: number;
   telemetry?: LiveRunTelemetry;
+  /** Set on a run resumed from a checkpoint: samples already done when it resumed, of all samples. */
+  resumed?: { completed: number; total: number };
 }
 
 /** Provider kinds a remote FASTQ descriptor can name. Every kind is declared up front so provider
@@ -581,7 +585,8 @@ export type FastqInput = File | RemoteFastqFile;
 
 const REMOTE_KIND_SET: ReadonlySet<string> = new Set(REMOTE_FASTQ_KINDS);
 
-export function isRemoteFastq(input: FastqInput): input is RemoteFastqFile {
+/** True for a remote descriptor; false for a local `File` (or a stored local fingerprint). */
+export function isRemoteFastq(input: unknown): input is RemoteFastqFile {
   if (typeof File !== "undefined" && input instanceof File) return false;
   return (
     typeof input === "object" &&
@@ -621,6 +626,10 @@ export interface MatchedFastqPair {
 
 export interface QueuedRunSummary {
   queueId: string;
+  /** The queued checkpoint's run ID (its resume card's route). */
+  runId?: string;
+  /** It waits for the user on its resume card; the runs behind it go first. */
+  needsInput?: boolean;
   kind: "new-run" | "recall";
   runName: string;
   sampleCount: number;

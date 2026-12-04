@@ -7,6 +7,7 @@ import type { InputSourceRecord, RemoteFastqFile, RemoteFastqKind } from "../../
 import type { FetchPlan } from "./fetchPlan";
 import type {
   AnyRemoteFetchResolver,
+  InputSourceCitation,
   InputSourceFields,
   InputSourceLink,
   RemoteFetchResolver,
@@ -25,6 +26,8 @@ export interface ResolverRegistry {
   toInputSource(descriptor: RemoteFastqFile): InputSourceFields;
   /** Links from the record's provider plug-in, or `[]` when it has none (or the record is local). */
   presentInputSource(record: InputSourceRecord): InputSourceLink[];
+  /** One citation per provider whose plug-in offers one, in first-seen provider order. */
+  citeInputSources(records: readonly InputSourceRecord[]): Array<InputSourceCitation & { provider: RemoteFastqKind }>;
 }
 
 export function buildResolverRegistry(resolvers: readonly AnyRemoteFetchResolver[]): ResolverRegistry {
@@ -47,6 +50,17 @@ export function buildResolverRegistry(resolvers: readonly AnyRemoteFetchResolver
     resolve: (descriptor, ctx) => get(descriptor.kind).resolve(descriptor, ctx),
     toInputSource: (descriptor) => get(descriptor.kind).toInputSource(descriptor),
     presentInputSource: (record) => byKind.get(record.provider)?.presentInputSource?.(record) ?? [],
+    citeInputSources(records) {
+      const byProvider = new Map<RemoteFastqKind, InputSourceRecord[]>();
+      for (const r of records) {
+        if (r.provider === "local") continue;
+        byProvider.set(r.provider, [...(byProvider.get(r.provider) ?? []), r]);
+      }
+      return [...byProvider].flatMap(([provider, list]) => {
+        const citation = byKind.get(provider)?.citeInputSources?.(list);
+        return citation ? [{ provider, ...citation }] : [];
+      });
+    },
     async refreshBeforeDispatch(descriptors, ctx) {
       const groups = new Map<RemoteFastqKind, RemoteFastqFile[]>();
       for (const d of descriptors) {

@@ -118,7 +118,11 @@ function newRun(): Promise<RunRecord> {
   const pair: MatchedFastqPair = {
     sample: "S1", r1: f("S1_R1.fastq.gz"), r2: f("S1_R2.fastq.gz"), totalBytes: 6, detectedRole: "sample",
   };
-  return executeNewRun({ runName: "R", pairs: [pair], panel, prior: null, sampleMeta: {}, options, onProgress: () => {} });
+  return executeNewRun({ runId: "run_r", runName: "R", pairs: [pair], panel, prior: null, sampleMeta: {}, options, onProgress: () => {} })
+    .then((outcome) => {
+      if (outcome.status !== "completed") throw new Error(`run ended ${outcome.status}`);
+      return outcome.record;
+    });
 }
 
 const savedSummary = (record: RunRecord) =>

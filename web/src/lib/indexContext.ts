@@ -11,6 +11,10 @@ export interface SampleIndexInfo {
   sharesI7With: string[];
   /** Other samples with the same i5 sequence (as written, never reverse-complemented). */
   sharesI5With: string[];
+  /** The library (sheet sample ID, else the sample ID): lane splits of one library share it. */
+  library?: string;
+  /** The flowcell or sequencing run, when known. */
+  runKey?: string;
 }
 
 /**
@@ -35,50 +39,90 @@ function normalizeIndex(seq: string | undefined): string | undefined {
   return s ? s : undefined;
 }
 
-function groupBy(entries: [string, string | undefined][]): Map<string, string[]> {
-  const groups = new Map<string, string[]>();
-  for (const [sample, seq] of entries) {
+interface IndexedSample {
+  sample: string;
+  /** The library: the sheet's own sample ID, shared by the lane splits of one library. */
+  library: string;
+  /** The flowcell or sequencing run, when known; samples on different runs never share an index. */
+  runKey?: string;
+  i7?: string;
+  i5?: string;
+}
+
+/**
+ * The run bucket index sharing is compared within. A sample whose flowcell is unknown is only
+ * compared with other unknown-flowcell samples (never with one on a known flowcell), so a run with
+ * no flowcell information compares every sample. `groupBy`/`partners` and `sharedIndexBetween`
+ * both use this, so the partner lists and the pairwise check always agree.
+ */
+const runBucket = (r: { runKey?: string }): string => r.runKey ?? "";
+
+/** Index sequence -> samples, within one run bucket (see `runBucket`). */
+function groupBy(entries: IndexedSample[], seqOf: (r: IndexedSample) => string | undefined): Map<string, IndexedSample[]> {
+  const groups = new Map<string, IndexedSample[]>();
+  for (const r of entries) {
+    const seq = seqOf(r);
     if (!seq) continue;
-    const g = groups.get(seq);
-    if (g) g.push(sample);
-    else groups.set(seq, [sample]);
+    const key = `${runBucket(r)}\u0000${seq}`;
+    const g = groups.get(key);
+    if (g) g.push(r);
+    else groups.set(key, [r]);
   }
   return groups;
 }
 
-function partners(groups: Map<string, string[]>, seq: string | undefined, self: string): string[] {
+/** Other libraries on the same run with the same index (lane splits of one library aren't partners). */
+function partners(groups: Map<string, IndexedSample[]>, seq: string | undefined, self: IndexedSample): string[] {
   if (!seq) return [];
-  return (groups.get(seq) ?? []).filter((s) => s !== self).sort(naturalCompare);
+  return (groups.get(`${runBucket(self)}\u0000${seq}`) ?? [])
+    .filter((r) => r.library !== self.library)
+    .map((r) => r.sample)
+    .sort(naturalCompare);
 }
 
 /**
  * Builds per-sample shared-i7/shared-i5 partners and run-level counts from `sampleMeta`.
- * Sequences are compared exactly after trimming and uppercasing.
+ * Sequences are compared exactly after trimming and uppercasing. Samples with the same sheet sample
+ * ID (one library split across lanes, `_L001`..`_L004`) never count as sharing an index, and when
+ * `runOf` names a sample's flowcell or sequencing run, only samples on the same run are compared.
  */
 export function buildIndexContext(
-  sampleMeta: Record<string, SampleMeta> | undefined
+  sampleMeta: Record<string, SampleMeta> | undefined,
+  runOf: (sample: string) => string | null | undefined = () => undefined
 ): IndexContext {
-  const indexed = Object.entries(sampleMeta ?? {})
-    .map(([sample, m]) => ({ sample, m, i7: normalizeIndex(m.i7), i5: normalizeIndex(m.i5) }))
+  const indexed: Array<IndexedSample & { m: SampleMeta }> = Object.entries(sampleMeta ?? {})
+    .map(([sample, m]) => {
+      const runKey = runOf(sample) ?? undefined;
+      return {
+        sample,
+        m,
+        library: m.sheetSampleId?.trim() || sample,
+        ...(runKey ? { runKey } : {}),
+        i7: normalizeIndex(m.i7),
+        i5: normalizeIndex(m.i5),
+      };
+    })
     .filter((r) => r.i7 || r.i5);
 
-  const byI7 = groupBy(indexed.map((r) => [r.sample, r.i7]));
-  const byI5 = groupBy(indexed.map((r) => [r.sample, r.i5]));
+  const byI7 = groupBy(indexed, (r) => r.i7);
+  const byI5 = groupBy(indexed, (r) => r.i5);
 
   const samples = new Map<string, SampleIndexInfo>();
-  for (const { sample, m, i7, i5 } of indexed) {
-    samples.set(sample, {
-      i7,
-      i5,
-      i7Id: m.i7Id,
-      i5Id: m.i5Id,
-      sharesI7With: partners(byI7, i7, sample),
-      sharesI5With: partners(byI5, i5, sample),
+  for (const r of indexed) {
+    samples.set(r.sample, {
+      i7: r.i7,
+      i5: r.i5,
+      i7Id: r.m.i7Id,
+      i5Id: r.m.i5Id,
+      sharesI7With: partners(byI7, r.i7, r),
+      sharesI5With: partners(byI5, r.i5, r),
+      library: r.library,
+      ...(r.runKey ? { runKey: r.runKey } : {}),
     });
   }
 
-  const countShared = (groups: Map<string, string[]>) =>
-    [...groups.values()].filter((g) => g.length > 1).length;
+  const countShared = (groups: Map<string, IndexedSample[]>) =>
+    [...groups.values()].filter((g) => new Set(g.map((r) => r.library)).size > 1).length;
   const sharedI7Groups = countShared(byI7);
   const sharedI5Groups = countShared(byI5);
   const hasIndexes = indexed.length > 0;
@@ -96,6 +140,14 @@ export function buildIndexContext(
   };
 }
 
+/** A run record's per-sample flowcell (else sequencing run), for `buildIndexContext`'s `runOf`. */
+export function flowcellOf(
+  demuxSummaries: ReadonlyArray<{ sample: string; flowcell_id?: string | null; sequencing_run?: string | null }> | undefined
+): (sample: string) => string | undefined {
+  const bySample = new Map((demuxSummaries ?? []).map((d) => [d.sample, d.flowcell_id || d.sequencing_run || undefined]));
+  return (sample) => bySample.get(sample);
+}
+
 /** Index sequences two samples have in common. */
 export interface SharedIndex {
   i7?: string;
@@ -111,6 +163,9 @@ export function sharedIndexBetween(ctx: IndexContext, a: string, b: string): Sha
   const ia = ctx.samples.get(a);
   const ib = ctx.samples.get(b);
   if (!ia || !ib) return null;
+  // One library on several lanes, or two different run buckets: neither is index sharing.
+  if (ia.library !== undefined && ia.library === ib.library) return null;
+  if (runBucket(ia) !== runBucket(ib)) return null;
   const shared: SharedIndex = {};
   if (ia.i7 && ia.i7 === ib.i7) shared.i7 = ia.i7;
   if (ia.i5 && ia.i5 === ib.i5) shared.i5 = ia.i5;

@@ -67,6 +67,8 @@ interface SampleInspectorProps {
   inputSourceLinks?: InputSourceLink[];
   /** i7/i5 and shared-index partners from the sample sheet; omitted when the sample has no index. */
   indexInfo?: SampleIndexInfo;
+  /** Where this sample's chemistry came from, e.g. "ENA instrument_model: Illumina NextSeq 500". */
+  chemistrySource?: string;
   /** Compact resistance card; omitted when the run has no resistance markers. */
   resistance?: SampleResistanceSummary | "loading";
   /** `Open in Resistance ›`: the matrix with this sample selected. */
@@ -78,6 +80,7 @@ export function SampleInspector({
   inputSource,
   inputSourceLinks = [],
   indexInfo,
+  chemistrySource,
   calls,
   loadingCalls,
   contamSources = [],
@@ -368,6 +371,13 @@ export function SampleInspector({
 
         {indexInfo && (
           <SampleIndexNote info={indexInfo} displayMap={displayMap} onInspectSample={onInspectSample} />
+        )}
+
+        {sample.chemistry && (
+          <div className="inspector-note" aria-label="Chemistry">
+            Chemistry: <strong>{sample.chemistry}</strong>
+            {chemistrySource ? ` · ${chemistrySource}` : ""}
+          </div>
         )}
 
         {inputSource && (

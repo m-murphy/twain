@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Download, HardDrive, Info, Layers, RefreshCw, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { CloudDownload, Download, HardDrive, Info, Layers, RefreshCw, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { usageAnalytics, useUsageTransparency } from "../analytics";
 import { canRunBeUsedAsPrior } from "../engine/runner";
 import { formatBytes, formatRelativeTime, triggerDownload } from "../lib/format";
@@ -36,6 +36,8 @@ interface LibraryViewProps {
   onSweepOrphans: () => Promise<void>;
   onRequestPersist: () => Promise<void>;
   onClearAllData: () => Promise<void>;
+  /** Opens "Import run from Google Drive…"; absent when Google isn't configured for this build. */
+  onImportFromDrive?: () => void;
   onOpenPrivacy: () => void;
 }
 
@@ -59,6 +61,7 @@ export function LibraryView({
   onSweepOrphans,
   onRequestPersist,
   onClearAllData,
+  onImportFromDrive,
   onOpenPrivacy,
 }: LibraryViewProps) {
   const priorRef = useRef<HTMLInputElement>(null);
@@ -333,15 +336,32 @@ export function LibraryView({
               {storage.persisted ? "Persistent" : "Standard"}
             </span>
           </div>
-          <span style={{ fontFamily: "var(--f-mono)", fontSize: 12.5, fontWeight: 600 }}>
-            {formatBytes(storage.twainTotalBytes)} used by twain
-            {storage.quotaBytes > 0 ? (
-              <span style={{ fontWeight: 400, color: "var(--fg-2)" }}>
-                {" "}
-                · {formatBytes(storage.quotaBytes)} available
-              </span>
-            ) : null}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontFamily: "var(--f-mono)", fontSize: 12.5, fontWeight: 600 }}>
+              {formatBytes(storage.twainTotalBytes)} used by twain
+              {storage.quotaBytes > 0 ? (
+                <span style={{ fontWeight: 400, color: "var(--fg-2)" }}>
+                  {" "}
+                  · {formatBytes(storage.quotaBytes)} available
+                </span>
+              ) : null}
+            </span>
+            {onImportFromDrive && (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy}
+                title={
+                  busy
+                    ? "Wait for the active run to finish before importing"
+                    : "Add a run exported with “Save to Google Drive…” on another device"
+                }
+                onClick={onImportFromDrive}
+              >
+                <CloudDownload size={13} /> Import run from Google Drive…
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Breakdown bar */}
@@ -369,6 +389,12 @@ export function LibraryView({
                     title={`Saved prior DBs: ${formatBytes(storage.priorsBytes)}`}
                   />
                 )}
+                {storage.checkpointBytes > 0 && (
+                  <div
+                    style={{ width: `${(storage.checkpointBytes / barTotal) * 100}%`, background: "var(--fg-3)" }}
+                    title={`Paused & interrupted runs: ${formatBytes(storage.checkpointBytes)}`}
+                  />
+                )}
                 {storage.orphanedBytes > 0 && (
                   <div
                     style={{ width: `${(storage.orphanedBytes / barTotal) * 100}%`, background: "var(--err)" }}
@@ -391,6 +417,12 @@ export function LibraryView({
               <span className="fl-dot" style={{ background: "var(--warn)" }} />
               Prior DBs {formatBytes(storage.priorsBytes)}
             </span>
+            {storage.checkpointBytes > 0 && (
+              <span className="fl-item">
+                <span className="fl-dot" style={{ background: "var(--fg-3)" }} />
+                Paused &amp; interrupted runs {formatBytes(storage.checkpointBytes)}
+              </span>
+            )}
             {storage.orphanedBytes > 0 && (
               <span className="fl-item">
                 <span className="fl-dot" style={{ background: "var(--err)" }} />

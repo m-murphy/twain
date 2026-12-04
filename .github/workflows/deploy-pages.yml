@@ -80,6 +80,10 @@ jobs:
       - name: Build twain PWA
         run: pnpm --dir web build
         env:
+          # Google Drive / Sheets integration. Leave any unset to ship without Google features.
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_GOOGLE_API_KEY: ${{ vars.VITE_GOOGLE_API_KEY }}
+          VITE_GOOGLE_PROJECT_NUMBER: ${{ vars.VITE_GOOGLE_PROJECT_NUMBER }}
           VITE_ANALYTICS_URL: ${{ vars.VITE_ANALYTICS_URL }}
 
       - name: Deploy usage telemetry worker

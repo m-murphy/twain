@@ -3,6 +3,7 @@ import {
   DEFAULT_RUN_VIEW,
   appStateEquals,
   parseAppLocation,
+  routeEquals,
   serializeAppHash,
   tabSwitchPatch,
   type AppUrlState,
@@ -77,6 +78,45 @@ describe("URL hash & history state routing", () => {
     const plotHash = serializeAppHash(withPlot);
     const parsedPlot = parseAppLocation(plotHash, null);
     expect(appStateEquals(parsedPlot.state, withPlot)).toBe(true);
+  });
+});
+
+describe("New Run deep-link params", () => {
+  it("keeps New Run query params through parse and serialise", () => {
+    const hash = "#/new?source=ena&acc=PRJNA1252738&runs=SRR33216419+SRR33216516";
+    const parsed = parseAppLocation(hash, null);
+    expect(parsed.hasExplicitHash).toBe(true);
+    expect(parsed.state.route).toEqual({
+      kind: "new-run",
+      params: { source: "ena", acc: "PRJNA1252738", runs: "SRR33216419 SRR33216516" },
+    });
+    expect(serializeAppHash(parsed.state)).toBe(hash);
+  });
+
+  it("serialises a bare New Run route without a query", () => {
+    expect(serializeAppHash({ route: { kind: "new-run" }, runView: { ...DEFAULT_RUN_VIEW } })).toBe("#/new");
+    expect(parseAppLocation("#/new", null).state.route).toEqual({ kind: "new-run" });
+  });
+
+  it("treats New Run routes with different params as different states", () => {
+    const plain = parseAppLocation("#/new", null).state;
+    const linked = parseAppLocation("#/new?source=ena&acc=SRR33216419", null).state;
+    const other = parseAppLocation("#/new?source=ena&acc=SRR33216516", null).state;
+    expect(appStateEquals(plain, linked)).toBe(false);
+    expect(appStateEquals(linked, other)).toBe(false);
+    expect(appStateEquals(linked, parseAppLocation("#/new?acc=SRR33216419&source=ena", null).state)).toBe(true);
+  });
+});
+
+describe("checkpoint route", () => {
+  it("round-trips a paused or interrupted run's resume card", () => {
+    const state = { route: { kind: "checkpoint" as const, runId: "run_1 x" }, runView: { ...DEFAULT_RUN_VIEW } };
+    const hash = serializeAppHash(state);
+    expect(hash).toBe("#/checkpoint/run_1%20x");
+    const parsed = parseAppLocation(hash, null);
+    expect(parsed.state.route).toEqual({ kind: "checkpoint", runId: "run_1 x" });
+    expect(appStateEquals(parsed.state, state)).toBe(true);
+    expect(routeEquals({ kind: "checkpoint", runId: "a" }, { kind: "checkpoint", runId: "b" })).toBe(false);
   });
 });
 

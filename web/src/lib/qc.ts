@@ -15,6 +15,7 @@ import type {
   QcVerdictReason,
   RerunAction,
   RunQcSummary,
+  RunRecord,
   SampleMeta,
   SampleQcRow,
   SpeciesMarkerHit,
@@ -376,6 +377,21 @@ export function extractCallsForSample(callsTsv: string, targetSample: string): P
     });
   }
   return out;
+}
+
+/**
+ * Re-evaluates each run's QC under `thresholds`. A run whose stored record can't be evaluated
+ * (corrupt or partial) is returned unchanged, so one bad record never takes down the app shell.
+ */
+export function reapplyRunsQc(runs: readonly RunRecord[], thresholds?: Partial<QcThresholds> | null): RunRecord[] {
+  return runs.map((r) => {
+    try {
+      return { ...r, qc: reapplyQcThresholds(r.qc, thresholds, r.sampleMeta, r.options.negativePatterns) };
+    } catch (err) {
+      console.warn(`Couldn't re-evaluate QC for run ${r.id}; showing its stored QC.`, err);
+      return r;
+    }
+  });
 }
 
 /**

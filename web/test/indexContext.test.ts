@@ -27,6 +27,7 @@ describe("buildIndexContext", () => {
       i5Id: "D501",
       sharesI7With: [],
       sharesI5With: [],
+      library: "S1",
     });
   });
 
@@ -132,5 +133,82 @@ describe("indexExportCells", () => {
 
   it("gives empty cells for runs or samples without indexes", () => {
     expect(indexExportCells(buildIndexContext(undefined), "S1")).toEqual(["", "", "", ""]);
+  });
+});
+
+describe("lane-split libraries and multiple flowcells", () => {
+  // NovaSeq/NextSeq lane splits: one sheet row, one FASTQ pair per lane, all with the same indexes.
+  const lanes = (lib: string, i7: string, i5: string, sheetSampleId = lib): SampleMeta[] =>
+    [1, 2, 3, 4].map((l) => ({ sample: `${lib}_L00${l}`, sheetSampleId, i7, i5 }));
+
+  it("never flags the lanes of one library as sharing an index, and keeps unique dual indexing", () => {
+    const ctx = buildIndexContext(
+      meta([...lanes("Lib1", "ATTACTCG", "TATAGCCT"), ...lanes("Lib2", "TCCGGAGA", "ATAGAGGC")])
+    );
+    expect(ctx.sharedI7Groups).toBe(0);
+    expect(ctx.sharedI5Groups).toBe(0);
+    expect(ctx.uniqueDualIndexed).toBe(true);
+    expect(ctx.samples.get("Lib1_L001")).toMatchObject({ sharesI7With: [], sharesI5With: [] });
+    expect(sharedIndexBetween(ctx, "Lib1_L001", "Lib1_L003")).toBeNull();
+  });
+
+  it("still flags two different libraries with the same index, naming each lane", () => {
+    const ctx = buildIndexContext(
+      meta([...lanes("Lib1", "ATTACTCG", "TATAGCCT"), ...lanes("Lib2", "ATTACTCG", "ATAGAGGC")])
+    );
+    expect(ctx.sharedI7Groups).toBe(1);
+    expect(ctx.uniqueDualIndexed).toBe(false);
+    expect(ctx.samples.get("Lib1_L001")!.sharesI7With).toEqual(["Lib2_L001", "Lib2_L002", "Lib2_L003", "Lib2_L004"]);
+    expect(sharedIndexBetween(ctx, "Lib1_L001", "Lib2_L002")).toEqual({ i7: "ATTACTCG" });
+  });
+
+  it("compares samples only within their flowcell when it's known", () => {
+    const m = meta([
+      { sample: "A_S1", i7: "ATTACTCG", i5: "TATAGCCT" },
+      { sample: "B_S1", i7: "ATTACTCG", i5: "TATAGCCT" },
+      { sample: "A_S2", i7: "TCCGGAGA", i5: "ATAGAGGC" },
+      { sample: "A_S3", i7: "TCCGGAGA", i5: "GGCTCTGA" },
+    ]);
+    const flowcell = (s: string) => (s.startsWith("A_") ? "HFLOWA" : "HFLOWB");
+    const ctx = buildIndexContext(m, flowcell);
+    expect(ctx.samples.get("A_S1")!.sharesI7With).toEqual([]);
+    expect(sharedIndexBetween(ctx, "A_S1", "B_S1")).toBeNull();
+    // Same flowcell, same i7: still flagged.
+    expect(ctx.samples.get("A_S2")!.sharesI7With).toEqual(["A_S3"]);
+    expect(ctx.sharedI7Groups).toBe(1);
+    // Without run information every sample is compared, as before.
+    expect(buildIndexContext(m).samples.get("A_S1")!.sharesI7With).toEqual(["B_S1"]);
+  });
+
+  it("treats an unknown flowcell the same way in partner lists and pairwise checks", () => {
+    const m = meta([
+      { sample: "A_S1", i7: "ATTACTCG", i5: "TATAGCCT" },
+      { sample: "U_S1", i7: "ATTACTCG", i5: "GGCTCTGA" },
+      { sample: "U_S2", i7: "ATTACTCG", i5: "AGGCGAAG" },
+    ]);
+    // A_S1 is on a known flowcell; the U_ samples' flowcell is unknown.
+    const ctx = buildIndexContext(m, (s) => (s.startsWith("A_") ? "HFLOWA" : undefined));
+    const names = [...ctx.samples.keys()];
+    for (const a of names) {
+      for (const b of names) {
+        if (a === b) continue;
+        const listed = ctx.samples.get(a)!.sharesI7With.includes(b);
+        expect(sharedIndexBetween(ctx, a, b)?.i7 !== undefined, `${a} vs ${b}`).toBe(listed);
+      }
+    }
+    expect(ctx.samples.get("A_S1")!.sharesI7With).toEqual([]);
+    expect(sharedIndexBetween(ctx, "A_S1", "U_S1")).toBeNull();
+    expect(ctx.samples.get("U_S1")!.sharesI7With).toEqual(["U_S2"]);
+    expect(sharedIndexBetween(ctx, "U_S1", "U_S2")).toEqual({ i7: "ATTACTCG" });
+  });
+
+  it("flowcellOf reads the flowcell, else the sequencing run, from demux summaries", async () => {
+    const { flowcellOf } = await import("../src/lib/indexContext");
+    const of = flowcellOf([
+      { sample: "S1", flowcell_id: "HFC1", sequencing_run: "R1" },
+      { sample: "S2", flowcell_id: null, sequencing_run: "R2" },
+      { sample: "S3", flowcell_id: null, sequencing_run: null },
+    ]);
+    expect([of("S1"), of("S2"), of("S3"), of("S4")]).toEqual(["HFC1", "R2", undefined, undefined]);
   });
 });

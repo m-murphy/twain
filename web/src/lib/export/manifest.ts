@@ -1,5 +1,6 @@
 import type { QcProfile } from "../qcThresholds";
 import type { BuildInfo } from "../version";
+import { finiteNum } from "../../storage/recordFormat";
 import { safeFileKey } from "../../storage/opfs";
 import { normalizeDemuxSummary, normalizeFunnelTotals } from "../demuxSummary";
 import { scrubUrls } from "../remote/fetchPlan";
@@ -157,7 +158,8 @@ export type RunManifestValidation =
   | { ok: true; manifest: RunManifest; errors: [] }
   | { ok: false; errors: string[] };
 
-function isRunManifestShape(x: unknown): x is RunManifest {
+/** The shape of a `twain_run.json` (schema version not checked). */
+export function isRunManifestShape(x: unknown): x is RunManifest {
   if (!x || typeof x !== "object") return false;
   const m = x as Record<string, unknown>;
   return (
@@ -202,6 +204,8 @@ export async function validateRunManifest(
   if (!isRunManifestShape(manifest)) {
     return { ok: false, errors: ["twain_run.json is not a twain run manifest (missing schemaVersion, run or files)."] };
   }
+  const runErrors = manifestRunErrors(manifest.run);
+  if (runErrors.length > 0) return { ok: false, errors: runErrors };
 
   const errors: string[] = [];
   for (const expected of manifest.files) {
@@ -223,6 +227,75 @@ export async function validateRunManifest(
   return errors.length ? { ok: false, errors } : { ok: true, manifest, errors: [] };
 }
 
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+const TIMING_KEYS = ["demux", "calibrate", "call", "contam", "annotate", "total"] as const;
+
+/**
+ * Structural problems with `manifest.run` that would break the app once the record is saved
+ * (the sidebar re-evaluates every run's QC on render). Empty when the run is usable.
+ */
+export function manifestRunErrors(run: unknown): string[] {
+  const bad = (field: string) => `twain_run.json: run.${field} is missing or malformed.`;
+  if (!isObject(run)) return [bad("(record)")];
+  const errors: string[] = [];
+  if (typeof run.name !== "string") errors.push(bad("name"));
+  if (typeof run.createdAt !== "number" || !Number.isFinite(run.createdAt)) errors.push(bad("createdAt"));
+  if (run.status !== "completed" && run.status !== "failed") errors.push(bad("status"));
+  const panel = run.panel;
+  if (!isObject(panel) || typeof panel.id !== "string" || typeof panel.label !== "string" || !isStringArray(panel.pools)) {
+    errors.push(bad("panel"));
+  }
+  if (run.prior !== null && run.prior !== undefined && !isObject(run.prior)) errors.push(bad("prior"));
+  if (!isObject(run.options)) errors.push(bad("options"));
+  else if (!isStringArray(run.options.negativePatterns)) errors.push(bad("options.negativePatterns"));
+  if (!isStringArray(run.sampleNames)) errors.push(bad("sampleNames"));
+  if (run.sampleMeta !== undefined && !isObject(run.sampleMeta)) errors.push(bad("sampleMeta"));
+  if (!Array.isArray(run.demuxSummaries)) errors.push(bad("demuxSummaries"));
+  if (!Array.isArray(run.callSummaries)) errors.push(bad("callSummaries"));
+  if (run.contamSummary !== null && run.contamSummary !== undefined && !isObject(run.contamSummary)) {
+    errors.push(bad("contamSummary"));
+  }
+  const qc = run.qc;
+  if (!isObject(qc)) errors.push(bad("qc"));
+  else {
+    if (!Array.isArray(qc.samples) || !qc.samples.every((s) => isObject(s) && typeof s.sample === "string")) {
+      errors.push(bad("qc.samples"));
+    }
+    if (qc.loci !== undefined && !(Array.isArray(qc.loci) && qc.loci.every(isObject))) errors.push(bad("qc.loci"));
+    if (qc.pools !== undefined && !(Array.isArray(qc.pools) && qc.pools.every(isObject))) errors.push(bad("qc.pools"));
+  }
+  const timings = run.timingsMs;
+  if (!isObject(timings) || !TIMING_KEYS.every((k) => typeof timings[k] === "number")) errors.push(bad("timingsMs"));
+  return errors;
+}
+
+/** Copies only the declared, portable `RunRecord` fields out of an untrusted manifest run. */
+function pickManifestRun(run: ManifestRun): Omit<RunRecord, "id" | "updatedAt" | "outputs" | "hasEvidenceCache" | "evidenceBytes"> {
+  const qc = run.qc as RunRecord["qc"] & { loci?: unknown };
+  const picked: Omit<RunRecord, "id" | "updatedAt" | "outputs" | "hasEvidenceCache" | "evidenceBytes"> = {
+    name: run.name,
+    createdAt: run.createdAt,
+    status: run.status,
+    panel: run.panel,
+    prior: run.prior ?? null,
+    options: run.options,
+    sampleNames: run.sampleNames,
+    sampleMeta: run.sampleMeta,
+    demuxSummaries: run.demuxSummaries.map(normalizeDemuxSummary),
+    callSummaries: run.callSummaries,
+    contamSummary: run.contamSummary ?? null,
+    qc: { ...qc, funnel: normalizeFunnelTotals(qc.funnel), loci: Array.isArray(qc.loci) ? qc.loci : [] },
+    timingsMs: run.timingsMs,
+    peakWasmMemoryBytes: finiteNum(run.peakWasmMemoryBytes),
+    recallCount: finiteNum(run.recallCount),
+  };
+  if (run.sampleSheetSources !== undefined) picked.sampleSheetSources = run.sampleSheetSources;
+  if (run.failedSamples !== undefined) picked.failedSamples = run.failedSamples;
+  if (run.inputSources !== undefined) picked.inputSources = run.inputSources;
+  return picked;
+}
+
 export interface ReconstructOptions {
   newRunId?: () => string;
   /** Epoch milliseconds for `updatedAt`. */
@@ -239,12 +312,17 @@ const NOT_OUTPUTS = new Set(["qc_summary.tsv"]);
 /**
  * Rebuilds a local run record from a validated manifest: a fresh local ID, `importedFrom`, and an
  * output index the importer fills by writing each listed output to OPFS under its `opfsKey`.
+ * Only the declared portable fields are copied (never `id`, `exports` or `telemetry`); the importer
+ * then passes the record through `normalizeRunRecord` like any stored record (this module stays
+ * importable from the worker, so it doesn't import storage). Throws on a malformed `run`.
  */
 export function reconstructRunFromManifest(
   manifest: RunManifest,
   origin: Pick<RunImportOrigin, "provider" | "locator">,
   options: ReconstructOptions = {}
 ): RunRecord {
+  const runErrors = manifestRunErrors(manifest.run);
+  if (runErrors.length > 0) throw new Error(runErrors.join("\n"));
   const outputs: RunOutputIndex[] = [];
   let evidenceBytes = 0;
   let evidenceFiles = 0;
@@ -256,19 +334,8 @@ export function reconstructRunFromManifest(
       outputs.push({ fileName: f.path, opfsKey: `${safeFileKey(f.path)}.gz`, rawBytes: f.bytes, compressedBytes: 0 });
     }
   }
-  const demuxSummaries = Array.isArray(manifest.run.demuxSummaries)
-    ? manifest.run.demuxSummaries.map(normalizeDemuxSummary)
-    : [];
-  const qc = manifest.run.qc
-    ? {
-        ...manifest.run.qc,
-        funnel: normalizeFunnelTotals(manifest.run.qc.funnel),
-      }
-    : manifest.run.qc;
   return {
-    ...manifest.run,
-    demuxSummaries,
-    qc,
+    ...pickManifestRun(manifest.run),
     id: (options.newRunId ?? defaultRunId)(),
     updatedAt: (options.now ?? Date.now)(),
     outputs,

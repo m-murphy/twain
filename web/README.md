@@ -71,8 +71,8 @@ Base policy: `default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `work
 
 | Directive | Origin | Why |
 | --- | --- | --- |
-| `connect-src` | `https://www.googleapis.com` | Drive API (listing, FASTQ download, export upload). |
-| `connect-src` | `https://sheets.googleapis.com` | Sheets API (read sample sheets). |
+| `connect-src` | `https://www.googleapis.com` | Drive API (listing, FASTQ download, run export and import). |
+| `connect-src` | `https://sheets.googleapis.com` | Sheets API (read sample sheets, write QC status back). |
 | `connect-src` | `https://oauth2.googleapis.com` | OAuth token endpoint. |
 | `connect-src` | `https://accounts.google.com` | Google Identity Services token client. |
 | `script-src` | `https://accounts.google.com/gsi/client` | Google Identity Services library. |
@@ -89,6 +89,12 @@ Base policy: `default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `work
 | `connect-src` | `https://www.ebi.ac.uk` | ENA Portal and Browser APIs. |
 | `connect-src` | `https://ftp.sra.ebi.ac.uk` | FASTQ downloads over HTTPS. No `ftp:` and no `*.ebi.ac.uk`. |
 
+ENA works without a proxy only because both hosts send `Access-Control-Allow-Origin: *`, including for `Range` requests. Before a release, or when a user reports that ENA lookups or downloads fail, run the live check (it's skipped in the default test run):
+
+```sh
+ENA_LIVE=1 pnpm --dir web exec vitest run test/enaLive.test.ts
+```
+
 ### Self-hosting: extra `connect-src` origins
 
 To use an endpoint that isn't listed (MinIO, an on-premises object store, another presigned host), build your own copy with `VITE_EXTRA_CONNECT_ORIGINS`:
@@ -98,6 +104,27 @@ VITE_EXTRA_CONNECT_ORIGINS="https://minio.lab.example.org:9000 https://*.s3.exam
 ```
 
 Separate values with commas or whitespace. Each value must be `https://host[:port]` (a leading `*.` wildcard is allowed) with no path. Anything else, including `http:` origins, fails the build. A source without a port matches only port 443, so list non-default ports explicitly.
+
+### Google Drive and Sheets configuration
+
+Google features appear only when all three of these build-time values are set: the "Google Drive" FASTQ source, sample sheets imported from Google Sheets (with QC status written back to the sheet), and saving runs to Google Drive or importing them from it. If any is missing, every Google entry point is hidden.
+
+| Variable | Value |
+| --- | --- |
+| `VITE_GOOGLE_CLIENT_ID` | OAuth 2.0 client ID (type "Web application"). Add each site origin, for example `https://twain.eppi.center` and `http://localhost:5173`, under **Authorized JavaScript origins**. |
+| `VITE_GOOGLE_API_KEY` | Browser API key restricted to the Google Picker API and to your site's HTTP referrers. |
+| `VITE_GOOGLE_PROJECT_NUMBER` | The Google Cloud project number. The Picker uses it as `appId` so `drive.file` grants apply to picked files. |
+
+```sh
+VITE_GOOGLE_CLIENT_ID=123-abc.apps.googleusercontent.com \
+VITE_GOOGLE_API_KEY=AIza... \
+VITE_GOOGLE_PROJECT_NUMBER=123456789012 \
+pnpm build
+```
+
+The GitHub Pages workflow reads the same names from repository variables (**Settings → Secrets and variables → Actions → Variables**). None of them is a secret: they ship in the page.
+
+twain requests only `openid email profile https://www.googleapis.com/auth/drive.file`, so it sees only files you pick or that twain creates. The access token and profile live in memory and `sessionStorage` for the current tab. They're never written to IndexedDB, OPFS, run records, exports or provenance. **Disconnect** revokes the token. Identity Services loads only when you open a Google feature.
 
 ### Anonymous usage counts (optional)
 

@@ -141,9 +141,16 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+function sameParams(a?: Readonly<Record<string, string>>, b?: Readonly<Record<string, string>>): boolean {
+  const ak = Object.keys(a ?? {});
+  return ak.length === Object.keys(b ?? {}).length && ak.every((k) => b?.[k] === a?.[k]);
+}
+
 export function routeEquals(a: AppRoute, b: AppRoute): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "run" && b.kind === "run") return a.runId === b.runId;
+  if (a.kind === "checkpoint" && b.kind === "checkpoint") return a.runId === b.runId;
+  if (a.kind === "new-run" && b.kind === "new-run") return sameParams(a.params, b.params);
   return true;
 }
 
@@ -180,9 +187,13 @@ export function appStateEquals(a: AppUrlState, b: AppUrlState): boolean {
 
 export function serializeAppHash(state: AppUrlState): string {
   const { route, runView } = state;
-  if (route.kind === "new-run") return "#/new";
+  if (route.kind === "new-run") {
+    const qs = new URLSearchParams(Object.entries(route.params ?? {})).toString();
+    return qs ? `#/new?${qs}` : "#/new";
+  }
   if (route.kind === "running") return "#/running";
   if (route.kind === "library") return "#/library";
+  if (route.kind === "checkpoint") return `#/checkpoint/${encodeURIComponent(route.runId)}`;
 
   const base = `#/run/${encodeURIComponent(route.runId)}`;
   const params = new URLSearchParams();
@@ -246,8 +257,12 @@ export function parseAppLocation(
   const params = new URLSearchParams(queryStr);
 
   if (path === "/new") {
+    const newRunParams = Object.fromEntries(params);
     return {
-      state: { route: { kind: "new-run" }, runView: { ...DEFAULT_RUN_VIEW } },
+      state: {
+        route: Object.keys(newRunParams).length > 0 ? { kind: "new-run", params: newRunParams } : { kind: "new-run" },
+        runView: { ...DEFAULT_RUN_VIEW },
+      },
       hasExplicitHash: true,
       depth,
     };
@@ -262,6 +277,21 @@ export function parseAppLocation(
   if (path === "/library") {
     return {
       state: { route: { kind: "library" }, runView: { ...DEFAULT_RUN_VIEW } },
+      hasExplicitHash: true,
+      depth,
+    };
+  }
+
+  const checkpointMatch = /^\/checkpoint\/([^/]+)$/.exec(path);
+  if (checkpointMatch) {
+    let runId = checkpointMatch[1]!;
+    try {
+      runId = decodeURIComponent(runId);
+    } catch {
+      // keep raw
+    }
+    return {
+      state: { route: { kind: "checkpoint", runId }, runView: { ...DEFAULT_RUN_VIEW } },
       hasExplicitHash: true,
       depth,
     };

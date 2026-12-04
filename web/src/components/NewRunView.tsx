@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Layers, Upload } from "lucide-react";
 import { canRunBeUsedAsPrior, probeFastqPairs } from "../engine/runner";
 import type { FastqMatchResult } from "../lib/fastqMatch";
+import type { LocalFolderSelection } from "../lib/localFolder";
 import { matchStagePayload, type StagePayload } from "../sources/staging";
 import { fastqSourceTabs } from "../sources/sourceTabs";
 import { usageAnalytics } from "../analytics";
@@ -16,6 +17,9 @@ import {
 import { listSampleSheetProducers } from "../sampleSheet/registry";
 import { SampleSheetPanel } from "./SampleSheetPanel";
 import { detectWorkerHardware } from "../lib/workers";
+import { groupPairsByRun, needsHeaderProbe, splitRunName } from "../lib/runGroups";
+import { createLatestOnly } from "../lib/latestOnly";
+import { createSingleFlight } from "../lib/singleFlight";
 import {
   buildCustomPanelPayload,
   normalizeCustomAmpliconInfo,
@@ -45,6 +49,8 @@ export interface RunSubmission {
   /** Sample-sheet layers that supplied `sampleMeta` (filtered to this submission's samples). */
   sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
+  /** The folder the local pairs were staged from through a directory handle (resumable by permission). */
+  localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
 }
 
 interface NewRunViewProps {
@@ -56,7 +62,8 @@ interface NewRunViewProps {
   onUploadPrior: (file: File) => Promise<PriorDbRecord>;
   onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onSaveCustomPanel: (name: string, ampliconInfo: string, referenceFasta: string) => Promise<CustomPanelRecord>;
-  onStartRuns: (submissions: RunSubmission[]) => void;
+  /** Queues the runs; resolves `true` once they're queued (`false` when that failed and was reported). */
+  onStartRuns: (submissions: RunSubmission[]) => Promise<boolean>;
 }
 
 export function NewRunView({
@@ -78,6 +85,8 @@ export function NewRunView({
   const [match, setMatch] = useState<FastqMatchResult | null>(null);
   /** Plug-in id and label of the source tab the staged pairs came from. */
   const [matchSource, setMatchSource] = useState<{ id: string; label: string } | null>(null);
+  /** The staged files' folder handle and paths, when the source gave one. */
+  const [stagedFolder, setStagedFolder] = useState<Pick<LocalFolderSelection, "handle" | "relativePaths"> | null>(null);
   const [probedMeta, setProbedMeta] = useState<Record<string, FastqMeta> | null>(null);
   const [probing, setProbing] = useState(false);
   const [splitByRun, setSplitByRun] = useState(true);
@@ -90,6 +99,8 @@ export function NewRunView({
   const [workersManual, setWorkersManual] = useState(false);
   const [sheetLayers, setSheetLayers] = useState<SampleSheetLayer[]>([]);
   const stagingAbortRef = useRef<AbortController | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const probeGateRef = useRef(createLatestOnly());
   const [customAmpFile, setCustomAmpFile] = useState<File | null>(null);
   const [customFastaFile, setCustomFastaFile] = useState<File | null>(null);
   const [customPanelName, setCustomPanelName] = useState("Custom Panel");
@@ -102,7 +113,13 @@ export function NewRunView({
   // Layers keep their raw rows, so restaging re-resolves every layer against the new sample IDs.
   const sheetMerge = useMemo(() => mergeLayers(sheetLayers, stagedSampleIds), [sheetLayers, stagedSampleIds]);
 
-  useEffect(() => () => stagingAbortRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      stagingAbortRef.current?.abort();
+      probeAbortRef.current?.abort();
+    },
+    []
+  );
 
   const eligiblePriorRuns = useMemo(() => runs.filter(canRunBeUsedAsPrior), [runs]);
   const usingPreviousRuns = priorId === "__from_runs__";
@@ -117,46 +134,13 @@ export function NewRunView({
   const hwInfo = useMemo(() => detectWorkerHardware({ hasLargePrior }), [hasLargePrior]);
   const effectiveWorkers = workersManual ? options.workers : hwInfo.recommended;
 
-  // Group matched pairs by detected canonical `<instrument>:<run>:<flowcell>` sequencing run
-  const runGroups = useMemo(() => {
-    if (!match || !probedMeta) return [];
-    const byKey = new Map<
-      string,
-      {
-        key: string;
-        label: string;
-        flowcell: string | null;
-        pairs: MatchedFastqPair[];
-        platforms: Set<string>;
-        twoColourCount: number;
-        fourColourCount: number;
-      }
-    >();
-    for (const pair of match.pairs) {
-      const m = probedMeta[pair.sample];
-      const key = m?.sequencing_run ?? "__unknown__";
-      let g = byKey.get(key);
-      if (!g) {
-        g = {
-          key,
-          label: m?.sequencing_run ?? "Unidentified run",
-          flowcell: m?.flowcell_id ?? null,
-          pairs: [],
-          platforms: new Set(),
-          twoColourCount: 0,
-          fourColourCount: 0,
-        };
-        byKey.set(key, g);
-      }
-      g.pairs.push(pair);
-      if (m?.platform) g.platforms.add(m.platform);
-      if (m?.nextseq_used) g.twoColourCount += 1;
-      else g.fourColourCount += 1;
-    }
-    return [...byKey.values()].sort((a, b) => b.pairs.length - a.pairs.length);
-  }, [match, probedMeta]);
+  // Group matched pairs by detected sequencing run, or by archive instrument model when headers have none
+  const runGroups = useMemo(
+    () => (match && probedMeta ? groupPairsByRun(match.pairs, probedMeta, { chemistry: options.chemistry }) : []),
+    [match, probedMeta, options.chemistry]
+  );
 
-  const distinctDetectedRuns = runGroups.filter((g) => g.key !== "__unknown__");
+  const distinctDetectedRuns = runGroups.filter((g) => g.kind !== "unknown");
   const hasMultipleRuns = runGroups.length > 1 && distinctDetectedRuns.length >= 1;
   const willSplit = hasMultipleRuns && splitByRun;
 
@@ -197,10 +181,23 @@ export function NewRunView({
     if (suggestedName && !runNameManual) {
       setRunName(suggestedName);
     }
-    setProbedMeta(null);
+    probeAbortRef.current?.abort();
+    // A newer staging may start before this probe settles: only the latest one updates the view.
+    const probe = probeGateRef.current.begin();
+    const toProbe = res.pairs.filter(needsHeaderProbe);
+    if (toProbe.length === 0) {
+      probeAbortRef.current = null;
+      setProbedMeta({});
+      setProbing(false);
+      return;
+    }
+    const probeAc = new AbortController();
+    probeAbortRef.current = probeAc;
+    setProbedMeta({});
     setProbing(true);
-    void probeFastqPairs(res.pairs, effectiveWorkers)
+    void probeFastqPairs(toProbe, effectiveWorkers, undefined, probeAc.signal)
       .then((metaMap) => {
+        if (!probe.isCurrent()) return;
         setProbedMeta(metaMap);
         // If exactly 1 canonical flowcell/run was detected and user hasn't typed a custom run name, suggest it
         const runs = [...new Set(Object.values(metaMap).map((m) => m.sequencing_run).filter((r): r is string => Boolean(r)))];
@@ -212,7 +209,9 @@ export function NewRunView({
       .catch(() => {
         // Non-fatal: demux itself still runs per-file detection in Rust
       })
-      .finally(() => setProbing(false));
+      .finally(() => {
+        if (probe.isCurrent()) setProbing(false);
+      });
   };
 
   /** The one staging callback every FASTQ source tab uses. */
@@ -228,6 +227,13 @@ export function NewRunView({
       return;
     }
     stageMatchedResult(res, { id: sourceId, label: payload.sourceLabel }, payload.suggestedRunName);
+    setStagedFolder(
+      payload.directoryHandle && payload.relativePaths
+        ? { handle: payload.directoryHandle, relativePaths: payload.relativePaths }
+        : null
+    );
+    const panelId = payload.suggestedPanelId;
+    if (panelId && PANEL_PRESETS.some((p) => p.id === panelId)) setPanelChoice(panelId);
   };
 
   const handlePriorUpload = async (file: File) => {
@@ -250,12 +256,29 @@ export function NewRunView({
     usageAnalytics.recordExport("sample-sheet-template", "download");
   };
 
-  const handleSubmit = async () => {
+  // Start is single-flight: a second click while the first is still queueing the runs is ignored.
+  const submitFlightRef = useRef(createSingleFlight());
+  const [submitting, setSubmitting] = useState(false);
+  const handleSubmit = () =>
+    submitFlightRef.current.run(async () => {
+      setSubmitting(true);
+      try {
+        await submitRuns();
+      } finally {
+        setSubmitting(false);
+      }
+    });
+
+  const submitRuns = async () => {
     setError(null);
     if (!match || match.pairs.length === 0) {
       setError("Select paired FASTQ files first.");
       return;
     }
+    // Cancel any background header probe so its workers and HTTP connections are freed for demux.
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbing(false);
 
     let panelPayload: MergedPanelPayload;
     try {
@@ -314,10 +337,7 @@ export function NewRunView({
             sheetLayers,
             g.pairs.map((p) => p.sample)
           );
-          const suggestedName =
-            g.key === "__unknown__"
-              ? `${runName.trim() || "RUN"}_other_${i + 1}`
-              : g.key.replace(/:/g, "_");
+          const suggestedName = splitRunName(g, i, runName);
           return {
             runName: suggestedName,
             pairs: g.pairs,
@@ -326,6 +346,7 @@ export function NewRunView({
             sampleMeta: slice.sampleMeta,
             sampleSheetSources: slice.sampleSheetSources,
             options: resolvedOpts,
+            ...(stagedFolder ? { localFolder: stagedFolder } : {}),
           };
         })
       : [
@@ -337,15 +358,20 @@ export function NewRunView({
             sampleMeta: allMeta,
             sampleSheetSources: allSources,
             options: resolvedOpts,
+            ...(stagedFolder ? { localFolder: stagedFolder } : {}),
           },
         ];
 
-    onStartRuns(submissions);
+    // Staging stays until the runs are safely queued, so a failed submission loses nothing.
+    if (!(await onStartRuns(submissions))) return;
 
     // If we queued behind an active run (or submitted multiple split runs), reset staged files
     if (activeRunName || submissions.length > 1) {
+      probeGateRef.current.begin(); // a probe still running belongs to the staging just cleared
+      setProbing(false);
       setMatch(null);
       setMatchSource(null);
+      setStagedFolder(null);
       setProbedMeta(null);
       stagingAbortRef.current?.abort();
       setSheetLayers([]);
@@ -430,7 +456,7 @@ export function NewRunView({
                 : runGroups[0].twoColourCount > 0
                   ? "2-colour (poly-G trim)"
                   : "4-colour"}
-              {runGroups[0].key !== "__unknown__" ? ` · ${runGroups[0].label}` : ""}
+              {runGroups[0].kind === "run" ? ` · ${runGroups[0].label}` : ""}
             </span>
           )}
           {match.orphans.length > 0 && (
@@ -688,6 +714,9 @@ export function NewRunView({
               stagedSampleIds={stagedSampleIds}
               onAddLayers={(added) => setSheetLayers((prev) => [...prev, ...added])}
               onRemoveLayer={(id) => setSheetLayers((prev) => prev.filter((l) => l.id !== id))}
+              onReplaceLayer={(id, replacements) =>
+                setSheetLayers((prev) => prev.flatMap((l) => (l.id === id ? replacements : [l])))
+              }
               onAcceptLayer={(id) =>
                 setSheetLayers((prev) => prev.map((l) => (l.id === id ? { ...l, proposed: false } : l)))
               }
@@ -805,7 +834,7 @@ export function NewRunView({
         <button
           type="button"
           className="btn primary"
-          disabled={!match || uploadingPrior || buildingPrior || probing}
+          disabled={!match || uploadingPrior || buildingPrior || submitting}
           onClick={() => void handleSubmit()}
         >
           {buildingPrior

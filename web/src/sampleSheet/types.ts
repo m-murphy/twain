@@ -36,6 +36,15 @@ export interface SampleSheetProducer {
   addAction?: ComponentType<SampleSheetAddActionProps>;
   /** Automatic discovery when FASTQs are staged; call `ctx.proposeLayer` for anything found. */
   onStaged?: (ctx: SampleSheetStagingContext) => void | Promise<void>;
+  /**
+   * Re-reads a layer this producer made from its source; the panel shows "Refresh" when present and
+   * replaces the layer in place with the result. Called from a click, so it may prompt sign-in.
+   */
+  refresh?: (layer: SampleSheetLayer, ctx: SampleSheetRefreshContext) => Promise<SampleSheetLayer[]>;
+}
+
+export interface SampleSheetRefreshContext {
+  stagedSampleIds: string[];
 }
 
 /** What a sniffer extracts from a sheet it recognises. */

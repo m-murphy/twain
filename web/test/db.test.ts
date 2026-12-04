@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { normalizeRunCheckpoint } from "../src/storage/checkpointFormat";
 import { normalizeDemuxSummary, normalizeFunnelTotals, normalizeRunRecord } from "../src/storage/db";
-import type { ExportReceipt, InputSourceRecord, RunImportOrigin, RunRecord } from "../src/types";
+import { DEFAULT_RUN_OPTIONS, type ExportReceipt, type InputSourceRecord, type RunImportOrigin, type RunRecord } from "../src/types";
 
 describe("legacy IndexedDB RunRecord normalization", () => {
   it("migrates pre-pass1=5 FunnelTotals onto the 7-stage schema", () => {
@@ -391,5 +392,140 @@ describe("RunRecord failed samples", () => {
   it("drops a failedSamples value that isn't a list", () => {
     const run = { ...structuredClone(base), failedSamples: "oops" } as unknown as RunRecord;
     expect("failedSamples" in normalizeRunRecord(run)).toBe(false);
+  });
+});
+
+describe("run checkpoint normaliser", () => {
+  const panelSel = { id: "p", label: "Panel", pools: ["1A"], targetCount: 1, isCustom: false };
+  const local = { kind: "local", name: "S1_R1.fastq.gz", size: 10, lastModified: 5, relativePath: "plate/S1_R1.fastq.gz" };
+  const base = (pairs: unknown[], extra: Record<string, unknown> = {}) => ({
+    version: 1,
+    runId: "run_1",
+    runName: "Plate 1",
+    status: "active",
+    queueOrder: 1,
+    createdAt: 1,
+    updatedAt: 2,
+    job: "new-run",
+    stage: "demux",
+    panel: panelSel,
+    prior: null,
+    options: { ...DEFAULT_RUN_OPTIONS, keepEvidence: false },
+    sampleMeta: { S1: { sample: "S1", role: "sample" } },
+    pairs,
+    completed: {},
+    failedSamples: [],
+    demuxElapsedMs: 0,
+    ...extra,
+  });
+  const pairOf = (r1: unknown, r2: unknown = r1) => ({ sample: "S1", r1, r2, totalBytes: 20, detectedRole: "sample" });
+
+  it("round-trips a local-file checkpoint with its fingerprints", () => {
+    const cp = normalizeRunCheckpoint(base([pairOf(local)]));
+    expect(cp).toEqual(base([pairOf(local)]));
+  });
+
+  it("drops secret fields from remote descriptors", () => {
+    const bs = {
+      kind: "basespace", name: "S1_R1.fastq.gz", size: 9, fileId: "11", apiBase: "https://api.basespace.illumina.com",
+      projectId: "P1", accessToken: "tok", signedUrl: "https://s3/x?X-Amz-Signature=1",
+    };
+    const s3 = {
+      kind: "s3", name: "S1_R2.fastq.gz", size: 9, connectionId: "c1", endpointHost: "s3.amazonaws.com", bucket: "b",
+      key: "k/S1_R2.fastq.gz", region: "us-east-1", addressing: "virtual", secretAccessKey: "SECRET",
+    };
+    const cp = normalizeRunCheckpoint(base([pairOf(bs, s3)]));
+    const text = JSON.stringify(cp);
+    expect(text).not.toMatch(/tok|Signature|SECRET/);
+    expect(cp.job === "new-run" && cp.pairs[0]!.r1).toEqual({
+      kind: "basespace", name: "S1_R1.fastq.gz", size: 9, fileId: "11", apiBase: "https://api.basespace.illumina.com", projectId: "P1",
+    });
+  });
+
+  it("re-redacts a presigned displayUrl", () => {
+    const presigned = {
+      kind: "presigned", name: "S1_R1.fastq.gz", size: null, linkId: "link_1",
+      displayUrl: "https://bucket.example/S1_R1.fastq.gz?X-Amz-Signature=abc#frag",
+    };
+    const cp = normalizeRunCheckpoint(base([pairOf(presigned)]));
+    expect(cp.job === "new-run" && cp.pairs[0]!.r1).toMatchObject({ displayUrl: "https://bucket.example/S1_R1.fastq.gz" });
+  });
+
+  it("never accepts a File", () => {
+    const file = new File([new Uint8Array(4)], "S1_R1.fastq.gz");
+    expect(() => normalizeRunCheckpoint(base([pairOf(file)]))).toThrow(/File/);
+  });
+
+  it("rejects unknown shapes", () => {
+    expect(() => normalizeRunCheckpoint(null)).toThrow();
+    expect(() => normalizeRunCheckpoint({ ...base([]), version: 2 })).toThrow(/version/);
+    expect(() => normalizeRunCheckpoint({ ...base([]), job: "mystery" })).toThrow();
+    expect(() => normalizeRunCheckpoint({ ...base([]), status: "running" })).toThrow();
+    expect(() => normalizeRunCheckpoint(base([pairOf({ kind: "ftp", name: "x", size: 1 })]))).toThrow();
+    expect(() => normalizeRunCheckpoint(base([pairOf({ kind: "ena", name: "x", size: 1, url: "https://h/x?token=1", runAccession: "SRR1", mate: 1 })]))).toThrow();
+  });
+
+  it("keeps completed samples and failures with demux summaries normalised", () => {
+    const completed = {
+      S1: { demux: { sample: "S1", evidence_bytes: 100 }, evidenceByteLength: 100, mates: [{ mate: 1, remote: false, bytes: 10, bytesVerified: false, md5Verified: false }] },
+      GHOST: { demux: { sample: "GHOST" }, evidenceByteLength: 1 },
+    };
+    const cp = normalizeRunCheckpoint(
+      base([pairOf(local)], { stage: "pass2", completed, failedSamples: [{ sample: "S2", error: "boom" }, { bad: 1 }] })
+    );
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.stage).toBe("pass2");
+    expect(Object.keys(cp.completed)).toEqual(["S1"]);
+    expect(cp.completed.S1!.demux.evidence_bytes).toBe(100);
+    expect(cp.completed.S1!.demux.input_pairs).toBe(0);
+    expect(cp.completed.S1!.mates).toHaveLength(1);
+    expect(cp.failedSamples).toEqual([{ sample: "S2", error: "boom" }]);
+  });
+
+  it("keeps a credential failure's retryable flag, and reads older failures (no flag) as final", () => {
+    const cp = normalizeRunCheckpoint(
+      base([pairOf(local)], {
+        failedSamples: [
+          { sample: "S2", error: "BaseSpace session expired", retryable: true },
+          { sample: "S3", error: "boom" },
+          { sample: "S4", error: "odd", retryable: "yes" },
+        ],
+      })
+    );
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.failedSamples).toEqual([
+      { sample: "S2", error: "BaseSpace session expired", retryable: true },
+      { sample: "S3", error: "boom" },
+      { sample: "S4", error: "odd" },
+    ]);
+  });
+
+  it("keeps only the declared sample metadata fields", () => {
+    const sampleMeta = {
+      S1: { sample: "S1", well: "A1", role: "neg", density: 3, token: "tok", nested: { x: 1 } },
+      S2: { sample: "S2", role: "boss", density: "high", plate: 4 },
+      S3: { well: "A3" },
+    };
+    const cp = normalizeRunCheckpoint(base([pairOf(local)], { sampleMeta }));
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.sampleMeta).toEqual({ S1: { sample: "S1", well: "A1", role: "neg", density: 3 }, S2: { sample: "S2" } });
+  });
+
+  it("keeps a run's last error, and falls back to the defaults for mistyped options", () => {
+    const cp = normalizeRunCheckpoint(
+      base([pairOf(local)], { status: "paused", lastError: "Every sample failed to download", options: { minReads: "3", chemistry: "8colour", keepEvidence: true, extra: 1 } })
+    );
+    if (cp.job !== "new-run") throw new Error("expected new-run");
+    expect(cp.lastError).toBe("Every sample failed to download");
+    expect(cp.options).toEqual({ ...DEFAULT_RUN_OPTIONS, keepEvidence: true });
+    expect(normalizeRunCheckpoint(base([pairOf(local)], { lastError: 5 }))).not.toHaveProperty("lastError");
+  });
+
+  it("round-trips a queued re-call", () => {
+    const recall = {
+      version: 1, runId: "run_2", runName: "Re-call", status: "queued", queueOrder: 3, createdAt: 1, updatedAt: 1,
+      job: "recall", targetRunId: "run_0", priorId: null, options: DEFAULT_RUN_OPTIONS,
+    };
+    expect(normalizeRunCheckpoint(recall)).toEqual(recall);
   });
 });

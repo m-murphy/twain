@@ -11,6 +11,11 @@
  *   policy as downloads (`retryTransient`). Anything else a resolver or refresh hook throws (404,
  *   a missing resolver, a plain `Error`) fails only that item; it never ends the run.
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
+ * - Firing `stopSignal` (soft stop, for Pause) stops new dispatches and lets in-flight items finish;
+ *   every item never dispatched comes back as `{ ok: false, notRun: true }`. It also ends a
+ *   credential pause: the waiting slots return instead of resuming. Slots waiting on the origin
+ *   limiter, or still resolving, return their item undispatched rather than starting it.
+ * - `originLimits` caps items in flight per fetch-plan origin (see `originLimiter.ts`).
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { isRemoteFastq, type FastqInput, type RemoteFastqFile, type RemoteFastqKind } from "../types";
@@ -23,10 +28,13 @@ import {
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
 import type { ResolvePurpose } from "../lib/remote/resolver";
 import { retryTransient, type RetryDeps } from "../lib/remote/fetchPipeline";
+import { createOriginLimiter, type OriginLimits } from "./originLimiter";
 
 export interface PausedState {
   providerKind: RemoteFastqKind;
   message: string;
+  /** The paused item's descriptors from that provider (what reconnecting must make readable). */
+  descriptors?: RemoteFastqFile[];
   resume(): void;
 }
 
@@ -39,7 +47,11 @@ export interface DispatchContext {
   signal: AbortSignal;
 }
 
-export type DispatchResult<R> = { ok: true; value: R } | { ok: false; error: Error };
+export type DispatchResult<R> =
+  | { ok: true; value: R }
+  | { ok: false; error: Error; notRun?: undefined }
+  /** Never dispatched because `stopSignal` fired first. */
+  | { ok: false; notRun: true; error?: undefined };
 
 export interface DispatchOptions<T, R> {
   items: readonly T[];
@@ -49,6 +61,8 @@ export interface DispatchOptions<T, R> {
   inputsOf(item: T): readonly FastqInput[];
   run(item: T, ctx: DispatchContext): Promise<R>;
   signal?: AbortSignal;
+  /** Soft stop: no new dispatches, in-flight items complete, the rest come back `notRun`. */
+  stopSignal?: AbortSignal;
   onPause?(state: PausedState | null): void;
   /**
    * When false, `needs-user-gesture` fails the item instead of pausing (for best-effort work such
@@ -57,8 +71,15 @@ export interface DispatchOptions<T, R> {
   pauseOnUserGesture?: boolean;
   /** Extra errors thrown by `run` (besides expired/rejected credentials) that fail only the item. */
   isSampleFailure?(err: unknown): boolean;
+  /** Awaited as soon as an item fails on its own (before the other items finish). A throw aborts the dispatch. */
+  onItemFailed?(item: T, error: Error): Promise<void> | void;
   /** Backoff hooks for presign retries (tests inject a no-op sleep). */
   retry?: Omit<RetryDeps, "signal">;
+  /**
+   * Maximum items in flight per fetch-plan origin. A slot whose plans hit a full origin waits
+   * (holding its worker) until one frees up. Origins not listed are unlimited; the default is {}.
+   */
+  originLimits?: OriginLimits;
 }
 
 function needsGesture(err: unknown): err is CredentialError {
@@ -75,16 +96,19 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   const signal = controller.signal;
 
   const results = new Array<DispatchResult<R>>(items.length);
+  const limiter = createOriginLimiter(opts.originLimits);
   const queue = items.map((_, i) => i);
   let pause: { state: PausedState; released: Promise<void> } | null = null;
 
-  const enterPause = (err: CredentialError) => {
+  const enterPause = (err: CredentialError, item: T) => {
     if (pause) return;
+    const descriptors = opts.inputsOf(item).filter((x): x is RemoteFastqFile => isRemoteFastq(x) && x.kind === err.kind);
     let release!: () => void;
     const released = new Promise<void>((r) => (release = r));
     const state: PausedState = {
       providerKind: err.kind,
       message: err.message,
+      ...(descriptors.length > 0 ? { descriptors } : {}),
       resume: () => {
         if (pause?.state !== state) return;
         pause = null;
@@ -96,8 +120,22 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
     opts.onPause?.(state);
   };
 
+  const stop = opts.stopSignal;
+  const stopped = () => stop?.aborted === true;
+  /** Aborts on a hard abort or a soft stop: what a slot parked in the origin limiter waits on. */
+  const parked = new AbortController();
+  const acquireSignal = parked.signal;
+  if (signal.aborted || stopped()) parked.abort();
+  signal.addEventListener("abort", () => parked.abort(), { once: true });
+  const onStop = () => {
+    parked.abort();
+    if (!pause) return;
+    pause.state.resume(); // wakes the waiting slots, which then see the stop and return
+  };
+  stop?.addEventListener("abort", onStop, { once: true });
+
   const waitWhilePaused = async () => {
-    while (pause) {
+    while (pause && !stopped()) {
       const current = pause;
       await new Promise<void>((resolve, reject) => {
         if (signal.aborted) return reject(abortError());
@@ -132,6 +170,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   const slotLoop = async (slot: number) => {
     while (true) {
       await waitWhilePaused();
+      if (stopped()) return;
       const idx = queue.shift();
       if (idx === undefined) return;
       const item = items[idx]!;
@@ -140,27 +179,59 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
       try {
         const inputs = await prepare(item);
         resolving = false;
+        // Paused (soft stop) or credential-paused while resolving: put the item back undispatched.
+        if (stopped() || pause) {
+          queue.unshift(idx);
+          continue;
+        }
         const all = opts.inputsOf(item);
-        const value = await opts.run(item, {
-          slot,
-          inputs,
-          signal,
-          freshPlan: (i) => {
-            const d = all[i];
-            if (!d || !isRemoteFastq(d)) return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
-            return resolveOne(d);
-          },
-        });
-        results[idx] = { ok: true, value };
+        // Parked slots wake on Pause (`acquireSignal` also fires on stop) and return the item.
+        let release: () => void;
+        try {
+          release = await limiter.acquire(
+            inputs.flatMap((x) => (x instanceof Blob ? [] : [x.url])),
+            acquireSignal
+          );
+        } catch (err) {
+          if (!signal.aborted && stopped()) {
+            queue.unshift(idx);
+            return;
+          }
+          throw err;
+        }
+        if (stopped() || pause) {
+          // Pause landed while this slot waited for its origin: start nothing. Credential pauses
+          // re-resolve after Resume (this item's plans may carry the refused token).
+          release();
+          queue.unshift(idx);
+          continue;
+        }
+        try {
+          const value = await opts.run(item, {
+            slot,
+            inputs,
+            signal,
+            freshPlan: (i) => {
+              const d = all[i];
+              if (!d || !isRemoteFastq(d)) return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
+              return resolveOne(d);
+            },
+          });
+          results[idx] = { ok: true, value };
+        } finally {
+          release();
+        }
       } catch (err) {
         if (signal.aborted || isAbortError(err)) throw abortError();
         if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
           queue.unshift(idx);
-          enterPause(err);
+          if (!stopped()) enterPause(err, item);
           continue;
         }
         if (resolving || isCredentialError(err) || opts.isSampleFailure?.(err)) {
-          results[idx] = { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
+          const error = err instanceof Error ? err : new Error(String(err));
+          results[idx] = { ok: false, error };
+          await opts.onItemFailed?.(item, error);
           continue;
         }
         throw err;
@@ -171,11 +242,13 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
   try {
     const active = Math.max(1, Math.min(opts.concurrency, items.length));
     await Promise.all(Array.from({ length: active }, (_, slot) => slotLoop(slot)));
+    for (let i = 0; i < items.length; i++) results[i] ??= { ok: false, notRun: true };
     return results;
   } catch (err) {
     controller.abort();
     throw err;
   } finally {
     outer?.removeEventListener("abort", onOuterAbort);
+    stop?.removeEventListener("abort", onStop);
   }
 }

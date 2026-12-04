@@ -195,6 +195,26 @@ describe("LiveTelemetryCollector", () => {
     ]);
   });
 
+  it("reports each sample's chemistry with where it came from", () => {
+    const collector = new LiveTelemetryCollector({
+      samples: [
+        { sample: "SRR1", totalBytes: 100, chemistrySource: "ENA instrument_model: Illumina NextSeq 500" },
+        { sample: "S2", totalBytes: 100, chemistrySource: "Detected from reads" },
+      ],
+      sampleMeta: {},
+      negativePatterns: ["ntc"],
+      targetCount: 10,
+      locusToPool: LOCUS_TO_POOL,
+      workerCount: 1,
+      startedAt: 0,
+    });
+    collector.finishDemux("SRR1", 0, makeDemuxSummary("SRR1", { nextseq_used: true, chemistry_source: "explicit" }));
+    const [srr, s2] = collector.snapshot(10, null, true).samples;
+    expect(srr).toMatchObject({ chemistry: "2-colour", chemistrySource: "ENA instrument_model: Illumina NextSeq 500" });
+    expect(s2).toMatchObject({ chemistrySource: "Detected from reads" });
+    expect(s2).not.toHaveProperty("chemistry");
+  });
+
   it("pre-hydrates demux state for re-call runs", () => {
     const collector = new LiveTelemetryCollector({
       samples: [{ sample: "S1", totalBytes: 0 }],

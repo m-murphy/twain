@@ -8,6 +8,8 @@ import {
   evaluateLiveAlerts,
 } from "../lib/liveQc";
 import { median, naturalCompare } from "../lib/qc";
+import { resumedChip } from "../lib/runRecovery";
+import { inFlightSamples, pausingMessage } from "../lib/runPause";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
 import type {
@@ -28,6 +30,10 @@ interface RunProgressViewProps {
   durationMs?: number;
   timingsMs?: RunRecord["timingsMs"];
   onCancel: () => void;
+  /** Shown as a Pause button next to Cancel when the run can be paused (new runs and resumes). */
+  onPause?: () => void;
+  /** Pause was pressed; the run is draining its in-flight samples. */
+  pausing?: boolean;
   onRemoveQueued: (queueId: string) => void;
   onClearQueue: () => void;
 }
@@ -140,9 +146,17 @@ export function RunProgressView({
   durationMs,
   timingsMs,
   onCancel,
+  onPause,
+  pausing = false,
   onRemoveQueued,
   onClearQueue,
 }: RunProgressViewProps) {
+  const statusMessage = pausing ? pausingMessage(inFlightSamples(progress)) : progress.message;
+  const pauseButton = onPause && (
+    <button type="button" className="btn sm" onClick={onPause} disabled={pausing}>
+      {pausing ? "Pausing…" : "Pause"}
+    </button>
+  );
   const curIdx = completed ? PHASE_ORDER.length : phaseIndex(progress.phase);
   const [now, setNow] = useState(() => Date.now());
   const [metric, setMetric] = useState<MatrixMetric>("status");
@@ -280,11 +294,12 @@ export function RunProgressView({
             <div className="prog-fill" style={{ width: `${progress.percent}%` }} />
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12.5, color: "var(--fg-2)" }}>
-            <span>{progress.message}</span>
+            <span>{statusMessage}</span>
             <span className="mono">{formatEta(progress.etaSeconds)}</span>
           </div>
           {!completed && (
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              {pauseButton}
               <button className="btn sm" onClick={onCancel}>
                 Cancel Current
               </button>
@@ -561,17 +576,25 @@ export function RunProgressView({
               {inspectedStatus.label}
             </span>
           </div>
-          <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
-            {inspected.stage === "queued" && (inspected.totalBytes > 0 ? `${formatBytes(inspected.totalBytes)} queued` : "Queued")}
-            {inspected.stage === "demuxing" &&
-              `W${(inspected.workerIdx ?? 0) + 1} · ${formatBytes(inspected.bytesRead)} / ${formatBytes(inspected.totalBytes)}`}
-            {inspected.stage === "calling" &&
-              `W${(inspected.workerIdx ?? 0) + 1} · calling ${inspected.lociWithReads ?? 0} loci…`}
-            {inspected.stage === "demuxed" &&
-              `${(inspected.inputPairs ?? 0).toLocaleString()} pairs · ${((inspected.mergeRate ?? 0) * 100).toFixed(1)}% kept · ${inspected.lociWithReads ?? 0}/${telemetry.targetCount} loci`}
-            {inspected.stage === "called" &&
-              `${inspected.lociCalled ?? 0}/${telemetry.targetCount} called · ${(inspected.medianDepth ?? 0).toLocaleString()}× depth · ${Math.round(inspected.genomes ?? 0).toLocaleString()} genomes`}
-          </span>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2, minWidth: 0 }}>
+            <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
+              {inspected.stage === "queued" && (inspected.totalBytes > 0 ? `${formatBytes(inspected.totalBytes)} queued` : "Queued")}
+              {inspected.stage === "demuxing" &&
+                `W${(inspected.workerIdx ?? 0) + 1} · ${formatBytes(inspected.bytesRead)} / ${formatBytes(inspected.totalBytes)}`}
+              {inspected.stage === "calling" &&
+                `W${(inspected.workerIdx ?? 0) + 1} · calling ${inspected.lociWithReads ?? 0} loci…`}
+              {inspected.stage === "demuxed" &&
+                `${(inspected.inputPairs ?? 0).toLocaleString()} pairs · ${((inspected.mergeRate ?? 0) * 100).toFixed(1)}% kept · ${inspected.lociWithReads ?? 0}/${telemetry.targetCount} loci`}
+              {inspected.stage === "called" &&
+                `${inspected.lociCalled ?? 0}/${telemetry.targetCount} called · ${(inspected.medianDepth ?? 0).toLocaleString()}× depth · ${Math.round(inspected.genomes ?? 0).toLocaleString()} genomes`}
+            </span>
+            {(inspected.chemistry || inspected.chemistrySource) && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
+                Chemistry: {inspected.chemistry ?? "pending"}
+                {inspected.chemistrySource ? ` · ${inspected.chemistrySource}` : ""}
+              </span>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -685,11 +708,13 @@ export function RunProgressView({
                 <span className="live-pulse-dot" />
                 <span className="page-title">{progress.runName}</span>
                 <span className="pill brand">{phaseBadgeText(progress.phase, telemetry.isRecall)}</span>
+                {resumedChip(progress.resumed) && <span className="pill">{resumedChip(progress.resumed)}</span>}
               </div>
               <div className="actions-wrap">
                 <span className="mono" style={{ fontSize: 12, color: "var(--fg-2)" }}>
                   {formatDuration(elapsedMs)} · {formatEta(progress.etaSeconds)}
                 </span>
+                {pauseButton}
                 <button type="button" className="btn sm" onClick={onCancel}>
                   Cancel
                 </button>
@@ -760,7 +785,7 @@ export function RunProgressView({
             </div>
 
             <div style={{ fontSize: 12, color: "var(--fg-2)", display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-              <span>{progress.message}</span>
+              <span>{statusMessage}</span>
               {progress.peakWasmBytes > 0 && (
                 <span className="mono" style={{ color: "var(--fg-3)", fontSize: 11.5 }}>
                   Peak {formatBytes(progress.peakWasmBytes)} memory

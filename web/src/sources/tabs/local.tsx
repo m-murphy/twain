@@ -1,39 +1,8 @@
 import { useRef, useState } from "react";
 import { FolderOpen, Upload } from "lucide-react";
+import { isAbortError } from "../../lib/abort";
+import { directoryPicker, readDirectory, readDroppedFiles, type LocalFolderSelection } from "../../lib/localFolder";
 import type { FastqSourceTab, FastqSourceTabProps } from "../sourceTab";
-
-async function readDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
-  const items = Array.from(dataTransfer.items ?? []);
-  const files: File[] = [];
-
-  async function walkEntry(entry: FileSystemEntry): Promise<void> {
-    if (entry.isFile) {
-      const f = await new Promise<File>((resolve, reject) =>
-        (entry as FileSystemFileEntry).file(resolve, reject)
-      );
-      files.push(f);
-    } else if (entry.isDirectory) {
-      const reader = (entry as FileSystemDirectoryEntry).createReader();
-      let batch: FileSystemEntry[] = [];
-      do {
-        batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        for (const child of batch) await walkEntry(child);
-      } while (batch.length > 0);
-    }
-  }
-
-  const entries = items
-    .map((i) => i.webkitGetAsEntry?.())
-    .filter((e): e is FileSystemEntry => Boolean(e));
-
-  if (entries.length > 0) {
-    for (const e of entries) await walkEntry(e);
-    return files;
-  }
-  return Array.from(dataTransfer.files);
-}
 
 function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -41,14 +10,37 @@ function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
   const [dragging, setDragging] = useState(false);
 
   const stage = (files: File[]) => onStage({ files, sourceLabel: "Local" });
+  const stageFolder = (folder: LocalFolderSelection) =>
+    onStage({
+      files: folder.files,
+      sourceLabel: "Local",
+      directoryHandle: folder.handle,
+      relativePaths: folder.relativePaths,
+    });
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
     try {
-      stage(await readDroppedFiles(e.dataTransfer));
+      const dropped = await readDroppedFiles(e.dataTransfer);
+      if (dropped.kind === "folder") stageFolder(dropped);
+      else stage(dropped.files);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Failed to read dropped files.");
+    }
+  };
+
+  const chooseFolder = async () => {
+    const pick = directoryPicker();
+    if (!pick) {
+      folderInputRef.current?.click();
+      return;
+    }
+    try {
+      stageFolder(await readDirectory(await pick({ mode: "read" })));
+    } catch (err) {
+      if (isAbortError(err)) return; // The user closed the picker.
+      onError(err instanceof Error ? err.message : "Failed to read the folder.");
     }
   };
 
@@ -70,7 +62,7 @@ function LocalFilesSourceTab({ onStage, onError }: FastqSourceTabProps) {
       </div>
 
       <div className="dropzone-actions">
-        <button type="button" className="btn" onClick={() => folderInputRef.current?.click()}>
+        <button type="button" className="btn" onClick={() => void chooseFolder()}>
           <FolderOpen size={14} /> Choose Folder
         </button>
         <button type="button" className="btn" onClick={() => filesInputRef.current?.click()}>

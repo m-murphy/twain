@@ -96,10 +96,65 @@ export function safeFileKey(name: string): string {
   return encodeURIComponent(name);
 }
 
-export async function writeEvidenceBlob(runId: string, sample: string, bytes: Uint8Array): Promise<void> {
+const EVIDENCE_SUFFIX = ".tpe1";
+const PART_SUFFIX = ".part";
+
+/** `FileSystemFileHandle.move(newName)`, which TypeScript's DOM lib doesn't declare yet. */
+type MovableFileHandle = FileSystemFileHandle & { move?: (newName: string) => Promise<void> };
+
+/**
+ * Writes one sample's Pass-1 evidence and returns its byte length. Where the browser has
+ * `FileSystemFileHandle.move()`, the bytes go to `<sample>.tpe1.part` first (flushed and closed)
+ * and are then renamed, so a crash mid-write never leaves a short file under the final name.
+ * Elsewhere the final name is written directly; `verifyRunEvidence` catches a torn write there.
+ */
+export async function writeEvidenceBlob(runId: string, sample: string, bytes: Uint8Array): Promise<number> {
   const dir = await getDir(["runs", runId, "evidence"], true);
-  const handle = await dir.getFileHandle(`${safeFileKey(sample)}.tpe1`, { create: true });
-  await writeFileHandle(handle, bytes);
+  const finalName = `${safeFileKey(sample)}${EVIDENCE_SUFFIX}`;
+  const partName = `${finalName}${PART_SUFFIX}`;
+  const part = (await dir.getFileHandle(partName, { create: true })) as MovableFileHandle;
+  if (typeof part.move === "function") {
+    await writeFileHandle(part, bytes);
+    await dir.removeEntry(finalName).catch(() => {});
+    await part.move(finalName);
+  } else {
+    await dir.removeEntry(partName).catch(() => {});
+    await writeFileHandle(await dir.getFileHandle(finalName, { create: true }), bytes);
+  }
+  return bytes.byteLength;
+}
+
+/**
+ * Checks a run's evidence against the byte lengths recorded when each sample finished. Returns
+ * the samples whose `.tpe1` is missing or the wrong size (they need Pass 1 again), and deletes
+ * any leftover `.part` files from writes that never finished.
+ */
+export async function verifyRunEvidence(runId: string, expected: Record<string, number>): Promise<string[]> {
+  let dir: FileSystemDirectoryHandle | null = null;
+  try {
+    dir = await getDir(["runs", runId, "evidence"], false);
+  } catch {
+    // no evidence directory: every expected sample is missing
+  }
+  if (!dir) return Object.keys(expected);
+
+  const sizes = new Map<string, number>();
+  const parts: string[] = [];
+  // @ts-expect-error FileSystemDirectoryHandle.values() is standard in modern browsers
+  for await (const entry of dir.values() as AsyncIterable<FileSystemHandle>) {
+    if (entry.kind !== "file") continue;
+    if (entry.name.endsWith(PART_SUFFIX)) {
+      parts.push(entry.name);
+    } else if (entry.name.endsWith(EVIDENCE_SUFFIX)) {
+      const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
+      if (f) sizes.set(entry.name, f.size);
+    }
+  }
+  for (const name of parts) await dir.removeEntry(name).catch(() => {});
+
+  return Object.entries(expected)
+    .filter(([sample, len]) => sizes.get(`${safeFileKey(sample)}${EVIDENCE_SUFFIX}`) !== len)
+    .map(([sample]) => sample);
 }
 
 export async function readEvidenceBlob(runId: string, sample: string): Promise<Uint8Array> {
@@ -196,6 +251,8 @@ export interface TwainStorageBreakdown {
   outputsBytes: number;
   evidenceBytes: number;
   priorsBytes: number;
+  /** Whole run directories of paused and interrupted (checkpointed, unsaved) runs. */
+  checkpointBytes: number;
   orphanedBytes: number;
   twainTotalBytes: number;
   originUsageBytes: number;
@@ -227,15 +284,18 @@ async function sumDirectoryBytes(dir: FileSystemDirectoryHandle): Promise<number
  */
 export async function inspectTwainStorage(
   knownRunIds: string[],
-  knownPriorHashes: string[]
+  knownPriorHashes: string[],
+  checkpointRunIds: string[] = []
 ): Promise<TwainStorageBreakdown> {
   const base = await getStorageInfo();
   const knownRuns = new Set(knownRunIds);
+  const checkpointRuns = new Set(checkpointRunIds);
   const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
 
   let outputsBytes = 0;
   let evidenceBytes = 0;
   let priorsBytes = 0;
+  let checkpointBytes = 0;
   let orphanedBytes = 0;
 
   try {
@@ -251,6 +311,10 @@ export async function inspectTwainStorage(
           continue;
         }
         const runDir = entry as FileSystemDirectoryHandle;
+        if (!knownRuns.has(runDir.name) && checkpointRuns.has(runDir.name)) {
+          checkpointBytes += await sumDirectoryBytes(runDir);
+          continue;
+        }
         if (!knownRuns.has(runDir.name)) {
           orphanedBytes += await sumDirectoryBytes(runDir);
           continue;
@@ -293,11 +357,12 @@ export async function inspectTwainStorage(
     // twain-pwa root doesn't exist yet -> 0 bytes
   }
 
-  const twainTotalBytes = outputsBytes + evidenceBytes + priorsBytes + orphanedBytes;
+  const twainTotalBytes = outputsBytes + evidenceBytes + priorsBytes + checkpointBytes + orphanedBytes;
   return {
     outputsBytes,
     evidenceBytes,
     priorsBytes,
+    checkpointBytes,
     orphanedBytes,
     twainTotalBytes,
     originUsageBytes: base.usageBytes,
@@ -306,12 +371,19 @@ export async function inspectTwainStorage(
   };
 }
 
-/** Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB. */
+/**
+ * Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB.
+ * `extraKnownRunIds` keeps run directories that have no saved run record yet (checkpointed runs).
+ * `stillInUse`, when given, is asked once more after the directories are listed and before any is
+ * removed, so a run another tab started (or saved) meanwhile is kept.
+ */
 export async function sweepOrphanedTwainStorage(
   knownRunIds: string[],
-  knownPriorHashes: string[]
+  knownPriorHashes: string[],
+  extraKnownRunIds: string[] = [],
+  stillInUse?: () => Promise<Iterable<string>>
 ): Promise<number> {
-  const knownRuns = new Set(knownRunIds);
+  const knownRuns = new Set([...knownRunIds, ...extraKnownRunIds]);
   const knownPriors = new Set(knownPriorHashes.map((h) => `${h}.tsv.gz`));
   let freed = 0;
 
@@ -319,20 +391,21 @@ export async function sweepOrphanedTwainStorage(
     const root = await getDir([], false);
     try {
       const runsDir = await root.getDirectoryHandle("runs", { create: false });
-      const toRemove: string[] = [];
+      const toRemove: Array<{ name: string; bytes: number; dir: boolean }> = [];
       // @ts-expect-error values() async iterator
       for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
         if (entry.kind === "directory" && !knownRuns.has(entry.name)) {
-          freed += await sumDirectoryBytes(entry as FileSystemDirectoryHandle);
-          toRemove.push(entry.name);
+          toRemove.push({ name: entry.name, bytes: await sumDirectoryBytes(entry as FileSystemDirectoryHandle), dir: true });
         } else if (entry.kind === "file") {
           const f = await (entry as FileSystemFileHandle).getFile().catch(() => null);
-          freed += f?.size ?? 0;
-          toRemove.push(entry.name);
+          toRemove.push({ name: entry.name, bytes: f?.size ?? 0, dir: false });
         }
       }
-      for (const name of toRemove) {
+      const keep = new Set(stillInUse ? await stillInUse() : []);
+      for (const { name, bytes, dir } of toRemove) {
+        if (dir && keep.has(name)) continue;
         await runsDir.removeEntry(name, { recursive: true });
+        freed += bytes;
       }
     } catch {
       // no runs dir
@@ -424,6 +497,21 @@ export async function deleteTempFastq(runId: string, sample: string, mate: 1 | 2
   } catch {
     // already removed
   }
+}
+
+/** Names of the run directories under `runs/` (saved, checkpointed or orphaned). */
+export async function listRunDirIds(): Promise<string[]> {
+  const ids: string[] = [];
+  try {
+    const runsDir = await getDir(["runs"], false);
+    // @ts-expect-error values() async iterator
+    for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
+      if (entry.kind === "directory") ids.push(entry.name);
+    }
+  } catch {
+    // no runs yet
+  }
+  return ids;
 }
 
 export async function deleteRunTempFastqs(runId: string): Promise<void> {
