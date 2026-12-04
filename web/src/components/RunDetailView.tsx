@@ -928,10 +928,12 @@ export function RunDetailView({
       .then((res) => {
         const blob = new Blob([res.primaryTsv], { type: "text/tab-separated-values;charset=utf-8" });
         triggerDownload(blob, fileName);
+        usageAnalytics.recordExport("resistance-output", "download");
         const rows = Math.max(0, res.primaryTsv.split(/\r?\n/).filter(Boolean).length - 1);
         onNotify(`Downloaded ${fileName} (${rows.toLocaleString()} rows)`);
       })
       .catch((err) => {
+        usageAnalytics.recordError("export-failed");
         onNotify(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
       })
       .finally(() => setExporting(false));
@@ -973,10 +975,12 @@ export function RunDetailView({
         projectAlleles: (opts) => onRunProjection({ ...opts, channel: "plasmodiumdrugres" }),
       });
       triggerDownload(bundle.blob, bundle.filename);
+      usageAnalytics.recordExport("resistance-output", "download");
       onNotify(
         `Downloaded ${bundle.filename} (${bundle.counts.specimens} specimens, ${bundle.counts.loci} loci, ${bundle.counts.groups} groups)`
       );
     } catch (err) {
+      usageAnalytics.recordError("export-failed");
       onNotify(`Bundle export failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExporting(false);

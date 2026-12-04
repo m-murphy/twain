@@ -1,11 +1,12 @@
 /**
  * Docked Resistance inspectors (`.inspector-pane`), dispatched by the `rsel` selection kind.
  *
- * - `marker:` → `MarkerInspector` (this ticket).
+ * - `marker:` → `MarkerInspector` (this file).
  * - `cell:` → `CellInspector`, `sample:` → `SampleResistanceInspector`
- *   (`resistance/CellSampleInspectors.tsx`), `hap:` → HaplotypeInspector (Ticket 07),
- *   `control:` → `ControlInspector` and `novel:` → `NovelVariantInspector`
- *   (`resistance/NovelControlInspectors.tsx`). Pending ones render `PendingInspector`.
+ *   (`resistance/CellSampleInspectors.tsx`).
+ * - `hap:` → `HaplotypeInspector` (`resistance/HaplotypeInspector.tsx`).
+ * - `control:` → `ControlInspector`, `novel:` → `NovelVariantInspector`
+ *   (`resistance/NovelControlInspectors.tsx`).
  */
 import { useMemo, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, Users, X } from "lucide-react";
@@ -262,15 +263,6 @@ export function MarkerInspector(props: ResistanceInspectorProps & { selection: E
           ))}
         </div>
       </div>
-    </InspectorShell>
-  );
-}
-
-/** Placeholder for inspectors delivered by later tickets. */
-function PendingInspector({ title, onClose }: { title: string; onClose: () => void }) {
-  return (
-    <InspectorShell label={title} title={title} onClose={onClose}>
-      <div className="inspector-note">This inspector isn't built yet.</div>
     </InspectorShell>
   );
 }

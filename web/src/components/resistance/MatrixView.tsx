@@ -310,7 +310,7 @@ export function MatrixView(props: ResistanceViewProps) {
       return;
     }
     if (item.brushable) setDrag({ anchor: item.nav, current: item.nav });
-    else onSelect(formatResSelection({ kind: "sample", sample: item.row.sample }));
+    else onSelect(formatResSelection(item.row.role === "sample" ? { kind: "sample", sample: item.row.sample } : { kind: "control", sample: item.row.sample }));
   };
 
   // ---- Sorting ----------------------------------------------------------------------
