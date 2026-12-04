@@ -601,11 +601,12 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
   }
   // Earlier failures aren't retried; they're merged back into `failedSamples` at the end.
   const candidatePairs = allPairs.filter((p) => !carriedFailures.has(p.sample));
-  const toDispatch = candidatePairs.filter((p) => !carriedDone(p.sample));
-  for (const p of toDispatch) {
+  const pending: MatchedFastqPair[] = [];
+  for (const p of candidatePairs) {
+    if (carriedDone(p.sample)) continue;
     if (!isDispatchable(p)) throw new Error(`No FASTQ inputs for remaining sample ${p.sample}.`);
+    pending.push(p);
   }
-  const pending = toDispatch as MatchedFastqPair[];
   const resumedFrom = resume
     ? { completed: candidatePairs.length - pending.length, total: allPairs.length }
     : undefined;

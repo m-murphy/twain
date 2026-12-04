@@ -482,15 +482,14 @@ export function rebindPresigned(
         else result.duplicates.push({ ...unbound, count: urls.length });
       }
     }
-    if (!ok) continue;
-    const live = (mate: "r1" | "r2"): FastqInput => {
-      const input = pair[mate];
-      const url = links[mate];
-      if (input.kind !== "presigned" || url === undefined) return input as FastqInput;
+    // A local mate needs its file back (a local re-select), which a pasted link can't give.
+    if (!ok || pair.r1.kind === "local" || pair.r2.kind === "local") continue;
+    const live = (input: RemoteFastqFile, url: string | undefined): FastqInput => {
+      if (input.kind !== "presigned" || url === undefined) return input;
       const { linkId, displayUrl } = store.put(url);
       return { ...input, linkId, displayUrl } satisfies PresignedRemoteFastq;
     };
-    result.bound.set(pair.sample, { r1: live("r1"), r2: live("r2") });
+    result.bound.set(pair.sample, { r1: live(pair.r1, links.r1), r2: live(pair.r2, links.r2) });
   }
   for (const [name, urls] of byName) {
     if (!wanted.has(name)) result.extra.push(...urls.map(redactUrlForDisplay));

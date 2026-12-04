@@ -151,9 +151,13 @@ function readStoredSession(): { session: BaseSpaceSession; removedRunTokens: Rec
   if (!session) return null;
   let removedRunTokens: Record<string, string> = {};
   try {
-    const raw = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? "{}") as Record<string, unknown>;
-    const removed = raw[REMOVED_RUN_TOKENS_KEY];
-    if (removed && typeof removed === "object") removedRunTokens = removed as Record<string, string>;
+    const raw: unknown = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? "{}");
+    const removed: unknown = raw && typeof raw === "object" ? Reflect.get(raw, REMOVED_RUN_TOKENS_KEY) : undefined;
+    if (removed && typeof removed === "object") {
+      removedRunTokens = Object.fromEntries(
+        Object.entries(removed).filter((e): e is [string, string] => typeof e[1] === "string")
+      );
+    }
   } catch {
     // ignore
   }
