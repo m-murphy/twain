@@ -140,7 +140,7 @@ import {
   deletePriorSnapshot,
   deleteRunEvidence,
   deleteRunFiles,
-  deleteRunTempFastqs,
+  deleteRunTempDownloads,
   inspectTwainStorage,
   listRunDirIds,
   verifyRunEvidence,
@@ -333,7 +333,7 @@ export function App() {
         store: idbCheckpointStore,
         leases: createRunLeases({ locks: browserLockManager(), heartbeat: (id) => idbCheckpointStore.touch(id) }),
         runNewRun: executeNewRun,
-        files: { deleteRunFiles, deleteRunEvidence, deleteRunTempFastqs, listRunDirIds, verifyRunEvidence },
+        files: { deleteRunFiles, deleteRunEvidence, deleteRunTempDownloads, listRunDirIds, verifyRunEvidence },
         savedRunIds: async () => new Set(await listRunIds()),
         resolveRun: async (cp) => {
           let panel: MergedPanelPayload;

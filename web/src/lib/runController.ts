@@ -147,7 +147,7 @@ export function unmetRequirements(requirements: ResumeRequirement[], bindings: R
 export interface RunFiles {
   deleteRunFiles(runId: string): Promise<void>;
   deleteRunEvidence(runId: string): Promise<void>;
-  deleteRunTempFastqs(runId: string): Promise<void>;
+  deleteRunTempDownloads(runId: string): Promise<void>;
   listRunDirIds(): Promise<string[]>;
   /** Samples whose `.tpe1` is missing or not the expected byte length. */
   verifyRunEvidence(runId: string, expected: Record<string, number>): Promise<string[]>;
@@ -399,16 +399,16 @@ export function createRunController(deps: RunControllerDeps): RunController {
   };
 
   /**
-   * Deletes `temp-fastq/` under every run directory no tab holds (partial downloads are never
+   * Deletes `temp-fastq/` and `temp-sra/` under every run directory no tab holds (partial downloads are never
    * reused), plus `own`: the run this tab is about to resume under its own lease.
    */
-  const cleanTempFastqs = async (classified: readonly ClassifiedCheckpoint[], own?: string) => {
+  const cleanTempDownloads = async (classified: readonly ClassifiedCheckpoint[], own?: string) => {
     const inUse = new Set(classified.filter((c) => c.state === "running-elsewhere").map((c) => c.runId));
     for (const runId of await files.listRunDirIds()) {
       if (runId !== own && inUse.has(runId)) continue;
       // Asked again per directory: a tab may have started one of these runs since the sweep began.
       const heldNow = runId !== own && ((await leases.heldAnywhere())?.has(runId) || leases.heldHere().has(runId));
-      if (!heldNow) await files.deleteRunTempFastqs(runId);
+      if (!heldNow) await files.deleteRunTempDownloads(runId);
     }
   };
 
@@ -609,7 +609,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       }
       const { panel, prior } = await deps.resolveRun(cp);
       // Leftover partial downloads from the interrupted session are never reused.
-      await cleanTempFastqs(await classify(), runId);
+      await cleanTempDownloads(await classify(), runId);
       const skipped = plan.remaining.filter((s) => bindings.skip?.includes(s) && !bindings.inputs?.has(s));
       const repasted = plan.requirements.some((r) => r.kind === "presigned-repaste") && (bindings.inputs?.size ?? 0) > 0;
       if (skipped.length > 0 || repasted) {
@@ -656,7 +656,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         return { status: "discarded" };
       }
       const { panel, prior } = await deps.resolveRun(cp);
-      await cleanTempFastqs(await classify(), runId);
+      await cleanTempDownloads(await classify(), runId);
       if (cp.status !== "active") await store.setStatus(runId, "active");
       onStart?.();
       const outcome = await runWithCheckpoint(runId, {
@@ -795,7 +795,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         await store.delete(c.runId);
         if (c.checkpoint && !c.checkpoint.options.keepEvidence) await files.deleteRunEvidence(c.runId);
       }
-      await cleanTempFastqs(classified);
+      await cleanTempDownloads(classified);
       return classified.filter((c) => c.state !== "saved");
     },
 

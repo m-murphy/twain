@@ -51,7 +51,7 @@ const outputs = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("../src/storage/opfs", () => ({
   deleteRunEvidence: vi.fn(async () => {}),
-  deleteRunTempFastqs: vi.fn(async () => {}),
+  deleteRunTempDownloads: vi.fn(async () => {}),
   ensureRunOutputsDir: vi.fn(async () => {}),
   requestPersistentStorage: vi.fn(async () => {}),
   readRunOutputText: vi.fn(async (_runId: string, key: string) => outputs.get(key) ?? ""),
@@ -460,7 +460,7 @@ describe("run ID and evidence retention", () => {
     const ids = new Set(workerMessages.filter((m) => "runId" in m).map((m) => m.runId));
     expect(ids).toEqual(new Set(["run_from_caller"]));
     expect(workerMessages.some((m) => m.type === "demux")).toBe(true);
-    expect(vi.mocked(opfs.deleteRunTempFastqs)).toHaveBeenCalledWith("run_from_caller");
+    expect(vi.mocked(opfs.deleteRunTempDownloads)).toHaveBeenCalledWith("run_from_caller");
   });
 
   it("with keepEvidence off, deletes evidence only after the run record is saved", async () => {
@@ -1110,7 +1110,7 @@ describe("hard cancel while a worker request is in flight", () => {
     const files = {
       deleteRunFiles: vi.fn(async () => {}),
       deleteRunEvidence: vi.fn(async () => {}),
-      deleteRunTempFastqs: vi.fn(async () => {}),
+      deleteRunTempDownloads: vi.fn(async () => {}),
       listRunDirIds: async () => [],
       verifyRunEvidence: async () => [],
     };
@@ -1146,7 +1146,7 @@ describe("hard cancel while a worker request is in flight", () => {
     await expect(done).rejects.toMatchObject({ name: "AbortError" });
     expect(fakeWorkers.length).toBeGreaterThan(0);
     expect(fakeWorkers.every((w) => w.terminated)).toBe(true);
-    expect(vi.mocked(opfs.deleteRunTempFastqs)).toHaveBeenCalledWith("run_c1");
+    expect(vi.mocked(opfs.deleteRunTempDownloads)).toHaveBeenCalledWith("run_c1");
   });
 
   it("Cancel in Pass 1 releases the run's lease, and Discard then frees the run", async () => {

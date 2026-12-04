@@ -330,6 +330,14 @@ export async function inspectTwainStorage(
         } catch {
           // none
         }
+        // A saved run downloads nothing: any temp download left in it is scratch from a crash.
+        for (const name of RUN_TEMP_DIRS) {
+          try {
+            orphanedBytes += await sumDirectoryBytes(await runDir.getDirectoryHandle(name, { create: false }));
+          } catch {
+            // none
+          }
+        }
       }
     } catch {
       // no runs dir yet
@@ -389,6 +397,20 @@ export async function sweepOrphanedTwainStorage(
     const root = await getDir([], false);
     try {
       const runsDir = await root.getDirectoryHandle("runs", { create: false });
+      // Saved runs (not checkpointed ones, which may be downloading) keep no temp downloads.
+      const extra = new Set(extraKnownRunIds);
+      for (const runId of knownRunIds) {
+        if (extra.has(runId)) continue;
+        const runDir = await runsDir.getDirectoryHandle(runId, { create: false }).catch(() => null);
+        if (!runDir) continue;
+        for (const name of RUN_TEMP_DIRS) {
+          const tempDir = await runDir.getDirectoryHandle(name, { create: false }).catch(() => null);
+          if (!tempDir) continue;
+          const bytes = await sumDirectoryBytes(tempDir);
+          await runDir.removeEntry(name, { recursive: true });
+          freed += bytes;
+        }
+      }
       const toRemove: Array<{ name: string; bytes: number; dir: boolean }> = [];
       // @ts-expect-error values() async iterator
       for await (const entry of runsDir.values() as AsyncIterable<FileSystemHandle>) {
@@ -432,16 +454,19 @@ export async function sweepOrphanedTwainStorage(
   return freed;
 }
 
+/** Run subdirectories holding in-flight downloads; never reused, so any sweep may delete them. */
+export const RUN_TEMP_DIRS = ["temp-fastq", "temp-sra"] as const;
+type RunTempDir = (typeof RUN_TEMP_DIRS)[number];
+
 /**
- * The OPFS temp-FASTQ slot for one mate under `runs/<runId>/temp-fastq/`, used by the remote
- * fetch pipeline to stream a download to disk without holding the `.fastq.gz` in RAM. `open()`
- * truncates and (re)starts the file; `close()` returns a disk-backed `File` for `FileReaderSync`.
+ * One temporary download file under `runs/<runId>/<tempDir>/`, used by the remote fetch pipeline to
+ * stream a download to disk without holding it in RAM. `open()` truncates and (re)starts the file;
+ * `close()` returns a disk-backed `File` the worker reads back with `FileReaderSync`.
  */
-export function tempFastqWriter(runId: string, sample: string, mate: 1 | 2): TempFastqWriter {
-  const fileName = `${safeFileKey(sample)}_R${mate}.fastq.gz`;
+function tempDownloadWriter(runId: string, tempDir: RunTempDir, fileName: string): TempFastqWriter {
   return {
     async open() {
-      const dir = await getDir(["runs", runId, "temp-fastq"], true);
+      const dir = await getDir(["runs", runId, tempDir], true);
       const handle = await dir.getFileHandle(fileName, { create: true });
       if (typeof handle.createSyncAccessHandle === "function") {
         const sync = await handle.createSyncAccessHandle();
@@ -484,17 +509,29 @@ export function tempFastqWriter(runId: string, sample: string, mate: 1 | 2): Tem
         },
       };
     },
-    delete: () => deleteTempFastq(runId, sample, mate),
+    async delete() {
+      try {
+        const dir = await getDir(["runs", runId, tempDir], false);
+        await dir.removeEntry(fileName);
+      } catch {
+        // already removed
+      }
+    },
   };
 }
 
+/** The temp-FASTQ slot for one mate: `runs/<runId>/temp-fastq/<sample>_R<mate>.fastq.gz`. */
+export function tempFastqWriter(runId: string, sample: string, mate: 1 | 2): TempFastqWriter {
+  return tempDownloadWriter(runId, "temp-fastq", `${safeFileKey(sample)}_R${mate}.fastq.gz`);
+}
+
+/** The temp slot for one sample's AWS ODP `.sra`: `runs/<runId>/temp-sra/<sample>.sra`. */
+export function tempSraWriter(runId: string, sample: string): TempFastqWriter {
+  return tempDownloadWriter(runId, "temp-sra", `${safeFileKey(sample)}.sra`);
+}
+
 export async function deleteTempFastq(runId: string, sample: string, mate: 1 | 2): Promise<void> {
-  try {
-    const dir = await getDir(["runs", runId, "temp-fastq"], false);
-    await dir.removeEntry(`${safeFileKey(sample)}_R${mate}.fastq.gz`);
-  } catch {
-    // already removed
-  }
+  await tempFastqWriter(runId, sample, mate).delete();
 }
 
 /** Names of the run directories under `runs/` (saved, checkpointed or orphaned). */
@@ -512,13 +549,15 @@ export async function listRunDirIds(): Promise<string[]> {
   return ids;
 }
 
-export async function deleteRunTempFastqs(runId: string): Promise<void> {
+/** Deletes a run's in-flight downloads (`temp-fastq/` and `temp-sra/`), keeping its evidence and outputs. */
+export async function deleteRunTempDownloads(runId: string): Promise<void> {
+  let runDir: FileSystemDirectoryHandle;
   try {
-    const runDir = await getDir(["runs", runId], false);
-    await runDir.removeEntry("temp-fastq", { recursive: true });
+    runDir = await getDir(["runs", runId], false);
   } catch {
-    // absent
+    return; // no run directory
   }
+  for (const name of RUN_TEMP_DIRS) await runDir.removeEntry(name, { recursive: true }).catch(() => {});
 }
 
 /** Deletes the entire `twain-pwa/` OPFS directory (does not touch other apps on the origin). */

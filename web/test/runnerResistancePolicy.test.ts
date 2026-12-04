@@ -12,7 +12,7 @@ const outputs = new Map<string, string>();
 
 vi.mock("../src/storage/opfs", () => ({
   deleteRunEvidence: vi.fn(async () => {}),
-  deleteRunTempFastqs: vi.fn(async () => {}),
+  deleteRunTempDownloads: vi.fn(async () => {}),
   ensureRunOutputsDir: vi.fn(async () => {}),
   requestPersistentStorage: vi.fn(async () => {}),
   readRunOutputText: vi.fn(async (_runId: string, key: string) => outputs.get(key) ?? ""),

@@ -11,7 +11,7 @@ import type { FailedSample, ResumablePair, RunResume } from "../lib/runCheckpoin
 import { NOT_PROCESSED_MESSAGE } from "../lib/runCancel";
 import {
   deleteRunEvidence,
-  deleteRunTempFastqs,
+  deleteRunTempDownloads,
   ensureRunOutputsDir,
   readRunOutputText,
   requestPersistentStorage,
@@ -1055,7 +1055,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
   } finally {
     signal?.removeEventListener("abort", onAbort);
     pool.terminate();
-    await deleteRunTempFastqs(runId);
+    await deleteRunTempDownloads(runId);
   }
 }
 

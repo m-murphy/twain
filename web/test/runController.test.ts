@@ -150,7 +150,7 @@ describe("run controller", () => {
     const files = {
       ...opfs,
       listRunDirIds: async () => ["run_free", "run_started_meanwhile"],
-      deleteRunTempFastqs: async (id: string) => {
+      deleteRunTempDownloads: async (id: string) => {
         deleted.push(id);
         // While the sweep runs, another tab starts the next run.
         if (id === "run_free") await createRunLeases({ locks: registry.tab(), heartbeat: async () => {} }).acquire("run_started_meanwhile");
@@ -287,6 +287,7 @@ describe("startup recovery", () => {
     await tick();
     fs.put(`twain-pwa/runs/${runId}/evidence/S1.tpe1`, new Uint8Array(9));
     fs.put(`twain-pwa/runs/${runId}/temp-fastq/S2_R1.fastq.gz`, new Uint8Array(5));
+    fs.put(`twain-pwa/runs/${runId}/temp-sra/S3.sra`, new Uint8Array(5));
   }
 
   it("cleans up a checkpoint left next to a saved record without listing it", async () => {
@@ -306,7 +307,7 @@ describe("startup recovery", () => {
     expect(fs.list("twain-pwa/runs/run_kept/evidence")).toEqual(["S1.tpe1"]);
   });
 
-  it("deletes temp FASTQs only for runs no tab holds, and keeps evidence", async () => {
+  it("deletes temp FASTQs and .sra files only for runs no tab holds, and keeps evidence", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
     const tab1 = tabOver(store, registry.tab());
@@ -315,6 +316,7 @@ describe("startup recovery", () => {
     fs.put("twain-pwa/runs/run_live/temp-fastq/S1_R1.fastq.gz", new Uint8Array(5));
     await seed(store, "run_dead");
     fs.put("twain-pwa/runs/run_old/temp-fastq/X_R1.fastq.gz", new Uint8Array(5));
+    fs.put("twain-pwa/runs/run_old/temp-sra/Y.sra", new Uint8Array(5));
 
     const tab2 = tabOver(store, registry.tab());
     const listed = await tab2.controller.recover();

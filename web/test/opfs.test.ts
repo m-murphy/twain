@@ -9,7 +9,9 @@ import {
   readEvidenceBlob,
   readFileHandle,
   readRunOutputText,
+  deleteRunTempDownloads,
   sweepOrphanedTwainStorage,
+  tempSraWriter,
   verifyRunEvidence,
   writeEvidenceBlob,
 } from "../src/storage/opfs";
@@ -230,5 +232,67 @@ describe("inspectTwainStorage", () => {
       orphanedBytes: 7,
       twainTotalBytes: 342,
     });
+  });
+});
+
+describe("temporary .sra downloads", () => {
+  it("streams a run's .sra into runs/<runId>/temp-sra/ and deletes it", async () => {
+    const fs = useOpfs();
+    const writer = tempSraWriter("run_1", "S 1");
+    const sink = await writer.open();
+    await sink.write(bytes(3, 1));
+    await sink.write(bytes(2, 2));
+    const file = await sink.close();
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([1, 1, 1, 2, 2]));
+    expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual(["S%201.sra"]);
+    await writer.delete();
+    expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
+    await expect(writer.delete()).resolves.toBeUndefined();
+  });
+
+  it("restarts the file at byte 0 when a retry reopens it", async () => {
+    const fs = useOpfs();
+    const writer = tempSraWriter("run_1", "S1");
+    const first = await writer.open();
+    await first.write(bytes(8, 9));
+    await first.abort?.();
+    const second = await writer.open();
+    await second.write(bytes(2, 4));
+    await second.close();
+    expect(fs.read("twain-pwa/runs/run_1/temp-sra/S1.sra")).toEqual(new Uint8Array([4, 4]));
+  });
+
+  it("the run temp sweep deletes temp-sra/ next to temp-fastq/ and keeps the evidence", async () => {
+    const fs = useOpfs();
+    fs.put("twain-pwa/runs/run_1/temp-sra/S1.sra", bytes(5));
+    fs.put("twain-pwa/runs/run_1/temp-fastq/S2_R1.fastq.gz", bytes(5));
+    fs.put("twain-pwa/runs/run_1/evidence/S0.tpe1", bytes(5));
+    await deleteRunTempDownloads("run_1");
+    expect(fs.list("twain-pwa/runs/run_1")).toEqual(["evidence"]);
+    await expect(deleteRunTempDownloads("run_missing")).resolves.toBeUndefined();
+  });
+
+  it("the orphan sweep frees a leftover .sra in a saved run's directory and in an orphaned one", async () => {
+    const fs = useOpfs();
+    fs.put("twain-pwa/runs/run_saved/evidence/S1.tpe1", bytes(10));
+    fs.put("twain-pwa/runs/run_saved/temp-sra/S2.sra", bytes(40));
+    fs.put("twain-pwa/runs/run_cp/temp-sra/S3.sra", bytes(50));
+    fs.put("twain-pwa/runs/run_gone/temp-sra/S4.sra", bytes(60));
+    const freed = await sweepOrphanedTwainStorage(["run_saved"], [], ["run_cp"]);
+    expect(freed).toBe(100);
+    expect(fs.list("twain-pwa/runs")).toEqual(["run_cp", "run_saved"]);
+    expect(fs.list("twain-pwa/runs/run_saved")).toEqual(["evidence"]);
+    // An in-progress (checkpointed) run's download is left alone.
+    expect(fs.list("twain-pwa/runs/run_cp/temp-sra")).toEqual(["S3.sra"]);
+  });
+
+  it("the storage panel counts a saved run's leftover downloads as orphaned scratch", async () => {
+    const fs = useOpfs();
+    fs.put("twain-pwa/runs/run_saved/evidence/S1.tpe1", bytes(10));
+    fs.put("twain-pwa/runs/run_saved/temp-sra/S2.sra", bytes(40));
+    fs.put("twain-pwa/runs/run_saved/temp-fastq/S3_R1.fastq.gz", bytes(2));
+    fs.put("twain-pwa/runs/run_cp/temp-sra/S3.sra", bytes(50));
+    const info = await inspectTwainStorage(["run_saved"], [], ["run_cp"]);
+    expect(info).toMatchObject({ evidenceBytes: 10, checkpointBytes: 50, orphanedBytes: 42, twainTotalBytes: 102 });
   });
 });
