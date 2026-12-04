@@ -257,9 +257,13 @@ function isDispatchable(pair: ResumablePair): pair is MatchedFastqPair {
   return live(pair.r1) && live(pair.r2);
 }
 
-/** Remote download failures (sanitised, already retried) fail only their sample. */
+/**
+ * Remote download failures (sanitised, already retried) fail only their sample. An ODP failure is
+ * requeued as ENA FASTQ before this is asked; listing it here only keeps one that somehow isn't
+ * from ending the whole run.
+ */
 function isRemoteFetchFailure(err: unknown): boolean {
-  return err instanceof Error && err.name === "RemoteFetchError";
+  return err instanceof Error && (err.name === "RemoteFetchError" || err instanceof OdpTransportError);
 }
 
 /**
@@ -877,9 +881,17 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
         // The inputs were prepared under the transport planned then: one prebuilt `.sra` plan for ODP.
         const odp = ctx.inputs.length === 1 && !(ctx.inputs[0] instanceof Blob);
         const transport: SampleTransport | null = odp ? "aws-odp-sra" : transportOf(item) === null ? null : "ena-fastq";
+        // Whatever ends an ODP worker request (bar an abort) is a fallback, even a failure outside the download.
+        const asFallback = <V>(p: Promise<V>): Promise<V> =>
+          !odp
+            ? p
+            : p.catch((err: unknown) => {
+                if (err instanceof OdpTransportError || isAbortError(err) || ctx.signal.aborted) throw err;
+                throw new OdpTransportError("sra-error", err instanceof Error ? err.message : String(err));
+              });
         const spots = expectedSpots(pair);
         try {
-          const reply = await pool.runOn(
+          const reply = await asFallback(pool.runOn(
             wi,
             odp
               ? {
@@ -925,7 +937,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
               );
             },
             { freshPlan: ctx.freshPlan, signal: ctx.signal }
-          );
+          ));
           const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
           const mates = Array.isArray(reply.mates) ? (reply.mates as DemuxMateResult[]) : undefined;
           const container = odp ? (reply.container as ContainerVerification) : undefined;
@@ -974,10 +986,6 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
         } catch (err) {
           inFlightBytes[wi] = 0;
           telemetry.failDemux(pair.sample, wi);
-          // Whatever ends an ODP attempt (bar an abort) is a fallback, even a failure outside the download.
-          if (odp && !(err instanceof OdpTransportError) && !isAbortError(err) && !ctx.signal.aborted) {
-            throw new OdpTransportError("sra-error", err instanceof Error ? err.message : String(err));
-          }
           throw err;
         }
       },

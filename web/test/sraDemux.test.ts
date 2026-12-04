@@ -125,7 +125,7 @@ describe("demuxSraDownload", () => {
       const fetch = (async () => {
         calls.n += 1;
         return new Response(SRA, { status: 200, headers: { "Content-Length": String(SRA.byteLength) } });
-      }) as typeof fetch;
+      }) as typeof globalThis.fetch;
       return { calls, fetch };
     };
 

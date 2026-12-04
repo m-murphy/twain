@@ -593,6 +593,14 @@ describe("ENA runs via AWS Open Data (.sra)", () => {
     expect(record.inputSources![0]!.attributes).not.toHaveProperty("fallback_reason");
   });
 
+  it("any other failure of an ODP worker request (not an OdpTransportError) falls back as sra-error", async () => {
+    demuxOverride = async (msg) =>
+      msg.type === "demux-sra" && msg.sample === accs[2] ? { ok: false, error: "RuntimeError: unreachable executed" } : { ok: true, ...reply(msg) };
+    const record = await odpRun();
+    expect(record.failedSamples ?? []).toEqual([]);
+    expect(record.inputSources![2]!.attributes).toMatchObject({ transport: "ena-fastq", fallback_reason: "sra-error" });
+  });
+
   it("a fallback sample takes the one-sample ENA slot only after its ODP attempt fails", async () => {
     const events: string[] = [];
     const gates = new Map<string, () => void>();
