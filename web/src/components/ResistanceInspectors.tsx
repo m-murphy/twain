@@ -20,6 +20,7 @@ import { fmtCi, fmtPct, fmtWsaf, NAIVE_FREQ_NOTE } from "../lib/resistance/forma
 import { formatResSelection, type ResSelection } from "../lib/resistance/selection";
 import { shortSampleName } from "../lib/sampleNames";
 import { CellInspector, SampleResistanceInspector } from "./resistance/CellSampleInspectors";
+import { HaplotypeInspector } from "./resistance/HaplotypeInspector";
 import { ControlInspector, NovelVariantInspector } from "./resistance/NovelControlInspectors";
 import { TierBadge } from "./resistance/OverviewView";
 import type { ResistanceInspectorProps } from "./resistance/types";
@@ -285,7 +286,7 @@ export function ResistanceInspector(props: ResistanceInspectorProps) {
     case "sample":
       return <SampleResistanceInspector {...props} selection={sel} />;
     case "hap":
-      return <PendingInspector title={sel.id} onClose={props.onClose} />;
+      return <HaplotypeInspector {...props} selection={sel} />;
     case "control":
       return <ControlInspector {...props} selection={sel} />;
     case "novel":
