@@ -28,6 +28,16 @@ WASM, and asserts byte-for-byte identity against the native `twain` CLI on `cali
 node wasm/test_node.mjs [optional_fastq_dir]
 ```
 
+The `.sra` mode runs `demux_sra_stream` on the gated SRA fixtures (`scripts/fetch-sra-fixtures.sh`).
+It checks that the evidence bytes equal the FASTQ path's on ENA's reads, that native `--sra` derep
+stores equal native `-1`/`-2` ones, and that native calibration and calls on them equal WASM's. It
+also fails if the `.sra` path's linear-memory growth exceeds the FASTQ path's by more than 10 MB.
+`TWAIN_SRA_ACCESSIONS` (comma-separated) picks the runs:
+
+```sh
+TWAIN_SRA_FIXTURE_DIR=path/to/fixtures node wasm/test_node.mjs --sra
+```
+
 ## Provenance input-source contract test (Node.js)
 
 Checks that `build_plate_provenance_json` accepts, validates, and deterministically emits the

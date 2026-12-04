@@ -6,6 +6,8 @@
  * into memory), runs the full pipeline in WASM:
  *   demux_and_merge_stream -> WasmCalibrationBuilder (2-pass streaming) -> WasmCaller -> annotate_clusters
  * and verifies byte-for-byte identity against the native `twain` CLI on every output table.
+ *
+ * `node wasm/test_node.mjs --sra [FIXTURE_DIR]` runs the `.sra` mode instead (see `test_node_sra.mjs`).
  */
 
 import fs from 'node:fs';
@@ -14,6 +16,12 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
+
+if (process.argv[2] === '--sra') {
+  const { runSraMode } = await import('./test_node_sra.mjs');
+  runSraMode(process.argv[3]);
+  process.exit(0);
+}
 
 const require = createRequire(import.meta.url);
 const wasm = require('./pkg-node/twain_wasm.js');
