@@ -537,6 +537,39 @@ describe("dispatchWithResolvers: per-origin concurrency cap", () => {
     expect(peak.all).toBeGreaterThan(2);
   });
 
+  it("takes a prebuilt plan's origin slot (an ODP sample on the proxy), never the ENA slot, and re-plans it as itself", async () => {
+    const PROXY = "https://sra-proxy.example.workers.dev";
+    const odpItem = (acc: string) => ({ sample: acc, inputs: [{ url: `${PROXY}/sra/${acc}`, displayName: `${acc}.sra` }] });
+    const items = [...accs.slice(0, 4).map(odpItem), ...accs.slice(4).map(enaItem)];
+    let ena = 0;
+    let proxy = 0;
+    const peak = { ena: 0, proxy: 0 };
+    const fresh: FetchPlan[] = [];
+    const results = await dispatchWithResolvers<{ sample: string; inputs: Array<FastqInput | FetchPlan> }, string>({
+      items,
+      registry,
+      purpose: "download",
+      concurrency: 8,
+      originLimits: { [ENA]: 1 },
+      inputsOf: (it) => it.inputs,
+      run: async (it, ctx) => {
+        const onProxy = ctx.inputs.every((x) => !(x instanceof File) && x.url.startsWith(PROXY));
+        if (onProxy) fresh.push(await ctx.freshPlan(0));
+        if (onProxy) proxy += 1;
+        else ena += 1;
+        peak.ena = Math.max(peak.ena, ena);
+        peak.proxy = Math.max(peak.proxy, proxy);
+        for (let i = 0; i < 3; i++) await tick();
+        if (onProxy) proxy -= 1;
+        else ena -= 1;
+        return it.sample;
+      },
+    });
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(peak).toEqual({ ena: 1, proxy: 4 });
+    expect(fresh.map((p) => p.url)).toEqual(accs.slice(0, 4).map((a) => `${PROXY}/sra/${a}`));
+  });
+
   it("rejects with AbortError when cancelled while a slot waits for its origin", async () => {
     const ac = new AbortController();
     const gate = deferred();

@@ -16,6 +16,10 @@
  *   credential pause: the waiting slots return instead of resuming. Slots waiting on the origin
  *   limiter, or still resolving, return their item undispatched rather than starting it.
  * - `originLimits` caps items in flight per fetch-plan origin (see `originLimiter.ts`).
+ * - `inputsOf` is asked again each time an item is prepared, so an item's inputs (and the origins it
+ *   takes slots on) follow its *current* transport. An input can be a prebuilt `FetchPlan` (a public
+ *   URL needing no resolver, e.g. an ODP `.sra` through the SRA proxy); it is passed through as is
+ *   and is its own fresh plan.
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { isRemoteFastq, type FastqInput, type RemoteFastqFile, type RemoteFastqKind } from "../types";
@@ -38,6 +42,9 @@ export interface PausedState {
   resume(): void;
 }
 
+/** What an item reads: local files, remote descriptors (resolved here), or prebuilt public plans. */
+export type DispatchInput = FastqInput | FetchPlan;
+
 export interface DispatchContext {
   slot: number;
   /** Inputs in the same order as `inputsOf(item)`, remote ones replaced by fetch plans. */
@@ -58,7 +65,7 @@ export interface DispatchOptions<T, R> {
   concurrency: number;
   registry: ResolverRegistry;
   purpose: ResolvePurpose;
-  inputsOf(item: T): readonly FastqInput[];
+  inputsOf(item: T): readonly DispatchInput[];
   run(item: T, ctx: DispatchContext): Promise<R>;
   signal?: AbortSignal;
   /** Soft stop: no new dispatches, in-flight items complete, the rest come back `notRun`. */
@@ -213,8 +220,9 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
             signal,
             freshPlan: (i) => {
               const d = all[i];
-              if (!d || !isRemoteFastq(d)) return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
-              return resolveOne(d);
+              if (d && isRemoteFastq(d)) return resolveOne(d);
+              if (d && !(d instanceof Blob)) return Promise.resolve(d);
+              return Promise.reject(new Error(`Input ${i} is not a remote FASTQ`));
             },
           });
           results[idx] = { ok: true, value };
