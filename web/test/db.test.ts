@@ -533,6 +533,18 @@ describe("run checkpoint normaliser", () => {
       expect(s1(completedWith({ transport: "ena-fastq", container }))).toBeUndefined();
     });
 
+    it("keeps an ENA FASTQ sample's fallback reason, and drops an entry with a bad or misplaced one", () => {
+      expect(s1(completedWith({ transport: "ena-fastq", fallbackReason: "not-in-odp" }))).toMatchObject({
+        transport: "ena-fastq",
+        fallbackReason: "not-in-odp",
+      });
+      expect(s1(completedWith({ transport: "ena-fastq", fallbackReason: "unsupported-codec" }))?.fallbackReason).toBe("unsupported-codec");
+      expect(s1(completedWith({ transport: "ena-fastq", fallbackReason: "flaky" }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "ena-fastq", fallbackReason: 404 }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "aws-odp-sra", container, fallbackReason: "not-in-odp" }))).toBeUndefined();
+      expect(s1(completedWith({ fallbackReason: "not-in-odp" }))).toBeUndefined();
+    });
+
     it("never keeps a field the container doesn't declare", () => {
       const entry = s1(completedWith({ transport: "aws-odp-sra", container: { ...container, url: "https://proxy/x?token=1" } }));
       expect(entry?.container).toEqual(container);

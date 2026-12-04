@@ -5,6 +5,7 @@
  */
 import type { DemuxMateResult } from "../engine/worker";
 import type { ContainerVerification } from "../lib/remote/fetchPlan";
+import { isOdpFailureReason } from "../lib/sraTransport";
 import { redactUrlForDisplay } from "../lib/remote/presignedLinkStore";
 import {
   CHECKPOINT_VERSION,
@@ -223,14 +224,18 @@ function normalizeContainer(raw: unknown): ContainerVerification | null {
 }
 
 /**
- * The transport fields of a completed entry: none (saved before transports), `ena-fastq`, or
- * `aws-odp-sra` with its container. `null` when malformed: the entry is dropped and the sample runs
- * again rather than finishing with provenance that can't be trusted.
+ * The transport fields of a completed entry: none (saved before transports), `ena-fastq` (with the
+ * reason, when it fell back from ODP), or `aws-odp-sra` with its container. `null` when malformed:
+ * the entry is dropped and the sample runs again rather than finishing with provenance that can't be trusted.
  */
-function normalizeTransport(c: Record<string, unknown>): Pick<CompletedSample, "transport" | "container"> | null {
-  if (c.transport === undefined) return c.container === undefined ? {} : null;
-  if (c.transport === "ena-fastq") return c.container === undefined ? { transport: "ena-fastq" } : null;
-  if (c.transport !== "aws-odp-sra") return null;
+function normalizeTransport(c: Record<string, unknown>): Pick<CompletedSample, "transport" | "container" | "fallbackReason"> | null {
+  if (c.transport === undefined) return c.container === undefined && c.fallbackReason === undefined ? {} : null;
+  if (c.transport === "ena-fastq") {
+    if (c.container !== undefined) return null;
+    if (c.fallbackReason === undefined) return { transport: "ena-fastq" };
+    return isOdpFailureReason(c.fallbackReason) ? { transport: "ena-fastq", fallbackReason: c.fallbackReason } : null;
+  }
+  if (c.transport !== "aws-odp-sra" || c.fallbackReason !== undefined) return null;
   const container = normalizeContainer(c.container);
   return container ? { transport: "aws-odp-sra", container } : null;
 }

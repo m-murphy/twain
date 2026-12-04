@@ -21,7 +21,7 @@ import {
 import { redactUrlForDisplay } from "./remote/presignedLinkStore";
 import { containsSecret } from "./secrets";
 import type { ContainerVerification } from "./remote/fetchPlan";
-import type { SampleTransport } from "./sraTransport";
+import type { OdpFailureReason, SampleTransport } from "./sraTransport";
 
 export const CHECKPOINT_VERSION = 1;
 
@@ -72,6 +72,8 @@ export interface CompletedSample {
   transport?: SampleTransport;
   /** The `.sra`'s verification, for `aws-odp-sra` samples (which have no `mates`). */
   container?: ContainerVerification;
+  /** For `ena-fastq` samples whose ODP attempt failed: why they fell back. */
+  fallbackReason?: OdpFailureReason;
 }
 
 export interface CheckpointPriorRef {

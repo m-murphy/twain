@@ -11,44 +11,9 @@ import { abortError, isAbortError } from "../lib/abort";
 import { parseDemuxSummary } from "../lib/demuxSummary";
 import { downloadRemoteFastq, RemoteFetchError, type PipelineDeps, type TempFastqWriter } from "../lib/remote/fetchPipeline";
 import type { ContainerVerification, FetchPlan } from "../lib/remote/fetchPlan";
+import { isSraErrorCode, type OdpFailureReason } from "../lib/sraTransport";
 
-/** Why an ODP attempt failed: a reader error code, or one of the transport reasons. */
-export type OdpFailureReason =
-  | "not-in-odp"
-  | "proxy-unavailable"
-  | "spot-count-mismatch"
-  | "sra-error"
-  | "not-sra"
-  | "aligned"
-  | "no-quality"
-  | "single-end"
-  | "unsupported-layout"
-  | "unsupported-codec"
-  | "corrupt"
-  | "io";
-
-const SRA_ERROR_CODES: ReadonlySet<string> = new Set([
-  "not-sra",
-  "aligned",
-  "no-quality",
-  "single-end",
-  "unsupported-layout",
-  "unsupported-codec",
-  "corrupt",
-  "io",
-]);
-
-const ODP_FAILURE_REASONS: ReadonlySet<string> = new Set([
-  ...SRA_ERROR_CODES,
-  "not-in-odp",
-  "proxy-unavailable",
-  "spot-count-mismatch",
-  "sra-error",
-]);
-
-export function isOdpFailureReason(v: unknown): v is OdpFailureReason {
-  return typeof v === "string" && ODP_FAILURE_REASONS.has(v);
-}
+export { isOdpFailureReason, type OdpFailureReason } from "../lib/sraTransport";
 
 /** A fast-path (`aws-odp-sra`) failure with the reason a fallback records. */
 export class OdpTransportError extends Error {
@@ -72,7 +37,7 @@ export function odpFailureReason(err: unknown): OdpFailureReason {
   }
   if (err instanceof Error && err.name === "SraUnsupportedError") {
     const code = err.message.slice(0, Math.max(0, err.message.indexOf(":")));
-    if (SRA_ERROR_CODES.has(code)) return code as OdpFailureReason;
+    if (isSraErrorCode(code)) return code;
   }
   return "sra-error";
 }

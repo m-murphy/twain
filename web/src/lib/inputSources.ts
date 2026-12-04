@@ -134,6 +134,7 @@ export function buildInputSources(
       return entry;
     });
     if (transport) attributes.transport = transport.transport;
+    if (transport?.fallbackReason) attributes.fallback_reason = transport.fallbackReason;
     const record = sanitizeInputSource({ sample: pair.sample, provider: providerOf(pair.r1), mates, attributes });
     assertInputSourceSecretFree(record);
     return record;

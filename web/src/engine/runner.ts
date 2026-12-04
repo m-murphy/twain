@@ -1,4 +1,4 @@
-import { abortError, throwIfAborted } from "../lib/abort";
+import { abortError, isAbortError, throwIfAborted } from "../lib/abort";
 import { BatchEtaTracker } from "../lib/eta";
 import { detectRoleFromName } from "../lib/fastqMatch";
 import { parseDemuxSummary } from "../lib/demuxSummary";
@@ -44,13 +44,14 @@ import { chemistrySourceLabel } from "../lib/ena/chemistry";
 import { CredentialError, isCredentialError, type ContainerVerification, type FetchPlan } from "../lib/remote/fetchPlan";
 import { sraProxyBaseUrl } from "../lib/sraProxy";
 import {
+  createFastPathBreaker,
   enaPairRunAccession,
   odpSraFetchPlan,
   planTransport,
   type SampleTransport,
   type SampleTransportResult,
 } from "../lib/sraTransport";
-import { OdpTransportError, isOdpFailureReason } from "./sraDemux";
+import { OdpTransportError, isOdpFailureReason, type OdpFailureReason } from "./sraDemux";
 import { isSampleMetaColumn, spliceSampleMetaColumns } from "../lib/exportProfiles";
 import type {
   ResistanceCohortConfig,
@@ -256,31 +257,32 @@ function isDispatchable(pair: ResumablePair): pair is MatchedFastqPair {
   return live(pair.r1) && live(pair.r2);
 }
 
-/**
- * Remote download failures (sanitised, already retried) fail only their sample. So does a failed
- * AWS ODP attempt, until the ENA fallback re-dispatches it instead.
- */
+/** Remote download failures (sanitised, already retried) fail only their sample. */
 function isRemoteFetchFailure(err: unknown): boolean {
-  return err instanceof Error && (err.name === "RemoteFetchError" || err instanceof OdpTransportError);
+  return err instanceof Error && err.name === "RemoteFetchError";
 }
 
-/** One sample in the Pass 1 dispatch. `transport` is the current one, so a fallback can flip it. */
+/**
+ * One sample in the Pass 1 dispatch. Its transport is planned again each time it is prepared (the
+ * breaker may have opened since); `fallbackReason` is set once its ODP attempt failed this session,
+ * which keeps it on ENA FASTQ from then on.
+ */
 interface DemuxItem {
   pair: MatchedFastqPair;
   origIdx: number;
-  transport: SampleTransport | null;
+  fallbackReason?: OdpFailureReason;
 }
 
-/** What an item reads under its current transport: one ODP `.sra` plan, or its two mates. */
-function itemInputs(item: DemuxItem, proxyBaseUrl: string | null): DispatchInput[] {
-  const acc = enaPairRunAccession(item.pair);
-  if (item.transport === "aws-odp-sra" && proxyBaseUrl && acc) return [odpSraFetchPlan(proxyBaseUrl, acc)];
-  return [item.pair.r1, item.pair.r2];
+/** What a pair reads under `transport`: one ODP `.sra` plan, or its two mates. */
+function transportInputs(pair: MatchedFastqPair, transport: SampleTransport | null, proxyBaseUrl: string | null): DispatchInput[] {
+  const acc = enaPairRunAccession(pair);
+  if (transport === "aws-odp-sra" && proxyBaseUrl && acc) return [odpSraFetchPlan(proxyBaseUrl, acc)];
+  return [pair.r1, pair.r2];
 }
 
-/** The download origins an item takes slots on, when known before resolving. */
-function itemOrigins(item: DemuxItem, proxyBaseUrl: string | null): Array<string | null> {
-  return itemInputs(item, proxyBaseUrl).map((x) => (!(x instanceof Blob) && "url" in x ? originOf(x.url) : null));
+/** The download origins inputs take slots on, when known before resolving. */
+function inputOrigins(inputs: readonly DispatchInput[]): Array<string | null> {
+  return inputs.map((x) => (!(x instanceof Blob) && "url" in x ? originOf(x.url) : null));
 }
 
 /** ENA's `read_count` from the staged pair's hints: the spot count an ODP `.sra` must have. */
@@ -705,11 +707,14 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
   // Each remaining sample's transport: one ODP `.sra` through the proxy, or ENA FASTQ (ENA pairs only).
   const proxyBaseUrl = args.sraProxyBaseUrl === undefined ? sraProxyBaseUrl() : args.sraProxyBaseUrl;
   const transportContext = { proxyBaseUrl, fastPath: args.sraFastPath ?? true };
-  const transportOf = (pair: MatchedFastqPair) => planTransport(pair, transportContext);
+  // Opens after repeated proxy failures; kept in memory only, so a resumed run tries ODP again.
+  const breaker = createFastPathBreaker();
+  const transportOf = (item: Pick<DemuxItem, "pair" | "fallbackReason">) =>
+    planTransport(item.pair, { ...transportContext, breakerOpen: breaker.open, fellBack: item.fallbackReason !== undefined });
   // Samples that can download at once under the per-origin limits (`workerCount` for local runs).
   // Pass 2 still uses the whole pool.
   const demuxWorkers = cappedConcurrency(
-    pending.map((pair) => itemOrigins({ pair, origIdx: 0, transport: transportOf(pair) }, proxyBaseUrl)),
+    pending.map((pair) => inputOrigins(transportInputs(pair, transportOf({ pair }), proxyBaseUrl))),
     workerCount,
     DOWNLOAD_ORIGIN_LIMITS
   );
@@ -806,8 +811,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
     const indexedScheduled: DemuxItem[] = pairs
       .map((pair, origIdx) => ({ pair, origIdx }))
       .filter((x): x is { pair: MatchedFastqPair; origIdx: number } => !carriedDone(x.pair.sample))
-      .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes)
-      .map((x) => ({ ...x, transport: transportOf(x.pair) }));
+      .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes);
 
     const demuxByOrigIdx = new Array<DemuxSummary | undefined>(pairs.length);
     // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample,
@@ -821,7 +825,11 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       demuxByOrigIdx[i] = done.demux;
       if (done.mates) mateVerification[p.sample] = done.mates;
       if (done.transport) {
-        transports[p.sample] = { transport: done.transport, ...(done.container ? { container: done.container } : {}) };
+        transports[p.sample] = {
+          transport: done.transport,
+          ...(done.container ? { container: done.container } : {}),
+          ...(done.fallbackReason ? { fallbackReason: done.fallbackReason } : {}),
+        };
       }
     });
 
@@ -854,13 +862,21 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       // Credentials that expired or were revoked mid-run aren't the sample's fault: a resume retries it.
       onItemFailed: ({ pair }, error) =>
         saveProgress(checkpoint && (() => checkpoint.patchFailed(pair.sample, error.message, isCredentialError(error)))),
-      inputsOf: (item) => itemInputs(item, proxyBaseUrl),
+      inputsOf: (item) => transportInputs(item.pair, transportOf(item), proxyBaseUrl),
+      // A failed ODP attempt never fails the sample: it goes back to the front of the queue as ENA FASTQ.
+      requeueWithFallback: (item, err) => {
+        if (!(err instanceof OdpTransportError) || item.fallbackReason !== undefined) return false;
+        item.fallbackReason = err.reason;
+        breaker.record(err.reason);
+        return true;
+      },
       run: async (item, ctx) => {
         const { pair, origIdx } = item;
-        const transport = item.transport;
         const wi = ctx.slot;
         telemetry.startDemux(pair.sample, wi);
-        const odp = transport === "aws-odp-sra" && ctx.inputs.length === 1;
+        // The inputs were prepared under the transport planned then: one prebuilt `.sra` plan for ODP.
+        const odp = ctx.inputs.length === 1 && !(ctx.inputs[0] instanceof Blob);
+        const transport: SampleTransport | null = odp ? "aws-odp-sra" : transportOf(item) === null ? null : "ena-fastq";
         const spots = expectedSpots(pair);
         try {
           const reply = await pool.runOn(
@@ -913,8 +929,13 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
           const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
           const mates = Array.isArray(reply.mates) ? (reply.mates as DemuxMateResult[]) : undefined;
           const container = odp ? (reply.container as ContainerVerification) : undefined;
+          if (odp) breaker.record(null);
           const arrived: SampleTransportResult | undefined = transport
-            ? { transport, ...(container ? { container } : {}) }
+            ? {
+                transport,
+                ...(container ? { container } : {}),
+                ...(item.fallbackReason ? { fallbackReason: item.fallbackReason } : {}),
+              }
             : undefined;
           // The worker replies only after the `.tpe1` is flushed, so "recorded" implies "on disk".
           await saveProgress(
@@ -953,6 +974,10 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
         } catch (err) {
           inFlightBytes[wi] = 0;
           telemetry.failDemux(pair.sample, wi);
+          // Whatever ends an ODP attempt (bar an abort) is a fallback, even a failure outside the download.
+          if (odp && !(err instanceof OdpTransportError) && !isAbortError(err) && !ctx.signal.aborted) {
+            throw new OdpTransportError("sra-error", err instanceof Error ? err.message : String(err));
+          }
           throw err;
         }
       },

@@ -11,11 +11,41 @@ import { isRemoteFastq } from "../types";
 /** How a sample's reads reach the worker. Pairs that aren't ENA runs have none (`null`). */
 export type SampleTransport = "aws-odp-sra" | "ena-fastq";
 
+/** The `SraUnsupportedError` codes the `.sra` reader throws (`code: message`). */
+const SRA_ERROR_CODES = [
+  "not-sra",
+  "aligned",
+  "no-quality",
+  "single-end",
+  "unsupported-layout",
+  "unsupported-codec",
+  "corrupt",
+  "io",
+] as const;
+export type SraErrorCode = (typeof SRA_ERROR_CODES)[number];
+
+/** Why an ODP attempt failed, recorded as the sample's `fallback_reason`: a reader code or a transport reason. */
+const ODP_FAILURE_REASONS = [...SRA_ERROR_CODES, "not-in-odp", "proxy-unavailable", "spot-count-mismatch", "sra-error"] as const;
+export type OdpFailureReason = (typeof ODP_FAILURE_REASONS)[number];
+
+const sraErrorCodes: ReadonlySet<string> = new Set(SRA_ERROR_CODES);
+const odpFailureReasons: ReadonlySet<string> = new Set(ODP_FAILURE_REASONS);
+
+export function isSraErrorCode(v: unknown): v is SraErrorCode {
+  return typeof v === "string" && sraErrorCodes.has(v);
+}
+
+export function isOdpFailureReason(v: unknown): v is OdpFailureReason {
+  return typeof v === "string" && odpFailureReasons.has(v);
+}
+
 /** How a sample's reads arrived, kept on its completed checkpoint entry and recorded in provenance. */
 export interface SampleTransportResult {
   transport: SampleTransport;
   /** Set for `aws-odp-sra`: the `.sra` file's verification. */
   container?: ContainerVerification;
+  /** Set for `ena-fastq` after a failed ODP attempt in this session: why it fell back. */
+  fallbackReason?: OdpFailureReason;
 }
 
 /** Run accessions the proxy serves (it refuses anything else with 400). */
@@ -70,4 +100,35 @@ export function odpSraFetchPlan(proxyBaseUrl: string, runAccession: string): Fet
 export function odpSraUrl(runAccession: string): string {
   const acc = encodeURIComponent(runAccession);
   return `${AWS_ODP_SRA_ORIGIN}/sra/${acc}/${acc}`;
+}
+
+/** Consecutive `proxy-unavailable` fallbacks that open a run's fast-path breaker. */
+export const FAST_PATH_BREAKER_THRESHOLD = 3;
+
+/**
+ * A run's fast-path breaker (in memory only, so a resumed run tries ODP again). It opens after
+ * `FAST_PATH_BREAKER_THRESHOLD` consecutive `proxy-unavailable` fallbacks; any other ODP outcome (a
+ * success, or a per-run reason such as `not-in-odp`, which the proxy answered) resets the streak.
+ */
+export interface FastPathBreaker {
+  readonly open: boolean;
+  /** Records a finished ODP attempt: its fallback reason, or `null` when it succeeded. True when this opened the breaker. */
+  record(reason: OdpFailureReason | null): boolean;
+}
+
+export function createFastPathBreaker(threshold = FAST_PATH_BREAKER_THRESHOLD): FastPathBreaker {
+  let streak = 0;
+  let open = false;
+  return {
+    get open() {
+      return open;
+    },
+    record(reason) {
+      if (open) return false;
+      streak = reason === "proxy-unavailable" ? streak + 1 : 0;
+      if (streak < threshold) return false;
+      open = true;
+      return true;
+    },
+  };
 }

@@ -550,15 +550,124 @@ describe("ENA runs via AWS Open Data (.sra)", () => {
     }
   });
 
-  it("an ODP failure fails only that sample (until the ENA fallback lands)", async () => {
+  /** The worker's reply when a `demux-sra` attempt fails with `reason`. */
+  const odpFailure = (acc: string, reason: string, detail = "failed") => {
+    const message = `${acc}.sra: ${detail}`;
+    return { ok: false, error: message, errorInfo: { message, errorName: "OdpTransportError", fallbackReason: reason } };
+  };
+
+  it.each([
+    ["not-in-odp", "HTTP 404"],
+    ["aligned", "aligned: the run is aligned"],
+    ["no-quality", "no-quality: no QUALITY column"],
+    ["single-end", "single-end: one read per spot"],
+    ["unsupported-layout", "unsupported-layout: 3 reads per spot"],
+    ["unsupported-codec", "unsupported-codec: izip"],
+    ["corrupt", "corrupt: blob checksum mismatch"],
+    ["spot-count-mismatch", "6339 spots, but ENA reports 6340 reads"],
+    ["proxy-unavailable", "network error"],
+    ["sra-error", "the demux summary has no sra section"],
+  ])("a %s ODP failure requeues the sample to ENA FASTQ, which completes and records the reason", async (reason, detail) => {
+    demuxOverride = async (msg) => {
+      if (msg.type === "demux-sra" && msg.sample === accs[1]) return odpFailure(accs[1]!, reason, detail);
+      return { ok: true, ...reply(msg) };
+    };
+    const record = await odpRun();
+    expect(record.sampleNames).toEqual(accs);
+    expect(record.failedSamples ?? []).toEqual([]);
+    const forSample = workerMessages.filter((m) => m.sample === accs[1] && m.type.startsWith("demux"));
+    expect(forSample.map((m) => m.type)).toEqual(["demux-sra", "demux"]);
+    expect([forSample[1]!.r1, forSample[1]!.r2].map((p) => (p as { url: string }).url)).toEqual([
+      enaMate(accs[1]!, 1).url,
+      enaMate(accs[1]!, 2).url,
+    ]);
+
+    const src = record.inputSources![1]!;
+    expect(src.container).toBeUndefined();
+    expect(src.mates).toHaveLength(2);
+    expect(src.attributes).toMatchObject({ transport: "ena-fastq", fallback_reason: reason, run_accession: accs[1] });
+    expect(provenanceOf(record).input_sources[1]!.attributes).toMatchObject({ transport: "ena-fastq", fallback_reason: reason });
+    // The other samples came through ODP with no fallback reason.
+    expect(record.inputSources![0]!.attributes.transport).toBe("aws-odp-sra");
+    expect(record.inputSources![0]!.attributes).not.toHaveProperty("fallback_reason");
+  });
+
+  it("a fallback sample takes the one-sample ENA slot only after its ODP attempt fails", async () => {
+    const events: string[] = [];
+    const gates = new Map<string, () => void>();
+    const gate = (key: string) => new Promise<void>((r) => gates.set(key, r));
+    demuxOverride = async (msg) => {
+      const key = `${msg.type}:${msg.sample}`;
+      events.push(`start ${key}`);
+      if (msg.type === "demux-sra" && msg.sample === accs[0]) return odpFailure(accs[0]!, "not-in-odp");
+      if (msg.type === "demux-sra" && msg.sample === accs[1]) {
+        await gate(key);
+        return odpFailure(accs[1]!, "unsupported-codec");
+      }
+      if (msg.type === "demux" && msg.sample === accs[0]) await gate(key);
+      events.push(`end ${key}`);
+      return { ok: true, ...reply(msg) };
+    };
+    const done = odpRun();
+    // accs[0] fell back and holds the ENA slot while accs[1] is still on ODP (no ENA slot needed).
+    await until(() => expect(gates.has(`demux:${accs[0]}`) && gates.has(`demux-sra:${accs[1]}`)).toBe(true));
+    gates.get(`demux-sra:${accs[1]}`)!();
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    // accs[1] fell back, but waits for the ENA slot accs[0] still holds.
+    expect(events).not.toContain(`start demux:${accs[1]}`);
+    gates.get(`demux:${accs[0]}`)!();
+    const record = await done;
+    expect(events.indexOf(`start demux:${accs[1]}`)).toBeGreaterThan(events.indexOf(`end demux:${accs[0]}`));
+    expect(record.sampleNames).toEqual(accs);
+    expect(record.inputSources!.map((s) => s.attributes.fallback_reason)).toEqual([
+      "not-in-odp",
+      "unsupported-codec",
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it("an ENA failure after a fallback fails only that sample, with the ENA error", async () => {
     demuxOverride = async (msg) => {
       if (msg.sample !== accs[1]) return { ok: true, ...reply(msg) };
-      const message = `${accs[1]}.sra: HTTP 404 (${PROXY}/sra/${accs[1]})`;
-      return { ok: false, error: message, errorInfo: { message, errorName: "OdpTransportError", fallbackReason: "not-in-odp" } };
+      if (msg.type === "demux-sra") return odpFailure(accs[1]!, "not-in-odp", "HTTP 404");
+      const message = `${accs[1]}_1.fastq.gz: HTTP 500 after retries`;
+      return { ok: false, error: message, errorInfo: { message, errorName: "RemoteFetchError" } };
     };
     const record = await odpRun();
     expect(record.sampleNames).toEqual([accs[0], accs[2], accs[3]]);
-    expect(record.failedSamples).toEqual([{ sample: accs[1], error: expect.stringContaining("HTTP 404") }]);
+    expect(record.failedSamples).toEqual([{ sample: accs[1], error: expect.stringContaining("fastq.gz: HTTP 500") }]);
+    expect(workerMessages.filter((m) => m.sample === accs[1]).map((m) => m.type)).toEqual(["demux-sra", "demux"]);
+  });
+
+  it("checkpoints a fallback sample's reason, and a resume keeps it in provenance", async () => {
+    const store = createMemoryCheckpointStore();
+    const pairs = accs.map(enaPair);
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_odp", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    const fallingBack = (msg: Msg) =>
+      msg.type === "demux-sra" && msg.sample === accs[0] ? odpFailure(accs[0]!, "corrupt") : { ok: true, ...reply(msg) };
+    // accs[0] falls back and finishes on ENA; the others hang when the tab dies.
+    demuxOverride = async (msg) => (msg.sample === accs[0] ? fallingBack(msg) : new Promise(() => {}));
+    void odpRun({ checkpoint: checkpointSink(store, "run_odp") }).catch(() => {});
+    const cp = await until(async () => {
+      const e = await store.get("run_odp");
+      if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+      expect(Object.keys(e.checkpoint.completed)).toEqual([accs[0]]);
+      return e.checkpoint;
+    });
+    expect(cp.completed[accs[0]!]).toMatchObject({ transport: "ena-fastq", fallbackReason: "corrupt" });
+
+    demuxOverride = async (msg) => fallingBack(msg);
+    const uninterrupted = await odpRun();
+    workerMessages = [];
+    const resumed = await odpRun({ pairs: cp.pairs.map((p, i) => (i < 1 ? p : enaPair(p.sample))), resume: resumeOf(cp) });
+    expect(resumed.inputSources![0]!.attributes.fallback_reason).toBe("corrupt");
+    expect(provenanceOf(resumed).input_sources).toEqual(provenanceOf(uninterrupted).input_sources);
   });
 
   it("checkpoints a completed ODP sample's transport and container, and a resume keeps its provenance", async () => {
