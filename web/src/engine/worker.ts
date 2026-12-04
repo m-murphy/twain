@@ -17,6 +17,7 @@ import init, {
   clusters_header,
   compile_prior_from_bundles,
   demux_and_merge_stream,
+  demux_sra_stream,
   probe_fastq_meta,
   project_alleles_tsv,
   project_resistance_bundle_wasm,
@@ -36,6 +37,7 @@ import {
   readPriorSnapshotText,
   readRunOutputText,
   tempFastqWriter,
+  tempSraWriter,
   writeEvidenceBlob,
   writeRunOutputText,
 } from "../storage/opfs";
@@ -43,6 +45,7 @@ import {
   CredentialError,
   isCredentialError,
   scrubUrls,
+  type ContainerVerification,
   type CredentialErrorReason,
   type FetchPlan,
   type MateVerification,
@@ -50,6 +53,7 @@ import {
 } from "../lib/remote/fetchPlan";
 import type { RemoteFastqKind } from "../types";
 import { RemoteFetchError, probeRemoteFastq, withRemoteTempFastqs, type RemoteMate } from "../lib/remote/fetchPipeline";
+import { demuxSraDownload, OdpTransportError, type OdpFailureReason } from "./sraDemux";
 
 let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
 let wasmMem: WebAssembly.Memory | null = null;
@@ -114,6 +118,17 @@ export interface DemuxReply {
   ms: number;
 }
 
+/** The `demux-sra` worker's successful reply: a container file's verification instead of per-mate results. */
+export interface DemuxSraReply {
+  id: number;
+  ok: true;
+  summaryJson: string;
+  evidenceByteLength: number;
+  container: ContainerVerification;
+  wasmMemoryBytes: number;
+  ms: number;
+}
+
 /** Worker → runner request for a fresh plan before a retry (the only remote-specific message). */
 export interface PlanRequestMessage {
   id: number;
@@ -143,6 +158,8 @@ export interface SerializedWorkerError {
   errorName?: string;
   credentialKind?: RemoteFastqKind;
   credentialReason?: CredentialErrorReason;
+  /** Set for an `OdpTransportError`: why the fast path failed. */
+  fallbackReason?: OdpFailureReason;
 }
 
 function serializeError(err: unknown): SerializedWorkerError {
@@ -151,6 +168,7 @@ function serializeError(err: unknown): SerializedWorkerError {
     return { message, errorName: "CredentialError", credentialKind: err.kind, credentialReason: err.reason };
   }
   if (err instanceof RemoteFetchError) return { message, errorName: "RemoteFetchError" };
+  if (err instanceof OdpTransportError) return { message, errorName: "OdpTransportError", fallbackReason: err.reason };
   if (isAbortError(err)) return { message, errorName: "AbortError" };
   return { message };
 }
@@ -193,6 +211,20 @@ export type PwaWorkerPayload =
       sample: string;
       r1: WorkerFastqInput;
       r2: WorkerFastqInput;
+      ampliconInfo: string;
+      referenceFasta: string;
+      optionsJson: string;
+    }
+  | {
+      /** One AWS ODP sample: download its `.sra` through the proxy plan and demux it. */
+      type: "demux-sra";
+      runId: string;
+      sample: string;
+      plan: FetchPlan;
+      /** Run accession, used as the read-name prefix. */
+      accession: string;
+      /** ENA's `read_count`, when known. */
+      expectedSpots?: number;
       ampliconInfo: string;
       referenceFasta: string;
       optionsJson: string;
@@ -428,6 +460,44 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
           await runDemux(files as [Blob, Blob], results);
         }
       );
+      return;
+    }
+
+    if (msg.type === "demux-sra") {
+      const req = msg;
+      let bytesRead = 0;
+      let lastReport = performance.now();
+      const reportProgress = (delta: number) => {
+        bytesRead += delta;
+        const now = performance.now();
+        if (now - lastReport < 250) return;
+        lastReport = now;
+        const progress: WorkerProgressMessage = { id, progress: true, bytesRead: Math.max(0, bytesRead), wasmMemoryBytes: wasmBytes() };
+        self.postMessage(progress);
+      };
+      const result = await demuxSraDownload({
+        plan: req.plan,
+        sample: req.sample,
+        accession: req.accession,
+        ...(req.expectedSpots !== undefined ? { expectedSpots: req.expectedSpots } : {}),
+        writer: tempSraWriter(req.runId, req.sample),
+        pipeline: { ...pipelineDeps(controller.signal), requestFreshPlan: () => requestFreshPlan(id, 0) },
+        onBytes: reportProgress,
+        demux: (file, totalBytes, onChunk) => {
+          const out = demux_sra_stream(
+            makeBlobChunkReader(file, onChunk),
+            totalBytes,
+            req.accession,
+            req.sample,
+            req.ampliconInfo,
+            req.referenceFasta,
+            req.optionsJson
+          );
+          return { summaryJson: out.summary_json, evidenceBytes: out.evidence_bytes, free: () => out.free() };
+        },
+        writeEvidence: (bytes) => writeEvidenceBlob(req.runId, req.sample, bytes),
+      });
+      self.postMessage({ id, ok: true, ...result, wasmMemoryBytes: wasmBytes(), ms: performance.now() - t0 } satisfies DemuxSraReply);
       return;
     }
 
