@@ -72,7 +72,8 @@ interface WorkerResultReply {
 /** Everything a worker posts back: byte progress, a fresh-plan request, or the final reply. */
 type WorkerReplyMessage = WorkerProgressMessage | PlanRequestMessage | WorkerResultReply;
 
-class ManagedWorker {
+/** One pooled Web Worker and its in-flight requests. Exported for tests. */
+export class ManagedWorker {
   private worker: Worker;
   private nextId = 1;
   private terminated = false;
@@ -155,8 +156,12 @@ class ManagedWorker {
     });
   }
 
-  /** Replaces the worker; a request still waiting on the old one (there shouldn't be any) fails. */
+  /**
+   * Replaces the worker; a request still waiting on the old one (there shouldn't be any) fails.
+   * A no-op once terminated, so a reply that lands after Stop can't spawn an orphan worker.
+   */
   recycle(): void {
+    if (this.terminated) return;
     this.worker.terminate();
     this.rejectPending(() => new Error("Worker was restarted before it replied"));
     this.worker = this.spawn();
