@@ -368,6 +368,30 @@ describe("QC metrics, verdicts, pool dropouts, and flag normalization", () => {
     expect(row.inputPairs).toBe(1000);
     expect(row.mergedPairs).toBe(800);
     expect(row.mergeRate).toBeCloseTo(0.8, 10);
+    expect(row.primerDimerPairs).toBe(5);
+    expect(row.primerDimerRate).toBeCloseTo(0.005, 10);
+  });
+
+  it("adds a post-run primer-dimer warning reason when >=25% of input pairs are primer-dimers", () => {
+    const qc = computeRunQc({
+      demuxSummaries: [
+        makeFullDemux("S1", { noFwd: 10, noRev: 10, mismatched: 10, ambiguous: 0, dimer: 300, short: 10, phix: 0, merged: 600, joined: 40, pShort: 10, overlap: 0, n: 5, ee: 5 }),
+      ],
+      callSummaries: [makeCall("S1", 640, 1)],
+      contamSummary: null,
+      contamEnabled: false,
+      callsTsv: "sample\tlocus\tseq\treads\tshare\tlog10_tail\tlog10_odds\tflags\nS1\tL1\tACGT\t250\t1.0\t-30\t20\tNA\n",
+      locusToPool: { L1: "D1.1" },
+      sampleMeta: {},
+      negativePatterns: ["ntc", "neg"],
+    });
+    expect(qc.verdict).toBe("warn");
+    expect(
+      qc.reasons?.some((r) => r.severity === "warn" && r.text.includes("High primer-dimer rate (30.0%"))
+    ).toBe(true);
+    const row = qc.samples.find((r) => r.sample === "S1")!;
+    expect(row.primerDimerPairs).toBe(300);
+    expect(row.primerDimerRate).toBeCloseTo(0.3, 10);
   });
 
   it("separates non-Pf species markers from Pf dropout alarms and floors sub-80% partial labels", () => {

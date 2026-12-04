@@ -144,6 +144,18 @@ describe("parsers and helpers", () => {
     const missing = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
     delete missing["pairs_dropped_ee"];
     expect(() => parseDemuxSummary("S1", JSON.stringify(missing))).toThrow("demux summary missing pairs_dropped_ee");
+
+    const missingDimer = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
+    delete missingDimer["dropped_primer_dimer"];
+    expect(() => parseDemuxSummary("S1", JSON.stringify(missingDimer))).toThrow(
+      "demux summary missing dropped_primer_dimer"
+    );
+
+    const badDimer = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
+    badDimer["dropped_primer_dimer"] = "10";
+    expect(() => parseDemuxSummary("S1", JSON.stringify(badDimer))).toThrow(
+      "demux summary missing dropped_primer_dimer"
+    );
   });
 
   it("serializes demux options to fixed-order snake_case keys, omitting undefined", () => {

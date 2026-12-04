@@ -12,6 +12,12 @@
 >   `pairs_dropped_n`.
 > - `max_ee` is recorded in a separate `Pass1ParamsProvenance { max_ee }`, not in
 >   `DemuxParamsProvenance`. `FilterProvenance` is deleted. Provenance schema version is 2.
+> - Primer-dimers (same-target, cross-target heterodimers, and ambiguous-primer dimers whose
+>   opposite-primer read-through—including 3′-overlapping dimers—collapses the insert below
+>   `--min-len` and below the target's expected insert length) are broken out into a dedicated
+>   pre-`demuxed_pairs` counter `dropped_primer_dimer` rather than landing in `dropped_short` or
+>   `dropped_mismatched_primers`. Neither `trimmed_readthrough` nor per-amplicon derep `reads_in`
+>   counts dimers.
 >
 > Everything after this banner is the original design proposal, kept as a historical record.
 > Flags and counters it describes as removed (`--nextseq`, `--write-fastq`, `--no-fastq`,

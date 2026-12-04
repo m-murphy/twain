@@ -824,6 +824,17 @@ export function reapplyQcThresholds(
     });
   }
 
+  const dimerTotal = qc.funnel?.primerDimers ?? 0;
+  const inputTotal = qc.funnel?.input ?? 0;
+  if (inputTotal >= 1_000 && (dimerTotal / inputTotal) * 100 >= 25) {
+    const pct = ((dimerTotal / inputTotal) * 100).toFixed(1);
+    reasons.push({
+      severity: "warn",
+      text: `High primer-dimer rate (${pct}% of input pairs) — check bead cleanup ratio or low template input`,
+      target: { tab: "samples", filter: "review" },
+    });
+  }
+
   if (qc.mixedChemistry) {
     reasons.push({
       severity: "warn",
@@ -1032,7 +1043,7 @@ export function computeRunQc(args: {
     funnel.input += d.input_pairs;
     funnel.kept += d.pairs_merged + d.pairs_joined;
     funnel.noPrimer += d.dropped_no_fwd_primer + d.dropped_no_rev_primer;
-    funnel.primerDimers += d.dropped_primer_dimer;
+    funnel.primerDimers += d.dropped_primer_dimer ?? 0;
     funnel.primerMismatch += d.dropped_mismatched_primers + d.dropped_ambiguous_primer;
     funnel.shortOrPhix += d.dropped_short + d.dropped_phix;
     funnel.lowQuality += d.pairs_dropped_ee + d.pairs_dropped_n;
@@ -1086,6 +1097,9 @@ export function computeRunQc(args: {
     const inputPairs = d?.input_pairs ?? 0;
     const mergedPairs = d ? d.pairs_merged + d.pairs_joined : (c?.pairs ?? 0);
     const mergeRate = inputPairs > 0 ? mergedPairs / inputPairs : 0;
+    const primerDimerPairs = d ? (d.dropped_primer_dimer ?? 0) : undefined;
+    const primerDimerRate =
+      typeof primerDimerPairs === "number" && inputPairs > 0 ? primerDimerPairs / inputPairs : undefined;
 
     if (role !== "neg") {
       nonNegMedDepths.push(medDepth);
@@ -1119,6 +1133,8 @@ export function computeRunQc(args: {
       inputPairs,
       mergedPairs,
       mergeRate,
+      ...(typeof primerDimerPairs === "number" ? { primerDimerPairs } : {}),
+      ...(typeof primerDimerRate === "number" ? { primerDimerRate } : {}),
       lociCalled,
       lociTotal,
       totalCalls: c?.total_calls ?? 0,

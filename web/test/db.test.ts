@@ -58,7 +58,49 @@ describe("legacy IndexedDB RunRecord normalization", () => {
     expect(norm.chemistry_source).toBe("legacy");
   });
 
-  it("migrates a full legacy RunRecord cleanly", () => {
+  it("migrates 6-stage pass1=5 FunnelTotals and DemuxSummary without NaN or undefined", () => {
+    const sixStageFunnel = {
+      input: 1000,
+      kept: 850,
+      noPrimer: 40,
+      primerMismatch: 25,
+      shortOrPhix: 20,
+      lowQuality: 35,
+      unmerged: 30,
+    };
+    expect(normalizeFunnelTotals(sixStageFunnel)).toEqual({
+      input: 1000,
+      kept: 850,
+      noPrimer: 40,
+      primerDimers: 0,
+      primerMismatch: 25,
+      shortOrPhix: 20,
+      lowQuality: 35,
+      unmerged: 30,
+    });
+    const sixStageDemux = {
+      sample: "S2",
+      input_pairs: 1000,
+      dropped_no_fwd_primer: 20,
+      dropped_no_rev_primer: 20,
+      dropped_mismatched_primers: 15,
+      dropped_ambiguous_primer: 10,
+      demuxed_pairs: 935,
+      trimmed_readthrough: 5,
+      dropped_short: 15,
+      dropped_phix: 5,
+      filtered_pairs: 915,
+      pairs_in: 915,
+      pairs_merged: 850,
+      pairs_joined: 0,
+    };
+    const norm = normalizeDemuxSummary(sixStageDemux);
+    expect(norm.dropped_primer_dimer).toBe(0);
+    expect(norm.dropped_mismatched_primers).toBe(15);
+    expect(norm.dropped_ambiguous_primer).toBe(10);
+  });
+
+  it("migrates a full legacy RunRecord cleanly, including persisted telemetry.funnel", () => {
     const legacyRun = {
       id: "run_1796170272805_pflwa",
       name: "Legacy Run",
@@ -69,12 +111,20 @@ describe("legacy IndexedDB RunRecord normalization", () => {
       qc: {
         funnel: { input: 500, merged: 420, dimers: 10, primerOrTrim: 30, filterDrops: 20, unmerged: 20 },
       },
+      telemetry: {
+        startedAt: 1796170272805,
+        funnel: { input: 500, merged: 420, dimers: 10, primerOrTrim: 30, filterDrops: 20, unmerged: 20 },
+      },
     } as unknown as RunRecord;
 
     const norm = normalizeRunRecord(legacyRun);
     expect(norm.qc.funnel.kept).toBe(420);
     expect(norm.qc.funnel.noPrimer).toBe(30);
+    expect(norm.qc.funnel.primerDimers).toBe(10);
+    expect(norm.telemetry?.funnel.kept).toBe(420);
+    expect(norm.telemetry?.funnel.primerDimers).toBe(10);
     expect(norm.demuxSummaries[0]!.pairs_merged).toBe(420);
+    expect(norm.demuxSummaries[0]!.dropped_primer_dimer).toBe(0);
   });
 
   it("normalises runs saved before layered sample sheets and index fields", () => {

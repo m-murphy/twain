@@ -4,7 +4,7 @@ import { buildRunManifest, RUN_MANIFEST_FILE, sha256Hex, type RunManifestFile } 
 import type { DemuxSummary, RunOutputIndex, RunQcSummary, RunRecord } from "../../types";
 
 const QC_SUMMARY_HEADER =
-  "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tflag_count\tflags";
+  "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tdropped_primer_dimer\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tflag_count\tflags";
 
 /**
  * `qc_summary.tsv` for a QC summary already evaluated under the active QC profile.
@@ -15,7 +15,9 @@ export function buildQcSummaryTsv(qc: RunQcSummary, demuxSummaries: DemuxSummary
   for (const d of demuxSummaries) {
     pass1.set(
       d.sample,
-      [d.pairs_merged, d.pairs_joined, d.pairs_dropped_ee, d.pairs_dropped_n].map((v) => v ?? "")
+      [d.dropped_primer_dimer, d.pairs_merged, d.pairs_joined, d.pairs_dropped_ee, d.pairs_dropped_n].map(
+        (v) => v ?? ""
+      )
     );
   }
   const lines = qc.samples.map((s) =>
@@ -27,7 +29,7 @@ export function buildQcSummaryTsv(qc: RunQcSummary, demuxSummaries: DemuxSummary
       s.status,
       s.statusLabel ?? "",
       s.inputPairs,
-      ...(pass1.get(s.sample) ?? ["", "", "", ""]),
+      ...(pass1.get(s.sample) ?? ["", "", "", "", ""]),
       s.lociCalled,
       s.lociTotal,
       s.medianDepth,

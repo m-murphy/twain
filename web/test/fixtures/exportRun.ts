@@ -83,7 +83,7 @@ export function fixtureRun(patch: Partial<RunRecord> = {}): RunRecord {
     hasEvidenceCache: true,
     evidenceBytes: 20,
     demuxSummaries: [
-      { sample: "S1", pairs_merged: 900, pairs_joined: 40, pairs_dropped_ee: 30, pairs_dropped_n: 5 },
+      { sample: "S1", dropped_primer_dimer: 12, pairs_merged: 900, pairs_joined: 40, pairs_dropped_ee: 30, pairs_dropped_n: 5 },
     ] as unknown as RunRecord["demuxSummaries"],
     callSummaries: [],
     contamSummary: null,

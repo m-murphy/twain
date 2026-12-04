@@ -76,10 +76,12 @@ satisfy these identities per sample:
 
 ```text
 input_pairs   == dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers
-               + dropped_ambiguous_primer + demuxed_pairs
+               + dropped_ambiguous_primer + dropped_primer_dimer + demuxed_pairs
 demuxed_pairs == dropped_short + dropped_phix + filtered_pairs
 trimmed_readthrough <= demuxed_pairs
 ```
+
+`dropped_primer_dimer` is a lower bound covering same-target, cross-target, and ambiguous-primer dimers whose opposite primer matches within `--primer-errors` and collapses the insert below `--min-len` (and below the target's expected insert length when known); dimers with more errors or read `N`s in the opposite primer fall through to `dropped_short` or `dropped_mismatched_primers`. Because dimers drop before `demuxed_pairs`, neither `trimmed_readthrough` nor per-amplicon derep `reads_in` counts them.
 
 Pass 1 (`locus.parquet` per locus, `sample.parquet` per sample):
 

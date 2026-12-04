@@ -16,16 +16,16 @@ function makeDemuxSummary(sample: string, overrides: Partial<DemuxSummary> = {})
     dropped_no_rev_primer: 100,
     dropped_mismatched_primers: 100,
     dropped_ambiguous_primer: 50,
-    dropped_primer_dimer: 0,
-    demuxed_pairs: 9_550,
+    dropped_primer_dimer: 250,
+    demuxed_pairs: 9_300,
     trimmed_readthrough: 100,
     dropped_short: 50,
     dropped_phix: 50,
-    filtered_pairs: 9_450,
+    filtered_pairs: 9_200,
     loci_with_reads: 9,
     haplotypes: 15,
-    pairs_in: 9_450,
-    pairs_merged: 8_500,
+    pairs_in: 9_200,
+    pairs_merged: 8_250,
     pairs_joined: 200,
     pairs_dropped_short: 100,
     pairs_dropped_overlap: 250,
@@ -131,10 +131,11 @@ describe("LiveTelemetryCollector", () => {
       0,
       makeDemuxSummary("NTC_1", {
         input_pairs: 120,
-        dropped_no_fwd_primer: 80,
+        dropped_no_fwd_primer: 70,
         dropped_no_rev_primer: 20,
         dropped_mismatched_primers: 0,
         dropped_ambiguous_primer: 0,
+        dropped_primer_dimer: 10,
         demuxed_pairs: 20,
         dropped_short: 5,
         dropped_phix: 0,
@@ -155,7 +156,17 @@ describe("LiveTelemetryCollector", () => {
     expect(snap.detectedChemistry).toBe("2-colour");
     expect(snap.detectedPlatform).toBe("NextSeq 2000");
     expect(snap.funnel.input).toBe(20_120);
-    expect(snap.funnel.kept).toBe(17_410);
+    expect(snap.funnel.kept).toBe(16_910);
+    expect(snap.funnel.primerDimers).toBe(510);
+    expect(
+      snap.funnel.kept +
+        snap.funnel.noPrimer +
+        snap.funnel.primerDimers +
+        snap.funnel.primerMismatch +
+        snap.funnel.shortOrPhix +
+        snap.funnel.lowQuality +
+        snap.funnel.unmerged
+    ).toBe(snap.funnel.input);
     expect(evaluateLiveAlerts(snap, DEFAULT_QC_THRESHOLDS)).toEqual([]);
 
     collector.setSingleWorkerPhase("calibrate", "Error model", 0.5, 0);
@@ -200,7 +211,7 @@ describe("LiveTelemetryCollector", () => {
     expect(snap.isRecall).toBe(true);
     expect(snap.demuxDone).toBe(1);
     expect(snap.samples[0]!.stage).toBe("demuxed");
-    expect(snap.funnel.kept).toBe(8_700);
+    expect(snap.funnel.kept).toBe(8_450);
   });
 });
 
@@ -285,5 +296,48 @@ describe("evaluateLiveAlerts & classifyLiveSample", () => {
     const alerts = evaluateLiveAlerts(snap, DEFAULT_QC_THRESHOLDS);
     expect(alerts.some((a) => a.id === "ntc-contam")).toBe(true);
     expect(alerts.some((a) => a.id === "pool-dropout" && a.text.includes("R1.2"))).toBe(true);
+  });
+
+  it("triggers live primer-dimers warning when >=25% of pairs are primer-dimers", () => {
+    const collector = new LiveTelemetryCollector({
+      samples: [
+        { sample: "S1", totalBytes: 1000 },
+        { sample: "S2", totalBytes: 1000 },
+        { sample: "S3", totalBytes: 1000 },
+      ],
+      sampleMeta: {},
+      negativePatterns: ["ntc"],
+      targetCount: 10,
+      locusToPool: LOCUS_TO_POOL,
+      workerCount: 2,
+      startedAt: 0,
+    });
+    for (const s of ["S1", "S2", "S3"]) {
+      collector.finishDemux(
+        s,
+        0,
+        makeDemuxSummary(s, {
+          input_pairs: 10_000,
+          dropped_no_fwd_primer: 200,
+          dropped_no_rev_primer: 100,
+          dropped_mismatched_primers: 100,
+          dropped_ambiguous_primer: 0,
+          dropped_primer_dimer: 3_000,
+          demuxed_pairs: 6_600,
+          filtered_pairs: 6_500,
+          pairs_in: 6_500,
+          pairs_merged: 6_000,
+          pairs_joined: 100,
+          pairs_dropped_short: 100,
+          pairs_dropped_overlap: 100,
+          pairs_dropped_n: 50,
+          pairs_dropped_ee: 150,
+        })
+      );
+    }
+    const snap = collector.snapshot(1000, 10, true);
+    const alerts = evaluateLiveAlerts(snap, DEFAULT_QC_THRESHOLDS);
+    expect(alerts.some((a) => a.id === "primer-dimers" && a.severity === "warn")).toBe(true);
+    expect(alerts.some((a) => a.id === "wrong-panel")).toBe(false);
   });
 });

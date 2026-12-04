@@ -13,9 +13,9 @@ describe("qc_summary.tsv synthesis", () => {
   it("is byte-identical to the pre-refactor Run Detail output", () => {
     const run = fixtureRun();
     const expected =
-      "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tflag_count\tflags\n" +
-      "S1\tsample\tP1\tA1\tpass\tPass\t1000\t900\t40\t30\t5\t160\t165\t250\t123.5\t2\t1\tcrosstalk;chimera\n" +
-      "NTC1\tneg\t\t\tneg-ok\t\t12\t\t\t\t\t0\t165\t0\tNA\t0\t0\t\n";
+      "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tdropped_primer_dimer\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tflag_count\tflags\n" +
+      "S1\tsample\tP1\tA1\tpass\tPass\t1000\t12\t900\t40\t30\t5\t160\t165\t250\t123.5\t2\t1\tcrosstalk;chimera\n" +
+      "NTC1\tneg\t\t\tneg-ok\t\t12\t\t\t\t\t\t0\t165\t0\tNA\t0\t0\t\n";
     expect(buildQcSummaryTsv(fixtureQc(), run.demuxSummaries)).toBe(expected);
   });
 });

@@ -347,14 +347,15 @@
             <text x="418" y="54" font-size="9.8" fill="#dc2626">→ ambiguous_primer</text>
 
             <polygon points="24,62 396,62 382,112 38,112" fill="#1d4ed8"/>
-            <text x="210" y="83" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Read-Through &amp; Single Quality Trim</text>
+            <text x="210" y="83" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Read-Through, Dimers &amp; Quality Trim</text>
             <text x="210" y="101" text-anchor="middle" font-size="9.8" fill="#dbeafe">3′ opposite-primer cut (kit-agnostic) · Q20/poly-G · trim_n</text>
-            <text x="404" y="84" font-size="10" fill="#0f766e">→ trimmed_readthrough</text>
-            <text x="404" y="100" font-size="9.8" fill="#64748b">(no trimLeft=1 · no truncQ)</text>
+            <text x="404" y="81" font-size="9.8" fill="#dc2626">→ dropped_primer_dimer</text>
+            <text x="404" y="96" font-size="9.8" fill="#0f766e">→ trimmed_readthrough</text>
+            <text x="404" y="110" font-size="9.5" fill="#64748b">(no trimLeft=1 · no truncQ)</text>
 
             <polygon points="40,118 380,118 366,174 54,174" fill="#0f766e"/>
             <text x="210" y="140" text-anchor="middle" font-size="12.5" font-weight="800" fill="#fff">Length &amp; Fast PhiX Screen</text>
-            <text x="210" y="159" text-anchor="middle" font-size="9.8" fill="#ccfbf1">--min-len 50 (dimers collapse to 0) · 2²⁰-bit phiX prefilter</text>
+            <text x="210" y="159" text-anchor="middle" font-size="9.8" fill="#ccfbf1">--min-len 50 (post-trim length gate) · 2²⁰-bit phiX prefilter</text>
             <text x="388" y="139" font-size="10.2" fill="#dc2626">→ dropped_short</text>
             <text x="388" y="157" font-size="10.2" fill="#dc2626">→ dropped_phix</text>
 

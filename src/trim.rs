@@ -43,8 +43,8 @@ pub fn readthrough_cut(read: &[u8], probe: &[u8], budget: u32) -> Option<usize> 
 
 /// Like [`readthrough_cut`], but takes the unstripped `full_read` and the length `primer_len` of
 /// its matched 5′ primer so it also catches 3′-overlapping primer-dimers where the opposite
-/// primer's reverse complement (`probe`) starts inside the 5′ primer (`p < primer_len`) and spans
-/// across its 3′ end (`p + probe.len() >= primer_len`).
+/// primer's reverse complement (`probe`) starts inside the 5′ primer (`p < primer_len`) and extends
+/// at least one base past its 3′ end (`p + probe.len() > primer_len`).
 ///
 /// Returns the cut position relative to `&full_read[primer_len..]` (`Some(0)` for an overlapping
 /// dimer).
@@ -55,18 +55,50 @@ pub fn readthrough_cut_with_primer(
     budget: u32,
 ) -> Option<usize> {
     let n = full_read.len();
-    if primer_len > n {
+    let m = probe.len();
+    if primer_len > n || m == 0 {
         return None;
     }
-    let m = probe.len();
     if n >= m {
-        let start = primer_len.saturating_sub(m);
+        let start = primer_len.saturating_sub(m - 1);
         let end = primer_len.min(n - m + 1);
         if (start..end).any(|p| iupac::mismatches_within(probe, &full_read[p..], budget).is_some()) {
             return Some(0);
         }
     }
     readthrough_cut(&full_read[primer_len..], probe, budget)
+}
+
+/// Bounded equivalent of `readthrough_cut_with_primer(full_read, primer_len, probe, budget).is_some_and(|c| c < limit)`.
+/// Avoids scanning full reads past `primer_len + limit` when checking non-target pairs for
+/// cross-target primer-dimers.
+pub fn has_readthrough_before(
+    full_read: &[u8],
+    primer_len: usize,
+    probe: &[u8],
+    budget: u32,
+    limit: usize,
+) -> bool {
+    let n = full_read.len();
+    let m = probe.len();
+    if limit == 0 || primer_len > n || m == 0 {
+        return false;
+    }
+    if n >= m {
+        let start = primer_len.saturating_sub(m - 1);
+        let end = primer_len.saturating_add(limit).min(n - m + 1);
+        if (start..end).any(|p| iupac::mismatches_within(probe, &full_read[p..], budget).is_some()) {
+            return true;
+        }
+    }
+    let read = &full_read[primer_len..];
+    let rn = read.len();
+    let min_o = MIN_READTHROUGH_EXACT.max(rn.saturating_sub(limit - 1));
+    let max_o = m.saturating_sub(1).min(rn);
+    (min_o..=max_o).rev().any(|o| {
+        let allowed = if o < MIN_READTHROUGH_OVERLAP { 0 } else { (budget as usize * o) / m };
+        iupac::mismatches_within(&probe[..o], &read[rn - o..], allowed as u32).is_some()
+    })
 }
 
 /// `-q CUTOFF` (3' only, BWA algorithm, §5.1): returns the `(start, stop)` slice to keep.
@@ -236,10 +268,61 @@ mod tests {
         let normal = cat(&[&fwd, INSERT, &probe, ADAPTER]);
         assert_eq!(readthrough_cut_with_primer(&normal, fwd.len(), &probe, 1), Some(INSERT.len()));
 
-        // A shorter probe wholly contained before fwd's 3′ end (does not span primer_len) does not trigger.
-        let short_probe = b"CCAAGGTT";
+        // A shorter probe wholly contained inside fwd (including ending right at primer_len:
+        // p + m == primer_len) must NOT trigger — it must extend at least 1 bp past primer_len.
         let normal_no_rt = cat(&[&fwd, INSERT]);
-        assert_eq!(readthrough_cut_with_primer(&normal_no_rt, fwd.len(), short_probe, 0), None);
+        assert_eq!(readthrough_cut_with_primer(&normal_no_rt, fwd.len(), b"CCAAGGTT", 0), None);
+        let flush_3p_probe = &fwd[fwd.len() - 8..]; // ends exactly at primer_len
+        assert_eq!(readthrough_cut_with_primer(&normal_no_rt, fwd.len(), flush_3p_probe, 0), None);
+
+        // Extending 1 bp past primer_len DOES trigger.
+        let spanning_probe = &normal_no_rt[fwd.len() - 7..fwd.len() + 1];
+        assert_eq!(readthrough_cut_with_primer(&normal_no_rt, fwd.len(), spanning_probe, 0), Some(0));
+
+        // Boundary inputs: empty probe, primer_len == n, n < m, primer_len < probe.len().
+        assert_eq!(readthrough_cut_with_primer(&full_read, fwd.len(), b"", 1), None);
+        assert_eq!(readthrough_cut_with_primer(&fwd, fwd.len(), &probe, 1), None);
+        assert_eq!(readthrough_cut_with_primer(&fwd[..10], 10, &probe, 1), None);
+        let short_fwd = &probe[..12]; // primer_len (12) < probe.len() (24)
+        let short_fwd_dimer = cat(&[short_fwd, &probe[12..], ADAPTER]);
+        assert_eq!(readthrough_cut_with_primer(&short_fwd_dimer, short_fwd.len(), &probe, 0), Some(0));
+
+        // IUPAC wildcard in probe and read N inside the overlapping region.
+        let mut iupac_probe = probe.clone();
+        iupac_probe[2] = b'N';
+        assert_eq!(readthrough_cut_with_primer(&full_read, fwd.len(), &iupac_probe, 0), Some(0));
+        let mut read_with_n = full_read.clone();
+        read_with_n[fwd.len() + 1] = b'N'; // non-N probe position sees read N -> 1 mismatch
+        assert_eq!(readthrough_cut_with_primer(&read_with_n, fwd.len(), &probe, 0), None);
+        assert_eq!(readthrough_cut_with_primer(&read_with_n, fwd.len(), &probe, 1), Some(0));
+    }
+
+    #[test]
+    fn has_readthrough_before_matches_unbounded_cut() {
+        let probe = probe();
+        let fwd = cat(&[b"CCAAGGTTAACCTTGG", &probe[..5]]);
+        let cases: Vec<(Vec<u8>, usize, &[u8], u32)> = vec![
+            (cat(&[&fwd, &probe[5..], ADAPTER]), fwd.len(), &probe, 0),
+            (cat(&[&fwd, &probe, ADAPTER]), fwd.len(), &probe, 1),
+            (cat(&[&fwd, INSERT, &probe, ADAPTER]), fwd.len(), &probe, 1),
+            (cat(&[&fwd, INSERT, &probe[..6]]), fwd.len(), &probe, 1),
+            (cat(&[&fwd, INSERT, &probe[..12]]), fwd.len(), &probe, 1),
+            (cat(&[&fwd, &INSERT[..10], &probe[..10]]), fwd.len(), &probe, 1),
+            (cat(&[&fwd, INSERT]), fwd.len(), &probe, 1),
+            (fwd.clone(), fwd.len(), &probe, 1),
+            (cat(&[&fwd, INSERT]), fwd.len(), &fwd[fwd.len() - 8..], 0),
+            (cat(&[&fwd, INSERT]), fwd.len(), b"", 1),
+        ];
+        for (read, plen, pr, budget) in &cases {
+            let full = readthrough_cut_with_primer(read, *plen, pr, *budget);
+            for limit in [0, 1, 5, 10, 39, 40, 41, 50, 100] {
+                assert_eq!(
+                    has_readthrough_before(read, *plen, pr, *budget, limit),
+                    full.is_some_and(|c| c < limit),
+                    "plen={plen} limit={limit} full={full:?}"
+                );
+            }
+        }
     }
 
     #[test]

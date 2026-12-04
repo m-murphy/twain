@@ -116,6 +116,28 @@ describe("manifest → run record reconstruction", () => {
     expect(run.telemetry).toBeUndefined();
   });
 
+  it("normalizes older pre-7-stage manifests so demuxSummaries and funnel have finite dimer counts", async () => {
+    const { manifest } = await exported(false);
+    // Simulate a manifest exported before `dropped_primer_dimer` / `primerDimers` existed.
+    const legacyManifest = structuredClone(manifest) as unknown as Record<string, unknown>;
+    const legacyRun = legacyManifest.run as Record<string, unknown>;
+    legacyRun.demuxSummaries = [
+      { sample: "S1", input_pairs: 1000, pairs_merged: 900, pairs_joined: 40 },
+    ];
+    legacyRun.qc = {
+      ...(legacyRun.qc as Record<string, unknown>),
+      funnel: { input: 1000, kept: 940, noPrimer: 30, primerMismatch: 10, shortOrPhix: 10, lowQuality: 5, unmerged: 5 },
+    };
+    const run = reconstructRunFromManifest(
+      legacyManifest as unknown as typeof manifest,
+      { provider: "gdrive", locator: "folder123" },
+      { newRunId: () => "run_legacy", now: () => 1800000000000 }
+    );
+    expect(run.demuxSummaries[0]!.dropped_primer_dimer).toBe(0);
+    expect(run.qc.funnel.primerDimers).toBe(0);
+    expect(run.qc.funnel.primerMismatch).toBe(10);
+  });
+
   it("generates distinct IDs by default and marks evidence-free imports as such", async () => {
     const { manifest } = await exported(false);
     const a = reconstructRunFromManifest(manifest, { provider: "s3", locator: "s3://b/p/" });

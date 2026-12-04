@@ -1,6 +1,7 @@
 import type { QcProfile } from "../qcThresholds";
 import type { BuildInfo } from "../version";
 import { safeFileKey } from "../../storage/opfs";
+import { normalizeDemuxSummary, normalizeFunnelTotals } from "../demuxSummary";
 import { scrubUrls } from "../remote/fetchPlan";
 import { containsSecret, isLocalPath } from "../secrets";
 import type { RunImportOrigin, RunOutputIndex, RunRecord } from "../../types";
@@ -255,8 +256,19 @@ export function reconstructRunFromManifest(
       outputs.push({ fileName: f.path, opfsKey: `${safeFileKey(f.path)}.gz`, rawBytes: f.bytes, compressedBytes: 0 });
     }
   }
+  const demuxSummaries = Array.isArray(manifest.run.demuxSummaries)
+    ? manifest.run.demuxSummaries.map(normalizeDemuxSummary)
+    : [];
+  const qc = manifest.run.qc
+    ? {
+        ...manifest.run.qc,
+        funnel: normalizeFunnelTotals(manifest.run.qc.funnel),
+      }
+    : manifest.run.qc;
   return {
     ...manifest.run,
+    demuxSummaries,
+    qc,
     id: (options.newRunId ?? defaultRunId)(),
     updatedAt: (options.now ?? Date.now)(),
     outputs,

@@ -186,6 +186,8 @@ export interface SampleQcRow {
   inputPairs: number;
   mergedPairs: number;
   mergeRate?: number;
+  primerDimerPairs?: number;
+  primerDimerRate?: number;
   lociCalled: number;
   lociTotal: number;
   totalCalls: number;

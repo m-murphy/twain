@@ -32,7 +32,7 @@ use crate::provenance::{
     Pass1ParamsProvenance, PROVENANCE_SCHEMA_VERSION,
 };
 use crate::store;
-use crate::trim::{nextseq_trim, quality_trim, readthrough_cut_with_primer, trim_n};
+use crate::trim::{has_readthrough_before, nextseq_trim, quality_trim, readthrough_cut_with_primer, trim_n};
 use anyhow::{bail, Context, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
@@ -99,6 +99,13 @@ impl PreprocessParams {
 ///   + dropped_ambiguous_primer + dropped_primer_dimer + demuxed_pairs`
 /// - `demuxed_pairs == dropped_short + dropped_phix + filtered_pairs`
 /// - `trimmed_readthrough <= demuxed_pairs` (not exclusive with the drops)
+///
+/// Notes:
+/// - `dropped_primer_dimer` is a lower bound: primer-dimers whose opposite primer contains more
+///   mismatches than `--primer-errors` (including read `N`s against non-`N` primer bases) are not
+///   recognized as read-through and instead fall through to `dropped_short` or `dropped_mismatched_primers`.
+/// - Primer-dimers exit before `demuxed_pairs`, so neither `trimmed_readthrough` nor per-amplicon
+///   derep `reads_in` counts them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DemuxStats {
     pub input_pairs: u64,
@@ -421,24 +428,47 @@ enum PairFate {
     Kept { target: usize, v1: View, v2: View },
 }
 
-/// Checks whether a mismatched `(Fᵢ, Rⱼ)` pair is a cross-target primer-dimer (heterodimer):
+/// Returns true when a read-through cut `cut` represents a primer-dimer rather than a genuine
+/// short-insert amplicon whose expected length is already below `min_len` (e.g. AMPLseq 35–41 bp
+/// targets at default `--min-len 50`, or any target when `--min-len` is raised).
+fn is_dimer_cut(cut: usize, min_len: usize, expected_insert_len: Option<usize>) -> bool {
+    if cut >= min_len {
+        return false;
+    }
+    match expected_insert_len {
+        Some(ref_len) => {
+            let slack = (ref_len / 3).min(15);
+            cut + slack < ref_len
+        }
+        None => true,
+    }
+}
+
+/// Checks whether a mismatched `(Fᵢ, Rⱼ)` or ambiguous pair is a primer-dimer: bounded
 /// opposite-primer read-through collapses either mate below `min_len`.
-fn is_mismatched_primer_dimer(
+fn is_unpaired_primer_dimer(
     ctx: &DemuxContext,
     min_len: usize,
     r1: &[u8],
     r2: &[u8],
     scratch: &MatchScratch,
 ) -> bool {
-    for f in scratch.fwd_hits() {
+    let fwd_hits = scratch.fwd_hits();
+    let rev_hits = scratch.rev_hits();
+    for r in rev_hits {
+        let r_probe = &ctx.rev_probe[r.primer as usize];
+        let r_budget = ctx.matcher.rev_budget(r.primer);
+        for f in fwd_hits {
+            if has_readthrough_before(r1, f.len as usize, r_probe, r_budget, min_len) {
+                return true;
+            }
+        }
+    }
+    for f in fwd_hits {
         let f_probe = &ctx.fwd_probe[f.primer as usize];
         let f_budget = ctx.matcher.fwd_budget(f.primer);
-        for r in scratch.rev_hits() {
-            let r_probe = &ctx.rev_probe[r.primer as usize];
-            let r_budget = ctx.matcher.rev_budget(r.primer);
-            if readthrough_cut_with_primer(r1, f.len as usize, r_probe, r_budget).is_some_and(|c| c < min_len)
-                || readthrough_cut_with_primer(r2, r.len as usize, f_probe, f_budget).is_some_and(|c| c < min_len)
-            {
+        for r in rev_hits {
+            if has_readthrough_before(r2, r.len as usize, f_probe, f_budget, min_len) {
                 return true;
             }
         }
@@ -459,13 +489,19 @@ fn preprocess_pair(
         PairMatch::NoFwd => return (PairFate::NoFwd, false),
         PairMatch::NoRev => return (PairFate::NoRev, false),
         PairMatch::Mismatched => {
-            return if is_mismatched_primer_dimer(ctx, p.min_len, &a.seq, &b.seq, scratch) {
+            return if is_unpaired_primer_dimer(ctx, p.min_len, &a.seq, &b.seq, scratch) {
                 (PairFate::PrimerDimer, false)
             } else {
                 (PairFate::Mismatched, false)
             };
         }
-        PairMatch::Ambiguous => return (PairFate::Ambiguous, false),
+        PairMatch::Ambiguous => {
+            return if is_unpaired_primer_dimer(ctx, p.min_len, &a.seq, &b.seq, scratch) {
+                (PairFate::PrimerDimer, false)
+            } else {
+                (PairFate::Ambiguous, false)
+            };
+        }
         PairMatch::Matched { target, fwd, rev, .. } => (target as usize, fwd, rev),
     };
     // The matcher only reports primers no longer than the read.
@@ -481,7 +517,10 @@ fn preprocess_pair(
         &ctx.fwd_probe[fwd.primer as usize],
         ctx.matcher.fwd_budget(fwd.primer),
     );
-    if c1.is_some_and(|c| c < p.min_len) || c2.is_some_and(|c| c < p.min_len) {
+    let ref_len = ctx.ref_lens[target];
+    if c1.is_some_and(|c| is_dimer_cut(c, p.min_len, ref_len))
+        || c2.is_some_and(|c| is_dimer_cut(c, p.min_len, ref_len))
+    {
         return (PairFate::PrimerDimer, false);
     }
 
@@ -1296,24 +1335,42 @@ mod tests {
 
     #[test]
     fn primer_dimer_classification() {
-        // Construct two targets where:
-        // - F1 and R1 share a 5 bp 3′ complementary overlap (to test same-target overlapping dimer)
-        // - F2 and R1 also share a 5 bp 3′ complementary overlap (to test cross-target overlapping heterodimer)
+        // Construct targets where:
+        // - A = (F1, R1, 150 bp): F1 and R1 share a 5 bp 3′ complementary overlap
+        // - B = (F2, R2, 150 bp): F2 also shares a 5 bp 3′ complementary overlap with R1
+        // - C = (F3, R3, 35 bp): genuine short-insert target (< default min_len 50, like AMPLseq)
+        // - D = (F1, R1_alt, 150 bp): R1_alt differs from R1 at 2 positions -> enables ambiguous ties
         let r1p = b"GTTCAGCATGCAATGGACTCGCTAC".to_vec(); // 25 bp; rc(r1p) starts with GTAGC
         let rc_r1p = rc(&r1p);
         let f1 = [b"CCAAGGTTAACCTTGGACCA".as_slice(), &rc_r1p[..5]].concat(); // 25 bp, ends with GTAGC
         let f2 = [b"TTGGCCAATTGGCCAATTGG".as_slice(), &rc_r1p[..5]].concat(); // 25 bp, ends with GTAGC
         let r2p = b"AACCGGTTAACCGGTTAACCGGTTA".to_vec(); // 25 bp, distinct from r1p
+        let f3 = b"CGTACGTACGTACGTACGTAATGCA".to_vec();
+        let r3p = b"TGACTGACTGACTGACTGACGTACG".to_vec();
+        let mut r1_alt = r1p.clone();
+        r1_alt[4] = b'G'; // was A
+        r1_alt[10] = b'A'; // was C
+        let mut r1_ambig = r1p.clone();
+        r1_ambig[4] = b'G'; // 1 mismatch from both r1p and r1_alt
+
         let ins1 = random_seq(150, 77);
         let ins2 = random_seq(150, 88);
+        let ins_short_target = random_seq(35, 35);
         let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let tsv = format!(
             "target_name\tfwd_primer\trev_primer\tchrom\tinsert_start\tinsert_end\n\
-             A\t{}\t{}\tc\t100\t250\nB\t{}\t{}\tc\t500\t650\n",
+             A\t{}\t{}\tc\t100\t250\n\
+             B\t{}\t{}\tc\t500\t650\n\
+             C\t{}\t{}\tc\t800\t835\n\
+             D\t{}\t{}\tc\t1000\t1150\n",
             String::from_utf8_lossy(&f1),
             String::from_utf8_lossy(&r1p),
             String::from_utf8_lossy(&f2),
             String::from_utf8_lossy(&r2p),
+            String::from_utf8_lossy(&f3),
+            String::from_utf8_lossy(&r3p),
+            String::from_utf8_lossy(&f1),
+            String::from_utf8_lossy(&r1_alt),
         );
         let mut fq1 = String::new();
         let mut fq2 = String::new();
@@ -1346,11 +1403,54 @@ mod tests {
         add_pair([&f1[..], &rc(&r2p), adapter].concat(), [&r2p[..], &rc(&f1), adapter].concat(), 'I', 0);
         // 5. Cross-target 3′-overlapping heterodimer (F2 + rc(R1)[5..] + adapter): dropped_primer_dimer
         add_pair([&f2[..], &rc_r1p[5..], adapter].concat(), [&r1p[..], &rc(&f2)[5..], adapter].concat(), 'I', 0);
-        // 6. Cross-target full-length chimera (F1 + ins1 vs R2 + rc(ins2)): dropped_mismatched_primers
+        // 6. Cross-target short-filler heterodimer (F1 + 12bp + rc(R2)): dropped_primer_dimer
+        add_pair(
+            [&f1[..], &filler, &rc(&r2p), adapter].concat(),
+            [&r2p[..], &rc(&filler), &rc(&f1), adapter].concat(),
+            'I',
+            0,
+        );
+        // 7. Single-mate cross-target heterodimer (R1 has no rc(R2), only R2 hits rc(F1)): dropped_primer_dimer
+        add_pair([&f1[..], &ins1].concat(), [&r2p[..], &rc(&f1), adapter].concat(), 'I', 0);
+        // 8. Exact min_len - 1 (49 bp) dimer on 150 bp target A: dropped_primer_dimer
+        let ins49 = random_seq(49, 49);
+        add_pair(
+            [&f1[..], &ins49, &rc_r1p, adapter].concat(),
+            [&r1p[..], &rc(&ins49), &rc(&f1), adapter].concat(),
+            'I',
+            0,
+        );
+        // 9. Exact min_len (50 bp) short read-through on 150 bp target A: demuxed + trimmed_readthrough + filtered
+        let ins50 = random_seq(50, 50);
+        add_pair(
+            [&f1[..], &ins50, &rc_r1p, adapter].concat(),
+            [&r1p[..], &rc(&ins50), &rc(&f1), adapter].concat(),
+            'I',
+            0,
+        );
+        // 10. Genuine short-insert amplicon (35 bp on 35 bp target C, < min_len 50): dropped_short + trimmed_readthrough (NOT dimer)
+        add_pair(
+            [&f3[..], &ins_short_target, &rc(&r3p), adapter].concat(),
+            [&r3p[..], &rc(&ins_short_target), &rc(&f3), adapter].concat(),
+            'I',
+            0,
+        );
+        // 11. 0 bp primer-dimer on short-insert target C (ref_len 35): dropped_primer_dimer
+        add_pair([&f3[..], &rc(&r3p), adapter].concat(), [&r3p[..], &rc(&f3), adapter].concat(), 'I', 0);
+        // 12. Ambiguous-primer dimer (F1 + R1_ambig tying A/D, blunt dimer): dropped_primer_dimer
+        add_pair(
+            [&f1[..], &rc(&r1_ambig), adapter].concat(),
+            [&r1_ambig[..], &rc(&f1), adapter].concat(),
+            'I',
+            0,
+        );
+        // 13. Ambiguous full-length pair (F1 + R1_ambig tying A/D, 150 bp insert): dropped_ambiguous_primer
+        add_pair([&f1[..], &ins1].concat(), [&r1_ambig[..], &rc(&ins1)].concat(), 'I', 0);
+        // 14. Cross-target full-length chimera (F1 + ins1 vs R2 + rc(ins2)): dropped_mismatched_primers
         add_pair([&f1[..], &ins1].concat(), [&r2p[..], &rc(&ins2)].concat(), 'I', 0);
-        // 7. Quality-collapsed short read (normal A insert, Q2 across last 110 bp -> < 50 bp): dropped_short
+        // 15. Quality-collapsed short read (normal A insert, Q2 across last 110 bp -> < 50 bp): dropped_short
         add_pair([&f1[..], &ins1].concat(), [&r1p[..], &rc(&ins1)].concat(), 'I', 110);
-        // 8. Valid short amplicon (70 bp insert >= min_len 50): demuxed + trimmed_readthrough + filtered
+        // 16. Valid short amplicon (70 bp insert >= min_len 50): demuxed + trimmed_readthrough + filtered
         let short_ins = random_seq(70, 55);
         add_pair(
             [&f1[..], &short_ins, &rc_r1p, adapter].concat(),
@@ -1371,12 +1471,13 @@ mod tests {
         .unwrap();
         let s = summary.demux.stats;
         assert!(s.is_consistent());
-        assert_eq!(s.input_pairs, 8);
-        assert_eq!(s.dropped_primer_dimer, 5, "all 5 same- and cross-target dimers: {s:?}");
-        assert_eq!(s.dropped_mismatched_primers, 1, "full-length chimera stays mismatched: {s:?}");
-        assert_eq!(s.demuxed_pairs, 2, "only quality-collapsed + valid short amplicon: {s:?}");
-        assert_eq!(s.trimmed_readthrough, 1, "only valid short amplicon counts as trimmed_readthrough: {s:?}");
-        assert_eq!(s.dropped_short, 1, "quality collapse stays dropped_short: {s:?}");
-        assert_eq!(s.filtered_pairs, 1);
+        assert_eq!(s.input_pairs, 16);
+        assert_eq!(s.dropped_primer_dimer, 10, "cases 1-8, 11, 12: {s:?}");
+        assert_eq!(s.dropped_ambiguous_primer, 1, "case 13 stays ambiguous: {s:?}");
+        assert_eq!(s.dropped_mismatched_primers, 1, "case 14 stays mismatched: {s:?}");
+        assert_eq!(s.demuxed_pairs, 4, "cases 9, 10, 15, 16: {s:?}");
+        assert_eq!(s.trimmed_readthrough, 3, "cases 9, 10, 16 (not dimers): {s:?}");
+        assert_eq!(s.dropped_short, 2, "cases 10 (35bp on-target) + 15 (quality collapse): {s:?}");
+        assert_eq!(s.filtered_pairs, 2, "cases 9 (50bp) + 16 (70bp): {s:?}");
     }
 }

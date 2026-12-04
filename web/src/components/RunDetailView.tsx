@@ -408,16 +408,21 @@ export function RunDetailView({
 
   const depthSkew = useMemo(() => computeDepthSkew(qc.samples), [qc.samples]);
 
-  // Per-sample Pass-1 counters for TSV exports. Records saved before the §C9 summary have no
+  // Per-sample demux/Pass-1 counters for TSV exports. Records saved before the §C9 summary have no
   // such counters, so those cells stay blank.
   const pass1CountsBySample = useMemo(() => {
     const m = new Map<string, (string | number)[]>();
     for (const d of run.demuxSummaries) {
-      m.set(d.sample, [d.pairs_merged, d.pairs_joined, d.pairs_dropped_ee, d.pairs_dropped_n].map((v) => v ?? ""));
+      m.set(
+        d.sample,
+        [d.dropped_primer_dimer, d.pairs_merged, d.pairs_joined, d.pairs_dropped_ee, d.pairs_dropped_n].map(
+          (v) => v ?? ""
+        )
+      );
     }
     return m;
   }, [run.demuxSummaries]);
-  const pass1Cells = (sample: string) => pass1CountsBySample.get(sample) ?? ["", "", "", ""];
+  const pass1Cells = (sample: string) => pass1CountsBySample.get(sample) ?? ["", "", "", "", ""];
 
   const isModifiedBuiltIn =
     Boolean(activeQcProfile.builtIn) && !thresholdsEqual(qcThresholds, activeQcProfile.thresholds);
@@ -593,7 +598,7 @@ export function RunDetailView({
   const exportSamplesTsv = (rows: SampleQcRow[], label = "selected") => {
     const indexContext = buildIndexContext(run.sampleMeta);
     const header =
-      "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tmerge_pct\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tdensity\tflag_count\tflags\t" +
+      "sample\trole\tplate\twell\tstatus\tstatus_label\tinput_pairs\tdropped_primer_dimer\tpairs_merged\tpairs_joined\tpairs_dropped_ee\tpairs_dropped_n\tmerge_pct\tloci_called\tloci_total\tmedian_depth\test_genomes\tmoi\tdensity\tflag_count\tflags\t" +
       INDEX_EXPORT_COLUMNS.join("\t");
     const body = rows.map((s) => {
       const mRate = s.mergeRate ?? (s.inputPairs > 0 ? s.mergedPairs / s.inputPairs : 0);

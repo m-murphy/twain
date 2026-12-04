@@ -537,3 +537,76 @@ fn two_step_matches_fused_with_insert_lengths() {
     assert_eq!(locus_counters(&two)["T1"].0, Some(180));
     let _ = fs::remove_dir_all(&work);
 }
+
+/// End-to-end Parquet check for 3′-overlapping primer-dimers (same-target and cross-target) and
+/// genuine short-insert targets (< default `--min-len 50`, e.g. AMPLseq 35 bp targets).
+#[test]
+fn overlapping_dimer_and_short_target_parquet_accounting() {
+    let work = workdir("overlap_dimer_short");
+    let r1p = b"GTTCAGCATGCAATGGACTCGCTAC"; // 25 bp; rc(r1p) starts with GTAGC
+    let rc_r1p = rc(r1p);
+    let f1 = [b"CCAAGGTTAACCTTGGACCA".as_slice(), &rc_r1p[..5]].concat();
+    let f2 = b"TGACTGACTGACTGACTGACGTACG";
+    let r2p = b"AACCGGTTAACCGGTTAACCGGTTA";
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    let short_ins = rng.seq(35);
+    let tail = [&b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"[..], &rng.seq(120)].concat();
+
+    let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let amplicon_info = work.join("amplicon_info.tsv");
+    fs::write(
+        &amplicon_info,
+        format!(
+            "target_name\tfwd_primer\trev_primer\tchrom\tinsert_start\tinsert_end\n\
+             LONG\t{}\t{}\tc1\t100\t280\n\
+             SHORT\t{}\t{}\tc1\t500\t535\n",
+            s(&f1),
+            s(r1p),
+            s(f2),
+            s(r2p),
+        ),
+    )
+    .unwrap();
+
+    let clip = |v: Vec<u8>| v[..v.len().min(READ_LEN)].to_vec();
+    let mut pairs = Vec::new();
+    // 2× 3′-overlapping same-target dimer on LONG (F1 + rc(R1)[5..] + tail): dropped_primer_dimer
+    for _ in 0..2 {
+        pairs.push(Pair::new((
+            clip([&f1[..], &rc_r1p[5..], &tail].concat()),
+            clip([&r1p[..], &rc(&f1)[5..], &tail].concat()),
+        )));
+    }
+    // 3× genuine 35 bp amplicon on SHORT (< default min_len 50): dropped_short + trimmed_readthrough
+    for _ in 0..3 {
+        pairs.push(Pair::new(make_pair(f2, &short_ins, r2p, &tail)));
+    }
+
+    let r1 = work.join("S_R1.fastq.gz");
+    let r2 = work.join("S_R2.fastq.gz");
+    let m1: Vec<(&[u8], &[u8])> = pairs.iter().map(|p| (&p.r1[..], &p.q1[..])).collect();
+    let m2: Vec<(&[u8], &[u8])> = pairs.iter().map(|p| (&p.r2[..], &p.q2[..])).collect();
+    gzip_fastq(&r1, &m1, 1);
+    gzip_fastq(&r2, &m2, 2);
+
+    let l1 = work.join("l1");
+    let out = twain(
+        &["demux", "--run-name", "SYN"],
+        &[
+            Path::new("-1"),
+            &r1,
+            Path::new("-2"),
+            &r2,
+            Path::new("-a"),
+            &amplicon_info,
+            Path::new("--level1-dir"),
+            &l1,
+        ],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (d, p) = sample_counters(&l1.join("pass1=5/run=SYN"));
+    // input=5, primer_dimer=2, demuxed=3, trimmed_readthrough=3, dropped_short=3, filtered=0
+    assert_eq!(d, [5, 0, 0, 0, 0, 2, 3, 3, 3, 0, 0], "{DEMUX:?}");
+    assert_eq!(p, [0; 7]);
+    let _ = fs::remove_dir_all(&work);
+}

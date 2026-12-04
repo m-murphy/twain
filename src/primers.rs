@@ -95,8 +95,8 @@ impl MatchScratch {
         &self.fwd_hits
     }
 
-    /// Reverse-primer hits from the most recent `PairMatcher::match_pair` call (populated when
-    /// `fwd_hits` was non-empty).
+    /// Reverse-primer hits from the most recent `PairMatcher::match_pair` call (empty when
+    /// `fwd_hits` was empty).
     pub fn rev_hits(&self) -> &[PrimerHit] {
         &self.rev_hits
     }
@@ -240,6 +240,7 @@ impl PairMatcher {
         let MatchScratch { fwd_hits, rev_hits, read_words } = scratch;
         self.fwd.hits(r1, &self.read_lut, read_words, fwd_hits);
         if fwd_hits.is_empty() {
+            rev_hits.clear();
             return PairMatch::NoFwd;
         }
         self.rev.hits(r2, &self.read_lut, read_words, rev_hits);

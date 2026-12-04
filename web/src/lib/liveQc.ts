@@ -202,7 +202,7 @@ export class LiveTelemetryCollector {
     this.funnel.input += summary.input_pairs;
     this.funnel.kept += kept;
     this.funnel.noPrimer += summary.dropped_no_fwd_primer + summary.dropped_no_rev_primer;
-    this.funnel.primerDimers += summary.dropped_primer_dimer;
+    this.funnel.primerDimers += summary.dropped_primer_dimer ?? 0;
     this.funnel.primerMismatch += summary.dropped_mismatched_primers + summary.dropped_ambiguous_primer;
     this.funnel.shortOrPhix += summary.dropped_short + summary.dropped_phix;
     this.funnel.lowQuality += summary.pairs_dropped_ee + summary.pairs_dropped_n;
@@ -509,7 +509,7 @@ export function classifyLiveSample(
 }
 
 export interface LiveWatchdogAlert {
-  id: "wrong-panel" | "ntc-contam" | "pool-dropout";
+  id: "wrong-panel" | "primer-dimers" | "ntc-contam" | "pool-dropout";
   severity: "err" | "warn";
   text: string;
 }
@@ -521,7 +521,7 @@ export function evaluateLiveAlerts(
   const alerts: LiveWatchdogAlert[] = [];
   const negPairThreshold = computeLiveNegPairThreshold(telemetry.samples, thresholds);
 
-  // 1. Early wrong-panel / high primer miss warning
+  // 1. Early wrong-panel / high primer miss & primer-dimer warnings
   const clinDemuxed = telemetry.samples.filter(
     (s) => s.role !== "neg" && (s.stage === "demuxed" || s.stage === "calling" || s.stage === "called")
   );
@@ -532,6 +532,14 @@ export function evaluateLiveAlerts(
         id: "wrong-panel",
         severity: "err",
         text: `${noPrimerPct.toFixed(0)}% of pairs missing panel primers — verify panel selection before waiting for the rest of the run.`,
+      });
+    }
+    const dimerPct = ((telemetry.funnel.primerDimers ?? 0) / telemetry.funnel.input) * 100;
+    if (dimerPct >= 25) {
+      alerts.push({
+        id: "primer-dimers",
+        severity: "warn",
+        text: `${dimerPct.toFixed(0)}% of pairs are primer-dimers — check bead cleanup ratio, primer concentration, or low template input.`,
       });
     }
   }

@@ -56,5 +56,13 @@ describe("parseDemuxSummary", () => {
     const obj = JSON.parse(WASM_JSON);
     obj.dropped_phix = "1";
     expect(() => parseDemuxSummary("S1", JSON.stringify(obj))).toThrow(/dropped_phix/);
+
+    const missingDimer = JSON.parse(WASM_JSON);
+    delete missingDimer.dropped_primer_dimer;
+    expect(() => parseDemuxSummary("S1", JSON.stringify(missingDimer))).toThrow(/S1.*dropped_primer_dimer/);
+
+    const badDimer = JSON.parse(WASM_JSON);
+    badDimer.dropped_primer_dimer = -1;
+    expect(() => parseDemuxSummary("S1", JSON.stringify(badDimer))).toThrow(/dropped_primer_dimer/);
   });
 });
