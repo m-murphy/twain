@@ -3,7 +3,7 @@
  * the WASM `provenance.json` builder. Records are secret-free by construction, and the redaction
  * guard here refuses anything that looks like a signed URL or a token.
  */
-import type { MateVerification } from "./remote/fetchPlan";
+import { scrubUrls, type MateVerification } from "./remote/fetchPlan";
 import { containsSecret } from "./secrets";
 import type { InputSourceLink } from "./remote/resolver";
 import type { ResolverRegistry } from "./remote/resolverRegistry";
@@ -21,6 +21,35 @@ import type { LocalFileFingerprint, ResumablePair } from "./runCheckpoint";
 export type MateResult = MateVerification & { mate: 1 | 2 };
 
 const INPUT_PROVIDERS: ReadonlySet<string> = new Set<InputProvider>(["local", ...REMOTE_FASTQ_KINDS]);
+
+const isInputProvider = (x: string): x is InputProvider => INPUT_PROVIDERS.has(x);
+
+/** What a credential-looking value is recorded as instead. */
+export const REDACTED_VALUE = "[redacted]";
+
+/**
+ * A copy of `record` with nothing credential-looking left: a URI loses its query string (or is
+ * dropped when that isn't enough), a file name or attribute value that still matches becomes
+ * `REDACTED_VALUE`, and an attribute whose name matches is dropped. Recording provenance never fails
+ * a run (an innocent file or folder name can look like a token); a secret is never recorded.
+ */
+export function sanitizeInputSource(record: InputSourceRecord): InputSourceRecord {
+  const mates = record.mates.map((m): InputSourceMate => {
+    const out: InputSourceMate = { ...m, name: containsSecret(m.name) ? REDACTED_VALUE : m.name };
+    if (m.uri !== undefined) {
+      const scrubbed = scrubUrls(m.uri);
+      if (containsSecret(scrubbed)) delete out.uri;
+      else out.uri = scrubbed;
+    }
+    return out;
+  });
+  const attributes: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record.attributes)) {
+    if (containsSecret(key)) continue;
+    attributes[key] = containsSecret(value) ? REDACTED_VALUE : value;
+  }
+  return { ...record, mates, attributes };
+}
 
 /** Throws if a record's `uri`, names or attribute values carry a credential or signed URL. */
 export function assertInputSourceSecretFree(record: InputSourceRecord): void {
@@ -46,7 +75,8 @@ function providerOf(input: FastqInput | LocalFileFingerprint): InputProvider {
 /**
  * Builds one record per staged pair. Local files contribute name and size; remote descriptors
  * contribute their resolver's `uri` and attributes plus the descriptor's `sourceAttributes`, on top
- * of the staging source's `inputSourceHints`. Everything passes the redaction guard.
+ * of the staging source's `inputSourceHints`. Anything credential-looking is sanitised (see
+ * `sanitizeInputSource`), then the result passes the redaction guard.
  * Byte counts and MD5 come from the worker's verification results when present.
  */
 export function buildInputSources(
@@ -80,7 +110,7 @@ export function buildInputSources(
       }
       return entry;
     });
-    const record: InputSourceRecord = { sample: pair.sample, provider: providerOf(pair.r1), mates, attributes };
+    const record = sanitizeInputSource({ sample: pair.sample, provider: providerOf(pair.r1), mates, attributes });
     assertInputSourceSecretFree(record);
     return record;
   });
@@ -181,18 +211,18 @@ function normalizeMate(raw: unknown): InputSourceMate | null {
 function normalizeRecord(raw: unknown): InputSourceRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.sample !== "string" || typeof r.provider !== "string" || !INPUT_PROVIDERS.has(r.provider)) return null;
+  if (typeof r.sample !== "string" || typeof r.provider !== "string" || !isInputProvider(r.provider)) return null;
   if (!Array.isArray(r.mates)) return null;
-  const mates = r.mates.map(normalizeMate);
-  if (mates.some((m) => m === null)) return null;
+  const mates = r.mates.map(normalizeMate).filter((m): m is InputSourceMate => m !== null);
+  if (mates.length !== r.mates.length) return null;
   const attributes: Record<string, string> = {};
   if (r.attributes && typeof r.attributes === "object") {
     for (const [k, v] of Object.entries(r.attributes)) if (typeof v === "string") attributes[k] = v;
   }
   const record: InputSourceRecord = {
     sample: r.sample,
-    provider: r.provider as InputProvider,
-    mates: mates as InputSourceMate[],
+    provider: r.provider,
+    mates,
     attributes,
   };
   try {

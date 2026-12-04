@@ -45,9 +45,26 @@ describe("buildInputSources", () => {
     expect(buildInputSources([local], {}, registry)[0]!.attributes).toEqual({ folder: "plate7" });
   });
 
-  it("refuses secret-bearing hints through the redaction guard", () => {
-    const p = { ...pair("L", localFile("L_R1.fq", 1), localFile("L_R2.fq", 1)), inputSourceHints: { h: "Bearer abc" } };
-    expect(() => buildInputSources([p], {}, registry)).toThrow(/credential or signed URL/);
+  it("redacts a secret-looking hint instead of failing the run, and never records the secret", () => {
+    const p = {
+      ...pair("L", localFile("L_R1.fq", 1), localFile("L_R2.fq", 1)),
+      inputSourceHints: { h: "Bearer abc", "access_token": "xyz", folder: "plate7" },
+    };
+    const [record] = buildInputSources([p], {}, registry);
+    expect(record!.attributes).toEqual({ h: "[redacted]", folder: "plate7" });
+    expect(JSON.stringify(record)).not.toMatch(/Bearer abc|xyz|access_token/);
+    expect(() => assertInputSourceSecretFree(record!)).not.toThrow();
+  });
+
+  it("redacts a file or folder name that merely looks like a token (e.g. 'token=…') instead of crashing finalisation", () => {
+    const p = {
+      ...pair("S1", localFile("S1_token=7_R1.fq", 1), localFile("S1_R2.fq", 1)),
+      inputSourceHints: { folder: "run_token=abc" },
+    };
+    const [record] = buildInputSources([p], {}, registry);
+    expect(record!.mates.map((m) => m.name)).toEqual(["[redacted]", "S1_R2.fq"]);
+    expect(record!.attributes).toEqual({ folder: "[redacted]" });
+    expect(JSON.stringify(record)).not.toMatch(/token=/);
   });
 
   it("records local files by name and size", () => {
@@ -101,7 +118,7 @@ describe("buildInputSources", () => {
     ]);
   });
 
-  it("refuses a resolver that leaks a signed URL", () => {
+  it("strips a leaked signed URL's query from the uri, so it's never recorded", () => {
     const leaky = defineResolver({
       kind: "gdrive",
       resolve: async () => ({ url: "x", displayName: "x" }),
@@ -109,7 +126,14 @@ describe("buildInputSources", () => {
     });
     const reg = buildResolverRegistry([leaky]);
     const g = { kind: "gdrive" as const, fileId: "F", name: "S1_R1.fastq.gz", size: 1 };
-    expect(() => buildInputSources([pair("S1", g, { ...g, fileId: "G" })], {}, reg)).toThrow(/S1/);
+    const [record] = buildInputSources([pair("S1", g, { ...g, fileId: "G" })], {}, reg);
+    expect(record!.mates.map((m) => m.uri)).toEqual(["https://drive.example/F", "https://drive.example/G"]);
+    expect(JSON.stringify(record)).not.toMatch(/access_token|abc/);
+    // A uri still secret-looking without its query is dropped altogether.
+    const worse = buildResolverRegistry([
+      defineResolver({ kind: "gdrive", resolve: async () => ({ url: "x", displayName: "x" }), toInputSource: () => ({ uri: "gdrive://Bearer xyz", attributes: {} }) }),
+    ]);
+    expect(buildInputSources([pair("S1", g, g)], {}, worse)[0]!.mates.every((m) => m.uri === undefined)).toBe(true);
   });
 });
 
