@@ -7,6 +7,10 @@ import type {
   FlagRecord,
   ReadCountByStageRow,
   SampleQcRecord,
+  SraBlobChecksum,
+  SraErrorCode,
+  SraMeta,
+  SraSummary,
 } from "./types.js";
 
 /**
@@ -253,6 +257,7 @@ export function parseDemuxSummary(sample: string, json: string): DemuxSummary {
   }
   const chemistrySource = raw["chemistry_source"];
   if (typeof chemistrySource !== "string") throw new Error("demux summary missing chemistry_source");
+  const sra = raw["sra"] === undefined ? undefined : parseSraSummary(raw["sra"]);
   return {
     sample,
     ...counters,
@@ -263,6 +268,77 @@ export function parseDemuxSummary(sample: string, json: string): DemuxSummary {
     flowcellId: optionalString(raw, "flowcell_id"),
     sequencingRun: optionalString(raw, "sequencing_run"),
     multipleRunsInFile: requiredBoolean(raw, "multiple_runs_in_file"),
+    ...(sra ? { sra } : {}),
+  };
+}
+
+const SRA_ERROR_CODES: readonly SraErrorCode[] = [
+  "not-sra",
+  "aligned",
+  "no-quality",
+  "single-end",
+  "unsupported-layout",
+  "unsupported-codec",
+  "corrupt",
+  "io",
+];
+const SRA_BLOB_CHECKSUMS: readonly SraBlobChecksum[] = ["none", "crc32", "md5", "mixed"];
+
+/**
+ * The code of a WASM `SraUnsupportedError` (`demux_sra_stream`, `probe_sra_meta`), or `null` for
+ * any other error. Every code means "read this run some other way" (ENA FASTQ).
+ */
+export function sraErrorCode(err: unknown): SraErrorCode | null {
+  if (!(err instanceof Error) || err.name !== "SraUnsupportedError") return null;
+  const code = err.message.slice(0, Math.max(0, err.message.indexOf(":")));
+  return (SRA_ERROR_CODES as readonly string[]).includes(code) ? (code as SraErrorCode) : null;
+}
+
+function sraObject(v: unknown, what: string): Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error(`${what} is not a JSON object`);
+  return v as Record<string, unknown>;
+}
+
+function sraField<T>(raw: Record<string, unknown>, key: string, what: string, ok: (v: unknown) => boolean): T {
+  const v = raw[key];
+  if (!ok(v)) throw new Error(`${what} missing ${key}`);
+  return v as T;
+}
+
+const isCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isString = (v: unknown) => typeof v === "string";
+const isOneOf = (values: readonly string[]) => (v: unknown) => typeof v === "string" && values.includes(v);
+
+function parseSraSummary(v: unknown): SraSummary {
+  const what = "demux summary sra";
+  const raw = sraObject(v, what);
+  return {
+    spots: sraField(raw, "spots", what, isCount),
+    schema: sraField(raw, "schema", what, isString),
+    qualityColumn: sraField(raw, "quality_column", what, isString),
+    blobChecksum: sraField(raw, "blob_checksum", what, isOneOf(SRA_BLOB_CHECKSUMS)),
+    blobsVerified: sraField(raw, "blobs_verified", what, isCount),
+  };
+}
+
+/** Parses `probe_sra_meta`'s JSON into a typed `SraMeta`. */
+export function parseSraMeta(json: string): SraMeta {
+  const what = "SRA meta";
+  const raw = sraObject(JSON.parse(json), what);
+  const lengths = raw["read_lengths"];
+  if (lengths !== null && !(Array.isArray(lengths) && lengths.every(isCount))) {
+    throw new Error(`${what} missing read_lengths`);
+  }
+  return {
+    layout: sraField(raw, "layout", what, isOneOf(["database", "table"])),
+    schema: sraField(raw, "schema", what, isString),
+    spotCount: sraField(raw, "spot_count", what, isCount),
+    firstRowId: sraField(raw, "first_row_id", what, Number.isSafeInteger),
+    readLengths: lengths as number[] | null,
+    qualityColumn: sraField(raw, "quality_column", what, isString),
+    spotDescriptor: sraField(raw, "spot_descriptor", what, isOneOf(["static", "per-row"])),
+    readFilter: sraField(raw, "read_filter", what, isOneOf(["none", "static", "per-row"])),
+    blobChecksum: sraField(raw, "blob_checksum", what, isOneOf(SRA_BLOB_CHECKSUMS)),
   };
 }
 

@@ -153,6 +153,48 @@ export interface DemuxSummary {
   flowcellId: string | null;
   sequencingRun: string | null;
   multipleRunsInFile: boolean;
+  /** Present only when the sample was read from a `.sra` (`demux_sra_stream`). */
+  sra?: SraSummary;
+}
+
+/** Stable `SraUnsupportedError` codes: the prefix of the error message (`"<code>: ..."`). */
+export type SraErrorCode =
+  | "not-sra"
+  | "aligned"
+  | "no-quality"
+  | "single-end"
+  | "unsupported-layout"
+  | "unsupported-codec"
+  | "corrupt"
+  | "io";
+
+/** Which blob checksum the archive stores (`none` for 2025-era loads; `mixed` when columns disagree). */
+export type SraBlobChecksum = "none" | "crc32" | "md5" | "mixed";
+
+/** The `sra` object of a `.sra` sample's demux summary. */
+export interface SraSummary {
+  spots: number;
+  /** `SEQUENCE` table schema with version, e.g. `NCBI:SRA:Illumina:tbl:phred:v2#2`. */
+  schema: string;
+  /** `ORIGINAL_QUALITY` or `QUALITY`. */
+  qualityColumn: string;
+  blobChecksum: SraBlobChecksum;
+  /** Blobs whose checksum was verified while reading (0 when `blobChecksum` is `none`). */
+  blobsVerified: number;
+}
+
+/** `probe_sra_meta`'s result (see `parseSraMeta`): what a readable `.sra` holds. */
+export interface SraMeta {
+  layout: "database" | "table";
+  schema: string;
+  spotCount: number;
+  firstRowId: number;
+  /** Biological read lengths when they are the same for every spot; `null` when stored per spot. */
+  readLengths: number[] | null;
+  qualityColumn: string;
+  spotDescriptor: "static" | "per-row";
+  readFilter: "none" | "static" | "per-row";
+  blobChecksum: SraBlobChecksum;
 }
 
 export interface CallSummary {

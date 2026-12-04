@@ -5,8 +5,10 @@
 
 use js_sys::{Function, Uint8Array};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read};
+use twain::sra::{self, ReadAt, SraError};
 use twain::{annotate, call, chemistry, contam, db, demux, pass2, primers, provenance};
 use wasm_bindgen::prelude::*;
 
@@ -71,6 +73,94 @@ impl Read for JsChunkReader {
     }
 }
 
+/// Random-access [`ReadAt`] over the JS callback `readAt(offset, len) -> Uint8Array` (the
+/// `JsChunkReader` convention, called at arbitrary offsets). A short or empty answer is an `io`
+/// error; a throwing callback is an `io` error whose JS `cause` is the thrown value.
+struct JsReadAt {
+    cb: Function,
+    len: u64,
+    thrown: RefCell<Option<JsValue>>,
+}
+
+/// Largest exact integer in an `f64`; `total_bytes` must be a byte count up to it.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+impl JsReadAt {
+    fn new(cb: Function, total_bytes: f64) -> Result<Self, JsValue> {
+        if !(total_bytes.is_finite() && total_bytes >= 0.0 && total_bytes.fract() == 0.0 && total_bytes <= MAX_SAFE_INTEGER) {
+            let msg = format!("total_bytes must be a whole number of bytes up to 2^53 - 1, got {total_bytes}");
+            return Err(js_sys::TypeError::new(&msg).into());
+        }
+        Ok(Self { cb, len: total_bytes as u64, thrown: RefCell::new(None) })
+    }
+
+    /// Turns an `SraError` into the JS `SraUnsupportedError`, with the callback's exception (if
+    /// that's what failed) as its `cause`.
+    fn error(&self, e: &SraError) -> JsValue {
+        sra_js_error(e, self.thrown.borrow_mut().take())
+    }
+}
+
+impl ReadAt for JsReadAt {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SraError> {
+        let io = |detail: String| SraError::Io { detail };
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.len) {
+            return Err(io(format!("{} bytes at offset {offset} run past the {}-byte file", buf.len(), self.len)));
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let want = buf.len() - done;
+            let ret = self
+                .cb
+                .call2(&JsValue::NULL, &JsValue::from_f64(at as f64), &JsValue::from_f64(want as f64))
+                .map_err(|thrown| {
+                    let msg = thrown
+                        .dyn_ref::<js_sys::Error>()
+                        .map(|e| String::from(e.message()))
+                        .unwrap_or_else(|| format!("{thrown:?}"));
+                    *self.thrown.borrow_mut() = Some(thrown);
+                    io(format!("the read callback threw at offset {at}: {msg}"))
+                })?;
+            let arr: Uint8Array =
+                ret.dyn_into().map_err(|_| io("the read callback must return a Uint8Array".to_string()))?;
+            let n = (arr.length() as usize).min(want);
+            if n == 0 {
+                return Err(io(format!("short read: {want} bytes at offset {at} of a {}-byte file", self.len)));
+            }
+            arr.subarray(0, n as u32).copy_to(&mut buf[done..done + n]);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// A JS `Error` named `SraUnsupportedError` whose message starts with the stable `code: `.
+fn sra_js_error(e: &SraError, cause: Option<JsValue>) -> JsValue {
+    let err = js_sys::Error::new(&format!("{}: {e}", e.code()));
+    err.set_name("SraUnsupportedError");
+    if let Some(c) = cause {
+        err.set_cause(&c);
+    }
+    err.into()
+}
+
+/// `DemuxOutput.summary_json`'s `sra` object (`.sra` input only).
+#[derive(Serialize)]
+struct SraSummaryJson {
+    spots: u64,
+    schema: String,
+    quality_column: String,
+    /// The blob checksum the archive stores (`none` for 2025-era loads).
+    blob_checksum: sra::BlobChecksum,
+    /// Blobs whose checksum was verified while reading.
+    blobs_verified: u64,
+}
+
 /// `demux_and_merge_stream` / `build_plate_provenance_json` options. All optional; unknown
 /// keys are rejected so stale callers fail loudly.
 #[derive(Deserialize, Default)]
@@ -115,6 +205,8 @@ struct DemuxSummaryJson {
     flowcell_id: Option<String>,
     sequencing_run: Option<String>,
     multiple_runs_in_file: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sra: Option<SraSummaryJson>,
 }
 
 impl DemuxSummaryJson {
@@ -149,6 +241,7 @@ impl DemuxSummaryJson {
             flowcell_id: meta.flowcell_id,
             sequencing_run: meta.sequencing_run,
             multiple_runs_in_file: meta.multiple_runs_in_file,
+            sra: None,
         }
     }
 }
@@ -236,6 +329,63 @@ pub fn demux_and_merge_stream(
     .map_err(js_err)?;
     let bytes = call::encode_evidence(&ev).map_err(js_err)?;
     let summary = serde_json::to_string(&DemuxSummaryJson::new(sum, bytes.len())).map_err(js_err)?;
+    Ok(DemuxOutput { evidence: bytes, summary })
+}
+
+/// Validates a `.sra` held in a random-access source and returns its `SraMeta` JSON, reading only
+/// the archive's metadata and indexes. `read_at(offset, len) -> Uint8Array` is called at arbitrary
+/// offsets below `total_bytes`. Throws `SraUnsupportedError` (message `"<code>: ..."`) when twain
+/// can't read the file.
+#[wasm_bindgen]
+pub fn probe_sra_meta(read_at: Function, total_bytes: f64) -> Result<String, JsValue> {
+    let reader = JsReadAt::new(read_at, total_bytes)?;
+    let meta = match sra::open(&reader) {
+        Ok(run) => run.meta().clone(),
+        Err(e) => return Err(reader.error(&e)),
+    };
+    serde_json::to_string(&meta).map_err(js_err)
+}
+
+/// `demux_and_merge_stream` over an unaligned paired-end `.sra` in a random-access source: the
+/// same `DemuxOutput`, with an `sra` object in the summary. Reads are named
+/// `{accession}.{spot} {spot}/1|2`, as ENA's FASTQs are. Throws `SraUnsupportedError` (message
+/// `"<code>: ..."`) when the archive can't be read, at open or mid-stream.
+#[wasm_bindgen]
+pub fn demux_sra_stream(
+    read_at: Function,
+    total_bytes: f64,
+    accession: &str,
+    sample: &str,
+    amplicon_info_tsv: &str,
+    reference_fasta: Option<String>,
+    options_json: Option<String>,
+) -> Result<DemuxOutput, JsValue> {
+    let opts = resolve_demux_opts(options_json.as_deref())?;
+    let reader = JsReadAt::new(read_at, total_bytes)?;
+    let run = sra::open(&reader).map_err(|e| reader.error(&e))?;
+    let meta = run.meta().clone();
+    let mut source = run.pairs(accession).map_err(|e| reader.error(&e))?;
+    let (ev, sum) = demux::demux_pair_source_to_evidence(
+        &mut source,
+        sample,
+        amplicon_info_tsv,
+        reference_fasta.as_deref(),
+        &opts,
+    )
+    .map_err(|e| match e.downcast_ref::<SraError>() {
+        Some(sra) => reader.error(sra),
+        None => js_err(format!("{e:#}")),
+    })?;
+    let bytes = call::encode_evidence(&ev).map_err(js_err)?;
+    let mut summary = DemuxSummaryJson::new(sum, bytes.len());
+    summary.sra = Some(SraSummaryJson {
+        spots: meta.spot_count,
+        schema: meta.schema,
+        quality_column: meta.quality_column,
+        blob_checksum: meta.blob_checksum,
+        blobs_verified: source.blobs_verified(),
+    });
+    let summary = serde_json::to_string(&summary).map_err(js_err)?;
     Ok(DemuxOutput { evidence: bytes, summary })
 }
 
