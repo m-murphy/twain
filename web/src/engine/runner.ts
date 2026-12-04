@@ -41,7 +41,16 @@ import type {
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
 import { chemistrySourceLabel } from "../lib/ena/chemistry";
-import { CredentialError, isCredentialError } from "../lib/remote/fetchPlan";
+import { CredentialError, isCredentialError, type ContainerVerification, type FetchPlan } from "../lib/remote/fetchPlan";
+import { sraProxyBaseUrl } from "../lib/sraProxy";
+import {
+  enaPairRunAccession,
+  odpSraFetchPlan,
+  planTransport,
+  type SampleTransport,
+  type SampleTransportResult,
+} from "../lib/sraTransport";
+import { OdpTransportError, isOdpFailureReason } from "./sraDemux";
 import { isSampleMetaColumn, spliceSampleMetaColumns } from "../lib/exportProfiles";
 import type {
   ResistanceCohortConfig,
@@ -61,8 +70,8 @@ import {
   type UpstreamFsHandling,
 } from "../lib/resistanceProfiles";
 import { invalidateQueryCache, queryProjectAlleles, queryProjectResistance } from "./queryWorker";
-import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
-import { DOWNLOAD_ORIGIN_LIMITS, cappedConcurrency, knownOriginOf } from "./originLimiter";
+import { dispatchWithResolvers, type DispatchContext, type DispatchInput, type PausedState } from "./remoteDispatch";
+import { DOWNLOAD_ORIGIN_LIMITS, cappedConcurrency, originOf } from "./originLimiter";
 import type {
   DemuxMateResult,
   PlanRequestMessage,
@@ -227,6 +236,9 @@ function workerError(reply: WorkerResultReply): Error {
     return new CredentialError(info.credentialKind, info.credentialReason, message);
   }
   if (info?.errorName === "AbortError") return abortError(message);
+  if (info?.errorName === "OdpTransportError") {
+    return new OdpTransportError(isOdpFailureReason(info.fallbackReason) ? info.fallbackReason : "sra-error", message);
+  }
   const e = new Error(message);
   if (info?.errorName === "RemoteFetchError") e.name = "RemoteFetchError";
   return e;
@@ -244,9 +256,37 @@ function isDispatchable(pair: ResumablePair): pair is MatchedFastqPair {
   return live(pair.r1) && live(pair.r2);
 }
 
-/** Remote download failures (sanitised, already retried) fail only their sample. */
+/**
+ * Remote download failures (sanitised, already retried) fail only their sample. So does a failed
+ * AWS ODP attempt, until the ENA fallback re-dispatches it instead.
+ */
 function isRemoteFetchFailure(err: unknown): boolean {
-  return err instanceof Error && err.name === "RemoteFetchError";
+  return err instanceof Error && (err.name === "RemoteFetchError" || err instanceof OdpTransportError);
+}
+
+/** One sample in the Pass 1 dispatch. `transport` is the current one, so a fallback can flip it. */
+interface DemuxItem {
+  pair: MatchedFastqPair;
+  origIdx: number;
+  transport: SampleTransport | null;
+}
+
+/** What an item reads under its current transport: one ODP `.sra` plan, or its two mates. */
+function itemInputs(item: DemuxItem, proxyBaseUrl: string | null): DispatchInput[] {
+  const acc = enaPairRunAccession(item.pair);
+  if (item.transport === "aws-odp-sra" && proxyBaseUrl && acc) return [odpSraFetchPlan(proxyBaseUrl, acc)];
+  return [item.pair.r1, item.pair.r2];
+}
+
+/** The download origins an item takes slots on, when known before resolving. */
+function itemOrigins(item: DemuxItem, proxyBaseUrl: string | null): Array<string | null> {
+  return itemInputs(item, proxyBaseUrl).map((x) => (!(x instanceof Blob) && "url" in x ? originOf(x.url) : null));
+}
+
+/** ENA's `read_count` from the staged pair's hints: the spot count an ODP `.sra` must have. */
+function expectedSpots(pair: MatchedFastqPair): number | undefined {
+  const raw = pair.inputSourceHints?.read_count;
+  return raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined;
 }
 
 class Pool {
@@ -590,6 +630,13 @@ export interface ExecuteNewRunArgs {
    * as `NOT_PROCESSED_MESSAGE` (`lib/runCancel.ts`).
    */
   subset?: "completed-only";
+  /**
+   * The SRA proxy base URL for the AWS ODP fast path; defaults to the build's `VITE_SRA_PROXY_URL`
+   * (`sraProxyBaseUrl()`). `null` turns the fast path off.
+   */
+  sraProxyBaseUrl?: string | null;
+  /** The run's fast-path switch (the ENA tab's "Fast download via AWS Open Data"). Default on. */
+  sraFastPath?: boolean;
 }
 
 /** How `executeNewRun` ended: a saved record, or paused by `stopSignal` (the checkpoint holds the progress). */
@@ -655,10 +702,14 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
   const pool = new Pool(workerCount);
   const onAbort = () => pool.terminate();
   signal?.addEventListener("abort", onAbort, { once: true });
+  // Each remaining sample's transport: one ODP `.sra` through the proxy, or ENA FASTQ (ENA pairs only).
+  const proxyBaseUrl = args.sraProxyBaseUrl === undefined ? sraProxyBaseUrl() : args.sraProxyBaseUrl;
+  const transportContext = { proxyBaseUrl, fastPath: args.sraFastPath ?? true };
+  const transportOf = (pair: MatchedFastqPair) => planTransport(pair, transportContext);
   // Samples that can download at once under the per-origin limits (`workerCount` for local runs).
   // Pass 2 still uses the whole pool.
   const demuxWorkers = cappedConcurrency(
-    pending.map((p) => [knownOriginOf(p.r1), knownOriginOf(p.r2)]),
+    pending.map((pair) => itemOrigins({ pair, origIdx: 0, transport: transportOf(pair) }, proxyBaseUrl)),
     workerCount,
     DOWNLOAD_ORIGIN_LIMITS
   );
@@ -752,20 +803,26 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       return s;
     };
 
-    const indexedScheduled = pairs
+    const indexedScheduled: DemuxItem[] = pairs
       .map((pair, origIdx) => ({ pair, origIdx }))
       .filter((x): x is { pair: MatchedFastqPair; origIdx: number } => !carriedDone(x.pair.sample))
-      .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes);
+      .sort((a, b) => b.pair.totalBytes - a.pair.totalBytes)
+      .map((x) => ({ ...x, transport: transportOf(x.pair) }));
 
     const demuxByOrigIdx = new Array<DemuxSummary | undefined>(pairs.length);
     // Per-mate `{ bytes, md5?, bytesVerified, md5Verified }` from each demux reply, by sample,
     // recorded on the run as input-source provenance.
     const mateVerification: Record<string, DemuxMateResult[]> = {};
+    // How each ENA sample's reads arrived (and its `.sra` verification), by sample.
+    const transports: Record<string, SampleTransportResult> = {};
     pairs.forEach((p, i) => {
       const done = carriedDone(p.sample) ? resume!.completed[p.sample] : undefined;
       if (!done) return;
       demuxByOrigIdx[i] = done.demux;
       if (done.mates) mateVerification[p.sample] = done.mates;
+      if (done.transport) {
+        transports[p.sample] = { transport: done.transport, ...(done.container ? { container: done.container } : {}) };
+      }
     });
 
     if (indexedScheduled.length > 0) {
@@ -797,23 +854,39 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       // Credentials that expired or were revoked mid-run aren't the sample's fault: a resume retries it.
       onItemFailed: ({ pair }, error) =>
         saveProgress(checkpoint && (() => checkpoint.patchFailed(pair.sample, error.message, isCredentialError(error)))),
-      inputsOf: ({ pair }) => [pair.r1, pair.r2],
-      run: async ({ pair, origIdx }, ctx) => {
+      inputsOf: (item) => itemInputs(item, proxyBaseUrl),
+      run: async (item, ctx) => {
+        const { pair, origIdx } = item;
+        const transport = item.transport;
         const wi = ctx.slot;
         telemetry.startDemux(pair.sample, wi);
+        const odp = transport === "aws-odp-sra" && ctx.inputs.length === 1;
+        const spots = expectedSpots(pair);
         try {
           const reply = await pool.runOn(
             wi,
-            {
-              type: "demux",
-              runId,
-              sample: pair.sample,
-              r1: ctx.inputs[0]!,
-              r2: ctx.inputs[1]!,
-              ampliconInfo: panel.ampliconInfo,
-              referenceFasta: panel.referenceFasta,
-              optionsJson: buildDemuxOptionsJson(options, pair),
-            },
+            odp
+              ? {
+                  type: "demux-sra",
+                  runId,
+                  sample: pair.sample,
+                  plan: ctx.inputs[0] as FetchPlan,
+                  accession: enaPairRunAccession(pair)!,
+                  ...(spots !== undefined ? { expectedSpots: spots } : {}),
+                  ampliconInfo: panel.ampliconInfo,
+                  referenceFasta: panel.referenceFasta,
+                  optionsJson: buildDemuxOptionsJson(options, pair),
+                }
+              : {
+                  type: "demux",
+                  runId,
+                  sample: pair.sample,
+                  r1: ctx.inputs[0]!,
+                  r2: ctx.inputs[1]!,
+                  ampliconInfo: panel.ampliconInfo,
+                  referenceFasta: panel.referenceFasta,
+                  optionsJson: buildDemuxOptionsJson(options, pair),
+                },
             true, // recycle worker if WASM linear memory exceeded 160 MB
             (bytesRead, memBytes) => {
               inFlightBytes[wi] = Math.min(pair.totalBytes, bytesRead);
@@ -839,6 +912,10 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
           );
           const parsed = parseDemuxSummary(pair.sample, String(reply.summaryJson));
           const mates = Array.isArray(reply.mates) ? (reply.mates as DemuxMateResult[]) : undefined;
+          const container = odp ? (reply.container as ContainerVerification) : undefined;
+          const arrived: SampleTransportResult | undefined = transport
+            ? { transport, ...(container ? { container } : {}) }
+            : undefined;
           // The worker replies only after the `.tpe1` is flushed, so "recorded" implies "on disk".
           await saveProgress(
             checkpoint &&
@@ -847,6 +924,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
                   demux: parsed,
                   evidenceByteLength: Number(reply.evidenceByteLength ?? parsed.evidence_bytes),
                   ...(mates ? { mates } : {}),
+                  ...(arrived ?? {}),
                 }))
           );
           inFlightBytes[wi] = 0;
@@ -871,6 +949,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
           );
           demuxByOrigIdx[origIdx] = parsed;
           if (mates) mateVerification[pair.sample] = mates;
+          if (arrived) transports[pair.sample] = arrived;
         } catch (err) {
           inFlightBytes[wi] = 0;
           telemetry.failDemux(pair.sample, wi);
@@ -904,7 +983,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
     const keptPairs = okIdx.map((i) => pairs[i]!);
     const demuxSummaries = okIdx.map((i) => demuxByOrigIdx[i]!);
     const tDemux = performance.now() - tDemux0 + (resume?.demuxElapsedMs ?? 0);
-    const inputSources = buildInputSources(keptPairs, mateVerification, registry);
+    const inputSources = buildInputSources(keptPairs, mateVerification, registry, transports);
 
     throwIfAborted(signal);
 

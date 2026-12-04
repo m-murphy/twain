@@ -70,6 +70,15 @@ const SUMMARY = {
   platform: null, flowcell_id: null, sequencing_run: null, multiple_runs_in_file: false,
 };
 
+const SRA_SUMMARY = {
+  spots: 6340, schema: "NCBI:SRA:Illumina:tbl:phred:v2", quality_column: "ORIGINAL_QUALITY", blob_checksum: "none", blobs_verified: 0,
+};
+/** What the `demux-sra` worker reports for a 2025-era run (no blob checksums, so CRC unverified). */
+const SRA_CONTAINER = {
+  bytes: 26_608_227, md5: "0123456789abcdef0123456789abcdef", bytesVerified: true, md5Verified: false, crcVerified: false,
+  blobChecksum: "none", spots: 6340, schema: "NCBI:SRA:Illumina:tbl:phred:v2", qualityColumn: "ORIGINAL_QUALITY",
+};
+
 type Msg = Record<string, unknown> & { id: number; type: string };
 
 /** The provenance messages the fake worker saw, in order. */
@@ -89,6 +98,12 @@ function reply(msg: Msg): Record<string, unknown> {
       );
       return { summaryJson: JSON.stringify(SUMMARY), evidenceByteLength: SUMMARY.evidence_bytes, mates };
     }
+    case "demux-sra":
+      return {
+        summaryJson: JSON.stringify({ ...SUMMARY, sra: SRA_SUMMARY }),
+        evidenceByteLength: SUMMARY.evidence_bytes,
+        container: SRA_CONTAINER,
+      };
     case "calibrate":
       return { calibrationTsv: "# run: R\n# samples: 1\n# min_parent: 25\n" };
     case "build_bundle":
@@ -154,7 +169,7 @@ class FakeWorker {
     if (msg.type === "cancel" || msg.type === "plan_reply") return;
     workerMessages.push(msg);
     eventLog.push(`worker:${msg.type}`);
-    if (msg.type === "demux" && demuxOverride) {
+    if ((msg.type === "demux" || msg.type === "demux-sra") && demuxOverride) {
       void demuxOverride(msg).then((data) => this.deliver({ id: msg.id, ...data }));
       return;
     }
@@ -436,6 +451,147 @@ describe("ENA downloads through the runner", () => {
   });
 });
 
+describe("ENA runs via AWS Open Data (.sra)", () => {
+  const ENA = "https://ftp.sra.ebi.ac.uk";
+  const PROXY = "https://sra-proxy.example.workers.dev";
+  const ODP = "https://sra-pub-run-odp.s3.amazonaws.com";
+  const enaMate = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `${ENA}/vol1/fastq/${acc.slice(0, 6)}/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 14_000_000,
+    sourceAttributes: { run_accession: acc, study_accession: "PRJNA1" },
+  });
+  const enaPair = (acc: string): MatchedFastqPair => ({
+    ...pair(acc, enaMate(acc, 1), enaMate(acc, 2)),
+    inputSourceHints: { read_count: "6340" },
+  });
+  const accs = ["SRR33216516", "SRR33216517", "SRR33216518", "SRR33216519"];
+  const enaRegistry = buildResolverRegistry([createEnaResolver()]);
+  const fastqMates = [1, 2].map((mate) => ({ mate, remote: true, bytes: 500, bytesVerified: true, md5Verified: false }));
+
+  function odpRun(extra: Partial<Parameters<typeof executeNewRun>[0]> = {}) {
+    return runToRecord({
+      runId: "run_odp", runName: "R", pairs: accs.map(enaPair), panel, prior: null, sampleMeta: {},
+      options: { ...options, workers: 4 }, onProgress: () => {}, resolvers: enaRegistry,
+      sraProxyBaseUrl: PROXY,
+      ...extra,
+    });
+  }
+  const provenanceOf = (record: RunRecord) =>
+    JSON.parse(outputs.get(record.outputs.find((o) => o.fileName === "provenance.json")!.opfsKey)!) as {
+      input_sources: Array<Record<string, unknown>>;
+    };
+
+  it("downloads each sample as one .sra through the proxy, in parallel, and records the container, not mates", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    demuxOverride = async (msg) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 1));
+      inFlight -= 1;
+      return { ok: true, ...reply(msg) };
+    };
+    const active = new Set<number>();
+    const record = await odpRun({ onProgress: (p) => p.phase === "demux" && active.add(p.activeWorkers) });
+
+    const requests = workerMessages.filter((m) => m.type === "demux-sra");
+    expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
+    expect(requests.map((m) => m.plan)).toEqual(accs.map((a) => ({ url: `${PROXY}/sra/${a}`, displayName: `${a}.sra` })));
+    expect(requests[0]).toMatchObject({ runId: "run_odp", sample: accs[0], accession: accs[0], expectedSpots: 6340 });
+    // Proxy-origin slots, not the one-sample ENA slot.
+    expect(peak).toBe(4);
+    expect([...active]).toEqual([4]);
+
+    expect(record.sampleNames).toEqual(accs);
+    const src = record.inputSources![0]!;
+    expect(src.mates).toEqual([]);
+    expect(src.container).toEqual({
+      name: "SRR33216516.sra", bytes: 26_608_227, uri: `${ODP}/sra/SRR33216516/SRR33216516`,
+      md5: "0123456789abcdef0123456789abcdef", bytesVerified: true, md5Verified: false, crcVerified: false, format: "sra",
+    });
+    const prov = provenanceOf(record).input_sources[0]!;
+    expect(prov).toMatchObject({
+      sample: "SRR33216516",
+      provider: "ena",
+      mates: [],
+      container: {
+        name: "SRR33216516.sra", bytes: 26_608_227, uri: `${ODP}/sra/SRR33216516/SRR33216516`,
+        md5: "0123456789abcdef0123456789abcdef", bytes_verified: true, md5_verified: false, crc_verified: false, format: "sra",
+      },
+    });
+    expect(prov.attributes).toMatchObject({
+      transport: "aws-odp-sra",
+      sra_url: `${ODP}/sra/SRR33216516/SRR33216516`,
+      sra_spots: "6340",
+      sra_schema: "NCBI:SRA:Illumina:tbl:phred:v2",
+      sra_quality_column: "ORIGINAL_QUALITY",
+      read_count: "6340",
+      run_accession: "SRR33216516",
+    });
+    expect(JSON.stringify({ prov: provenanceOf(record), record: record.inputSources })).not.toContain(PROXY);
+    expect(vi.mocked(opfs.deleteRunTempDownloads)).toHaveBeenCalledWith("run_odp");
+  });
+
+  it("keeps ENA FASTQ (one sample at a time) when the run's fast path is off or no proxy is configured", async () => {
+    for (const extra of [{ sraFastPath: false }, { sraProxyBaseUrl: null }]) {
+      workerMessages = [];
+      demuxOverride = async () => ({ ok: true, summaryJson: JSON.stringify(SUMMARY), mates: fastqMates });
+      const active = new Set<number>();
+      const record = await odpRun({ ...extra, onProgress: (p) => p.phase === "demux" && active.add(p.activeWorkers) });
+      expect(workerMessages.filter((m) => m.type === "demux-sra")).toEqual([]);
+      expect(workerMessages.filter((m) => m.type === "demux")).toHaveLength(4);
+      expect([...active]).toEqual([1]);
+      expect(record.inputSources![0]!.attributes.transport).toBe("ena-fastq");
+      expect(record.inputSources![0]!.mates).toHaveLength(2);
+    }
+  });
+
+  it("an ODP failure fails only that sample (until the ENA fallback lands)", async () => {
+    demuxOverride = async (msg) => {
+      if (msg.sample !== accs[1]) return { ok: true, ...reply(msg) };
+      const message = `${accs[1]}.sra: HTTP 404 (${PROXY}/sra/${accs[1]})`;
+      return { ok: false, error: message, errorInfo: { message, errorName: "OdpTransportError", fallbackReason: "not-in-odp" } };
+    };
+    const record = await odpRun();
+    expect(record.sampleNames).toEqual([accs[0], accs[2], accs[3]]);
+    expect(record.failedSamples).toEqual([{ sample: accs[1], error: expect.stringContaining("HTTP 404") }]);
+  });
+
+  it("checkpoints a completed ODP sample's transport and container, and a resume keeps its provenance", async () => {
+    const store = createMemoryCheckpointStore();
+    const pairs = accs.map(enaPair);
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_odp", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    // The first two samples finish; the others are in flight when the tab dies.
+    demuxOverride = async (msg) => (msg.sample === accs[0] || msg.sample === accs[1] ? { ok: true, ...reply(msg) } : new Promise(() => {}));
+    void odpRun({ checkpoint: checkpointSink(store, "run_odp") }).catch(() => {});
+    const cp = await until(async () => {
+      const e = await store.get("run_odp");
+      if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+      expect(Object.keys(e.checkpoint.completed).sort()).toEqual([accs[0], accs[1]]);
+      return e.checkpoint;
+    });
+    expect(cp.completed[accs[0]!]).toMatchObject({ transport: "aws-odp-sra", container: SRA_CONTAINER });
+    expect(cp.pairs[0]!.inputSourceHints).toEqual({ read_count: "6340" });
+
+    demuxOverride = null;
+    const uninterrupted = await odpRun();
+    workerMessages = [];
+    const resumed = await odpRun({ pairs: cp.pairs.map((p, i) => (i < 2 ? p : enaPair(p.sample))), resume: resumeOf(cp) });
+    expect(workerMessages.filter((m) => m.type === "demux-sra").map((m) => m.sample)).toEqual([accs[2], accs[3]]);
+    expect(resumed.inputSources).toEqual(uninterrupted.inputSources);
+    expect(provenanceOf(resumed).input_sources).toEqual(provenanceOf(uninterrupted).input_sources);
+  });
+});
+
 describe("run ID and evidence retention", () => {
   const local = (sample: string) =>
     pair(sample, new File([new Uint8Array(3)], `${sample}_R1.fastq.gz`), new File([new Uint8Array(4)], `${sample}_R2.fastq.gz`));
@@ -561,6 +717,7 @@ describe("run checkpoint", () => {
       demux: expect.objectContaining({ sample: "SRR1", input_pairs: 42 }),
       evidenceByteLength: 4321,
       mates,
+      transport: "ena-fastq",
     });
     expect(cp.failedSamples).toEqual([{ sample: "SRR2", error: expect.stringContaining("HTTP 404") }]);
     expect(eventLog.filter((e) => e === "checkpoint:completed:SRR1")).toHaveLength(1);
