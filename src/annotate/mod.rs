@@ -6,6 +6,7 @@
 pub mod aa;
 pub mod catalog;
 pub mod project;
+pub mod resistance;
 pub mod rich;
 pub mod trf;
 pub mod v1;

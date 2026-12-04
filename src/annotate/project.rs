@@ -118,11 +118,74 @@ pub const ALL_ALN_STATUSES: &[&str] = &[
     "no_reference",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapStrategy {
+    /// Sum surviving reads across covering callable targets.
+    #[default]
+    SumReads,
+    /// Mean of per-target allele frequency maps across callable targets.
+    EqualTargetWeight,
+    /// Use only the single callable target with highest surviving depth (tie-break ascending).
+    MaxDepthTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamFsHandling {
+    /// Classify haplotypes with an upstream in-exon frameshift into the artefact bucket (`FS↑`).
+    #[default]
+    Artefact,
+    /// Drop haplotypes with an upstream in-exon frameshift as `NO_CALL` (`no_call_reason = upstream_fs`).
+    NoCall,
+    /// Keep downstream codon translation and attach `upstream_fs` to `flags` (Raw / legacy mode).
+    #[serde(alias = "ignore")]
+    Flag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuralVariantHandling {
+    /// Isolate structural variants (`FS`, `*`, `-`, multi-AA indels) into `ARTEFACT` status outside `Genotyped`.
+    #[default]
+    #[serde(alias = "separate_status")]
+    ArtefactStatus,
+    /// Treat structural variants as `NO_CALL` rather than `ARTEFACT`.
+    NoCall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordanceAction {
+    /// Keep the resolved call and flag `concordance = "discordant"` (`concordant = false`).
+    #[default]
+    Flag,
+    /// Convert discordant overlapping-target calls into `NO_CALL` (`no_call_reason = discordant`).
+    NoCall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileDenominator {
+    /// Denominator includes only completely genotyped samples (`CONFIRMED + POSSIBLE + complete ABSENT`).
+    #[default]
+    CompleteOnly,
+    /// Denominator includes all resolved samples including partially genotyped `ABSENT`.
+    AllResolved,
+}
+
 fn deserialize_nullable_i64<'de, D>(de: D) -> std::result::Result<Option<Option<i64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Option::<i64>::deserialize(de).map(Some)
+}
+
+fn deserialize_nullable_f64<'de, D>(de: D) -> std::result::Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(de).map(Some)
 }
 
 /// Complete resolved filter & collapse policy (serializable for `export.json` provenance).
@@ -169,6 +232,28 @@ pub struct FilterPolicy {
     /// e.g. `Some(5)` masks runs of length `6+`, whereas Core reverts `≥ 5` bp HP indels).
     /// `None` (or `<= 0`) disables homopolymer masking.
     pub homopolymer_threshold: Option<i64>,
+    /// Resistance overlap combination strategy across multiple callable targets.
+    #[serde(default)]
+    pub overlap_strategy: OverlapStrategy,
+    /// How haplotypes with an upstream in-exon frameshift are handled during resistance calling.
+    #[serde(default)]
+    pub upstream_fs_handling: UpstreamFsHandling,
+    /// How structural variants (`FS`, `*`, `-`, multi-AA indels) are handled during resistance calling.
+    #[serde(default)]
+    pub structural_variant_handling: StructuralVariantHandling,
+    /// Whether discordant overlapping-target calls are flagged or turned into `NO_CALL`.
+    #[serde(default)]
+    pub discordance_action: DiscordanceAction,
+    /// Warning threshold for max pairwise `|Δwsaf|` between callable overlapping targets (`None` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsaf_divergence_warn: Option<f64>,
+    /// Minimum Fréchet/pigeonhole cis frequency required to confirm a multi-locus profile when `m >= 2`
+    /// units are mixed (`None` disables pigeonhole inference and requires `m <= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pigeonhole_min_cis: Option<f64>,
+    /// Denominator rule for multi-locus profile & OR-rollup prevalence.
+    #[serde(default)]
+    pub profile_denominator: ProfileDenominator,
 }
 
 impl Default for FilterPolicy {
@@ -200,6 +285,11 @@ impl FilterPolicy {
             PolicyPreset::Strict => (10, 0.01, 100),
             PolicyPreset::Default | PolicyPreset::None => (0, 0.0, 0),
         };
+        let upstream_fs_handling = if preset == PolicyPreset::None {
+            UpstreamFsHandling::Flag
+        } else {
+            UpstreamFsHandling::Artefact
+        };
         Self {
             preset,
             collapse,
@@ -222,7 +312,39 @@ impl FilterPolicy {
             columns: Vec::new(),
             mask_tandem_repeats: true,
             homopolymer_threshold: Some(5),
+            overlap_strategy: OverlapStrategy::SumReads,
+            upstream_fs_handling,
+            structural_variant_handling: StructuralVariantHandling::ArtefactStatus,
+            discordance_action: DiscordanceAction::Flag,
+            wsaf_divergence_warn: Some(0.20),
+            pigeonhole_min_cis: Some(0.50),
+            profile_denominator: ProfileDenominator::CompleteOnly,
         }
+    }
+
+    /// Standard resistance surveillance preset (`min_reads = 5`, `min_share = 0.01`,
+    /// `min_locus_reads = 20`, drop `chimera`/`cross_talk`/`stutter`, `sum_reads`,
+    /// `upstream_fs = artefact`, `pigeonhole_min_cis = 0.5`).
+    pub fn resistance_standard() -> Self {
+        let mut p = Self::from_preset(PolicyPreset::Default, CollapseMode::Core);
+        p.min_reads = 5;
+        p.min_share = 0.01;
+        p.min_locus_reads = 20;
+        p.drop_flags.insert("stutter".to_string());
+        p
+    }
+
+    /// Returns `true` iff any quantitative Pass-2 / alignment metric cutoff is active.
+    pub fn has_metric_thresholds(&self) -> bool {
+        self.min_aln_identity.is_some()
+            || self.min_aln_score.is_some()
+            || self.max_log10_tail.is_some()
+            || self.max_chimera_score.is_some()
+            || self.max_crosstalk_p.is_some()
+            || self.max_plate_match_frac.is_some()
+            || self.max_damage_delta.is_some()
+            || self.max_single_read_ratio.is_some()
+            || self.max_stutter_rate.is_some()
     }
 
     pub fn set_keep_junction(&mut self, keep: bool) {
@@ -247,10 +369,10 @@ impl FilterPolicy {
 
     /// Deserializes a partial or complete JSON policy object, starting from the resolved
     /// `from_preset(preset, collapse)` defaults so omitted fields inherit the preset instead of
-    /// zeroing out `strict` thresholds or `exact` stutter drops.
+    /// zeroing out `strict` thresholds or `exact` stutter drops. Rejects unknown keys.
     pub fn from_json_with_preset_defaults(json: &str) -> Result<Self> {
         #[derive(Deserialize, Default)]
-        #[serde(default)]
+        #[serde(default, deny_unknown_fields)]
         struct Patch {
             preset: Option<PolicyPreset>,
             collapse: Option<CollapseMode>,
@@ -275,6 +397,19 @@ impl FilterPolicy {
             mask_tandem_repeats: Option<bool>,
             #[serde(default, deserialize_with = "deserialize_nullable_i64")]
             homopolymer_threshold: Option<Option<i64>>,
+            overlap_strategy: Option<OverlapStrategy>,
+            upstream_fs_handling: Option<UpstreamFsHandling>,
+            structural_variant_handling: Option<StructuralVariantHandling>,
+            discordance_action: Option<DiscordanceAction>,
+            #[serde(default, deserialize_with = "deserialize_nullable_f64")]
+            wsaf_divergence_warn: Option<Option<f64>>,
+            #[serde(
+                default,
+                alias = "min_cis_pigeonhole",
+                deserialize_with = "deserialize_nullable_f64"
+            )]
+            pigeonhole_min_cis: Option<Option<f64>>,
+            profile_denominator: Option<ProfileDenominator>,
         }
         let p: Patch = serde_json::from_str(json)?;
         let preset = p.preset.unwrap_or(PolicyPreset::Default);
@@ -298,13 +433,16 @@ impl FilterPolicy {
             base.drop_uncollapsed_stutter = false;
         }
         if let Some(v) = p.min_reads {
-            base.min_reads = v;
+            base.min_reads = v.max(0);
         }
         if let Some(v) = p.min_share {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                bail!("min_share must be finite in [0, 1], got {v}");
+            }
             base.min_share = v;
         }
         if let Some(v) = p.min_locus_reads {
-            base.min_locus_reads = v;
+            base.min_locus_reads = v.max(0);
         }
         base.min_aln_identity = p.min_aln_identity;
         base.min_aln_score = p.min_aln_score;
@@ -324,11 +462,105 @@ impl FilterPolicy {
         if let Some(v) = p.homopolymer_threshold {
             base.homopolymer_threshold = v.filter(|&t| t > 0);
         }
+        if let Some(v) = p.overlap_strategy {
+            base.overlap_strategy = v;
+        }
+        if let Some(v) = p.upstream_fs_handling {
+            base.upstream_fs_handling = v;
+        }
+        if let Some(v) = p.structural_variant_handling {
+            base.structural_variant_handling = v;
+        }
+        if let Some(v) = p.discordance_action {
+            base.discordance_action = v;
+        }
+        if let Some(v) = p.wsaf_divergence_warn {
+            if let Some(x) = v {
+                if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+                    bail!("wsaf_divergence_warn must be finite in [0, 1], got {x}");
+                }
+            }
+            base.wsaf_divergence_warn = v;
+        }
+        if let Some(v) = p.pigeonhole_min_cis {
+            if let Some(x) = v {
+                if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+                    bail!("pigeonhole_min_cis must be finite in [0, 1], got {x}");
+                }
+            }
+            base.pigeonhole_min_cis = v;
+        }
+        if let Some(v) = p.profile_denominator {
+            base.profile_denominator = v;
+        }
         Ok(base)
     }
 }
 
-const KNOWN_FLAGS: &[&str] = &[
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RowMetricValues {
+    pub aln_identity: Option<f64>,
+    pub aln_score: Option<f64>,
+    pub log10_tail: Option<f64>,
+    pub chimera_score: Option<f64>,
+    pub crosstalk_p: Option<f64>,
+    pub plate_match_frac: Option<f64>,
+    pub damage_delta: Option<f64>,
+    pub single_read_ratio: Option<f64>,
+    pub stutter_rate: Option<f64>,
+}
+
+/// Evaluates the 9 quantitative metric predicates identically across allele and resistance projection.
+pub(crate) fn check_metric_thresholds(policy: &FilterPolicy, m: RowMetricValues) -> Option<&'static str> {
+    if let Some(min_id) = policy.min_aln_identity {
+        if m.aln_identity.is_some_and(|v| v < min_id) {
+            return Some("aln_identity");
+        }
+    }
+    if let Some(min_sc) = policy.min_aln_score {
+        if m.aln_score.is_some_and(|v| v < min_sc) {
+            return Some("aln_score");
+        }
+    }
+    if let Some(max_tail) = policy.max_log10_tail {
+        if m.log10_tail.is_some_and(|v| v > max_tail) {
+            return Some("log10_tail");
+        }
+    }
+    if let Some(max_ch) = policy.max_chimera_score {
+        if m.chimera_score.is_some_and(|v| v > max_ch) {
+            return Some("chimera_score");
+        }
+    }
+    if let Some(max_xp) = policy.max_crosstalk_p {
+        if m.crosstalk_p.is_some_and(|v| v > max_xp) {
+            return Some("crosstalk_p");
+        }
+    }
+    if let Some(max_pm) = policy.max_plate_match_frac {
+        if m.plate_match_frac.is_some_and(|v| v >= max_pm) {
+            return Some("plate_match_frac");
+        }
+    }
+    if let Some(max_dd) = policy.max_damage_delta {
+        if m.damage_delta.is_some_and(|v| v > 0.0 && v >= max_dd) {
+            return Some("damage_delta");
+        }
+    }
+    if let Some(max_sr) = policy.max_single_read_ratio {
+        if m.single_read_ratio.is_some_and(|v| v > max_sr) {
+            return Some("single_read_ratio");
+        }
+    }
+    if let Some(max_st) = policy.max_stutter_rate {
+        if m.stutter_rate.is_some_and(|v| v > max_st) {
+            return Some("stutter_rate");
+        }
+    }
+    None
+}
+
+pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "chimera",
     "cross_talk",
     "stutter",
@@ -384,6 +616,8 @@ pub struct ExportReport {
     pub dropped_by_flag: BTreeMap<String, usize>,
     #[serde(default)]
     pub dropped_by_metric: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dropped_reads_by_bucket: BTreeMap<String, i64>,
     pub surviving_pre_collapse_rows: usize,
     pub collapsed_rows: usize,
     pub dropped_min_reads: usize,
@@ -462,15 +696,15 @@ struct CollapsedGroup<'a> {
     plate_match_frac: Option<f64>,
 }
 
-fn cell(row: &[String], i: usize) -> &str {
+pub(crate) fn cell(row: &[String], i: usize) -> &str {
     row.get(i).map(String::as_str).unwrap_or("")
 }
 
-fn opt_cell(row: &[String], i: Option<usize>) -> &str {
+pub(crate) fn opt_cell(row: &[String], i: Option<usize>) -> &str {
     i.and_then(|idx| row.get(idx)).map(String::as_str).unwrap_or("")
 }
 
-fn parse_opt_f64(s: &str) -> Option<f64> {
+pub(crate) fn parse_opt_f64(s: &str) -> Option<f64> {
     let t = s.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("na") || t == "." {
         return None;
@@ -510,7 +744,7 @@ fn fmt_opt_sci(v: Option<f64>) -> String {
     }
 }
 
-fn write_header_from_specs(out: &mut String, cols: &[ColumnSpec]) {
+pub(crate) fn write_header_from_specs(out: &mut String, cols: &[ColumnSpec]) {
     for (i, c) in cols.iter().enumerate() {
         if i > 0 {
             out.push('\t');
@@ -754,68 +988,20 @@ pub fn project_alleles_with_mask(
         let crosstalk_p = parse_opt_f64(opt_cell(row, a_crosstalk_p));
         let plate_match_frac = parse_opt_f64(opt_cell(row, a_plate_match_frac));
 
-        let mut metric_drop: Option<&'static str> = None;
-        if let Some(min_id) = policy.min_aln_identity {
-            if hi.and_then(|h| h.aln_identity).is_some_and(|v| v < min_id) {
-                metric_drop = Some("aln_identity");
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(min_sc) = policy.min_aln_score {
-                if hi.and_then(|h| h.aln_score).is_some_and(|v| v < min_sc) {
-                    metric_drop = Some("aln_score");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_tail) = policy.max_log10_tail {
-                if log10_tail.is_some_and(|v| v > max_tail) {
-                    metric_drop = Some("log10_tail");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_ch) = policy.max_chimera_score {
-                if chimera_score.is_some_and(|v| v > max_ch) {
-                    metric_drop = Some("chimera_score");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_xp) = policy.max_crosstalk_p {
-                if crosstalk_p.is_some_and(|v| v > max_xp) {
-                    metric_drop = Some("crosstalk_p");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_pm) = policy.max_plate_match_frac {
-                if plate_match_frac.is_some_and(|v| v >= max_pm) {
-                    metric_drop = Some("plate_match_frac");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_dd) = policy.max_damage_delta {
-                if damage_delta.is_some_and(|v| v > 0.0 && v >= max_dd) {
-                    metric_drop = Some("damage_delta");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_sr) = policy.max_single_read_ratio {
-                if single_read_ratio.is_some_and(|v| v > max_sr) {
-                    metric_drop = Some("single_read_ratio");
-                }
-            }
-        }
-        if metric_drop.is_none() {
-            if let Some(max_st) = policy.max_stutter_rate {
-                if stutter_rate.is_some_and(|v| v > max_st) {
-                    metric_drop = Some("stutter_rate");
-                }
-            }
-        }
+        let metric_drop = check_metric_thresholds(
+            policy,
+            RowMetricValues {
+                aln_identity: hi.and_then(|h| h.aln_identity),
+                aln_score: hi.and_then(|h| h.aln_score),
+                log10_tail,
+                chimera_score,
+                crosstalk_p,
+                plate_match_frac,
+                damage_delta,
+                single_read_ratio,
+                stutter_rate,
+            },
+        );
         if let Some(m) = metric_drop {
             *report.dropped_by_metric.entry(m.to_string()).or_default() += 1;
             continue;
@@ -1087,257 +1273,19 @@ pub fn project_alleles_with_mask(
     Ok(ProjectedAlleles { primary_tsv, uncollapsed_tsv, report })
 }
 
-pub const RESISTANCE_SUMMARY_HEADER: &str = "sample\tgene\tgene_id\taa_position\tref_aa\t\
-    sensitive_aa\tgenotype\tstatus\taa_counts\ttotal_reads\tno_call_reads\tmutant_wsaf\t\
-    n_targets\ttargets\tconcordant\tflags\n";
+pub use crate::annotate::resistance::RESISTANCE_SUMMARY_V2_HEADER as RESISTANCE_SUMMARY_HEADER;
 
-/// Rolls up `aa_calls.tsv` into a clean per-`(sample, gene, aa_position)` resistance summary,
-/// filtering by `policy`, computing WSAF and `no_call_reads`, and flagging multi-amplicon
-/// concordance when a marker is covered by multiple targets (e.g. `R1.2` + `R2.1`).
+/// Rolls up `aa_calls.tsv` into a clean per-`(sample, gene, aa_position)` resistance summary v2,
+/// delegating to [`crate::annotate::resistance::project_resistance_bundle`] so the Resistance tab,
+/// Export Studio, and CLI share one single engine.
 pub fn project_resistance_summary(
     aa_calls_tsv: &str,
     policy: &FilterPolicy,
 ) -> Result<(String, ExportReport)> {
-    let (h, rows) = read_tsv_str(aa_calls_tsv);
-    let mut report = ExportReport { input_rows: rows.len(), ..Default::default() };
-    if h.is_empty() || rows.is_empty() {
-        let mut empty = String::new();
-        if policy.columns.is_empty() {
-            empty.push_str(RESISTANCE_SUMMARY_HEADER);
-        } else {
-            write_header_from_specs(&mut empty, &policy.columns);
-        }
-        return Ok((empty, report));
-    }
-
-    let c_sample = column_named(&h, "sample", "aa_calls.tsv")?;
-    let c_gene = column_named(&h, "gene", "aa_calls.tsv")?;
-    let c_gid = column_named(&h, "gene_id", "aa_calls.tsv")?;
-    let c_pos = column_named(&h, "aa_position", "aa_calls.tsv")?;
-    let c_target = column_named(&h, "target", "aa_calls.tsv")?;
-    let c_ref_aa = column_named(&h, "ref_aa", "aa_calls.tsv")?;
-    let c_sens_aa = column_named(&h, "sensitive_aa", "aa_calls.tsv")?;
-    let c_aa = column_named(&h, "aa", "aa_calls.tsv")?;
-    let c_eff = column_named(&h, "effect", "aa_calls.tsv")?;
-    let c_upstream_fs = h.iter().position(|x| x == "upstream_fs");
-    let c_reads = column_named(&h, "reads", "aa_calls.tsv")?;
-    let c_status = column_named(&h, "aln_status", "aa_calls.tsv")?;
-    let c_flags = column_named(&h, "flags", "aa_calls.tsv")?;
-
-    let drop_set = policy.effective_drop_flags();
-
-    #[derive(Default)]
-    struct MarkerAccum {
-        gene_id: String,
-        ref_aa: String,
-        sensitive_aa: String,
-        aa_reads: BTreeMap<String, i64>,
-        aa_effects: BTreeSet<String>,
-        no_call_reads: i64,
-        all_targets: BTreeSet<String>,
-        /// Per-target per-AA read sums so concordance is computed AFTER read/share thresholds.
-        per_target_aa_reads: BTreeMap<String, BTreeMap<String, i64>>,
-        flags: BTreeSet<String>,
-    }
-
-    let mut acc: BTreeMap<(String, String, i64), MarkerAccum> = BTreeMap::new();
-
-    for row in &rows {
-        let status = cell(row, c_status);
-        if !policy.allows_aln_status(status) {
-            report.dropped_aln_status += 1;
-            continue;
-        }
-        let tokens = parse_flag_tokens(cell(row, c_flags));
-        let mut dropped_tok: Option<&str> = None;
-        for &tok in &tokens {
-            if !KNOWN_FLAGS.contains(&tok) {
-                *report.unknown_flags.entry(tok.to_string()).or_default() += 1;
-            }
-            if dropped_tok.is_none() && drop_set.contains(tok) {
-                dropped_tok = Some(tok);
-            }
-        }
-        if let Some(tok) = dropped_tok {
-            *report.dropped_by_flag.entry(tok.to_string()).or_default() += 1;
-            continue;
-        }
-        report.surviving_pre_collapse_rows += 1;
-
-        let sample = cell(row, c_sample).to_string();
-        let gene = cell(row, c_gene).to_string();
-        let pos: i64 = cell(row, c_pos).parse().unwrap_or(0);
-        let reads: i64 = cell(row, c_reads).parse().unwrap_or(0);
-        let eff = cell(row, c_eff);
-        let aa = cell(row, c_aa);
-        let target = cell(row, c_target);
-        let upstream_fs = c_upstream_fs.is_some_and(|ci| cell(row, ci) == "true");
-
-        let entry = acc.entry((sample, gene, pos)).or_insert_with(|| MarkerAccum {
-            gene_id: cell(row, c_gid).to_string(),
-            ref_aa: cell(row, c_ref_aa).to_string(),
-            sensitive_aa: cell(row, c_sens_aa).to_string(),
-            ..Default::default()
-        });
-        entry.all_targets.insert(target.to_string());
-        for tok in tokens {
-            entry.flags.insert(tok.to_string());
-        }
-        if upstream_fs {
-            entry.flags.insert("upstream_fs".to_string());
-        }
-        if eff == "no_call" || aa == "NA" {
-            entry.no_call_reads += reads;
-        } else {
-            *entry.aa_reads.entry(aa.to_string()).or_default() += reads;
-            entry.aa_effects.insert(eff.to_string());
-            *entry
-                .per_target_aa_reads
-                .entry(target.to_string())
-                .or_default()
-                .entry(aa.to_string())
-                .or_default() += reads;
-        }
-    }
-
-    let mut out = String::new();
-    if policy.columns.is_empty() {
-        out.push_str(RESISTANCE_SUMMARY_HEADER);
-    } else {
-        write_header_from_specs(&mut out, &policy.columns);
-    }
-    for ((sample, gene, pos), mut m) in acc {
-        // Apply post-collapse min_reads / min_share per amino acid call (both pooled and per-target).
-        let raw_total: i64 = m.aa_reads.values().sum();
-        if policy.min_reads > 0 || policy.min_share > 0.0 {
-            m.aa_reads.retain(|_, &mut r| {
-                let share = if raw_total > 0 { r as f64 / raw_total as f64 } else { 0.0 };
-                let ok_r = policy.min_reads == 0 || r >= policy.min_reads;
-                let ok_s = policy.min_share <= 0.0 || share >= policy.min_share;
-                if !ok_r {
-                    report.dropped_min_reads += 1;
-                } else if !ok_s {
-                    report.dropped_min_share += 1;
-                }
-                ok_r && ok_s
-            });
-            for t_map in m.per_target_aa_reads.values_mut() {
-                let t_tot: i64 = t_map.values().sum();
-                t_map.retain(|_, &mut r| {
-                    let share = if t_tot > 0 { r as f64 / t_tot as f64 } else { 0.0 };
-                    (policy.min_reads == 0 || r >= policy.min_reads)
-                        && (policy.min_share <= 0.0 || share >= policy.min_share)
-                });
-            }
-        }
-        let mut total_reads: i64 = m.aa_reads.values().sum();
-        // Keep below-min_locus_reads markers as explicit NO_CALL rows (consistent with all-AAs-filtered)
-        // so downstream genotyped denominators stay accurate.
-        if policy.min_locus_reads > 0 && total_reads < policy.min_locus_reads {
-            report.dropped_min_locus_reads += 1;
-            m.no_call_reads += total_reads;
-            m.aa_reads.clear();
-            m.per_target_aa_reads.clear();
-            total_reads = 0;
-        }
-
-        // Order observed AAs by reads desc, then lexicographically.
-        let mut ordered: Vec<(String, i64)> = m.aa_reads.into_iter().collect();
-        ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let sens = m.sensitive_aa.as_str();
-        let sens_reads: i64 = ordered.iter().filter(|(a, _)| a == sens).map(|(_, r)| *r).sum();
-        let mut_reads = total_reads - sens_reads;
-        let mutant_wsaf = if total_reads > 0 { mut_reads as f64 / total_reads as f64 } else { 0.0 };
-
-        let (genotype, status) = if ordered.is_empty() {
-            ("NA".to_string(), "NO_CALL")
-        } else if ordered.len() == 1 {
-            let aa = &ordered[0].0;
-            if aa == sens {
-                let st = if m.aa_effects.contains("syn") && !m.aa_effects.contains("ref") {
-                    "SYN"
-                } else {
-                    "WT"
-                };
-                (format!("{sens}{pos}"), st)
-            } else if aa == "FS" {
-                (format!("{sens}{pos}FS"), "FS")
-            } else if aa == "-" || aa.len() > 1 {
-                (format!("{sens}{pos}{aa}"), "INDEL")
-            } else {
-                (format!("{sens}{pos}{aa}"), "MUT")
-            }
-        } else {
-            let joined = ordered.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>().join("/");
-            (format!("{sens}{pos}{joined}"), "MIXED")
-        };
-
-        let aa_counts = if ordered.is_empty() {
-            ".".to_string()
-        } else {
-            ordered.iter().map(|(a, r)| format!("{a}:{r}")).collect::<Vec<_>>().join(";")
-        };
-
-        // Multi-target concordance check strictly over targets with surviving post-threshold calls.
-        let surviving_targets: Vec<(&String, BTreeSet<&String>)> = m
-            .per_target_aa_reads
-            .iter()
-            .filter(|(_, map)| !map.is_empty())
-            .map(|(t, map)| (t, map.keys().collect()))
-            .collect();
-        let concordant = if surviving_targets.len() <= 1 {
-            true
-        } else {
-            let first = &surviving_targets[0].1;
-            surviving_targets[1..].iter().all(|(_, s)| s == first)
-        };
-        let active_targets: Vec<&str> = if surviving_targets.is_empty() {
-            m.all_targets.iter().map(String::as_str).collect()
-        } else {
-            surviving_targets.iter().map(|(t, _)| t.as_str()).collect()
-        };
-
-        let targets = active_targets.join(";");
-        let flags = m.flags.iter().cloned().collect::<Vec<_>>().join(";");
-
-        if policy.columns.is_empty() {
-            writeln!(
-                out,
-                "{sample}\t{gene}\t{}\t{pos}\t{}\t{sens}\t{genotype}\t{status}\t{aa_counts}\t{total_reads}\t{}\t{mutant_wsaf:.4}\t{}\t{targets}\t{concordant}\t{flags}",
-                m.gene_id, m.ref_aa, m.no_call_reads, active_targets.len()
-            )?;
-        } else {
-            for (ci, col) in policy.columns.iter().enumerate() {
-                if ci > 0 {
-                    out.push('\t');
-                }
-                match col.source.as_str() {
-                    "sample" => out.push_str(&sample),
-                    "gene" => out.push_str(&gene),
-                    "gene_id" => out.push_str(&m.gene_id),
-                    "aa_position" => write!(out, "{pos}")?,
-                    "ref_aa" => out.push_str(&m.ref_aa),
-                    "sensitive_aa" => out.push_str(sens),
-                    "genotype" => out.push_str(&genotype),
-                    "status" => out.push_str(status),
-                    "aa_counts" => out.push_str(&aa_counts),
-                    "total_reads" => write!(out, "{total_reads}")?,
-                    "no_call_reads" => write!(out, "{}", m.no_call_reads)?,
-                    "mutant_wsaf" => write!(out, "{mutant_wsaf:.4}")?,
-                    "n_targets" => write!(out, "{}", active_targets.len())?,
-                    "targets" => out.push_str(&targets),
-                    "concordant" => write!(out, "{concordant}")?,
-                    "flags" => out.push_str(&flags),
-                    other => bail!("unknown resistance export column '{other}'"),
-                }
-            }
-            out.push('\n');
-        }
-        report.output_rows += 1;
-    }
-    report.collapsed_rows = report.output_rows;
-    Ok((out, report))
+    let input = crate::annotate::resistance::ResistanceProjectInput::from_aa_calls(aa_calls_tsv);
+    let bundle = crate::annotate::resistance::project_resistance_bundle(&input, policy)?;
+    let tsv = crate::annotate::resistance::format_resistance_summary_tsv(&bundle, &policy.columns)?;
+    Ok((tsv, bundle.report))
 }
 
 #[cfg(test)]
@@ -1473,14 +1421,17 @@ mod tests {
 
     #[test]
     fn resistance_summary_propagates_upstream_fs_computes_post_threshold_concordance_and_emits_no_call() {
-        // 1. upstream_fs=true must propagate into summary flags so truncated proteins aren't silent WT.
-        // 2. A 2-read minor T on target T1 gets dropped under Strict (min_reads=10), so T1 & T2 become concordant=true!
-        // 3. A marker below min_locus_reads (50 < 100) emits NO_CALL instead of disappearing.
+        // 1. Per-target min_locus_reads=100 applies before overlap combination.
+        // 2. Under default upstream_fs_handling=artefact, T1's upstream_fs reads are excluded from WT
+        //    support so only T2 (110 reads) is callable (concordance=partial).
+        // 3. Under upstream_fs_handling=flag, T1's 2-read minor Y gets dropped (min_reads=10) so T1 & T2
+        //    become concordant=true with upstream_fs propagated in flags.
+        // 4. A marker below min_locus_reads (50 < 100) emits NO_CALL with mutant_wsaf=NA & reason=low_depth.
         let aa_calls = "\
 sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\r\n\
-S1\tk13\t1343700\t580\tT1\th1\tTGT\tTGT\tC\tC\tC\tref\ttrue\t80\t0.97\tok\t\r\n\
-S1\tk13\t1343700\t580\tT1\th2\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t2\t0.03\tok\t\r\n\
-S1\tk13\t1343700\t580\tT2\th3\tTGT\tTGT\tC\tC\tC\tref\tfalse\t60\t1.00\tok\t\r\n\
+S1\tk13\t1343700\t580\tT1\th1\tTGT\tTGT\tC\tC\tC\tref\ttrue\t120\t0.98\tok\t\r\n\
+S1\tk13\t1343700\t580\tT1\th2\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t2\t0.02\tok\t\r\n\
+S1\tk13\t1343700\t580\tT2\th3\tTGT\tTGT\tC\tC\tC\tref\tfalse\t110\t1.00\tok\t\r\n\
 S1\tcrt\t0709000\t76\tT3\th4\tAAA\tAAA\tK\tK\tK\tref\tfalse\t50\t1.00\tok\t\r\n";
 
         let strict = FilterPolicy::from_json_with_preset_defaults(r#"{"preset":"strict","collapse":"exact"}"#).unwrap();
@@ -1489,10 +1440,24 @@ S1\tcrt\t0709000\t76\tT3\th4\tAAA\tAAA\tK\tK\tK\tref\tfalse\t50\t1.00\tok\t\r\n"
 
         let (tsv, _rep) = project_resistance_summary(aa_calls, &strict).unwrap();
         let k580 = tsv.lines().find(|l| l.starts_with("S1\tk13\t1343700\t580\t")).expect("k13:580");
-        assert!(k580.contains("\tC580\tWT\tC:140\t140\t0\t0.0000\t2\tT1;T2\ttrue\tupstream_fs"), "got: {k580}");
+        // Default upstream_fs_handling=artefact excludes T1 from WT; only T2 is callable -> partial concordance.
+        assert!(k580.contains("\tC580\tWT\tC:110\t110\t122\t0.0000\t1\tT2\ttrue\t\t.\tpartial\t"), "got: {k580}");
 
         let crt76 = tsv.lines().find(|l| l.starts_with("S1\tcrt\t0709000\t76\t")).expect("crt:76 NO_CALL");
-        assert!(crt76.contains("\tNA\tNO_CALL\t.\t0\t50\t"), "got: {crt76}");
+        assert!(crt76.contains("\tNA\tNO_CALL\t.\t0\t50\tNA\t"), "got: {crt76}");
+        assert!(crt76.contains("\tlow_depth\tna\t"), "got: {crt76}");
+
+        // With upstream_fs_handling=flag, T1 & T2 are both callable WT (2-read Y dropped) -> concordant + upstream_fs flag!
+        let strict_flag = FilterPolicy::from_json_with_preset_defaults(
+            r#"{"preset":"strict","collapse":"exact","upstream_fs_handling":"flag"}"#,
+        )
+        .unwrap();
+        let (tsv_flag, _) = project_resistance_summary(aa_calls, &strict_flag).unwrap();
+        let k580_flag = tsv_flag.lines().find(|l| l.starts_with("S1\tk13\t1343700\t580\t")).expect("k13:580 flag");
+        assert!(
+            k580_flag.contains("\tC580\tWT\tC:230\t230\t2\t0.0000\t2\tT1;T2\ttrue\tupstream_fs\t.\tconcordant\t"),
+            "got: {k580_flag}"
+        );
     }
 
     #[test]

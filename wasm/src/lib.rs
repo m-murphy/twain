@@ -732,7 +732,7 @@ pub fn project_alleles_tsv(
     })
 }
 
-/// Pure, stateless rollup of `aa_calls.tsv` into `resistance_summary.tsv`.
+/// Pure, stateless rollup of `aa_calls.tsv` into `resistance_summary.tsv` v2.
 #[wasm_bindgen]
 pub fn project_resistance_tsv(
     aa_calls_tsv: &str,
@@ -747,6 +747,166 @@ pub fn project_resistance_tsv(
         uncollapsed_tsv: String::new(),
         report_json,
     })
+}
+
+/// Unified Rust/WASM resistance projection engine: returns the complete structured
+/// `ResistanceBundle` JSON (calls, curated phased windows, 4-state multi-locus profiles & OR
+/// rollups, stratified per-allele & haplotype prevalence with Wilson 95% CIs, filtered novel
+/// CDS variants, control validation, negative-control leaks, and read-accounting report).
+#[wasm_bindgen]
+pub fn project_resistance_bundle_wasm(
+    aa_calls_tsv: &str,
+    aa_variants_tsv: Option<String>,
+    alleles_tsv: Option<String>,
+    haplotypes_tsv: Option<String>,
+    policy_json: Option<String>,
+    universe_json: Option<String>,
+    cohort_json: Option<String>,
+) -> Result<String, JsValue> {
+    let policy = parse_policy_json(policy_json.as_deref())?;
+    let universe: Option<annotate::resistance::ResistanceUniverse> = match universe_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(js_err)?),
+        _ => None,
+    };
+    let cohort: Option<annotate::resistance::CohortConfig> = match cohort_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(js_err)?),
+        _ => None,
+    };
+    let input = annotate::resistance::ResistanceProjectInput {
+        aa_calls_tsv,
+        aa_variants_tsv: aa_variants_tsv.as_deref().filter(|s| !s.trim().is_empty()),
+        alleles_tsv: alleles_tsv.as_deref().filter(|s| !s.trim().is_empty()),
+        haplotypes_tsv: haplotypes_tsv.as_deref().filter(|s| !s.trim().is_empty()),
+        catalog: None,
+        universe: universe.as_ref(),
+        cohort: cohort.as_ref(),
+    };
+    let bundle = annotate::resistance::project_resistance_bundle(&input, &policy).map_err(js_err)?;
+    serde_json::to_string(&bundle).map_err(js_err)
+}
+
+/// Deterministic TSV formatter over the unified resistance projection engine for Export Studio
+/// and CLI parity. Supported `format` values: `summary`, `allele_prev`, `haplotype_prev`,
+/// `sample_profiles`, `matrix`, `wsaf_matrix`, `novel`, `resmarker`, `resmarker_mhap`.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn project_resistance_export_wasm(
+    aa_calls_tsv: &str,
+    aa_haplotypes_tsv: Option<String>,
+    aa_variants_tsv: Option<String>,
+    alleles_tsv: Option<String>,
+    haplotypes_tsv: Option<String>,
+    policy_json: Option<String>,
+    format: &str,
+    universe_json: Option<String>,
+    cohort_json: Option<String>,
+) -> Result<ProjectWasmOutput, JsValue> {
+    let policy = parse_policy_json(policy_json.as_deref())?;
+    let universe: Option<annotate::resistance::ResistanceUniverse> = match universe_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(js_err)?),
+        _ => None,
+    };
+    let cohort: Option<annotate::resistance::CohortConfig> = match cohort_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(js_err)?),
+        _ => None,
+    };
+    let alleles_opt = alleles_tsv.as_deref().filter(|s| !s.trim().is_empty());
+    let haps_opt = haplotypes_tsv.as_deref().filter(|s| !s.trim().is_empty());
+    let variants_opt = aa_variants_tsv.as_deref().filter(|s| !s.trim().is_empty());
+    let aa_haps_opt = aa_haplotypes_tsv.as_deref().filter(|s| !s.trim().is_empty());
+
+    let fmt_lc = format.trim().to_ascii_lowercase();
+    let (primary_tsv, report) = match fmt_lc.as_str() {
+        "resmarker" => {
+            let tsv = annotate::resistance::format_mad4hatter_resmarker_tsv(
+                aa_calls_tsv,
+                alleles_opt,
+                haps_opt,
+                &policy,
+            )
+            .map_err(js_err)?;
+            let input = annotate::resistance::ResistanceProjectInput {
+                aa_calls_tsv,
+                aa_variants_tsv: None,
+                alleles_tsv: alleles_opt,
+                haplotypes_tsv: haps_opt,
+                catalog: None,
+                universe: universe.as_ref(),
+                cohort: cohort.as_ref(),
+            };
+            let bundle = annotate::resistance::project_resistance_bundle(&input, &policy).map_err(js_err)?;
+            (tsv, bundle.report)
+        }
+        "resmarker_mhap" => {
+            let tsv = annotate::resistance::format_mad4hatter_mhap_tsv(
+                aa_calls_tsv,
+                aa_haps_opt,
+                alleles_opt,
+                haps_opt,
+                &policy,
+            )
+            .map_err(js_err)?;
+            let input = annotate::resistance::ResistanceProjectInput {
+                aa_calls_tsv,
+                aa_variants_tsv: None,
+                alleles_tsv: alleles_opt,
+                haplotypes_tsv: haps_opt,
+                catalog: None,
+                universe: universe.as_ref(),
+                cohort: cohort.as_ref(),
+            };
+            let bundle = annotate::resistance::project_resistance_bundle(&input, &policy).map_err(js_err)?;
+            (tsv, bundle.report)
+        }
+        _ => {
+            let input = annotate::resistance::ResistanceProjectInput {
+                aa_calls_tsv,
+                aa_variants_tsv: variants_opt,
+                alleles_tsv: alleles_opt,
+                haplotypes_tsv: haps_opt,
+                catalog: None,
+                universe: universe.as_ref(),
+                cohort: cohort.as_ref(),
+            };
+            let bundle = annotate::resistance::project_resistance_bundle(&input, &policy).map_err(js_err)?;
+            let tsv = match fmt_lc.as_str() {
+                "summary" => annotate::resistance::format_resistance_summary_tsv(&bundle, &policy.columns),
+                "allele_prev" | "prevalence" | "sl_summary" => {
+                    annotate::resistance::format_allele_prevalence_tsv(&bundle)
+                }
+                "haplotype_prev" | "haplotypes" | "ml_summary" => {
+                    annotate::resistance::format_haplotype_prevalence_tsv(&bundle)
+                }
+                "sample_profiles" => annotate::resistance::format_sample_profiles_tsv(&bundle),
+                "matrix" | "genotype_matrix" => {
+                    annotate::resistance::format_genotype_matrix_tsv(&bundle, cohort.as_ref(), false)
+                }
+                "wsaf_matrix" => {
+                    annotate::resistance::format_genotype_matrix_tsv(&bundle, cohort.as_ref(), true)
+                }
+                "novel" => annotate::resistance::format_novel_variants_tsv(&bundle),
+                other => {
+                    return Err(js_err(format!(
+                        "unknown resistance export format '{other}' (expected summary, allele_prev, haplotype_prev, sample_profiles, matrix, wsaf_matrix, novel, resmarker, or resmarker_mhap)"
+                    )))
+                }
+            }
+            .map_err(js_err)?;
+            (tsv, bundle.report)
+        }
+    };
+    let report_json = serde_json::to_string(&report).map_err(js_err)?;
+    Ok(ProjectWasmOutput {
+        primary_tsv,
+        uncollapsed_tsv: String::new(),
+        report_json,
+    })
+}
+
+/// Returns the bundled curated clinical resistance catalog JSON (`panel/resistance_catalog.json`).
+#[wasm_bindgen]
+pub fn resistance_catalog_json() -> String {
+    annotate::catalog::BUNDLED_CATALOG_JSON.to_string()
 }
 
 #[derive(Deserialize, Default)]

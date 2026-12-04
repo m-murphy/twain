@@ -8,6 +8,7 @@ import {
   compute_trf_mask_fasta,
   initSync,
   project_alleles_tsv,
+  project_resistance_bundle_wasm,
   project_resistance_tsv,
 } from "../../ts/wasm/twain_wasm.js";
 import { buildEmbeddedPanel, normalizeCustomAmpliconInfo, resolvePresetPanel } from "../src/panels/catalog";
@@ -181,7 +182,35 @@ describe("embedded panel catalog", () => {
       const res = project_resistance_tsv(rich.aa_calls_tsv, null);
       try {
         expect(proj.primary_tsv).toContain("sample\tlocus\tcore_asv\tcore_pseudocigar\treads\tpool");
+        const resHeader = res.primary_tsv.split("\n")[0]!;
+        expect(resHeader).toBe(
+          "sample\tgene\tgene_id\taa_position\tref_aa\tsensitive_aa\tgenotype\tstatus\taa_counts\t" +
+            "total_reads\tno_call_reads\tmutant_wsaf\tn_targets\ttargets\tconcordant\tflags\t" +
+            "no_call_reason\tconcordance\tmax_delta_wsaf\tartefact_reads\ttarget_breakdown\tcategory\tgroup\ttier"
+        );
         expect(res.primary_tsv).toContain("K76K/T\tMIXED\tK:60;T:40\t100\t0\t0.4000");
+
+        const bundleJson = project_resistance_bundle_wasm(
+          rich.aa_calls_tsv,
+          rich.aa_variants_tsv,
+          rich.alleles_tsv,
+          rich.haplotypes_tsv,
+          JSON.stringify({ min_reads: 5, min_share: 0.01, min_locus_reads: 20 }),
+          null,
+          null
+        );
+        const bundle = JSON.parse(bundleJson) as {
+          schema_version: number;
+          phased_windows: Array<{ window_id: string; status: string; haplotypes: Record<string, number> }>;
+        };
+        expect(bundle.schema_version).toBe(2);
+        const crtWin = bundle.phased_windows.find((w) => w.window_id === "crt_72_76");
+        expect(crtWin).toBeDefined();
+        expect(crtWin!.status).toBe("MIXED");
+        expect(crtWin!.haplotypes.CVMNK).toBeCloseTo(0.6, 4);
+        expect(crtWin!.haplotypes.CVIET).toBeCloseTo(0.4, 4);
+
+        expect(() => project_resistance_tsv(rich.aa_calls_tsv, '{"unknown_option":1}')).toThrow(/unknown_option/);
       } finally {
         proj.free();
         res.free();
