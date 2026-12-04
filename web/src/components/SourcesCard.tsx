@@ -150,7 +150,15 @@ function TransportsSection({ transports }: { transports: RunTransports }) {
                 <tr key={s.sample}>
                   <td>{s.sample}</td>
                   <td>{TRANSPORT_LABELS[s.transport]}</td>
-                  <td className="mono">{c?.name ?? "–"}</td>
+                  <td className="mono">
+                    {c?.uri ? (
+                      <a href={c.uri} target="_blank" rel="noopener noreferrer" title="The .sra in the AWS Open Data bucket">
+                        {c.name}
+                      </a>
+                    ) : (
+                      (c?.name ?? "–")
+                    )}
+                  </td>
                   <td className="num">{c && c.bytes !== null ? formatBytes(c.bytes) : "–"}</td>
                   <td className="mono" title={c?.md5 ? "Computed while streaming; AWS Open Data publishes no MD5 to check it against" : undefined}>
                     {c?.md5 ?? "–"}
