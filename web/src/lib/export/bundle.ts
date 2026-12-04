@@ -205,7 +205,11 @@ export function buildRunExportBundle(
     },
   }));
 
-  /** The manifest over `listed`; evidence counts only when every evidence file is listed (re-call needs all). */
+  /**
+   * The manifest over `listed`. Evidence counts only when every `.tpe1` file and `calibration.tsv`
+   * are listed: re-call needs all of them, and in an "all files" export calibration is an ordinary
+   * output a user can untick.
+   */
   const manifestOver = (listed: RunExportEntry[]): RunExportEntry => ({
     relativePath: RUN_MANIFEST_FILE,
     contentType: contentTypeFor(RUN_MANIFEST_FILE),
@@ -222,7 +226,10 @@ export function buildRunExportBundle(
         run,
         profile: source.profile,
         files,
-        includesEvidence: evidence.length > 0 && evidence.every((e) => listed.includes(e)),
+        includesEvidence:
+          evidence.length > 0 &&
+          evidence.every((e) => listed.includes(e)) &&
+          listed.some((e) => e.relativePath === CALIBRATION_FILE),
         exportedAt: (context.now ?? (() => new Date()))(),
         build: context.build ?? BUILD_INFO,
       });

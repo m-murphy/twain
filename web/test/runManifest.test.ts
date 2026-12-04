@@ -58,6 +58,18 @@ describe("twain_run.json manifest", () => {
     expect(manifest.includesEvidence).toBe(true);
   });
 
+  it("doesn't claim evidence when calibration.tsv is unticked in an all-files export", async () => {
+    const { entries } = bundle(fixtureRun(), { files: "all", includeEvidence: true });
+    const manifestEntry = entries.at(-1)!;
+    const all = new Set(entries.slice(0, -1).map((e) => e.relativePath));
+    const withoutCalibration = new Set([...all].filter((p) => p !== "calibration.tsv"));
+    expect([...withoutCalibration].filter((p) => p.endsWith(".tpe1"))).toHaveLength(2); // every .tpe1 still ticked
+    const unticked = await readManifest([manifestEntry.forSelection!(withoutCalibration)]);
+    expect(unticked.manifest.includesEvidence).toBe(false);
+    const ticked = await readManifest([manifestEntry.forSelection!(all)]);
+    expect(ticked.manifest.includesEvidence).toBe(true);
+  });
+
   it("hashes each file once when a destination reads entries in order", async () => {
     const { entries, mem } = bundle(fixtureRun(), { includeEvidence: true });
     for (const e of entries.slice(0, -1)) await e.read();
