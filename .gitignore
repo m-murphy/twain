@@ -10,4 +10,5 @@ docs/references/
 docs/RESEARCH.md
 docs/presentation.html
 docs/twain-reveal.html
+.env*.local
 
