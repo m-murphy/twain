@@ -8,6 +8,7 @@
  *   SRA_ODP_LIVE=1 SRA_PROXY_URL=http://localhost:8787 \
  *   TWAIN_SRA_FIXTURE_DIR=/path/to/fixtures pnpm --dir web exec vitest run test/sraOdpLive.test.ts
  *
+ * The dead-host check needs no proxy (`SRA_DEAD_PROXY_URL`, default `http://127.0.0.1:9`).
  * `TWAIN_SRA_FIXTURE_DIR` holds `<ACC>_{1,2}.fastq.gz` from ENA (`scripts/fetch-sra-fixtures.sh`).
  */
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -114,6 +115,37 @@ describe.skipIf(!LIVE)("AWS ODP fast path through the SRA proxy (live)", () => {
     }).catch((e) => e);
     expect(err.reason).toBe("not-in-odp");
   });
+});
+
+describe.skipIf(!LIVE)("AWS ODP fast path with the proxy on a dead host (live network, no proxy needed)", () => {
+  /** Nothing listens on the discard port, so every connection is refused, like a proxy that is down. */
+  const DEAD = env.SRA_DEAD_PROXY_URL ?? "http://127.0.0.1:9";
+
+  it("every download attempt fails, is retried, and ends as proxy-unavailable (the runner's ENA fallback reason)", async () => {
+    const opfs = memoryOpfs();
+    vi.stubGlobal("navigator", { storage: { getDirectory: async () => opfs.root } });
+    const plan = odpSraFetchPlan(DEAD, "SRR33216516");
+    let fetches = 0;
+    const t0 = performance.now();
+    const err = await demuxSraDownload({
+      plan,
+      sample: "SRR33216516",
+      accession: "SRR33216516",
+      writer: tempSraWriter("run_live", "SRR33216516"),
+      pipeline: {
+        fetch: ((i: RequestInfo | URL, init?: RequestInit) => (fetches++, fetch(i, init))) as typeof fetch,
+        requestFreshPlan: async () => plan,
+      },
+      demux: () => {
+        throw new Error("unreachable");
+      },
+      writeEvidence: async () => 0,
+    }).catch((e) => e);
+    console.log(`dead proxy ${DEAD}: ${err.reason} after ${fetches} fetches in ${((performance.now() - t0) / 1000).toFixed(1)} s: ${err.message}`);
+    expect(err.reason).toBe("proxy-unavailable");
+    expect(fetches).toBeGreaterThan(1);
+    expect(opfs.list("twain-pwa/runs/run_live/temp-sra")).toEqual([]);
+  }, 120_000);
 });
 
 declare const Buffer: { compare(a: Uint8Array, b: Uint8Array): number };
