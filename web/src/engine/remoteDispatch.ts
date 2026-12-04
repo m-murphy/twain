@@ -20,6 +20,10 @@
  *   takes slots on) follow its *current* transport. An input can be a prebuilt `FetchPlan` (a public
  *   URL needing no resolver, e.g. an ODP `.sra` through the SRA proxy); it is passed through as is
  *   and is its own fresh plan.
+ * - `requeueWithFallback` is the "requeue with fallback" outcome: when an item fails and the hook
+ *   accepts it (having switched the item to another transport, so `inputsOf` now returns other
+ *   inputs), the item goes back to the front of the queue undispatched instead of failing. It then
+ *   resolves and waits for origin slots like any other item. Aborts and credential pauses never reach it.
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { isRemoteFastq, type FastqInput, type RemoteFastqFile, type RemoteFastqKind } from "../types";
@@ -78,6 +82,12 @@ export interface DispatchOptions<T, R> {
   pauseOnUserGesture?: boolean;
   /** Extra errors thrown by `run` (besides expired/rejected credentials) that fail only the item. */
   isSampleFailure?(err: unknown): boolean;
+  /**
+   * Called when an item fails (not on abort or a credential pause). Returning true requeues it at
+   * the front of the queue: the hook has switched what `inputsOf(item)` returns (a transport
+   * fallback). Returning false lets the failure take its usual course.
+   */
+  requeueWithFallback?(item: T, err: unknown): boolean;
   /** Awaited as soon as an item fails on its own (before the other items finish). A throw aborts the dispatch. */
   onItemFailed?(item: T, error: Error): Promise<void> | void;
   /** Backoff hooks for presign retries (tests inject a no-op sleep). */
@@ -234,6 +244,10 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
         if (needsGesture(err) && opts.pauseOnUserGesture !== false) {
           queue.unshift(idx);
           if (!stopped()) enterPause(err, item);
+          continue;
+        }
+        if (opts.requeueWithFallback?.(item, err)) {
+          queue.unshift(idx);
           continue;
         }
         if (resolving || isCredentialError(err) || opts.isSampleFailure?.(err)) {

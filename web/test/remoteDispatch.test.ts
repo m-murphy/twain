@@ -570,6 +570,105 @@ describe("dispatchWithResolvers: per-origin concurrency cap", () => {
     expect(fresh.map((p) => p.url)).toEqual(accs.slice(0, 4).map((a) => `${PROXY}/sra/${a}`));
   });
 
+  describe("requeue with fallback", () => {
+    const PROXY = "https://sra-proxy.example.workers.dev";
+    type OdpItem = { sample: string; fellBack: boolean };
+    const inputsOf = (it: OdpItem): Array<FastqInput | FetchPlan> =>
+      it.fellBack ? enaItem(it.sample).inputs : [{ url: `${PROXY}/sra/${it.sample}`, displayName: `${it.sample}.sra` }];
+    const onProxy = (inputs: ReadonlyArray<File | FetchPlan>) => inputs.length === 1 && !(inputs[0] instanceof File) && inputs[0]!.url.startsWith(PROXY);
+
+    it("puts a failed item back at the front under its new inputs, and it takes the ENA slot only then", async () => {
+      const items = accs.slice(0, 3).map((sample) => ({ sample, fellBack: false }));
+      const runs: string[] = [];
+      const fallbacks: string[] = [];
+      const results = await dispatchWithResolvers<OdpItem, string>({
+        items,
+        registry,
+        purpose: "download",
+        concurrency: 1,
+        originLimits: { [ENA]: 1 },
+        inputsOf,
+        requeueWithFallback: (it, err) => {
+          if (it.fellBack) return false;
+          fallbacks.push(`${it.sample}:${(err as Error).message}`);
+          it.fellBack = true;
+          return true;
+        },
+        run: async (it, ctx) => {
+          const via = onProxy(ctx.inputs) ? "odp" : "ena";
+          runs.push(`${it.sample}:${via}`);
+          if (it.sample === accs[0] && via === "odp") throw new Error("HTTP 404");
+          return `${it.sample}:${via}`;
+        },
+      });
+      expect(runs).toEqual([`${accs[0]}:odp`, `${accs[0]}:ena`, `${accs[1]}:odp`, `${accs[2]}:odp`]);
+      expect(fallbacks).toEqual([`${accs[0]}:HTTP 404`]);
+      expect(results).toEqual([
+        { ok: true, value: `${accs[0]}:ena` },
+        { ok: true, value: `${accs[1]}:odp` },
+        { ok: true, value: `${accs[2]}:odp` },
+      ]);
+    });
+
+    it("an item the hook declines fails as before (or rethrows when it isn't a sample failure)", async () => {
+      const results = await dispatchWithResolvers<OdpItem, string>({
+        items: [{ sample: accs[0]!, fellBack: true }],
+        registry,
+        purpose: "download",
+        concurrency: 1,
+        inputsOf,
+        requeueWithFallback: () => false,
+        isSampleFailure: () => true,
+        run: async () => {
+          throw new Error("ENA 404");
+        },
+      });
+      expect(results).toEqual([{ ok: false, error: new Error("ENA 404") }]);
+    });
+
+    it("a requeued item after Pause comes back notRun, and an abort is never requeued", async () => {
+      const stop = new AbortController();
+      const asked: string[] = [];
+      const results = await dispatchWithResolvers<OdpItem, string>({
+        items: [{ sample: accs[0]!, fellBack: false }],
+        registry,
+        purpose: "download",
+        concurrency: 1,
+        stopSignal: stop.signal,
+        inputsOf,
+        requeueWithFallback: (it) => {
+          asked.push(it.sample);
+          it.fellBack = true;
+          return true;
+        },
+        run: async () => {
+          stop.abort();
+          throw new Error("proxy down");
+        },
+      });
+      expect(results).toEqual([{ ok: false, notRun: true }]);
+      expect(asked).toEqual([accs[0]]);
+
+      const ac = new AbortController();
+      const asked2: string[] = [];
+      const run = dispatchWithResolvers<OdpItem, string>({
+        items: [{ sample: accs[1]!, fellBack: false }],
+        registry,
+        purpose: "download",
+        concurrency: 1,
+        signal: ac.signal,
+        inputsOf,
+        requeueWithFallback: (it) => (asked2.push(it.sample), true),
+        run: async () => {
+          ac.abort();
+          throw new Error("aborted mid-download");
+        },
+      });
+      await expect(run).rejects.toMatchObject({ name: "AbortError" });
+      expect(asked2).toEqual([]);
+    });
+  });
+
   it("rejects with AbortError when cancelled while a slot waits for its origin", async () => {
     const ac = new AbortController();
     const gate = deferred();
