@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Clock, X } from "lucide-react";
 import { formatEta } from "../lib/eta";
-import { formatBytes, formatDuration } from "../lib/format";
+import { formatBytes, formatDuration, formatRate } from "../lib/format";
+import { ENA_FASTQ_SAMPLE_LIMIT } from "../engine/originLimiter";
+import { FALLBACK_REASON_LABELS, TRANSPORT_LABELS } from "../lib/sraTransport";
 import {
   classifyLiveSample,
   computeLiveNegPairThreshold,
@@ -148,6 +150,37 @@ export function selectVisibleWorkerLanes<T extends { phase: string }>(
   const chosen = new Set([...busy, ...idle].slice(0, Math.max(activeWorkers, busy.length)));
   // Preserve original worker lane order so rows never jump around as lanes go idle/busy.
   return workers.filter((w) => chosen.has(w));
+}
+
+/** An in-flight sample's transport chip, its live download rate, and why it fell back (ENA runs). */
+function SampleTransportLine({ sample }: { sample: LiveSampleTelemetry }) {
+  if (!sample.transport) return null;
+  return (
+    <span className="live-w-transport" style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 10.5, color: "var(--fg-2)" }}>
+      <span className={`pill ${sample.transport === "aws-odp-sra" ? "brand" : ""}`} style={{ fontSize: 10, padding: "0 6px" }}>
+        {TRANSPORT_LABELS[sample.transport]}
+      </span>
+      {sample.downloadRate !== undefined && <span className="mono">{formatRate(sample.downloadRate)}</span>}
+      {sample.fallbackReason && (
+        <span title="This sample's AWS Open Data download failed, so it fell back to ENA">
+          fell back: {FALLBACK_REASON_LABELS[sample.fallbackReason]}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * The per-origin cap note for ENA runs: ENA's FASTQ host takes one sample at a time, so it is shown
+ * only while ENA FASTQ samples are downloading. `null` when it doesn't apply.
+ */
+function enaCapNote(samples: readonly LiveSampleTelemetry[]): string | null {
+  if (!samples.some((s) => s.stage === "demuxing" && s.transport === "ena-fastq")) return null;
+  const n = ENA_FASTQ_SAMPLE_LIMIT;
+  const odp = samples.some((s) => s.transport === "aws-odp-sra");
+  return `ENA .fastq.gz downloads run ${n} ${n === 1 ? "sample" : "samples"} at a time (ENA's per-host limit)${
+    odp ? "; AWS Open Data downloads aren't capped." : "."
+  }`;
 }
 
 export function RunProgressView({
@@ -600,6 +633,9 @@ export function RunProgressView({
               {inspected.stage === "called" &&
                 `${inspected.lociCalled ?? 0}/${telemetry.targetCount} called · ${(inspected.medianDepth ?? 0).toLocaleString()}× depth · ${Math.round(inspected.genomes ?? 0).toLocaleString()} genomes`}
             </span>
+            {inspected.transport && (inspected.stage === "demuxing" || inspected.fallbackReason) && (
+              <SampleTransportLine sample={inspected} />
+            )}
             {(inspected.chemistry || inspected.chemistrySource) && (
               <span className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
                 Chemistry: {inspected.chemistry ?? "pending"}
@@ -652,7 +688,11 @@ export function RunProgressView({
       </div>
     ) : (() => {
       const pooledCount = telemetry.workers.length;
-      const cappedWorkers = progress.activeWorkers > 0 && progress.activeWorkers < pooledCount;
+      // ENA runs know each sample's transport: the cap applies only while ENA FASTQ samples download.
+      const knowsTransports = telemetry.samples.some((s) => s.transport);
+      const capNote = progress.phase === "demux" && knowsTransports ? enaCapNote(telemetry.samples) : null;
+      const cappedWorkers = !knowsTransports && progress.activeWorkers > 0 && progress.activeWorkers < pooledCount;
+      const sampleByName = new Map(telemetry.samples.map((s) => [s.sample, s]));
       const visibleWorkers = selectVisibleWorkerLanes(telemetry.workers, progress.activeWorkers);
       return (
       <div className="card">
@@ -671,6 +711,9 @@ export function RunProgressView({
             {cappedWorkers ? ` (${pooledCount} pooled)` : ""}
           </span>
         </div>
+        {capNote && (
+          <div style={{ fontSize: 11.5, color: "var(--fg-2)", marginBottom: 8 }}>{capNote}</div>
+        )}
         <div className="live-worker-list">
           {visibleWorkers.map((w) => {
             const pct = Math.round(w.progress * 100);
@@ -701,6 +744,11 @@ export function RunProgressView({
                 <span className="mono live-w-pct">
                   {w.phase === "idle" ? "—" : w.phase === "demux" ? `${pct}%` : w.phase}
                 </span>
+                {w.phase === "demux" && w.sample && sampleByName.get(w.sample)?.transport && (
+                  <span style={{ gridColumn: "2 / -1" }}>
+                    <SampleTransportLine sample={sampleByName.get(w.sample)!} />
+                  </span>
+                )}
               </div>
             );
           })}
@@ -819,6 +867,18 @@ export function RunProgressView({
               )}
             </div>
 
+            {telemetry.fastPathOff && (
+              <div className="live-alert warn" role="status">
+                <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>
+                    Fast downloads are off for the rest of this run: the SRA proxy didn't respond, so the remaining samples
+                    download from ENA.
+                  </span>
+                </div>
+              </div>
+            )}
+
             {derived.alerts.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {derived.alerts.map((alert) => (
@@ -893,6 +953,11 @@ export function RunProgressView({
                   ? `${progress.demuxRateMBps.toFixed(1)} MB/s`
                   : `${derived.inCallPhase ? telemetry.callDone : telemetry.demuxDone} / ${totalSamples}`}
               </div>
+              {progress.phase === "demux" && (telemetry.downloadRate ?? 0) > 0 && (
+                <div className="kpi-sub mono" title="Bytes downloaded per second across the run, over the last few seconds">
+                  {formatRate(telemetry.downloadRate!)} download
+                </div>
+              )}
               <div className="kpi-sub">
                 {phaseBadgeText(progress.phase, telemetry.isRecall)}
                 {progress.peakWasmBytes > 0 ? ` · ${formatBytes(progress.peakWasmBytes)} mem` : ""}
