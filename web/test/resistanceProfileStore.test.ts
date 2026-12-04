@@ -10,7 +10,6 @@ import {
   getAllResistanceProfiles,
   loadResistanceProfileStore,
   pruneRunOverrides,
-  pruneStoredRunOverrides,
   renameResistanceProfile,
   resetResistanceProfile,
   resolveRunResistance,
@@ -225,26 +224,5 @@ describe("per-run pinned overrides", () => {
     const pruned = pruneRunOverrides(s, ["c", "z"]);
     expect(Object.keys(pruned.runOverrides)).toEqual(["c"]);
     expect(pruneRunOverrides(pruned, ["c"])).toBe(pruned);
-  });
-});
-
-describe("pruneStoredRunOverrides", () => {
-  it("drops overrides for deleted runs in storage and leaves storage untouched when nothing changes", () => {
-    const storage = memoryStorage();
-    let s = selectResistanceProfile(emptyResistanceProfileStore(), run("keep"), STRICT.id);
-    s = selectResistanceProfile(s, run("gone"), STRICT.id);
-    saveResistanceProfileStore(s, storage);
-    expect(Object.keys(pruneStoredRunOverrides(["keep"], storage).runOverrides)).toEqual(["keep"]);
-    expect(Object.keys(loadResistanceProfileStore(storage).runOverrides)).toEqual(["keep"]);
-    let writes = 0;
-    const setItem = storage.setItem;
-    storage.setItem = (k, v) => {
-      writes++;
-      setItem(k, v);
-    };
-    pruneStoredRunOverrides(["keep"], storage);
-    expect(writes).toBe(0);
-    pruneStoredRunOverrides([], storage);
-    expect(writes).toBe(1);
   });
 });

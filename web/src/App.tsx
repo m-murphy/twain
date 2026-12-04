@@ -26,7 +26,25 @@ import { invalidateQueryCache } from "./engine/queryWorker";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
-import { pruneStoredRunOverrides } from "./lib/resistanceProfiles";
+import {
+  clearRunOverride,
+  deleteResistanceProfile,
+  duplicateResistanceProfile,
+  getAllResistanceProfiles,
+  loadResistanceProfileStore,
+  pruneRunOverrides,
+  renameResistanceProfile,
+  resetResistanceProfile,
+  resolveRunResistance,
+  saveResistanceProfile,
+  saveResistanceProfileAsNew,
+  saveResistanceProfileStore,
+  selectResistanceProfile,
+  setDefaultResistanceProfile,
+  updateResistanceSettings,
+  type ResistanceProfileStore,
+} from "./lib/resistanceProfiles";
+import type { ResistanceProfileActions } from "./components/ResistanceProfilePopover";
 import {
   BUILTIN_EXPORT_PROFILES,
   createCustomExportProfile,
@@ -244,6 +262,13 @@ export function App() {
   useEffect(() => {
     saveQcProfileStore(qcProfileStore);
   }, [qcProfileStore]);
+
+  const [resistanceStore, setResistanceStore] = useState<ResistanceProfileStore>(loadResistanceProfileStore);
+  const resistanceStoreRef = useRef(resistanceStore);
+  resistanceStoreRef.current = resistanceStore;
+  useEffect(() => {
+    saveResistanceProfileStore(resistanceStore);
+  }, [resistanceStore]);
   const initialParsed = useMemo(
     () => parseAppLocation(window.location.hash, window.history.state),
     []
@@ -509,7 +534,7 @@ export function App() {
     void (async () => {
       try {
         const [r, p, cp] = await Promise.all([listRuns(), listPriors(), listCustomPanels()]);
-        pruneStoredRunOverrides(r.map((run) => run.id));
+        setResistanceStore((prev) => pruneRunOverrides(prev, r.map((run) => run.id)));
         setRuns(r);
         setPriors(p);
         setCustomPanels(cp);
@@ -1168,7 +1193,7 @@ export function App() {
       await invalidateQueryCache(runId);
       setQueue((prev) => prev.filter((j) => j.kind !== "recall" || j.runId !== runId));
       const nextRuns = runsRef.current.filter((r) => r.id !== runId);
-      pruneStoredRunOverrides(nextRuns.map((r) => r.id));
+      setResistanceStore((prev) => pruneRunOverrides(prev, nextRuns.map((r) => r.id)));
       setRuns(nextRuns);
       if (route.kind === "run" && route.runId === runId) {
         navigateRoute(nextRuns[0] ? { kind: "run", runId: nextRuns[0].id } : { kind: "new-run" }, "replace");
@@ -1325,6 +1350,53 @@ export function App() {
     notify(`Reset '${activeQcProfile.name}' to defaults`);
   }, [activeQcProfile.name, notify]);
 
+  // Resistance calling profiles: pure store transitions + one notify per action (QC phrasing).
+  const resistanceActions = useMemo<ResistanceProfileActions>(() => {
+    const nameOf = (id: string) => getAllResistanceProfiles(resistanceStoreRef.current).find((p) => p.id === id)?.name ?? id;
+    return {
+      select: (ref, profileId) => {
+        setResistanceStore((prev) => selectResistanceProfile(prev, ref, profileId));
+        notify(ref.scope === "run" ? `Pinned resistance profile ${nameOf(profileId)} to this run` : `Switched resistance profile to ${nameOf(profileId)}`);
+      },
+      change: (ref, patch) => setResistanceStore((prev) => updateResistanceSettings(prev, ref, patch)),
+      save: (ref) => {
+        const cur = resolveRunResistance(resistanceStoreRef.current, ref.scope === "run" ? ref.runId : null);
+        setResistanceStore((prev) => saveResistanceProfile(prev, ref));
+        notify(`Saved resistance profile '${cur.profile.name}'`);
+      },
+      saveAsNew: (ref, name) => {
+        setResistanceStore((prev) => saveResistanceProfileAsNew(prev, ref, name));
+        notify(`Saved resistance profile '${name.trim()}'`);
+      },
+      rename: (profileId, name) => {
+        setResistanceStore((prev) => renameResistanceProfile(prev, profileId, name));
+        notify(`Renamed resistance profile to '${name.trim()}'`);
+      },
+      duplicate: (ref, profileId) => {
+        setResistanceStore((prev) => duplicateResistanceProfile(prev, ref, profileId));
+        notify(`Duplicated resistance profile '${nameOf(profileId)}'`);
+      },
+      setDefault: (profileId, runId) => {
+        setResistanceStore((prev) => setDefaultResistanceProfile(prev, profileId, runId));
+        notify(`Set '${nameOf(profileId)}' as the default resistance profile`);
+      },
+      remove: (profileId) => {
+        const name = nameOf(profileId);
+        setResistanceStore((prev) => deleteResistanceProfile(prev, profileId));
+        notify(`Deleted resistance profile '${name}'`);
+      },
+      reset: (ref) => {
+        const cur = resolveRunResistance(resistanceStoreRef.current, ref.scope === "run" ? ref.runId : null);
+        setResistanceStore((prev) => resetResistanceProfile(prev, ref));
+        notify(`Reset '${cur.profile.name}' to its saved settings`);
+      },
+      clearRunOverride: (runId) => {
+        setResistanceStore((prev) => clearRunOverride(prev, runId));
+        notify("This run now follows the default resistance profile");
+      },
+    };
+  }, [notify]);
+
   const handleSelectExportProfile = useCallback((profileId: string) => {
     setExportProfileStore((prev) => ({ ...prev, activeProfileId: profileId }));
   }, []);
@@ -1369,6 +1441,11 @@ export function App() {
   }, []);
 
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
+  const selectedRunId = selectedRun?.id ?? null;
+  const selectedRunResistance = useMemo(
+    () => (selectedRunId ? resolveRunResistance(resistanceStore, selectedRunId) : null),
+    [resistanceStore, selectedRunId]
+  );
   const pageWidth =
     route.kind === "run" || route.kind === "running"
       ? "wide"
@@ -1541,6 +1618,9 @@ export function App() {
               onUpdateSampleRole={(sample, role) => void handleUpdateSampleRole(selectedRun, sample, role)}
               onDeleteRun={(id) => void handleDeleteRun(id)}
               onNotify={notify}
+              resistance={selectedRunResistance ?? resolveRunResistance(resistanceStore, selectedRun.id)}
+              resistanceStore={resistanceStore}
+              resistanceActions={resistanceActions}
             />
           )}
 

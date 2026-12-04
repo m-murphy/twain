@@ -886,14 +886,3 @@ export function exportSettingsToResistanceSettings(
     categories: es.categories,
   });
 }
-
-/** Loads the stored profile store, prunes overrides for runs not in `liveRunIds`, and saves if anything changed. */
-export function pruneStoredRunOverrides(
-  liveRunIds: Iterable<string>,
-  storage: ResistanceProfileStorage | null = defaultStorage()
-): ResistanceProfileStore {
-  const store = loadResistanceProfileStore(storage);
-  const pruned = pruneRunOverrides(store, liveRunIds);
-  if (pruned !== store) saveResistanceProfileStore(pruned, storage);
-  return pruned;
-}

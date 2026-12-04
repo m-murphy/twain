@@ -75,7 +75,10 @@ import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
-import { ResistanceTab } from "./ResistanceTab";
+import { ResistanceTab, type ResistanceExportKind } from "./ResistanceTab";
+import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
+import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
+import type { ResistanceProfileStore, ResolvedResistance } from "../lib/resistanceProfiles";
 import { RunProgressView } from "./RunProgressView";
 import { SamplesTable } from "./SamplesTable";
 
@@ -116,6 +119,10 @@ interface RunDetailViewProps {
   onDeleteRun: (runId: string) => void;
   onRecordExport: (runId: string, receipt: ExportReceipt) => void;
   onNotify: (msg: string) => void;
+  /** Effective resistance calling profile for this run (`resolveRunResistance`). */
+  resistance: ResolvedResistance;
+  resistanceStore: ResistanceProfileStore;
+  resistanceActions: ResistanceProfileActions;
 }
 
 function describeOutputFile(fileName: string): string {
@@ -198,6 +205,9 @@ export function RunDetailView({
   onDeleteRun,
   onRecordExport,
   onNotify,
+  resistance,
+  resistanceStore,
+  resistanceActions,
 }: RunDetailViewProps) {
   const [openPop, setOpenPop] = useState<"recall" | "export" | "rules" | "issues" | null>(null);
   const [hoveredExport, setHoveredExport] = useState<string | null>(null);
@@ -275,6 +285,13 @@ export function RunDetailView({
     () => buildSampleDisplayMap(qc.samples.map((s) => s.sample)),
     [qc.samples]
   );
+
+  // Lazy: projects through the warm query worker only while the Resistance tab is open.
+  const resistanceBundle = useResistanceBundle(run, resistance.settings, {
+    enabled: viewState.tab === "resistance",
+    samples: qc.samples,
+    sampleMeta: run.sampleMeta,
+  });
 
   const rerunSummary = useMemo(() => {
     const rows: SampleQcRow[] = [];
@@ -704,7 +721,7 @@ export function RunDetailView({
     (qc.negTotal === 0 || qc.negClean === qc.negTotal) &&
     (qc.posTotal === 0 || qc.posOk === qc.posTotal);
   const controlsFail = qc.negTotal > 0 && qc.negClean < qc.negTotal;
-  const isTableTab = sub === "samples" || sub === "loci";
+  const isTableTab = sub === "samples" || sub === "loci" || sub === "resistance";
   const completedProgress = useMemo(() => buildCompletedProgressFromRun(run), [run]);
   const issueReasons = useMemo(
     () => reasons.filter((r) => r.severity === "fail" || r.severity === "warn"),
@@ -719,6 +736,12 @@ export function RunDetailView({
   );
   const majorContamNegs = contamNegs.filter((s) => s.lociCalled >= 10 || s.mergedPairs >= 500).length;
   const traceContamNegs = contamNegs.length - majorContamNegs;
+
+  // Resistance toolbar `Export ▾`: Export Studio for now; Ticket 09 adds synced quick exports.
+  const resistanceExportKinds: ResistanceExportKind[] = onRunProjection && hasRichOutputs ? ["studio"] : [];
+  const handleResistanceExport = (kind: ResistanceExportKind) => {
+    if (kind === "studio") setExportModalOpen(true);
+  };
 
   const switchTab = (nextTab: RunSubTab) => {
     patchView(tabSwitchPatch(viewState, nextTab), "push");
@@ -1279,6 +1302,11 @@ export function RunDetailView({
           onClick={() => switchTab("resistance")}
         >
           Resistance
+          {brushedSamples.size > 0 && (
+            <span className="pill brand" style={{ marginLeft: 6, fontSize: 10.5, padding: "0 6px" }}>
+              {brushedSamples.size}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -1588,11 +1616,22 @@ export function RunDetailView({
         <ResistanceTab
           run={run}
           qc={qc}
+          qcProfileName={activeQcProfile.name}
           displayMap={sampleDisplayMap}
+          viewState={viewState}
+          onPatchView={patchView}
+          resistance={resistance}
+          resistanceStore={resistanceStore}
+          resistanceActions={resistanceActions}
+          bundle={resistanceBundle}
           busy={busy}
           reannotating={reannotating}
           onReannotate={() => onReannotate?.()}
           onInspectSample={jumpToSample}
+          onJumpToLocus={jumpToLocus}
+          onViewPools={() => jumpToLociFilter({})}
+          onExport={handleResistanceExport}
+          exportKinds={resistanceExportKinds}
         />
       )}
 

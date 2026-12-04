@@ -1,944 +1,737 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, ShieldAlert, X } from "lucide-react";
-import { usageAnalytics } from "../analytics";
-import { triggerDownload } from "../lib/format";
-import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
-import { readRunOutputText } from "../storage/opfs";
-import type { RunQcSummary, RunRecord } from "../types";
+/**
+ * Resistance workspace shell: Trust & Calling bar, Actionable Alerts strip, toolbar
+ * (view switch, gene chips, search, Group by, View, Calling, Export), the active sub-view in
+ * `.data-region`, and the docked inspector. Sub-views live in `./resistance/*`; analytics in
+ * `lib/resistance/aggregate.ts`; the projected bundle comes from `useResistanceBundle`.
+ */
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ChevronDown, Download, Pin, RefreshCw, Settings2, SlidersHorizontal, X } from "lucide-react";
+import {
+  classifyEmptyState,
+  computeAlerts,
+  computeAllelePrevalence,
+  computeProfilePrevalence,
+  drugGroupRank,
+  panelHasResistanceMarkers,
+  needsMarkerRefresh,
+  resolveCohort,
+  type AlertAction,
+  type ResistanceEmptyState,
+} from "../lib/resistance/aggregate";
+import { parseResSelection } from "../lib/resistance/selection";
+import type { ResistanceBundleState } from "../lib/resistance/useResistanceBundle";
+import {
+  loadResistanceViewPrefs,
+  saveResistanceViewPrefs,
+  type ResistanceViewPrefs,
+} from "../lib/resistance/viewPrefs";
+import {
+  COHORT_SCOPES,
+  MARKER_CATEGORIES,
+  RAW_RESISTANCE_PROFILE_ID,
+  summarizeResistanceSettings,
+  type CohortScope,
+  type MarkerCategory,
+  type MixedConvention,
+  type ResistanceProfileStore,
+  type ResolvedResistance,
+} from "../lib/resistanceProfiles";
+import { getStratifiableFields } from "../lib/sampleAttributes";
+import type { SampleDisplayMap } from "../lib/sampleNames";
+import type { ResistanceView, RunViewState } from "../lib/urlState";
+import type { RunQcSummary, RunRecord, SampleMeta } from "../types";
+import { ResistanceInspector } from "./ResistanceInspectors";
+import { ResistanceProfilePopover, type ResistanceLiveCounts, type ResistanceProfileActions } from "./ResistanceProfilePopover";
+import { HaplotypesView } from "./resistance/HaplotypesView";
+import { MatrixView } from "./resistance/MatrixView";
+import { NovelControlsView } from "./resistance/NovelControlsView";
+import { OverviewView } from "./resistance/OverviewView";
+import type { ResistanceViewProps } from "./resistance/types";
 
-export interface ResistanceSummaryRow {
-  sample: string;
-  gene: string;
-  geneId: string;
-  aaPosition: number;
-  refAa: string;
-  sensitiveAa: string;
-  genotype: string;
-  status: "WT" | "MUT" | "MIXED" | "SYN" | "INDEL" | "FS" | "NO_CALL";
-  aaCounts: string;
-  totalReads: number;
-  noCallReads: number;
-  mutantWsaf: number;
-  nTargets: number;
-  targets: string;
-  concordant: boolean;
-  flags: string;
-}
+/** Toolbar `Export ▾` items. Ticket 09 wires the quick exports. */
+export type ResistanceExportKind = "summary" | "prevalence" | "matrix" | "studio";
 
-export interface NovelVariantSummary {
-  key: string;
-  gene: string;
-  aaPosition: number;
-  refAa: string;
-  aa: string;
-  effect: string;
-  samples: Set<string>;
-  totalReads: number;
-}
-
-export interface PhasedHaplotypeSummary {
-  key: string;
-  gene: string;
-  target: string;
-  positions: string;
-  refMhap: string;
-  mhap: string;
-  effect: string;
-  samples: Set<string>;
-  chimeraSamples: Set<string>;
-  totalReads: number;
-}
-
-interface MarkerPrevalenceRow {
-  key: string;
-  gene: string;
-  geneId: string;
-  aaPosition: number;
-  refAa: string;
-  sensitiveAa: string;
-  genotyped: number;
-  wt: number;
-  mut: number;
-  mixed: number;
-  syn: number;
-  indelOrFs: number;
-  discordant: number;
-  medianDepth: number;
-  topMutants: Array<{ aa: string; count: number }>;
-  rows: ResistanceSummaryRow[];
-}
-
-function parseResistanceSummaryTsv(text: string): ResistanceSummaryRow[] {
-  const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) return [];
-  const hdr = lines[0]!.split("\t");
-  const idx = (k: string) => hdr.indexOf(k);
-  const cSample = idx("sample");
-  const cGene = idx("gene");
-  const cGid = idx("gene_id");
-  const cPos = idx("aa_position");
-  const cRef = idx("ref_aa");
-  const cSens = idx("sensitive_aa");
-  const cGeno = idx("genotype");
-  const cStatus = idx("status");
-  const cCounts = idx("aa_counts");
-  const cReads = idx("total_reads");
-  const cNoCall = idx("no_call_reads");
-  const cWsaf = idx("mutant_wsaf");
-  const cNTargets = idx("n_targets");
-  const cTargets = idx("targets");
-  const cConc = idx("concordant");
-  const cFlags = idx("flags");
-  if (cSample < 0 || cGene < 0 || cPos < 0) return [];
-
-  const out: ResistanceSummaryRow[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const f = lines[i]!.split("\t");
-    if (f.length < 10) continue;
-    out.push({
-      sample: f[cSample] ?? "",
-      gene: f[cGene] ?? "",
-      geneId: f[cGid] ?? "",
-      aaPosition: Number(f[cPos] ?? 0),
-      refAa: f[cRef] ?? "",
-      sensitiveAa: f[cSens] ?? f[cRef] ?? "",
-      genotype: f[cGeno] ?? "",
-      status: (f[cStatus] ?? "NO_CALL") as ResistanceSummaryRow["status"],
-      aaCounts: f[cCounts] ?? ".",
-      totalReads: Number(f[cReads] ?? 0),
-      noCallReads: Number(f[cNoCall] ?? 0),
-      mutantWsaf: Number(f[cWsaf] ?? 0),
-      nTargets: Number(f[cNTargets] ?? 1),
-      targets: f[cTargets] ?? "",
-      concordant: (f[cConc] ?? "true") !== "false",
-      flags: f[cFlags] ?? "",
-    });
-  }
-  return out;
-}
-
-function parseNovelVariantsTsv(text: string, allowedSamples: Set<string>): NovelVariantSummary[] {
-  const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) return [];
-  const hdr = lines[0]!.split("\t");
-  const idx = (k: string) => hdr.indexOf(k);
-  const cSample = idx("sample");
-  const cGene = idx("gene");
-  const cPos = idx("aa_position");
-  const cRef = idx("ref_aa");
-  const cAa = idx("aa");
-  const cEff = idx("effect");
-  const cKnown = idx("known_marker");
-  const cReads = idx("reads");
-  const cStatus = idx("aln_status");
-  const cFlags = idx("flags");
-  if (cSample < 0 || cGene < 0 || cKnown < 0) return [];
-
-  const map = new Map<string, NovelVariantSummary>();
-  for (let i = 1; i < lines.length; i++) {
-    const f = lines[i]!.split("\t");
-    const sample = f[cSample] ?? "";
-    if (!allowedSamples.has(sample)) continue;
-    if ((f[cKnown] ?? "true") !== "false") continue;
-    if ((f[cStatus] ?? "ok") !== "ok") continue;
-    const flags = f[cFlags] ?? "";
-    if (flags.includes("chimera") || flags.includes("cross_talk")) continue;
-    const eff = f[cEff] ?? "";
-    if (eff !== "nonsyn" && eff !== "stop" && eff !== "codon_indel" && eff !== "frameshift") continue;
-    const gene = f[cGene] ?? "";
-    const pos = Number(f[cPos] ?? 0);
-    const refAa = f[cRef] ?? "";
-    const aa = f[cAa] ?? "";
-    const reads = Number(f[cReads] ?? 0);
-    const key = `${gene}:${pos}:${refAa}>${aa}:${eff}`;
-    let cur = map.get(key);
-    if (!cur) {
-      cur = { key, gene, aaPosition: pos, refAa, aa, effect: eff, samples: new Set(), totalReads: 0 };
-      map.set(key, cur);
-    }
-    cur.samples.add(sample);
-    cur.totalReads += reads;
-  }
-  return [...map.values()].sort(
-    (a, b) => b.samples.size - a.samples.size || b.totalReads - a.totalReads || a.gene.localeCompare(b.gene)
-  );
-}
-
-function parsePhasedHaplotypesTsv(text: string, allowedSamples: Set<string>): PhasedHaplotypeSummary[] {
-  const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) return [];
-  const hdr = lines[0]!.split("\t");
-  const idx = (k: string) => hdr.indexOf(k);
-  const cSample = idx("sample");
-  const cGene = idx("gene");
-  const cTarget = idx("target");
-  const cPos = idx("positions");
-  const cRef = idx("ref_mhap");
-  const cMhap = idx("mhap");
-  const cEff = idx("effect");
-  const cReads = idx("reads");
-  const cStatus = idx("aln_status");
-  const cFlags = idx("flags");
-  if (cSample < 0 || cGene < 0 || cPos < 0) return [];
-
-  const map = new Map<string, PhasedHaplotypeSummary>();
-  for (let i = 1; i < lines.length; i++) {
-    const f = lines[i]!.split("\t");
-    const sample = f[cSample] ?? "";
-    if (!allowedSamples.has(sample)) continue;
-    if ((f[cStatus] ?? "ok") !== "ok") continue;
-    const positions = f[cPos] ?? "";
-    if (!positions.includes("/")) continue; // Only multi-codon phased haplotypes
-    const flags = f[cFlags] ?? "";
-    if (flags.includes("cross_talk")) continue;
-    const isChimera = flags.includes("chimera");
-    const gene = f[cGene] ?? "";
-    const target = f[cTarget] ?? "";
-    const refMhap = f[cRef] ?? "";
-    const mhap = f[cMhap] ?? "";
-    const eff = f[cEff] ?? "";
-    const reads = Number(f[cReads] ?? 0);
-    const key = `${gene}|${target}|${positions}|${mhap}`;
-    let cur = map.get(key);
-    if (!cur) {
-      cur = {
-        key,
-        gene,
-        target,
-        positions,
-        refMhap,
-        mhap,
-        effect: eff,
-        samples: new Set(),
-        chimeraSamples: new Set(),
-        totalReads: 0,
-      };
-      map.set(key, cur);
-    }
-    cur.samples.add(sample);
-    if (isChimera) cur.chimeraSamples.add(sample);
-    cur.totalReads += reads;
-  }
-  return [...map.values()].sort(
-    (a, b) => a.gene.localeCompare(b.gene) || b.samples.size - a.samples.size || b.totalReads - a.totalReads
-  );
-}
-
-const GENE_ORDER = ["k13", "crt", "mdr1", "dhfr", "dhps", "csp", "mdr2", "atp6", "cytb"];
-function geneRank(g: string): number {
-  const i = GENE_ORDER.indexOf(g.toLowerCase());
-  return i >= 0 ? i : 100;
-}
-
-function medianNum(vals: number[]): number {
-  if (vals.length === 0) return 0;
-  const s = [...vals].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 === 0 ? Math.round((s[m - 1]! + s[m]!) / 2) : s[m]!;
-}
-
-interface ResistanceTabProps {
+export interface ResistanceTabProps {
   run: RunRecord;
+  /** QC under the active QC profile (`reapplyQcThresholds`). */
   qc: RunQcSummary;
+  qcProfileName: string;
   displayMap: SampleDisplayMap;
+  viewState: RunViewState;
+  onPatchView: (patch: Partial<RunViewState>, mode?: "push" | "replace" | "none") => void;
+  resistance: ResolvedResistance;
+  resistanceStore: ResistanceProfileStore;
+  resistanceActions: ResistanceProfileActions;
+  bundle: ResistanceBundleState;
   busy: boolean;
   reannotating: boolean;
   onReannotate: () => void;
   onInspectSample: (sample: string) => void;
+  onJumpToLocus: (target: string) => void;
+  onViewPools: () => void;
+  /** Export menu handler; items without a handler are disabled. */
+  onExport?: (kind: ResistanceExportKind) => void;
+  exportKinds?: readonly ResistanceExportKind[];
 }
 
-export function ResistanceTab({
-  run,
-  qc,
-  displayMap,
-  busy,
-  reannotating,
-  onReannotate,
-  onInspectSample,
-}: ResistanceTabProps) {
-  const resEntry = useMemo(
-    () => run.outputs.find((o) => o.fileName === "resistance_summary.tsv"),
-    [run.outputs]
-  );
-  const varEntry = useMemo(
-    () => run.outputs.find((o) => o.fileName === "aa_variants.tsv"),
-    [run.outputs]
-  );
-  const hapEntry = useMemo(
-    () => run.outputs.find((o) => o.fileName === "aa_haplotypes.tsv"),
-    [run.outputs]
-  );
-  const aaCallsEntry = useMemo(
-    () => run.outputs.find((o) => o.fileName === "aa_calls.tsv"),
-    [run.outputs]
-  );
+const VIEWS: Array<[ResistanceView, string]> = [
+  ["overview", "Overview"],
+  ["matrix", "Matrix"],
+  ["haplotypes", "Haplotypes"],
+  ["novel", "Novel & Controls"],
+];
 
-  const hasRichOutputs = useMemo(
-    () => run.outputs.some((o) => o.fileName === "haplotypes.tsv"),
-    [run.outputs]
-  );
+const CONVENTION_SHORT: Record<MixedConvention, string> = {
+  carrier: "Carrier prevalence",
+  pure_only: "Pure-only prevalence",
+  exclude_mixed: "Excl. mixed prevalence",
+};
 
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [resText, setResText] = useState<string | null>(null);
-  const [varText, setVarText] = useState<string | null>(null);
-  const [hapText, setHapText] = useState<string | null>(null);
+const COHORT_SCOPE_LABEL: Record<CohortScope, string> = {
+  passing_clinical: "QC-passing clinical",
+  pass_warn_clinical: "QC pass + warn clinical",
+  all_clinical: "All clinical",
+};
 
-  const [geneFilter, setGeneFilter] = useState<string>("all");
-  const [query, setQuery] = useState("");
-  const [mutantsOnly, setMutantsOnly] = useState(false);
-  const [includeControls, setIncludeControls] = useState(false);
-  const [selectedMarkerKey, setSelectedMarkerKey] = useState<string | null>(null);
-  const [showPhased, setShowPhased] = useState(false);
-  const [showNovel, setShowNovel] = useState(false);
+const EXPORT_ITEMS: Array<[ResistanceExportKind, string]> = [
+  ["summary", "Per-sample summary (TSV)"],
+  ["prevalence", "Prevalence table (TSV)"],
+  ["matrix", "Sample × marker matrix (TSV)"],
+  ["studio", "Open in Export Studio…"],
+];
 
-  useEffect(() => {
-    let cancelled = false;
-    // Clear previous run's state immediately so stale data is never shown while loading or on error.
-    setResText(null);
-    setVarText(null);
-    setHapText(null);
-    setLoadError(null);
-    setSelectedMarkerKey(null);
-    if (!resEntry) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    Promise.all([
-      readRunOutputText(run.id, resEntry.opfsKey),
-      varEntry ? readRunOutputText(run.id, varEntry.opfsKey) : Promise.resolve(""),
-      hapEntry ? readRunOutputText(run.id, hapEntry.opfsKey) : Promise.resolve(""),
-    ])
-      .then(([rt, vt, ht]) => {
-        if (cancelled) return;
-        setResText(rt);
-        setVarText(vt);
-        setHapText(ht);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setLoadError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [run.id, resEntry?.opfsKey, resEntry?.rawBytes, varEntry?.opfsKey, varEntry?.rawBytes, hapEntry?.opfsKey, hapEntry?.rawBytes]);
+const EMPTY_PREFS_VIEW: Record<ResistanceView, Array<[keyof ResistanceViewPrefs["overview"] | keyof ResistanceViewPrefs["matrix"], string]>> = {
+  overview: [
+    ["meanWsaf", "Mean WSAF (naive)"],
+    ["monoclonal", "Monoclonal-only frequency (naive)"],
+    ["medianDepth", "Median depth"],
+    ["noCall", "No-call"],
+    ["uncallable", "Uncallable (indel / FS)"],
+    ["discordant", "Discordant"],
+    ["targets", "Targets"],
+  ],
+  matrix: [
+    ["keyMarkersOnly", "Key markers only"],
+    ["showExcluded", "Show excluded samples"],
+    ["showComposites", "Show composite profiles"],
+  ],
+  haplotypes: [],
+  novel: [],
+};
 
-  const roleBySample = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const s of qc.samples) m.set(s.sample, s.role);
-    return m;
-  }, [qc.samples]);
-
-  const clinicalSampleCount = useMemo(
-    () => qc.samples.filter((s) => s.role === "sample").length,
-    [qc.samples]
-  );
-  const totalCohortCount = includeControls ? qc.samples.length : clinicalSampleCount;
-
-  const allowedSamples = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of qc.samples) {
-      if (includeControls || s.role === "sample") set.add(s.sample);
-    }
-    return set;
-  }, [qc.samples, includeControls]);
-
-  const allRows = useMemo(
-    () => (resText ? parseResistanceSummaryTsv(resText) : []),
-    [resText]
-  );
-
-  const cohortRows = useMemo(
-    () => allRows.filter((r) => allowedSamples.has(r.sample)),
-    [allRows, allowedSamples]
-  );
-
-  const markerRows = useMemo<MarkerPrevalenceRow[]>(() => {
-    const byKey = new Map<string, ResistanceSummaryRow[]>();
-    for (const r of cohortRows) {
-      const k = `${r.gene}:${r.aaPosition}`;
-      const list = byKey.get(k);
-      if (list) list.push(r);
-      else byKey.set(k, [r]);
-    }
-    const out: MarkerPrevalenceRow[] = [];
-    for (const [key, rows] of byKey) {
-      const first = rows[0]!;
-      let wt = 0;
-      let mut = 0;
-      let mixed = 0;
-      let syn = 0;
-      let indelOrFs = 0;
-      let discordant = 0;
-      const depths: number[] = [];
-      const mutCounts = new Map<string, number>();
-
-      for (const r of rows) {
-        if (r.status === "NO_CALL") continue;
-        depths.push(r.totalReads);
-        if (!r.concordant) discordant += 1;
-        if (r.status === "WT") wt += 1;
-        else if (r.status === "SYN") syn += 1;
-        else if (r.status === "MUT") mut += 1;
-        else if (r.status === "MIXED") mixed += 1;
-        else indelOrFs += 1;
-
-        if (r.status === "MUT" || r.status === "MIXED" || r.status === "INDEL" || r.status === "FS") {
-          for (const part of r.aaCounts.split(";")) {
-            const [aa] = part.split(":");
-            if (aa && aa !== r.sensitiveAa) {
-              mutCounts.set(aa, (mutCounts.get(aa) ?? 0) + 1);
-            }
-          }
-        }
-      }
-      const genotyped = wt + mut + mixed + syn + indelOrFs;
-      const topMutants = [...mutCounts.entries()]
-        .map(([aa, count]) => ({ aa, count }))
-        .sort((a, b) => b.count - a.count);
-
-      out.push({
-        key,
-        gene: first.gene,
-        geneId: first.geneId,
-        aaPosition: first.aaPosition,
-        refAa: first.refAa,
-        sensitiveAa: first.sensitiveAa,
-        genotyped,
-        wt,
-        mut,
-        mixed,
-        syn,
-        indelOrFs,
-        discordant,
-        medianDepth: medianNum(depths),
-        topMutants,
-        rows: [...rows].sort((a, b) => b.mutantWsaf - a.mutantWsaf || b.totalReads - a.totalReads),
-      });
-    }
-    return out.sort(
-      (a, b) =>
-        geneRank(a.gene) - geneRank(b.gene) ||
-        a.gene.localeCompare(b.gene) ||
-        a.aaPosition - b.aaPosition
-    );
-  }, [cohortRows]);
-
-  const genes = useMemo(() => {
-    const s = new Set<string>();
-    for (const m of markerRows) s.add(m.gene);
-    return [...s].sort((a, b) => geneRank(a) - geneRank(b) || a.localeCompare(b));
-  }, [markerRows]);
-
-  const visibleMarkers = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return markerRows.filter((m) => {
-      if (geneFilter !== "all" && m.gene !== geneFilter) return false;
-      if (mutantsOnly && m.mut + m.mixed + m.indelOrFs === 0) return false;
-      if (q) {
-        const hay = `${m.gene} ${m.sensitiveAa}${m.aaPosition} ${m.refAa}${m.aaPosition} ${m.topMutants.map((x) => x.aa).join(" ")}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [markerRows, geneFilter, mutantsOnly, query]);
-
-  const novelVariants = useMemo(
-    () => (varText ? parseNovelVariantsTsv(varText, allowedSamples) : []),
-    [varText, allowedSamples]
-  );
-
-  const phasedHaplotypes = useMemo(
-    () => (hapText ? parsePhasedHaplotypesTsv(hapText, allowedSamples) : []),
-    [hapText, allowedSamples]
-  );
-
-  const selectedMarker = useMemo(
-    () => markerRows.find((m) => m.key === selectedMarkerKey) ?? null,
-    [markerRows, selectedMarkerKey]
-  );
-
-  const totals = useMemo(() => {
-    let genotypedCalls = 0;
-    let mutMixedCalls = 0;
-    let discordantCalls = 0;
-    for (const m of markerRows) {
-      genotypedCalls += m.genotyped;
-      mutMixedCalls += m.mut + m.mixed + m.indelOrFs;
-      discordantCalls += m.discordant;
-    }
-    return { genotypedCalls, mutMixedCalls, discordantCalls };
-  }, [markerRows]);
-
-  const handleDownloadOutput = async (entry: { fileName: string; opfsKey: string } | undefined) => {
-    if (!entry) return;
-    const text = await readRunOutputText(run.id, entry.opfsKey);
-    triggerDownload(
-      new Blob([text], { type: "text/tab-separated-values;charset=utf-8" }),
-      `${run.name}_${entry.fileName}`
-    );
-    usageAnalytics.recordExport("resistance-output", "download");
-  };
-
-  if (!resEntry) {
-    if (hasRichOutputs) {
+function EmptyState({ state, props, onAction }: { state: ResistanceEmptyState; props: ResistanceTabProps; onAction: (a: AlertAction | "clear-brush") => void }) {
+  const { run, resistance, reannotating, busy } = props;
+  switch (state.kind) {
+    case "no_markers":
       return (
-        <div className="panel" style={{ padding: 28, display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-start" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <ShieldAlert size={20} style={{ color: "var(--fg-3)" }} />
-            <h3 style={{ margin: 0, fontSize: 16 }}>No Resistance Markers Covered by This Panel</h3>
-          </div>
-          <p style={{ margin: 0, color: "var(--fg-2)", fontSize: 13.5, maxWidth: 640, lineHeight: 1.55 }}>
-            Rich variant annotations (<code>haplotypes.tsv</code> and <code>alleles.tsv</code>) are present for this run,
-            but <strong>{run.panel.label}</strong> does not include any drug-resistance marker loci (for example,
-            diversity-only panels or custom panels without genomic marker coordinates).
-          </p>
+        <div className="card empty-state" role="status">
+          <h3>No drug-resistance markers</h3>
+          <p>{run.panel.label} has no drug-resistance marker loci, so there is nothing to call here.</p>
         </div>
       );
-    }
-    return (
-      <div className="panel" style={{ padding: 28, display: "flex", flexDirection: "column", gap: 12, alignItems: "flex-start" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <ShieldAlert size={20} style={{ color: "var(--brand)" }} />
-          <h3 style={{ margin: 0, fontSize: 16 }}>Drug Resistance &amp; Rich Variant Annotations</h3>
+    case "no_aa_outputs":
+      return (
+        <div className="card empty-state" role="status">
+          <h3>Resistance calls haven't been generated for this run</h3>
+          <p>Annotate the run to translate amplicon calls into amino-acid calls at the curated resistance codons.</p>
+          <button type="button" className="btn primary sm" disabled={busy || reannotating} onClick={props.onReannotate}>
+            <RefreshCw size={12} className={reannotating ? "spin" : ""} /> {reannotating ? "Annotating…" : "Generate AA outputs"}
+          </button>
         </div>
-        <p style={{ margin: 0, color: "var(--fg-2)", fontSize: 13.5, maxWidth: 640, lineHeight: 1.55 }}>
-          This run was annotated before rich variant typing and amino-acid calling were enabled. You can generate{" "}
-          <code>haplotypes.tsv</code>, <code>aa_calls.tsv</code>, <code>resistance_summary.tsv</code>, and novel CDS
-          mutation calls directly from the saved <code>calls.tsv</code> in ~1–2 seconds—no re-demuxing or Pass-2
-          re-calling required.
-        </p>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={busy || reannotating}
-          onClick={onReannotate}
-        >
-          <RefreshCw size={14} className={reannotating ? "spin" : undefined} />
-          {reannotating ? "Annotating haplotypes & codons…" : "Generate Rich Annotations & Resistance Calls"}
-        </button>
-      </div>
-    );
+      );
+    case "no_marker_rows":
+      return (
+        <div className="card empty-state" role="status">
+          <h3>No resistance-marker targets amplified in this run</h3>
+          <p>
+            Panel pools: {run.panel.pools.join(", ") || run.panel.label}. Marker calls need a resistance pool (for example R1.2, R2.1 or M1.1) to
+            amplify; this run produced no reads at any curated codon.
+          </p>
+          <button type="button" className="btn sm" onClick={props.onViewPools}>
+            View pools in Loci ›
+          </button>
+        </div>
+      );
+    case "empty_cohort":
+      return (
+        <div className="card empty-state" role="status">
+          <h3>No samples in the cohort</h3>
+          <p>
+            0 of {state.clinicalTotal} clinical samples are in scope ({COHORT_SCOPE_LABEL[resistance.settings.cohortScope]}) under the "
+            {props.qcProfileName}" QC profile and the "{resistance.profile.name}" calling profile.
+          </p>
+          {resistance.settings.cohortScope !== "all_clinical" && state.clinicalTotal > 0 && (
+            <button type="button" className="btn primary sm" onClick={() => onAction({ kind: "widen-cohort" })}>
+              Widen to All clinical
+            </button>
+          )}
+        </div>
+      );
+    case "empty_brush":
+      return (
+        <div className="card empty-state" role="status">
+          <h3>No brushed samples in the cohort</h3>
+          <p>None of the {state.brushSize} brushed samples are in the cohort.</p>
+          <button type="button" className="btn primary sm" onClick={() => onAction("clear-brush")}>
+            Clear brush
+          </button>
+        </div>
+      );
+    case "error":
+      return (
+        <div className="alert-banner err" role="alert" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span style={{ flex: 1 }}>Resistance projection failed: {state.message}</span>
+          <button type="button" className="btn sm" onClick={props.bundle.retry}>
+            Retry
+          </button>
+        </div>
+      );
+    case "no_matches":
+      return null;
   }
+}
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {loadError && (
-        <div className="alert-banner warn" role="alert">
-          <AlertTriangle size={14} />
-          <span>Failed to read resistance outputs from OPFS: {loadError}</span>
-        </div>
-      )}
-      {/* Quiet 4-card KPI strip */}
-      <div className="kpi-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))" }}>
-        <div className="kpi">
-          <div className="kpi-label">Markers Covered</div>
-          <div className="kpi-val">{markerRows.length}</div>
-          <div className="kpi-sub">{genes.length} resistance genes</div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">Genotyped Calls</div>
-          <div className="kpi-val">{totals.genotypedCalls.toLocaleString()}</div>
-          <div className="kpi-sub">
-            across {totalCohortCount} {includeControls ? "total samples" : "clinical samples"}
-          </div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">Mutant / Mixed</div>
-          <div className="kpi-val">{totals.mutMixedCalls.toLocaleString()}</div>
-          <div className="kpi-sub">
-            {totals.discordantCalls > 0
-              ? `${totals.discordantCalls} multi-amplicon discordant`
-              : "All multi-target calls concordant"}
-          </div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">Novel CDS Variants</div>
-          <div className="kpi-val">{novelVariants.length}</div>
-          <div className="kpi-sub">nonsyn / stop / indel outside curated list</div>
-        </div>
-      </div>
+export function ResistanceTab(props: ResistanceTabProps) {
+  const { run, qc, viewState, onPatchView, resistance, resistanceStore, resistanceActions, bundle, displayMap } = props;
+  const settings = resistance.settings;
+  const [popover, setPopover] = useState<null | { at: "chip" | "toolbar" | "cohort" }>(null);
+  const [menu, setMenu] = useState<null | "view" | "export">(null);
+  const [alertsExpanded, setAlertsExpanded] = useState(false);
+  const [discordantOnly, setDiscordantOnly] = useState(false);
+  const [refreshDismissed, setRefreshDismissed] = useState(false);
+  const [prefs, setPrefs] = useState<ResistanceViewPrefs>(loadResistanceViewPrefs);
+  const [visibleSelections, setVisibleSelections] = useState<readonly string[]>([]);
 
-      {/* Filter & Export toolbar */}
-      <div className="panel" style={{ padding: "10px 14px", display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", justifyContent: "space-between" }}>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+  useEffect(() => saveResistanceViewPrefs(prefs), [prefs]);
+
+  const brushed = useMemo(() => new Set(viewState.brushedSamples), [viewState.brushedSamples]);
+  const cohort = useMemo(
+    () => resolveCohort({ samples: qc.samples, scope: settings.cohortScope, brushed }),
+    [qc.samples, settings.cohortScope, brushed]
+  );
+  const cohortCounts = useMemo(() => {
+    const out = {} as Record<CohortScope, number>;
+    for (const scope of COHORT_SCOPES) out[scope] = resolveCohort({ samples: qc.samples, scope }).scoped.size;
+    return out;
+  }, [qc.samples]);
+
+  const allCalls = bundle.calls;
+  const categorySet = useMemo(() => new Set<string>(settings.categories), [settings.categories]);
+  const calls = useMemo(() => allCalls.filter((c) => categorySet.has(c.category)), [allCalls, categorySet]);
+  const prevalence = useMemo(
+    () => computeAllelePrevalence(allCalls, { cohort: cohort.samples, convention: settings.mixedConvention, categories: settings.categories }),
+    [allCalls, cohort.samples, settings.mixedConvention, settings.categories]
+  );
+  const profilePrevalence = useMemo(
+    () => computeProfilePrevalence(bundle.bundle?.sample_profiles ?? [], cohort.samples, settings.profileDenominator),
+    [bundle.bundle, cohort.samples, settings.profileDenominator]
+  );
+  const alerts = useMemo(
+    () =>
+      bundle.bundle
+        ? computeAlerts({
+            calls,
+            prevalence,
+            cohort: cohort.samples,
+            controlValidations: bundle.bundle.control_validations,
+            negativeLeaks: bundle.bundle.negative_control_leaks,
+          })
+        : [],
+    [bundle.bundle, calls, prevalence, cohort.samples]
+  );
+
+  const liveCounts: ResistanceLiveCounts = useMemo(() => {
+    const perCat = new Map<string, Set<string>>();
+    for (const c of allCalls) {
+      const set = perCat.get(c.category) ?? new Set<string>();
+      set.add(`${c.gene}:${c.aa_position}`);
+      perCat.set(c.category, set);
+    }
+    const categories = {} as Record<MarkerCategory, number>;
+    for (const cat of MARKER_CATEGORIES) categories[cat] = perCat.get(cat)?.size ?? 0;
+    return { cohort: cohortCounts, categories };
+  }, [allCalls, cohortCounts]);
+
+  const genes = useMemo(() => {
+    const rank = new Map<string, number>();
+    for (const c of calls) {
+      const r = drugGroupRank(c.group);
+      if (!rank.has(c.gene) || r < rank.get(c.gene)!) rank.set(c.gene, r);
+    }
+    return [...rank.entries()].sort(([a, ra], [b, rb]) => ra - rb || a.localeCompare(b)).map(([g]) => g);
+  }, [calls]);
+
+  const sampleMeta: Readonly<Record<string, SampleMeta | undefined>> = run.sampleMeta;
+  const groupFields = useMemo(
+    () => getStratifiableFields([...cohort.scoped].map((s) => sampleMeta[s] ?? { sample: s })),
+    [cohort.scoped, sampleMeta]
+  );
+  const groupBy = viewState.resGroupBy && groupFields.some((f) => f.id === viewState.resGroupBy) ? viewState.resGroupBy : null;
+
+  const hasAaCalls = run.outputs.some((o) => o.fileName === "aa_calls.tsv");
+  const emptyState = classifyEmptyState({
+    hasAaCalls,
+    panelHasMarkers: panelHasResistanceMarkers(run.panel),
+    status: bundle.status === "unavailable" ? "ready" : bundle.status,
+    error: bundle.error,
+    nCalls: allCalls.length,
+    clinicalTotal: cohort.clinicalTotal,
+    nScoped: cohort.scoped.size,
+    brushSize: cohort.brushSize,
+    nCohort: cohort.samples.size,
+    // State 6 (filters match nothing) is shown inline by each view.
+    nVisible: 1,
+  });
+  const replacesRegion = emptyState !== null && emptyState.state <= 3;
+
+  const parsedSelection = useMemo(() => parseResSelection(viewState.resSelection), [viewState.resSelection]);
+  const onSelect = useCallback((sel: string | null) => onPatchView({ resSelection: sel }, "push"), [onPatchView]);
+  const onBrushSamples = useCallback(
+    (samples: readonly string[], mode: "push" | "none" = "push") => onPatchView({ brushedSamples: [...samples] }, mode),
+    [onPatchView]
+  );
+  const onSwitchView = useCallback((v: ResistanceView) => onPatchView({ resView: v }, "push"), [onPatchView]);
+  const runAction = (a: AlertAction | "clear-brush") => {
+    if (a === "clear-brush") return onBrushSamples([], "push");
+    switch (a.kind) {
+      case "view-controls":
+        return onPatchView({ resView: "novel", resNovelMode: "controls" }, "push");
+      case "view-gene":
+        return onPatchView({ resView: "overview", resGene: a.gene }, "push");
+      case "show-discordant":
+        setDiscordantOnly(true);
+        return onPatchView({ resView: "overview" }, "push");
+      case "view-marker": {
+        const [g, pos] = a.key.split(":");
+        return onPatchView({ resView: "overview", resSelection: `marker:${g}:${pos}` }, "push");
+      }
+      case "widen-cohort":
+        return resistanceActions.change({ scope: "run", runId: run.id }, { cohortScope: "all_clinical" });
+    }
+  };
+
+  // Inspector keyboard navigation: Esc closes, ↑/↓ (k/j) step through visible rows.
+  const selIdx = viewState.resSelection ? visibleSelections.indexOf(viewState.resSelection) : -1;
+  useEffect(() => {
+    if (!viewState.resSelection) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (popover || menu) return;
+      if (e.key === "Escape") onSelect(null);
+      else if ((e.key === "ArrowDown" || e.key === "j") && selIdx >= 0 && selIdx < visibleSelections.length - 1) {
+        e.preventDefault();
+        onPatchView({ resSelection: visibleSelections[selIdx + 1]! }, "replace");
+      } else if ((e.key === "ArrowUp" || e.key === "k") && selIdx > 0) {
+        e.preventDefault();
+        onPatchView({ resSelection: visibleSelections[selIdx - 1]! }, "replace");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [viewState.resSelection, visibleSelections, selIdx, popover, menu, onSelect, onPatchView]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest?.(".res-menu-anchor")) setMenu(null);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [menu]);
+
+  const popoverEl = (at: "chip" | "toolbar" | "cohort", align: "left" | "right") =>
+    popover?.at === at ? (
+      <ResistanceProfilePopover
+        store={resistanceStore}
+        resolved={resistance}
+        runId={run.id}
+        actions={resistanceActions}
+        counts={liveCounts}
+        reprojecting={bundle.reprojecting}
+        projectionMs={bundle.projectionMs}
+        focusSection={at === "cohort" ? "cohort" : null}
+        align={align}
+        onOpenExportStudio={props.onExport ? () => props.onExport!("studio") : undefined}
+        onClose={() => setPopover(null)}
+      />
+    ) : null;
+  const togglePopover = (at: "chip" | "toolbar" | "cohort") => setPopover((p) => (p?.at === at ? null : { at }));
+
+  // ---- Trust bar -----------------------------------------------------------
+  const controls = useMemo(() => {
+    const posSamples = qc.samples.filter((s) => s.role === "pos").map((s) => s.sample);
+    const negSamples = qc.samples.filter((s) => s.role === "neg").map((s) => s.sample);
+    const validations = bundle.bundle?.control_validations ?? [];
+    const badPos = new Set(validations.filter((v) => v.verdict === "mismatch" || v.verdict === "mixed_unexpected").map((v) => v.sample));
+    const leaking = new Set((bundle.bundle?.negative_control_leaks ?? []).map((l) => l.sample));
+    return {
+      posOk: posSamples.filter((s) => !badPos.has(s)).length,
+      posTotal: posSamples.length,
+      negOk: negSamples.filter((s) => !leaking.has(s)).length,
+      negTotal: negSamples.length,
+    };
+  }, [qc.samples, bundle.bundle]);
+  const controlsBad = controls.posOk < controls.posTotal || controls.negOk < controls.negTotal;
+  const profileLabel = `${resistance.profile.name}${resistance.orphaned ? " (deleted · snapshot)" : resistance.modified ? " (modified)" : ""}`;
+  const isRaw = resistance.profile.id === RAW_RESISTANCE_PROFILE_ID;
+  const showTrustBar = !(emptyState && emptyState.state <= 2);
+
+  const trustBar = showTrustBar && (
+    <div className="res-trust-bar" role="region" aria-label="Trust and calling">
+      <div className="res-trust-seg">
+        <span className="res-pop-anchor">
           <button
             type="button"
-            className={`btn sm ${geneFilter === "all" ? "primary" : "ghost"}`}
-            onClick={() => setGeneFilter("all")}
+            className="res-profile-chip"
+            aria-expanded={popover?.at === "chip"}
+            title={`${resistance.profile.description ?? resistance.profile.name}\nFingerprint ${resistance.fingerprint}${
+              resistance.scope === "run" ? "\nPinned to this run" : ""
+            }`}
+            onClick={() => togglePopover("chip")}
           >
-            All ({markerRows.length})
+            {resistance.scope === "run" ? <Pin size={11} aria-label="Pinned to this run" /> : <Settings2 size={11} />}
+            {profileLabel}
+            <ChevronDown size={11} />
           </button>
-          {genes.map((g) => (
-            <button
-              key={g}
-              type="button"
-              className={`btn sm ${geneFilter === g ? "primary" : "ghost"}`}
-              onClick={() => setGeneFilter(g)}
-            >
-              {g}
+          {popoverEl("chip", "left")}
+        </span>
+        {resistance.scope === "run" && <span style={{ fontSize: 11 }}>Pinned to this run</span>}
+      </div>
+      <span className="res-trust-seg summary" title={summarizeResistanceSettings(settings)}>
+        {summarizeResistanceSettings(settings)} <span className="fp">#{resistance.fingerprint}</span>
+      </span>
+      <span className="res-pop-anchor">
+        <button
+          type="button"
+          className="res-trust-seg"
+          title={`Cohort: ${COHORT_SCOPE_LABEL[settings.cohortScope]} under QC profile "${props.qcProfileName}"`}
+          onClick={() => togglePopover("cohort")}
+        >
+          Cohort{" "}
+          <strong>
+            {cohort.scoped.size} / {cohort.clinicalTotal}
+          </strong>{" "}
+          clinical
+          {(cohort.excluded.warn > 0 || cohort.excluded.fail > 0) && (
+            <span style={{ color: "var(--fg-3)" }}>
+              ({[cohort.excluded.warn > 0 ? `${cohort.excluded.warn} warn` : "", cohort.excluded.fail > 0 ? `${cohort.excluded.fail} fail` : ""]
+                .filter(Boolean)
+                .join(", ")}{" "}
+              excluded)
+            </span>
+          )}
+        </button>
+        {popoverEl("cohort", "left")}
+      </span>
+      <span className="res-trust-seg">{CONVENTION_SHORT[settings.mixedConvention]}</span>
+      {(controls.posTotal > 0 || controls.negTotal > 0) && (
+        <button
+          type="button"
+          className={`res-trust-seg ${controlsBad ? "err" : "ok"}`}
+          title="Positive controls vs expected strain genotypes; negative controls checked for resistance-marker reads"
+          onClick={() => runAction({ kind: "view-controls" })}
+        >
+          Controls{" "}
+          {controls.posTotal > 0 && (
+            <span>
+              {controls.posOk === controls.posTotal ? "✓" : "✗"} {controls.posOk}/{controls.posTotal} pos
+            </span>
+          )}
+          {controls.negTotal > 0 && (
+            <span>
+              {controls.negOk === controls.negTotal ? "✓" : "✗"} {controls.negOk}/{controls.negTotal} neg
+            </span>
+          )}
+        </button>
+      )}
+      {cohort.brushSize > 0 && (
+        <span className="res-trust-seg">
+          <span className="pill brand">Scoped to {cohort.brushSize} brushed samples</span>
+          <button type="button" className="btn ghost sm" style={{ padding: 2 }} aria-label="Clear brush" title="Clear brush" onClick={() => onBrushSamples([])}>
+            <X size={12} />
+          </button>
+        </span>
+      )}
+      {isRaw && (
+        <span className="res-trust-seg">
+          <span className="pill warn">Raw profile, not for reporting</span>
+        </span>
+      )}
+      <span className="res-trust-seg" style={{ marginLeft: "auto", color: "var(--fg-3)", fontSize: 11 }} aria-live="polite">
+        {bundle.reprojecting ? "Re-projecting…" : bundle.projectionMs !== null ? `${Math.round(bundle.projectionMs)} ms` : bundle.status === "loading" ? "Projecting…" : ""}
+      </span>
+    </div>
+  );
+
+  // ---- Alerts strip ---------------------------------------------------------
+  const shownAlerts = alertsExpanded ? alerts : alerts.slice(0, 3);
+  const alertsStrip = !emptyState && bundle.status === "ready" && alerts.length > 0 && (
+    <div className="res-alerts" role="region" aria-label="Alerts">
+      {shownAlerts.map((a) => (
+        <div key={a.id} className="res-alert">
+          <span className={`reason-dot ${a.tone === "qc-err" ? "fail" : a.tone === "qc-warn" ? "warn" : a.tone}`} aria-hidden="true" />
+          <span className="msg">{a.message}</span>
+          <button type="button" className="btn sm" onClick={() => runAction(a.action)}>
+            {a.actionLabel}
+          </button>
+        </div>
+      ))}
+      {alerts.length > 3 && (
+        <button type="button" className="res-alert-more" onClick={() => setAlertsExpanded((x) => !x)}>
+          {alertsExpanded ? "Show fewer" : `+${alerts.length - 3} more`}
+        </button>
+      )}
+    </div>
+  );
+
+  const refreshBanner = !refreshDismissed && bundle.status === "ready" && allCalls.length > 0 && needsMarkerRefresh(bundle.markersSchemaVersion) && (
+    <div className="res-refresh-banner" role="status">
+      <span className="msg">
+        This run was annotated before the curated marker update. Refresh to add crt piperaquine codons, coronin, ubp1, arps10 128 and full
+        synonymous-call detection.
+      </span>
+      <button type="button" className="btn sm" disabled={props.busy || props.reannotating} onClick={props.onReannotate}>
+        <RefreshCw size={12} /> {props.reannotating ? "Refreshing…" : "Refresh"}
+      </button>
+      <button type="button" className="btn ghost sm" style={{ padding: 3 }} aria-label="Dismiss" onClick={() => setRefreshDismissed(true)}>
+        <X size={12} />
+      </button>
+    </div>
+  );
+
+  // ---- Toolbar --------------------------------------------------------------
+  const view = viewState.resView;
+  const viewPrefItems = EMPTY_PREFS_VIEW[view];
+  const toolbar = !replacesRegion && (
+    <div className="table-toolbar">
+      <div className="toolbar-group">
+        <div className="seg" role="group" aria-label="Resistance view">
+          {VIEWS.map(([v, label]) => (
+            <button key={v} type="button" className={view === v ? "active" : ""} aria-pressed={view === v} onClick={() => onSwitchView(v)}>
+              {label}
             </button>
           ))}
         </div>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-          <input
-            type="text"
-            placeholder="Search codon (e.g. K76, C580)…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            style={{ width: 200, padding: "5px 9px", fontSize: 12.5 }}
-          />
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5, color: "var(--fg-2)", cursor: "pointer" }}>
-            <input type="checkbox" checked={mutantsOnly} onChange={(e) => setMutantsOnly(e.target.checked)} />
-            Mutant / mixed only
-          </label>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5, color: "var(--fg-2)", cursor: "pointer" }}>
-            <input type="checkbox" checked={includeControls} onChange={(e) => setIncludeControls(e.target.checked)} />
-            Include controls
-          </label>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => void handleDownloadOutput(resEntry)}
-          >
-            <Download size={13} /> Summary TSV
-          </button>
-          {aaCallsEntry && (
+        {genes.length > 1 && (
+          <div className="pool-chips" role="group" aria-label="Filter by gene">
             <button
               type="button"
-              className="btn ghost sm"
-              onClick={() => void handleDownloadOutput(aaCallsEntry)}
+              className={`pool-chip ${viewState.resGene === "all" ? "active" : ""}`}
+              aria-pressed={viewState.resGene === "all"}
+              onClick={() => onPatchView({ resGene: "all" }, "push")}
             >
-              <Download size={13} /> AA Calls
+              All
             </button>
-          )}
-        </div>
-      </div>
-
-      {/* Main prevalence table + optional marker sample drill-down */}
-      <div style={{ display: "grid", gridTemplateColumns: selectedMarker ? "minmax(0, 1.35fr) minmax(320px, 1fr)" : "1fr", gap: 14, alignItems: "start" }}>
-        <div className="panel" style={{ overflow: "hidden" }}>
-          {loading ? (
-            <div style={{ padding: 24, fontSize: 13, color: "var(--fg-2)" }}>
-              Loading resistance calls from OPFS…
-            </div>
-          ) : visibleMarkers.length === 0 ? (
-            <div style={{ padding: 24, fontSize: 13, color: "var(--fg-3)" }}>
-              No resistance markers match the active filter.
-            </div>
-          ) : (
-            <div style={{ overflowX: "auto" }}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Marker</th>
-                    <th className="num">Genotyped</th>
-                    <th className="num">Med. Depth</th>
-                    <th className="num">WT / Syn</th>
-                    <th className="num">Mutant</th>
-                    <th className="num">Mixed</th>
-                    <th className="num">Non-WT %</th>
-                    <th>Observed Mutations</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleMarkers.map((m) => {
-                    const mutMix = m.mut + m.mixed + m.indelOrFs;
-                    const prevPct = m.genotyped > 0 ? (mutMix / m.genotyped) * 100 : 0;
-                    const covPct = totalCohortCount > 0 ? (m.genotyped / totalCohortCount) * 100 : 0;
-                    const isSelected = selectedMarkerKey === m.key;
-                    return (
-                      <tr
-                        key={m.key}
-                        onClick={() => setSelectedMarkerKey(isSelected ? null : m.key)}
-                        style={{
-                          cursor: "pointer",
-                          background: isSelected ? "var(--brand-soft)" : undefined,
-                        }}
-                      >
-                        <td style={{ fontFamily: "var(--f-mono)", fontWeight: 600 }}>
-                          {m.gene} {m.sensitiveAa}
-                          {m.aaPosition}
-                          {m.refAa !== m.sensitiveAa && (
-                            <span
-                              title={`3D7 reference carries ${m.refAa}${m.aaPosition}; drug-sensitive WT is ${m.sensitiveAa}${m.aaPosition}`}
-                              style={{
-                                marginLeft: 6,
-                                fontSize: 10.5,
-                                fontWeight: 500,
-                                padding: "1px 5px",
-                                borderRadius: 4,
-                                background: "var(--bg-sub)",
-                                color: "var(--fg-2)",
-                              }}
-                            >
-                              3D7={m.refAa}
-                            </span>
-                          )}
-                          {m.discordant > 0 && (
-                            <span
-                              title={`${m.discordant} sample(s) had discordant calls between overlapping amplicons`}
-                              style={{ marginLeft: 6, color: "var(--warn)", verticalAlign: "middle" }}
-                            >
-                              <AlertTriangle size={12} />
-                            </span>
-                          )}
-                        </td>
-                        <td className="num" style={{ color: covPct < 50 ? "var(--warn)" : undefined }}>
-                          {m.genotyped} / {totalCohortCount}
-                        </td>
-                        <td className="num">{m.medianDepth.toLocaleString()}</td>
-                        <td className="num">{m.wt + m.syn}</td>
-                        <td className="num" style={{ fontWeight: m.mut > 0 ? 600 : undefined }}>
-                          {m.mut}
-                        </td>
-                        <td className="num">{m.mixed}</td>
-                        <td className="num" style={{ fontWeight: prevPct > 0 ? 600 : undefined }}>
-                          {m.genotyped > 0 ? `${prevPct.toFixed(1)}%` : "—"}
-                        </td>
-                        <td style={{ fontFamily: "var(--f-mono)", fontSize: 12, color: "var(--fg-2)" }}>
-                          {m.topMutants.length === 0
-                            ? "—"
-                            : m.topMutants
-                                .slice(0, 3)
-                                .map((t) => `${m.sensitiveAa}${m.aaPosition}${t.aa} (${t.count})`)
-                                .join(", ")}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-
-        {/* Selected marker drill-down panel */}
-        {selectedMarker && (
-          <aside className="panel" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10, maxHeight: 620, overflow: "hidden" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <div style={{ fontFamily: "var(--f-mono)", fontWeight: 700, fontSize: 14 }}>
-                  {selectedMarker.gene} {selectedMarker.sensitiveAa}
-                  {selectedMarker.aaPosition}
-                </div>
-                <div style={{ fontSize: 12, color: "var(--fg-2)" }}>
-                  {selectedMarker.genotyped} / {totalCohortCount} genotyped ·{" "}
-                  {selectedMarker.mut} mutant · {selectedMarker.mixed} mixed ·{" "}
-                  {selectedMarker.wt + selectedMarker.syn} WT
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn ghost sm"
-                aria-label="Close marker details"
-                onClick={() => setSelectedMarkerKey(null)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div style={{ overflowY: "auto", flex: 1 }}>
-              <table className="inspector-calls-table">
-                <thead>
-                  <tr>
-                    <th>Sample</th>
-                    <th>Call</th>
-                    <th className="num">WSAF</th>
-                    <th className="num">Reads</th>
-                    <th>Counts</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {selectedMarker.rows.map((r) => {
-                    const label = shortSampleName(displayMap, r.sample);
-                    const role = roleBySample.get(r.sample);
-                    return (
-                      <tr key={`${r.sample}:${r.gene}:${r.aaPosition}`}>
-                        <td>
-                          <button
-                            type="button"
-                            className="inline-link"
-                            style={{ fontFamily: "var(--f-mono)", fontSize: 11.5 }}
-                            onClick={() => onInspectSample(r.sample)}
-                          >
-                            {label}
-                          </button>
-                          {role && role !== "sample" && (
-                            <span style={{ marginLeft: 4, fontSize: 10, color: "var(--fg-3)" }}>({role})</span>
-                          )}
-                          {!r.concordant && (
-                            <span
-                              title={`Discordant across ${r.targets}`}
-                              style={{ marginLeft: 4, color: "var(--warn)", fontSize: 10.5 }}
-                            >
-                              !
-                            </span>
-                          )}
-                          {r.flags.includes("upstream_fs") && (
-                            <span
-                              className="pill warn"
-                              title="Upstream in-exon frameshift detected on one or more contributing haplotypes"
-                              style={{ marginLeft: 4, fontSize: 9.5, padding: "0 4px" }}
-                            >
-                              FS↑
-                            </span>
-                          )}
-                        </td>
-                        <td>
-                          <span
-                            className={`pill ${
-                              r.status === "MUT" || r.status === "FS"
-                                ? "err"
-                                : r.status === "MIXED" || r.status === "INDEL"
-                                  ? "warn"
-                                  : r.status === "NO_CALL"
-                                    ? ""
-                                    : "ok"
-                            }`}
-                            style={{ fontFamily: "var(--f-mono)", fontSize: 11 }}
-                          >
-                            {r.genotype}
-                          </span>
-                        </td>
-                        <td className="num" style={{ fontFamily: "var(--f-mono)", fontSize: 11.5 }}>
-                          {(r.mutantWsaf * 100).toFixed(0)}%
-                        </td>
-                        <td className="num" style={{ fontFamily: "var(--f-mono)", fontSize: 11.5 }}>
-                          {r.totalReads}
-                        </td>
-                        <td style={{ fontFamily: "var(--f-mono)", fontSize: 11, color: "var(--fg-2)" }}>
-                          {r.aaCounts}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </aside>
+            {genes.map((g) => {
+              const active = viewState.resGene === g;
+              return (
+                <button
+                  key={g}
+                  type="button"
+                  className={`pool-chip ${active ? "active" : ""}`}
+                  aria-pressed={active}
+                  onClick={() => onPatchView({ resGene: active ? "all" : g }, "push")}
+                >
+                  <span className="mono">{g}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <input
+          type="text"
+          aria-label="Search gene, codon, allele or sample"
+          placeholder="Search gene, codon, allele, sample…"
+          value={viewState.resQuery}
+          onChange={(e) => onPatchView({ resQuery: e.target.value }, "replace")}
+          style={{ width: 210, padding: "5px 9px", fontSize: 12.5 }}
+        />
+        {discordantOnly && (
+          <span className="pill warn">
+            Discordant only{" "}
+            <button type="button" className="btn ghost sm" style={{ padding: 0 }} aria-label="Show all markers" onClick={() => setDiscordantOnly(false)}>
+              <X size={11} />
+            </button>
+          </span>
         )}
       </div>
-
-      {/* Collapsible Phased Multi-Codon Haplotypes */}
-      {phasedHaplotypes.length > 0 && (
-        <div className="panel" style={{ padding: "10px 14px" }}>
-          <button
-            type="button"
-            className="inspector-collapse-toggle"
-            style={{ width: "100%", justifyContent: "space-between", fontWeight: 600 }}
-            onClick={() => setShowPhased((v) => !v)}
+      <div className="toolbar-group">
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--fg-2)" }}>
+          Group by
+          <select
+            aria-label="Group by"
+            value={groupBy ?? ""}
+            onChange={(e) => onPatchView({ resGroupBy: e.target.value || null }, "push")}
+            style={{ padding: "4px 6px", fontSize: 12 }}
+            disabled={groupFields.length === 0}
+            title={groupFields.length === 0 ? "No sample-sheet field has 2–30 distinct values in the cohort" : undefined}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              {showPhased ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              Phased Multi-Codon Haplotypes ({phasedHaplotypes.length} distinct within-amplicon haplotypes)
-            </span>
-          </button>
-          {showPhased && (
-            <div style={{ overflowX: "auto", marginTop: 10 }}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Gene</th>
-                    <th>Codons</th>
-                    <th>Ref</th>
-                    <th>Observed Haplotype</th>
-                    <th className="num">Samples</th>
-                    <th className="num">Total Reads</th>
-                    <th>Notes</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {phasedHaplotypes.slice(0, 60).map((h) => (
-                    <tr key={h.key}>
-                      <td style={{ fontFamily: "var(--f-mono)", fontWeight: 600 }}>{h.gene}</td>
-                      <td style={{ fontFamily: "var(--f-mono)", fontSize: 12 }}>{h.positions}</td>
-                      <td style={{ fontFamily: "var(--f-mono)", fontSize: 12, color: "var(--fg-2)" }}>{h.refMhap}</td>
-                      <td style={{ fontFamily: "var(--f-mono)", fontWeight: h.effect === "alt" ? 600 : 400 }}>{h.mhap}</td>
-                      <td className="num">{h.samples.size}</td>
-                      <td className="num">{h.totalReads.toLocaleString()}</td>
-                      <td style={{ fontSize: 12 }}>
-                        {h.chimeraSamples.size > 0 ? (
-                          <span className="pill warn">chimera in {h.chimeraSamples.size}</span>
-                        ) : (
-                          <span style={{ color: "var(--fg-3)" }}>{h.effect}</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Collapsible Novel CDS Mutations */}
-      {novelVariants.length > 0 && (
-        <div className="panel" style={{ padding: "10px 14px" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <button
-              type="button"
-              className="inspector-collapse-toggle"
-              style={{ fontWeight: 600 }}
-              onClick={() => setShowNovel((v) => !v)}
-            >
-              {showNovel ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              <span>
-                Novel CDS Mutations Outside Curated List ({novelVariants.length} distinct nonsyn/stop/indel variants)
-              </span>
+            <option value="">None</option>
+            {groupFields.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.label} ({f.values.length})
+              </option>
+            ))}
+          </select>
+        </label>
+        {viewPrefItems.length > 0 && (
+          <span className="res-pop-anchor res-menu-anchor">
+            <button type="button" className="btn sm" aria-expanded={menu === "view"} onClick={() => setMenu((m) => (m === "view" ? null : "view"))}>
+              <SlidersHorizontal size={12} /> View <ChevronDown size={11} />
             </button>
-            {varEntry && (
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={() => void handleDownloadOutput(varEntry)}
-              >
-                <Download size={12} /> aa_variants.tsv
-              </button>
+            {menu === "view" && (
+              <div className="res-menu" role="menu">
+                {viewPrefItems.map(([key, label]) => {
+                  const section = view === "matrix" ? "matrix" : "overview";
+                  const checked = (prefs[section] as Record<string, boolean>)[key] ?? false;
+                  return (
+                    <label key={key}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => setPrefs((p) => ({ ...p, [section]: { ...p[section], [key]: e.target.checked } }))}
+                      />
+                      {label}
+                    </label>
+                  );
+                })}
+                {view === "overview" && (
+                  <>
+                    <div className="res-menu-sep" />
+                    <label>
+                      <input type="checkbox" checked={viewState.resExpandWt} onChange={(e) => onPatchView({ resExpandWt: e.target.checked }, "replace")} />
+                      Expand all-wild-type codons
+                    </label>
+                  </>
+                )}
+              </div>
             )}
-          </div>
-          {showNovel && (
-            <div style={{ overflowX: "auto", marginTop: 10 }}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Gene</th>
-                    <th>Mutation</th>
-                    <th>Effect</th>
-                    <th className="num">Samples</th>
-                    <th className="num">Total Reads</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {novelVariants.slice(0, 80).map((v) => (
-                    <tr key={v.key}>
-                      <td style={{ fontFamily: "var(--f-mono)", fontWeight: 600 }}>{v.gene}</td>
-                      <td style={{ fontFamily: "var(--f-mono)" }}>
-                        {v.refAa}
-                        {v.aaPosition}
-                        {v.aa}
-                      </td>
-                      <td>
-                        <span className={`pill ${v.effect === "stop" || v.effect === "frameshift" ? "err" : "warn"}`}>
-                          {v.effect}
-                        </span>
-                      </td>
-                      <td className="num">{v.samples.size}</td>
-                      <td className="num">{v.totalReads.toLocaleString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          </span>
+        )}
+        <span className="res-pop-anchor">
+          <button type="button" className="btn sm" aria-expanded={popover?.at === "toolbar"} onClick={() => togglePopover("toolbar")}>
+            <Settings2 size={12} /> Calling
+          </button>
+          {popoverEl("toolbar", "right")}
+        </span>
+        <span className="res-pop-anchor res-menu-anchor">
+          <button type="button" className="btn sm" aria-expanded={menu === "export"} onClick={() => setMenu((m) => (m === "export" ? null : "export"))}>
+            <Download size={12} /> Export <ChevronDown size={11} />
+          </button>
+          {menu === "export" && (
+            <div className="res-menu" role="menu">
+              {EXPORT_ITEMS.map(([kind, label]) => {
+                const enabled = Boolean(props.onExport) && (props.exportKinds ?? []).includes(kind);
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    role="menuitem"
+                    disabled={!enabled}
+                    onClick={() => {
+                      setMenu(null);
+                      props.onExport?.(kind);
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           )}
-        </div>
-      )}
+        </span>
+      </div>
+    </div>
+  );
+
+  // ---- Data region ----------------------------------------------------------
+  let content: ReactNode;
+  if (emptyState) {
+    content = <EmptyState state={emptyState} props={props} onAction={runAction} />;
+  } else if (!bundle.bundle) {
+    content = (
+      <div className="card empty-state" role="status">
+        <p>Projecting resistance calls…</p>
+      </div>
+    );
+  } else {
+    const viewProps: ResistanceViewProps = {
+      run,
+      bundle: bundle.bundle,
+      calls,
+      settings,
+      cohort,
+      prevalence,
+      profilePrevalence,
+      qcSamples: qc.samples,
+      sampleMeta,
+      displayMap,
+      gene: viewState.resGene,
+      query: viewState.resQuery,
+      groupBy,
+      expandWt: viewState.resExpandWt,
+      hapMode: viewState.resHapMode,
+      novelMode: viewState.resNovelMode,
+      discordantOnly,
+      prefs,
+      selection: viewState.resSelection,
+      parsedSelection,
+      onSelect,
+      onPatchView,
+      onBrushSamples,
+      onSwitchView,
+      onVisibleSelectionsChange: setVisibleSelections,
+    };
+    content =
+      view === "matrix" ? (
+        <MatrixView {...viewProps} />
+      ) : view === "haplotypes" ? (
+        <HaplotypesView {...viewProps} />
+      ) : view === "novel" ? (
+        <NovelControlsView {...viewProps} />
+      ) : (
+        <OverviewView {...viewProps} />
+      );
+  }
+
+  return (
+    <div className="table-workspace">
+      {trustBar}
+      {alertsStrip}
+      {refreshBanner}
+      {toolbar}
+      <div className="data-region">
+        <div className="data-left">{content}</div>
+        {parsedSelection && bundle.bundle && !replacesRegion && (
+          <>
+            <div className="inspector-backdrop" onClick={() => onSelect(null)} aria-hidden="true" />
+            <ResistanceInspector
+              run={run}
+              bundle={bundle.bundle}
+              calls={calls}
+              settings={settings}
+              cohort={cohort}
+              prevalence={prevalence}
+              profilePrevalence={profilePrevalence}
+              displayMap={displayMap}
+              selection={parsedSelection}
+              positionLabel={selIdx >= 0 ? `${selIdx + 1} / ${visibleSelections.length}` : undefined}
+              onPrev={selIdx > 0 ? () => onPatchView({ resSelection: visibleSelections[selIdx - 1]! }, "replace") : undefined}
+              onNext={
+                selIdx >= 0 && selIdx < visibleSelections.length - 1
+                  ? () => onPatchView({ resSelection: visibleSelections[selIdx + 1]! }, "replace")
+                  : undefined
+              }
+              onClose={() => onSelect(null)}
+              onSelect={onSelect}
+              onBrushSamples={onBrushSamples}
+              onInspectSample={props.onInspectSample}
+              onJumpToLocus={props.onJumpToLocus}
+            />
+          </>
+        )}
+      </div>
     </div>
   );
 }
