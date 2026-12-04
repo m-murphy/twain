@@ -20,6 +20,8 @@ import {
 } from "../types";
 import { redactUrlForDisplay } from "./remote/presignedLinkStore";
 import { containsSecret } from "./secrets";
+import type { ContainerVerification } from "./remote/fetchPlan";
+import type { SampleTransport } from "./sraTransport";
 
 export const CHECKPOINT_VERSION = 1;
 
@@ -66,6 +68,10 @@ export interface CompletedSample {
   evidenceByteLength: number;
   /** Per-mate verification from the demux reply (input-source provenance). */
   mates?: DemuxMateResult[];
+  /** How the reads arrived (ENA pairs only), so a resumed run's provenance matches an uninterrupted one. */
+  transport?: SampleTransport;
+  /** The `.sra`'s verification, for `aws-odp-sra` samples (which have no `mates`). */
+  container?: ContainerVerification;
 }
 
 export interface CheckpointPriorRef {

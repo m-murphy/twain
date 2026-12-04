@@ -4,6 +4,7 @@
  * IndexedDB.
  */
 import type { DemuxMateResult } from "../engine/worker";
+import type { ContainerVerification } from "../lib/remote/fetchPlan";
 import { redactUrlForDisplay } from "../lib/remote/presignedLinkStore";
 import {
   CHECKPOINT_VERSION,
@@ -23,6 +24,7 @@ import {
   type RunOptions,
   type SampleMeta,
   type SampleRole,
+  type SraBlobChecksum,
 } from "../types";
 import { sanitizeSampleAttributes } from "../lib/sampleAttributes";
 import { normalizeDemuxSummary, normalizeFailedSamples, normalizeSampleSheetSources } from "./recordFormat";
@@ -195,6 +197,44 @@ function normalizeMates(raw: unknown): DemuxMateResult[] | undefined {
   });
 }
 
+const SRA_BLOB_CHECKSUMS: ReadonlySet<unknown> = new Set<SraBlobChecksum>(["none", "crc32", "md5", "mixed"]);
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+/** A stored `.sra` verification with only its declared fields, or `null` when any is mistyped. */
+function normalizeContainer(raw: unknown): ContainerVerification | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>;
+  if (!isCount(c.bytes) || !isCount(c.spots)) return null;
+  if (typeof c.bytesVerified !== "boolean" || typeof c.md5Verified !== "boolean" || typeof c.crcVerified !== "boolean") return null;
+  if (!SRA_BLOB_CHECKSUMS.has(c.blobChecksum)) return null;
+  if (typeof c.schema !== "string" || typeof c.qualityColumn !== "string") return null;
+  if (c.md5 !== undefined && typeof c.md5 !== "string") return null;
+  return {
+    bytes: c.bytes,
+    ...(typeof c.md5 === "string" ? { md5: c.md5 } : {}),
+    bytesVerified: c.bytesVerified,
+    md5Verified: c.md5Verified,
+    crcVerified: c.crcVerified,
+    blobChecksum: c.blobChecksum as SraBlobChecksum,
+    spots: c.spots,
+    schema: c.schema,
+    qualityColumn: c.qualityColumn,
+  };
+}
+
+/**
+ * The transport fields of a completed entry: none (saved before transports), `ena-fastq`, or
+ * `aws-odp-sra` with its container. `null` when malformed: the entry is dropped and the sample runs
+ * again rather than finishing with provenance that can't be trusted.
+ */
+function normalizeTransport(c: Record<string, unknown>): Pick<CompletedSample, "transport" | "container"> | null {
+  if (c.transport === undefined) return c.container === undefined ? {} : null;
+  if (c.transport === "ena-fastq") return c.container === undefined ? { transport: "ena-fastq" } : null;
+  if (c.transport !== "aws-odp-sra") return null;
+  const container = normalizeContainer(c.container);
+  return container ? { transport: "aws-odp-sra", container } : null;
+}
+
 function normalizeCompleted(raw: unknown, samples: ReadonlySet<string>): Record<string, CompletedSample> {
   const out: Record<string, CompletedSample> = {};
   if (!raw || typeof raw !== "object") return out;
@@ -202,11 +242,14 @@ function normalizeCompleted(raw: unknown, samples: ReadonlySet<string>): Record<
     if (!samples.has(sample) || !v || typeof v !== "object") continue;
     const c = v as Record<string, unknown>;
     if (typeof c.evidenceByteLength !== "number" || !Number.isFinite(c.evidenceByteLength)) continue;
+    const transport = normalizeTransport(c);
+    if (!transport) continue;
     const mates = normalizeMates(c.mates);
     out[sample] = {
       demux: { ...normalizeDemuxSummary(c.demux), sample },
       evidenceByteLength: c.evidenceByteLength,
       ...(mates ? { mates } : {}),
+      ...transport,
     };
   }
   return out;

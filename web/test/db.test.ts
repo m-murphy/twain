@@ -497,6 +497,48 @@ describe("run checkpoint normaliser", () => {
     expect(cp.failedSamples).toEqual([{ sample: "S2", error: "boom" }]);
   });
 
+  describe("completed ODP samples", () => {
+    const container = {
+      bytes: 26_608_227, md5: "0123456789abcdef0123456789abcdef", bytesVerified: true, md5Verified: false,
+      crcVerified: false, blobChecksum: "none", spots: 6340, schema: "NCBI:SRA:Illumina:tbl:phred:v2",
+      qualityColumn: "ORIGINAL_QUALITY",
+    };
+    const sra = { spots: 6340, schema: "NCBI:SRA:Illumina:tbl:phred:v2", quality_column: "ORIGINAL_QUALITY", blob_checksum: "none", blobs_verified: 0 };
+    const completedWith = (extra: Record<string, unknown>) =>
+      normalizeRunCheckpoint(
+        base([pairOf(local)], { completed: { S1: { demux: { sample: "S1", evidence_bytes: 100, sra }, evidenceByteLength: 100, ...extra } } })
+      );
+    const s1 = (cp: ReturnType<typeof normalizeRunCheckpoint>) => (cp.job === "new-run" ? cp.completed.S1 : undefined);
+
+    it("keeps the transport, the container verification and the demux sra object", () => {
+      const entry = s1(completedWith({ transport: "aws-odp-sra", container }));
+      expect(entry).toMatchObject({ transport: "aws-odp-sra", container, demux: { sra } });
+      expect(entry).not.toHaveProperty("mates");
+      expect(s1(completedWith({ transport: "ena-fastq" }))).toMatchObject({ transport: "ena-fastq" });
+    });
+
+    it("reads an entry saved before transports (none of the new fields) as before", () => {
+      const entry = s1(completedWith({}));
+      expect(entry).toBeDefined();
+      expect(entry).not.toHaveProperty("transport");
+      expect(entry).not.toHaveProperty("container");
+    });
+
+    it("drops an entry whose transport or container is malformed, so the sample runs again", () => {
+      expect(s1(completedWith({ transport: "ftp" }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "aws-odp-sra", container: { ...container, bytes: "26" } }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "aws-odp-sra", container: { ...container, blobChecksum: "sha1" } }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "aws-odp-sra", container: "x" }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "aws-odp-sra" }))).toBeUndefined();
+      expect(s1(completedWith({ transport: "ena-fastq", container }))).toBeUndefined();
+    });
+
+    it("never keeps a field the container doesn't declare", () => {
+      const entry = s1(completedWith({ transport: "aws-odp-sra", container: { ...container, url: "https://proxy/x?token=1" } }));
+      expect(entry?.container).toEqual(container);
+    });
+  });
+
   it("keeps a credential failure's retryable flag, and reads older failures (no flag) as final", () => {
     const cp = normalizeRunCheckpoint(
       base([pairOf(local)], {
