@@ -60,12 +60,16 @@ jobs:
           cache-dependency-path: |
             web/pnpm-lock.yaml
             web/usage-worker/pnpm-lock.yaml
+            web/sra-odp-proxy/pnpm-lock.yaml
 
       - name: Install web dependencies
         run: pnpm --dir web install --frozen-lockfile
 
       - name: Install usage worker dependencies
         run: pnpm --dir web/usage-worker install --frozen-lockfile
+
+      - name: Install SRA proxy dependencies
+        run: pnpm --dir web/sra-odp-proxy install --frozen-lockfile
 
       - name: Run web tests and typecheck
         run: |
@@ -77,6 +81,11 @@ jobs:
           pnpm --dir web/usage-worker typecheck
           pnpm --dir web/usage-worker test
 
+      - name: Run SRA proxy tests and typecheck
+        run: |
+          pnpm --dir web/sra-odp-proxy typecheck
+          pnpm --dir web/sra-odp-proxy test
+
       - name: Build twain PWA
         run: pnpm --dir web build
         env:
@@ -85,6 +94,8 @@ jobs:
           VITE_GOOGLE_API_KEY: ${{ vars.VITE_GOOGLE_API_KEY }}
           VITE_GOOGLE_PROJECT_NUMBER: ${{ vars.VITE_GOOGLE_PROJECT_NUMBER }}
           VITE_ANALYTICS_URL: ${{ vars.VITE_ANALYTICS_URL }}
+          # AWS Open Data fast path through web/sra-odp-proxy. Leave unset for ENA FASTQ only.
+          VITE_SRA_PROXY_URL: ${{ vars.VITE_SRA_PROXY_URL }}
 
       - name: Deploy usage telemetry worker
         if: github.ref == 'refs/heads/main'
@@ -99,6 +110,20 @@ jobs:
             exit 0
           fi
           pnpm exec wrangler d1 migrations apply twain-usage --remote
+          pnpm exec wrangler deploy
+
+      - name: Deploy SRA proxy
+        if: github.ref == 'refs/heads/main'
+        working-directory: web/sra-odp-proxy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "Cloudflare secrets not configured, skipping SRA proxy deploy."
+            exit 0
+          fi
           pnpm exec wrangler deploy
 
       - name: Configure GitHub Pages
