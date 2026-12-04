@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { groupPairsByRun, splitRunName } from "../src/lib/runGroups";
+import { groupPairsByRun, needsHeaderProbe, splitRunName } from "../src/lib/runGroups";
 import type { EnaRemoteFastq, FastqMeta, MatchedFastqPair } from "../src/types";
 
 function meta(over: Partial<FastqMeta> = {}): FastqMeta {
@@ -110,5 +110,20 @@ describe("groupPairsByRun", () => {
     expect(
       splitRunName(groupPairsByRun([localPair("a")], { a: meta({ sequencing_run: "M01:12:FC1" }) })[0]!, 0, "R")
     ).toBe("M01_12_FC1");
+  });
+
+  it("populates platforms from the archive instrument model when headers were not probed", () => {
+    const groups = groupPairsByRun([enaPair("SRR1", "Illumina MiSeq", "4colour")], {});
+    expect([...groups[0]!.platforms]).toEqual(["Illumina MiSeq"]);
+    expect(groups[0]!.fourColourCount).toBe(1);
+  });
+});
+
+describe("needsHeaderProbe", () => {
+  it("skips probing for ENA pairs that already carry an instrument model or chemistry hint", () => {
+    expect(needsHeaderProbe(enaPair("SRR1", "Illumina MiSeq", "4colour"))).toBe(false);
+    expect(needsHeaderProbe(enaPair("SRR2", "Illumina NextSeq 500"))).toBe(false);
+    expect(needsHeaderProbe(enaPair("SRR3", ""))).toBe(true);
+    expect(needsHeaderProbe(localPair("sample1"))).toBe(true);
   });
 });

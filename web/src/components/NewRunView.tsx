@@ -17,7 +17,7 @@ import {
 import { listSampleSheetProducers } from "../sampleSheet/registry";
 import { SampleSheetPanel } from "./SampleSheetPanel";
 import { detectWorkerHardware } from "../lib/workers";
-import { groupPairsByRun, splitRunName } from "../lib/runGroups";
+import { groupPairsByRun, needsHeaderProbe, splitRunName } from "../lib/runGroups";
 import { createLatestOnly } from "../lib/latestOnly";
 import { createSingleFlight } from "../lib/singleFlight";
 import {
@@ -99,6 +99,7 @@ export function NewRunView({
   const [workersManual, setWorkersManual] = useState(false);
   const [sheetLayers, setSheetLayers] = useState<SampleSheetLayer[]>([]);
   const stagingAbortRef = useRef<AbortController | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
   const probeGateRef = useRef(createLatestOnly());
   const [customAmpFile, setCustomAmpFile] = useState<File | null>(null);
   const [customFastaFile, setCustomFastaFile] = useState<File | null>(null);
@@ -112,7 +113,13 @@ export function NewRunView({
   // Layers keep their raw rows, so restaging re-resolves every layer against the new sample IDs.
   const sheetMerge = useMemo(() => mergeLayers(sheetLayers, stagedSampleIds), [sheetLayers, stagedSampleIds]);
 
-  useEffect(() => () => stagingAbortRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      stagingAbortRef.current?.abort();
+      probeAbortRef.current?.abort();
+    },
+    []
+  );
 
   const eligiblePriorRuns = useMemo(() => runs.filter(canRunBeUsedAsPrior), [runs]);
   const usingPreviousRuns = priorId === "__from_runs__";
@@ -174,11 +181,21 @@ export function NewRunView({
     if (suggestedName && !runNameManual) {
       setRunName(suggestedName);
     }
-    setProbedMeta(null);
-    setProbing(true);
+    probeAbortRef.current?.abort();
     // A newer staging may start before this probe settles: only the latest one updates the view.
     const probe = probeGateRef.current.begin();
-    void probeFastqPairs(res.pairs, effectiveWorkers)
+    const toProbe = res.pairs.filter(needsHeaderProbe);
+    if (toProbe.length === 0) {
+      probeAbortRef.current = null;
+      setProbedMeta({});
+      setProbing(false);
+      return;
+    }
+    const probeAc = new AbortController();
+    probeAbortRef.current = probeAc;
+    setProbedMeta({});
+    setProbing(true);
+    void probeFastqPairs(toProbe, effectiveWorkers, undefined, probeAc.signal)
       .then((metaMap) => {
         if (!probe.isCurrent()) return;
         setProbedMeta(metaMap);
@@ -258,6 +275,10 @@ export function NewRunView({
       setError("Select paired FASTQ files first.");
       return;
     }
+    // Cancel any background header probe so its workers and HTTP connections are freed for demux.
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbing(false);
 
     let panelPayload: MergedPanelPayload;
     try {
@@ -435,7 +456,7 @@ export function NewRunView({
                 : runGroups[0].twoColourCount > 0
                   ? "2-colour (poly-G trim)"
                   : "4-colour"}
-              {runGroups[0].kind !== "unknown" ? ` · ${runGroups[0].label}` : ""}
+              {runGroups[0].kind === "run" ? ` · ${runGroups[0].label}` : ""}
             </span>
           )}
           {match.orphans.length > 0 && (
@@ -813,7 +834,7 @@ export function NewRunView({
         <button
           type="button"
           className="btn primary"
-          disabled={!match || uploadingPrior || buildingPrior || probing || submitting}
+          disabled={!match || uploadingPrior || buildingPrior || submitting}
           onClick={() => void handleSubmit()}
         >
           {buildingPrior

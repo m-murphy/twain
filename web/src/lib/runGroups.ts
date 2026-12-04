@@ -27,6 +27,19 @@ function archiveInstrumentModel(pair: MatchedFastqPair): string | null {
   return model ? model : null;
 }
 
+/**
+ * Whether a staged pair benefits from pre-flight R1 header probing. ENA/SRA archives strip Illumina
+ * flowcell/run headers (`@SRR….1 1/1`) and already provide `instrument_model` + `chemistryHint`
+ * from the Portal API, so skipping 256 KiB Range round-trips to `ftp.sra.ebi.ac.uk` makes staging
+ * instant while still falling back to per-file detection during demux.
+ */
+export function needsHeaderProbe(pair: MatchedFastqPair): boolean {
+  if (isRemoteFastq(pair.r1) && pair.r1.kind === "ena") {
+    return !pair.chemistryHint && !archiveInstrumentModel(pair);
+  }
+  return true;
+}
+
 function groupIdentity(pair: MatchedFastqPair, m: FastqMeta | undefined): Pick<RunGroup, "key" | "kind" | "label"> {
   if (m?.sequencing_run) return { key: m.sequencing_run, kind: "run", label: m.sequencing_run };
   const model = archiveInstrumentModel(pair);
@@ -67,6 +80,10 @@ export function groupPairsByRun(
     }
     g.pairs.push(pair);
     if (m?.platform) g.platforms.add(m.platform);
+    else {
+      const model = archiveInstrumentModel(pair);
+      if (model) g.platforms.add(model);
+    }
     if (demuxesTwoColour(pair, m, chemistry)) g.twoColourCount += 1;
     else g.fourColourCount += 1;
   }

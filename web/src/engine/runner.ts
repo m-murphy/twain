@@ -476,10 +476,13 @@ export function buildDemuxOptionsJson(
 export async function probeFastqPairs(
   pairs: readonly MatchedFastqPair[],
   workerCount = 4,
-  registry: ResolverRegistry = resolverRegistry
+  registry: ResolverRegistry = resolverRegistry,
+  signal?: AbortSignal
 ): Promise<Record<string, FastqMeta>> {
-  if (pairs.length === 0) return {};
+  if (pairs.length === 0 || signal?.aborted) return {};
   const pool = new Pool(Math.min(Math.max(1, workerCount), pairs.length, 4));
+  const onAbort = () => pool.terminate();
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     // Probing is best-effort: a sample whose probe fails (including one whose provider needs the
     // user to re-authorise) is simply left out, and demux re-detects chemistry per file.
@@ -488,6 +491,7 @@ export async function probeFastqPairs(
       concurrency: pool.workers.length,
       registry,
       purpose: "probe",
+      signal,
       pauseOnUserGesture: false,
       isSampleFailure: () => true,
       inputsOf: (pair) => [pair.r1],
@@ -503,7 +507,11 @@ export async function probeFastqPairs(
       },
     });
     return Object.fromEntries(results.flatMap((r) => (r.ok ? [r.value] : [])));
+  } catch (err) {
+    if (signal?.aborted) return {};
+    throw err;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     pool.terminate();
   }
 }
