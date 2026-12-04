@@ -725,6 +725,9 @@ export function RunProgressView({
             <button type="button" role="tab" className="subtab" disabled title="Available when processing completes">
               Loci ({telemetry.targetCount})
             </button>
+            <button type="button" role="tab" className="subtab" disabled title="Available when processing completes">
+              Resistance
+            </button>
             <button type="button" role="tab" aria-selected className="subtab active">
               Processing
             </button>
