@@ -135,12 +135,31 @@ function regionFor(apiBase: string): { regionId: string; webBase: string; apiBas
 /** BaseSpace's OAuth `scope` takes a comma-separated list, so one consent popup can grant all of them. */
 const joinScopes = (scopes: readonly string[]) => scopes.join(",");
 
+/** The most scopes one consent popup may ask for (the auth worker refuses more). */
+export const MAX_SCOPES_PER_CONSENT = 25;
+
+/** Thrown when one consent covered only some projects: another click approves the next batch. */
+export class BaseSpaceMoreProjectsError extends Error {
+  readonly remaining: number;
+  constructor(approved: number, remaining: number) {
+    super(
+      `BaseSpace approved ${approved} project${approved === 1 ? "" : "s"}; ` +
+        `${remaining} more need${remaining === 1 ? "s" : ""} approval (one popup can ask for ${MAX_SCOPES_PER_CONSENT - 1} at a time). ` +
+        "Click Reconnect BaseSpace again to continue."
+    );
+    this.name = "BaseSpaceMoreProjectsError";
+    this.remaining = remaining;
+  }
+}
+
 /**
  * "Reconnect BaseSpace": one consent popup (a click can open only one) that grants everything the
  * descriptors need. With no session in their region it signs in (`browse global`) and approves
  * `read project <id>` for each of their projects together; with one, it approves the projects that
  * have no token yet. The single token is stored for each project it covers. No popup when the tab
- * already holds every token.
+ * already holds every token. A popup asks for at most `MAX_SCOPES_PER_CONSENT` scopes; when more
+ * projects need approval, the tokens granted so far are saved and it rejects with
+ * `BaseSpaceMoreProjectsError` so the next click approves the next batch.
  */
 export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): ReconnectProvider {
   return {
@@ -155,8 +174,9 @@ export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): Reconnec
 
       if (!signedIn) {
         const region = regionFor(apiBase);
+        const batch = projectIds.slice(0, MAX_SCOPES_PER_CONSENT - 1); // one scope is `browse global`
         const auth = await deps.authorize({
-          scope: joinScopes(["browse global", ...projectScopes(projectIds)]),
+          scope: joinScopes(["browse global", ...projectScopes(batch)]),
           webBase: region.webBase,
           apiBase: region.apiBase,
         });
@@ -167,20 +187,23 @@ export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): Reconnec
           apiBase: auth.apiBase,
           browseToken: auth.accessToken,
           user,
-          projectTokens: Object.fromEntries(projectIds.map((id) => [id, auth.accessToken])),
+          projectTokens: Object.fromEntries(batch.map((id) => [id, auth.accessToken])),
           runTokens: {},
         });
+        if (batch.length < projectIds.length) throw new BaseSpaceMoreProjectsError(batch.length, projectIds.length - batch.length);
         return;
       }
 
       const missing = projectIds.filter((id) => !session.projectTokens[id]);
       if (missing.length === 0) return;
-      const auth = await deps.authorize({ scope: joinScopes(projectScopes(missing)), webBase: session.webBase, apiBase: session.apiBase });
+      const batch = missing.slice(0, MAX_SCOPES_PER_CONSENT);
+      const auth = await deps.authorize({ scope: joinScopes(projectScopes(batch)), webBase: session.webBase, apiBase: session.apiBase });
       const latest = deps.loadSession() ?? session;
       deps.saveSession({
         ...latest,
-        projectTokens: { ...latest.projectTokens, ...Object.fromEntries(missing.map((id) => [id, auth.accessToken])) },
+        projectTokens: { ...latest.projectTokens, ...Object.fromEntries(batch.map((id) => [id, auth.accessToken])) },
       });
+      if (batch.length < missing.length) throw new BaseSpaceMoreProjectsError(batch.length, missing.length - batch.length);
     },
   };
 }

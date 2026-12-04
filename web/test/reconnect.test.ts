@@ -199,6 +199,38 @@ describe("BaseSpace reconnect", () => {
     expect(bs.session()!.projectTokens).toEqual({ "7": "t7", "8": "tok:read project 8,read project 9", "9": "tok:read project 8,read project 9" });
   });
 
+  it("splits 30 projects into consents of at most 25 scopes: each click approves the next batch", async () => {
+    const ids = Array.from({ length: 30 }, (_, i) => String(100 + i));
+    const descriptors = ids.map((id) => bsFile(`f${id}`, id));
+    const bs = fakeBaseSpace(null);
+    // Not signed in: browse global + 24 projects, then a clear "click again" error.
+    await expect(bs.provider.reconnect({ descriptors })).rejects.toMatchObject({
+      name: "BaseSpaceMoreProjectsError",
+      remaining: 6,
+      message: expect.stringMatching(/approved 24 projects; 6 more need approval.*again/),
+    });
+    expect(bs.popups).toHaveLength(1);
+    expect(bs.popups[0]!.scope.split(",")).toHaveLength(25);
+    expect(bs.popups[0]!.scope.startsWith("browse global,")).toBe(true);
+    expect(Object.keys(bs.session()!.projectTokens)).toHaveLength(24);
+
+    // The next click (now signed in) asks only for the 6 left, and finishes.
+    await bs.provider.reconnect({ descriptors });
+    expect(bs.popups).toHaveLength(2);
+    expect(bs.popups[1]!.scope.split(",")).toEqual(ids.slice(24).map((id) => `read project ${id}`));
+    expect(Object.keys(bs.session()!.projectTokens).sort()).toEqual(ids);
+    for (const p of bs.popups) expect(p.scope.split(",").length).toBeLessThanOrEqual(25);
+  });
+
+  it("when signed in, asks for at most 25 projects per popup", async () => {
+    const ids = Array.from({ length: 30 }, (_, i) => String(200 + i));
+    const bs = fakeBaseSpace(bsSession());
+    await expect(bs.provider.reconnect({ descriptors: ids.map((id) => bsFile(`f${id}`, id)) })).rejects.toMatchObject({ remaining: 5 });
+    expect(bs.popups[0]!.scope.split(",")).toHaveLength(25);
+    await bs.provider.reconnect({ descriptors: ids.map((id) => bsFile(`f${id}`, id)) });
+    expect(bs.popups[1]!.scope.split(",")).toHaveLength(5);
+  });
+
   it("leaves the session alone when the user closes the consent popup", async () => {
     const bs = fakeBaseSpace(bsSession());
     bs.declineNext();
