@@ -144,9 +144,16 @@ pub struct SampleDemux {
     pub meta: FastqMetadata,
 }
 
+/// Where `twain demux` reads one sample's pairs from.
+pub enum Input {
+    /// Paired FASTQs; the sample name comes from R1's file name.
+    Fastq { r1: PathBuf, r2: PathBuf },
+    /// An unaligned paired-end `.sra`; the sample name defaults to the file name without `.sra`.
+    Sra { path: PathBuf, sample: Option<String> },
+}
+
 pub struct Options {
-    pub r1: PathBuf,
-    pub r2: PathBuf,
+    pub input: Input,
     pub amplicon_info: PathBuf,
     pub reference: Option<PathBuf>,
     /// Write `<sample>.derep.{bin,tsv}` stores here (for `twain call --derep-dir` or DADA2).
@@ -666,15 +673,24 @@ fn process_sample(
     job: &SampleJob,
     cfg: &SampleConfig<'_>,
 ) -> Result<(Option<Vec<LocusEvidence>>, SampleDemux)> {
-    let sample = job.sample.as_str();
-    let mut dereps = ctx.new_dereps();
     let mut source = FastqPairSource::new(
         Reader::open(&job.r1)?,
         Reader::open(&job.r2)?,
         job.r1.display().to_string(),
         job.r2.display().to_string(),
     );
-    let demux = demux_pairs(ctx, cfg.params, &mut source, &mut dereps)?;
+    process_source(ctx, &job.sample, &mut source, cfg)
+}
+
+/// `process_sample` for any pair source.
+fn process_source(
+    ctx: &DemuxContext,
+    sample: &str,
+    source: &mut dyn PairSource,
+    cfg: &SampleConfig<'_>,
+) -> Result<(Option<Vec<LocusEvidence>>, SampleDemux)> {
+    let mut dereps = ctx.new_dereps();
+    let demux = demux_pairs(ctx, cfg.params, source, &mut dereps)?;
 
     let evidence = match cfg.derep_dir {
         None => cfg.emit_evidence.then(|| ctx.evidence(sample, dereps, cfg.params)),
@@ -710,7 +726,8 @@ fn default_run_name_for_manifest(manifest: &Path) -> String {
         .unwrap_or_else(|| "run".into())
 }
 
-/// Source `"fastq_fused"` (Pass 1 ran: `pass1` recorded) or `"fastq_derep"` (no Pass 1).
+/// Source `"fastq_fused"`/`"sra_fused"` (Pass 1 ran: `pass1` recorded) or
+/// `"fastq_derep"`/`"sra_derep"` (no Pass 1).
 fn build_demux_provenance(
     run: &str,
     source: &str,
@@ -718,7 +735,7 @@ fn build_demux_provenance(
     reference: Option<&Path>,
     params: &PreprocessParams,
 ) -> Result<Level1Provenance> {
-    let pass1 = (source == "fastq_fused").then_some(Pass1ParamsProvenance { max_ee: params.max_ee });
+    let pass1 = source.ends_with("_fused").then_some(Pass1ParamsProvenance { max_ee: params.max_ee });
     Ok(Level1Provenance {
         schema_version: PROVENANCE_SCHEMA_VERSION,
         command: "demux".to_string(),
@@ -750,32 +767,39 @@ fn load_context(amplicon_info: &Path, reference: Option<&Path>, params: &Preproc
     DemuxContext::new(call::load_panel(amplicon_info, reference)?, params)
 }
 
+/// The accession-like stem of a `.sra` path: its file name without a trailing `.sra`.
+pub fn sra_stem(path: &Path) -> String {
+    let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    match name.strip_suffix(".sra") {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => name,
+    }
+}
+
 pub fn run(opts: &Options) -> Result<()> {
     check_outputs(opts.level1_dir.as_deref(), opts.derep_dir.as_deref(), &opts.params)?;
-    let sample = sample_id(&opts.r1);
-    validate_sample_id(&sample, &opts.r1.display().to_string())?;
+    let (sample, origin, kind) = match &opts.input {
+        Input::Fastq { r1, .. } => (sample_id(r1), r1.display().to_string(), "fastq"),
+        Input::Sra { path, sample } => {
+            (sample.clone().unwrap_or_else(|| sra_stem(path)), path.display().to_string(), "sra")
+        }
+    };
+    validate_sample_id(&sample, &origin)?;
     #[cfg(feature = "native")]
     let run_name = match &opts.level1_dir {
-        Some(_) => Some(opts.run_name.as_deref().context("--level1-dir with -1/-2 requires --run-name")?),
+        Some(_) => Some(opts.run_name.as_deref().context("--level1-dir requires --run-name with -1/-2 or --sra")?),
         None => None,
     };
     let ctx = load_context(&opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
     if let Some(dir) = &opts.derep_dir {
         fs::create_dir_all(dir)?;
     }
-    let job = SampleJob {
-        sample: sample.clone(),
-        r1: opts.r1.clone(),
-        r2: opts.r2.clone(),
-        #[cfg(not(target_arch = "wasm32"))]
-        fastq_bytes: 0,
-    };
 
     #[cfg(feature = "native")]
     let l1_writer = match (&opts.level1_dir, run_name) {
         (Some(dir), Some(run)) => {
-            let prov =
-                build_demux_provenance(run, "fastq_fused", &opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
+            let source = format!("{kind}_fused");
+            let prov = build_demux_provenance(run, &source, &opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
             Some(crate::level1::Level1Writer::create(dir, run)?.with_provenance(prov))
         }
         _ => None,
@@ -786,7 +810,20 @@ pub fn run(opts: &Options) -> Result<()> {
         emit_evidence: opts.level1_dir.is_some(),
         params: &opts.params,
     };
-    let (ev, demux) = process_sample(&ctx, &job, &cfg).with_context(|| format!("sample {sample}"))?;
+    let (ev, demux) = match &opts.input {
+        Input::Fastq { r1, r2 } => {
+            let job = SampleJob {
+                sample: sample.clone(),
+                r1: r1.clone(),
+                r2: r2.clone(),
+                #[cfg(not(target_arch = "wasm32"))]
+                fastq_bytes: 0,
+            };
+            process_sample(&ctx, &job, &cfg)
+        }
+        Input::Sra { path, .. } => sra_source(path).and_then(|mut src| process_source(&ctx, &sample, &mut *src, &cfg)),
+    }
+    .with_context(|| format!("sample {sample}"))?;
 
     #[cfg(feature = "native")]
     if let (Some(mut w), Some(ev)) = (l1_writer, ev) {
@@ -797,11 +834,25 @@ pub fn run(opts: &Options) -> Result<()> {
     let _ = (ev, demux);
     if let Some(dir) = &opts.derep_dir {
         let run_label = opts.run_name.as_deref().unwrap_or(&sample);
-        let prov =
-            build_demux_provenance(run_label, "fastq_derep", &opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
+        let source = format!("{kind}_derep");
+        let prov = build_demux_provenance(run_label, &source, &opts.amplicon_info, opts.reference.as_deref(), &opts.params)?;
         provenance::write_json(&dir.join(format!("{sample}.provenance.json")), &prov)?;
     }
     Ok(())
+}
+
+/// Opens a `.sra` as a pair source with headers named after its file stem. Errors name the file
+/// and, through `SraError`'s message, the alternative (`fasterq-dump` or ENA FASTQ).
+#[cfg(feature = "native")]
+fn sra_source(path: &Path) -> Result<Box<dyn PairSource>> {
+    let open = || crate::sra::open(crate::sra::SraFile::open(path)?)?.pairs(sra_stem(path));
+    let src = open().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    Ok(Box::new(src))
+}
+
+#[cfg(not(feature = "native"))]
+fn sra_source(_path: &Path) -> Result<Box<dyn PairSource>> {
+    bail!("--sra needs the `native` feature")
 }
 
 /// Multi-sample parallel demux and fused Pass 1 (`FASTQ -> pass1=5 Level-1 Parquet`).
@@ -1363,6 +1414,47 @@ mod tests {
             (*r1, *r2) = (a, b);
             Ok(true)
         }
+    }
+
+    /// `.sra` input (synthetic archive, variable mate lengths so a per-row spot descriptor) gives
+    /// byte-identical evidence and summaries to the same reads as gzip FASTQ with ENA headers.
+    #[test]
+    fn sra_pair_source_matches_gzip_fastq() {
+        use crate::sra::testkit::{BlobStyle, RunSpec, Segment, BIOLOGICAL};
+        let (tsv, mut pairs) = synthetic_pairs();
+        for (n, (a, b)) in pairs.iter_mut().enumerate() {
+            a.head = format!("SRR1.{} {}/1", n + 1, n + 1).into_bytes();
+            b.head = format!("SRR1.{} {}/2", n + 1, n + 1).into_bytes();
+        }
+        let seg = |r: &Record| Segment {
+            bases: r.seq.clone(),
+            quals: r.qual.iter().map(|q| q - 33).collect(),
+            read_type: BIOLOGICAL,
+        };
+        let spec = RunSpec {
+            spots: pairs.iter().map(|(a, b)| vec![seg(a), seg(b)]).collect(),
+            rows_per_blob: 16,
+            per_row_lengths: true,
+            style: BlobStyle { dedup: true, page_map_version: 1 },
+            ..RunSpec::default()
+        };
+        let mut src = crate::sra::open(spec.build()).unwrap().pairs("SRR1").unwrap();
+        let (g1, g2) = (gz(&fastq_text(&pairs, 1)), gz(&fastq_text(&pairs, 2)));
+        let params = PreprocessParams::default();
+        let (fq_ev, fq_sum) = demux_to_evidence(
+            Box::new(std::io::Cursor::new(g1)),
+            Box::new(std::io::Cursor::new(g2)),
+            "S",
+            &tsv,
+            None,
+            &params,
+        )
+        .unwrap();
+        let (sra_ev, sra_sum) = demux_pair_source_to_evidence(&mut src, "S", &tsv, None, &params).unwrap();
+        assert_eq!(sra_sum.demux.stats.input_pairs, 120);
+        assert!(!sra_ev.is_empty());
+        assert_eq!(call::encode_evidence(&fq_ev).unwrap(), call::encode_evidence(&sra_ev).unwrap());
+        assert_eq!(fq_sum, sra_sum);
     }
 
     #[test]

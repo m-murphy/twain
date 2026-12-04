@@ -169,16 +169,30 @@ enum Command {
     },
     /// Demultiplex paired FASTQs by joint primer-pair matching, trim read-through and low-quality
     /// 3' ends, screen phiX, dereplicate, and (with --level1-dir) run Pass 1 straight to Level-1
-    /// Parquet. Accepts one pair (-1/-2) or a TSV manifest (r1, r2[, sample]) processed in parallel.
+    /// Parquet. Accepts one pair (-1/-2), an unaligned paired-end `.sra` (--sra), or a TSV manifest
+    /// (r1, r2[, sample]) processed in parallel.
     Demux {
-        #[arg(short = '1', long, required_unless_present = "manifest", requires = "r2", conflicts_with = "manifest")]
+        #[arg(
+            short = '1',
+            long,
+            required_unless_present_any = ["manifest", "sra"],
+            requires = "r2",
+            conflicts_with_all = ["manifest", "sra"]
+        )]
         r1: Option<PathBuf>,
-        #[arg(short = '2', long, requires = "r1", conflicts_with = "manifest")]
+        #[arg(short = '2', long, requires = "r1", conflicts_with_all = ["manifest", "sra"])]
         r2: Option<PathBuf>,
         /// Tab-separated manifest (`r1_path\tr2_path[\tsample_id]`) for multi-sample parallel
         /// execution with a shared panel and bounded memory.
-        #[arg(long, conflicts_with_all = ["r1", "r2"])]
+        #[arg(long, conflicts_with_all = ["r1", "r2", "sra"])]
         manifest: Option<PathBuf>,
+        /// An unaligned paired-end `.sra` (from `prefetch` or AWS Open Data) instead of -1/-2:
+        /// read directly, no `fasterq-dump` needed. Outputs match -1/-2 on the run's ENA FASTQs.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["r1", "r2", "manifest"])]
+        sra: Option<PathBuf>,
+        /// Sample name for --sra (default: the file name without `.sra`, e.g. SRR33216516).
+        #[arg(long, requires = "sra")]
+        sample: Option<String>,
         /// Amplicon table: target_name, fwd_primer, rev_primer (+ optional chrom, insert_start,
         /// insert_end, 0-based half-open primer-exclusive insert coordinates).
         #[arg(short = 'a', long)]
@@ -189,7 +203,8 @@ enum Command {
         /// Write Level-1 Parquet (fused Pass 1) under this directory.
         #[arg(long)]
         level1_dir: Option<PathBuf>,
-        /// Run name for --level1-dir (required with -1/-2; default: the manifest's parent directory).
+        /// Run name for --level1-dir (required with -1/-2 and --sra; default: the manifest's parent
+        /// directory).
         #[arg(long)]
         run_name: Option<String>,
         /// Also write <sample>.derep.{bin,tsv} stores here (for `twain call --derep-dir` or DADA2).
@@ -916,6 +931,8 @@ fn main() -> Result<()> {
             r1,
             r2,
             manifest,
+            sra,
+            sample,
             amplicon_info,
             reference,
             level1_dir,
@@ -953,8 +970,13 @@ fn main() -> Result<()> {
                 })
             } else {
                 demux::run(&demux::Options {
-                    r1: r1.expect("clap requires -1 unless --manifest is set"),
-                    r2: r2.expect("clap requires -2 with -1"),
+                    input: match sra {
+                        Some(path) => demux::Input::Sra { path, sample },
+                        None => demux::Input::Fastq {
+                            r1: r1.expect("clap requires -1 unless --manifest or --sra is set"),
+                            r2: r2.expect("clap requires -2 with -1"),
+                        },
+                    },
                     amplicon_info,
                     reference,
                     derep_dir,
