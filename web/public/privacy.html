@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#2563eb" />
+    <meta name="description" content="Privacy Policy for twain (twain.eppi.center), a local-first browser PWA for paired-end amplicon haplotype calling." />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Privacy Policy · twain</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --surface: #f8fafc;
+        --fg: #0f172a;
+        --fg-2: #475569;
+        --bd: #e2e8f0;
+        --brand: #2563eb;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1117;
+          --surface: #161a23;
+          --fg: #f1f5f9;
+          --fg-2: #94a3b8;
+          --bd: #262c3a;
+          --brand: #60a5fa;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      main {
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 40px 24px 64px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding-bottom: 20px;
+        margin-bottom: 28px;
+        border-bottom: 1px solid var(--bd);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        color: inherit;
+        text-decoration: none;
+        font-weight: 650;
+        font-size: 16px;
+      }
+      .brand img { width: 24px; height: 24px; }
+      a { color: var(--brand); }
+      h1 { font-size: 26px; line-height: 1.25; margin: 0 0 8px; }
+      h2 { font-size: 18px; line-height: 1.35; margin: 28px 0 10px; }
+      p, ul { margin: 0 0 14px; }
+      ul { padding-left: 22px; }
+      li { margin-bottom: 6px; }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.9em;
+        background: var(--surface);
+        border: 1px solid var(--bd);
+        border-radius: 4px;
+        padding: 1px 5px;
+      }
+      .meta { color: var(--fg-2); font-size: 13.5px; margin-bottom: 24px; }
+      .callout {
+        background: var(--surface);
+        border: 1px solid var(--bd);
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin: 16px 0 20px;
+      }
+      footer {
+        margin-top: 40px;
+        padding-top: 18px;
+        border-top: 1px solid var(--bd);
+        font-size: 13px;
+        color: var(--fg-2);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <a class="brand" href="/">
+          <img src="/favicon.svg" alt="twain" />
+          <span>twain · twain.eppi.center</span>
+        </a>
+        <a href="/">← Back to app</a>
+      </header>
+
+      <h1>Privacy Policy</h1>
+      <p class="meta">Effective date: December 4, 2026 · Applies to <code>https://twain.eppi.center</code></p>
+
+      <div class="callout">
+        <strong>Summary:</strong> <strong>twain</strong> runs amplicon sequencing analysis locally inside your browser
+        using WebAssembly, Web Workers, IndexedDB, and the Origin Private File System (OPFS). Raw sequencing reads
+        (<code>.fastq.gz</code>), called alleles, sample names, plate maps, and laboratory results are never uploaded to
+        any twain server.
+      </div>
+
+      <h2>1. Local-First Processing &amp; Storage</h2>
+      <p>
+        All demultiplexing, haplotype calling, resistance annotation, quality control, and report generation execute on
+        your own device. Run records, checkpoints, custom panels, allele priors, and compact intermediate evidence
+        (<code>.tpe1</code>) are stored exclusively in your browser's local storage (IndexedDB and OPFS) until you delete
+        them inside twain or clear your browser's site data.
+      </p>
+
+      <h2>2. Google Drive &amp; Google Sheets Integration</h2>
+      <p>
+        If you choose to connect a Google account in twain, the app uses browser-only Google Identity Services OAuth 2.0
+        and requests only the following non-sensitive scopes:
+      </p>
+      <ul>
+        <li><code>openid</code>, <code>email</code>, <code>profile</code> — to display which Google account is connected in the current tab.</li>
+        <li><code>https://www.googleapis.com/auth/drive.file</code> — per-file access limited strictly to individual files and folders you explicitly select in Google Picker or that twain creates at your request.</li>
+      </ul>
+      <p><strong>How Google data is used:</strong></p>
+      <ul>
+        <li><strong>FASTQ import:</strong> Streams sequencing files you pick directly from Google Drive into your browser for local analysis.</li>
+        <li><strong>Google Sheets sample sheets &amp; QC write-back:</strong> Reads plate-map, control, and density tables from spreadsheets you select, and writes QC status columns only when you explicitly preview and confirm a write-back.</li>
+        <li><strong>Run export &amp; import:</strong> Uploads run output files (and optional <code>.tpe1</code> evidence) only to a Drive folder you explicitly choose, and imports exported bundles you select.</li>
+      </ul>
+      <p><strong>Storage, retention, and revocation:</strong></p>
+      <ul>
+        <li>All Google API requests travel directly from your browser to Google. twain operates no server that receives, proxies, or stores your Google files or OAuth tokens.</li>
+        <li>Your Google access token and profile are kept only in memory and <code>sessionStorage</code> for the current browser tab—never written to IndexedDB, OPFS, run exports, or provenance files.</li>
+        <li>Clicking <strong>Disconnect</strong> in twain revokes the token and clears the session. Closing the tab clears <code>sessionStorage</code>. You can revoke twain's access at any time in your <a href="https://myaccount.google.com/permissions" rel="noopener noreferrer">Google Account permissions</a>.</li>
+      </ul>
+      <p>
+        <strong>Google API Services User Data Policy:</strong> twain's use and transfer to any other app of information
+        received from Google APIs adheres to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener noreferrer">Google API Services User Data Policy</a>,
+        including the Limited Use requirements. We never sell, share, or use Google user data for advertising,
+        analytics, or training AI/ML models.
+      </p>
+
+      <h2>3. Other Optional Third-Party Data Sources &amp; Destinations</h2>
+      <ul>
+        <li><strong>Illumina BaseSpace:</strong> Requests narrow read-only scopes (<code>browse global</code>, per-project <code>read project</code>, and optional per-run <code>read run</code> for <code>SampleSheet.csv</code>). A minimal Cloudflare Worker performs only the OAuth code-to-token exchange; sequencing files stream directly from BaseSpace/S3 to your browser, and tokens remain in tab <code>sessionStorage</code>.</li>
+        <li><strong>S3-Compatible Storage &amp; Presigned URLs:</strong> Requests travel directly from your browser to your configured bucket or presigned URL. Credentials stay in memory (or opt-in tab <code>sessionStorage</code>) and signed URLs are never persisted to IndexedDB or exports.</li>
+        <li><strong>European Nucleotide Archive (ENA / SRA):</strong> Fetches public metadata and FASTQs directly from EBI over HTTPS with no authentication.</li>
+      </ul>
+
+      <h2>4. Optional Anonymous Usage Counts</h2>
+      <p>
+        Official builds at <code>https://twain.eppi.center</code> may send anonymous, schema-allowlisted usage counts
+        (such as app visits, built-in panel IDs, run outcome status, input source category, and aggregate sample/read
+        counts) to help maintainers prioritize panels and features.
+      </p>
+      <ul>
+        <li><strong>Never collected:</strong> FASTQ data, DNA sequences, allele calls, sample names, run names, filenames, file paths, custom panel definitions, cookies, IP addresses, or credentials.</li>
+        <li><strong>Your controls:</strong> twain honors Global Privacy Control (GPC) and Do Not Track (DNT) automatically. You can inspect exact payloads or turn usage counts off at any time via the shield icon in the sidebar or <strong>Panels &amp; Priors</strong>.</li>
+      </ul>
+
+      <h2>5. Source Code &amp; Contact</h2>
+      <p>
+        twain is open-source software developed by the UCSF EPPIcenter team. You can review the full source code,
+        Content Security Policy, or open a privacy question at
+        <a href="https://github.com/m-murphy/twain" rel="noopener noreferrer">github.com/m-murphy/twain</a>.
+      </p>
+
+      <footer>
+        twain · Local-first Amplicon Calling · <a href="/">https://twain.eppi.center</a>
+      </footer>
+    </main>
+  </body>
+</html>

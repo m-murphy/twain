@@ -8,7 +8,7 @@ import type { VitePWAOptions } from "vite-plugin-pwa";
 export const workboxOptions: NonNullable<VitePWAOptions["workbox"]> = {
   globPatterns: ["**/*.{js,css,html,svg,wasm,json}"],
   globIgnores: ["version.json"],
-  navigateFallbackDenylist: [/^\/version\.json$/],
+  navigateFallbackDenylist: [/^\/version\.json$/, /^\/privacy\.html$/],
   maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
   cleanupOutdatedCaches: true,
 };
