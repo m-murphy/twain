@@ -14,6 +14,7 @@ pub mod pairs;
 pub mod panel;
 pub mod pass2;
 pub mod primers;
+pub mod sra;
 pub mod provenance;
 pub mod pwalign;
 pub mod store;

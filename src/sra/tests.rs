@@ -1,0 +1,554 @@
+//! Reader tests at the public seam (`open` / `meta`), on synthetic archives from `testkit`.
+
+use super::testkit::*;
+use super::*;
+
+fn meta_of(bytes: Vec<u8>) -> Result<SraMeta, SraError> {
+    open(bytes).map(|run| run.meta().clone())
+}
+
+#[test]
+fn paired_static_run_reports_its_meta() {
+    let meta = meta_of(RunSpec::paired(10, 7).build()).unwrap();
+    assert_eq!(
+        meta,
+        SraMeta {
+            layout: ArchiveLayout::Database,
+            schema: "NCBI:SRA:Illumina:tbl:phred:v2#2".into(),
+            spot_count: 10,
+            first_row_id: 1,
+            read_lengths: Some(vec![7, 7]),
+            quality_column: "ORIGINAL_QUALITY".into(),
+            spot_descriptor: SpotDescriptorSource::Static,
+            read_filter: ReadFilterSource::Static,
+            blob_checksum: BlobChecksum::Crc32,
+        }
+    );
+}
+
+
+fn spec_with(f: impl FnOnce(&mut RunSpec)) -> RunSpec {
+    let mut spec = RunSpec::paired(10, 7);
+    f(&mut spec);
+    spec
+}
+
+fn segments(types: &[u8], len: usize) -> Vec<Segment> {
+    types.iter().map(|&t| Segment { bases: vec![b'A'; len], quals: vec![30; len], read_type: t }).collect()
+}
+
+#[test]
+fn bare_table_is_accepted() {
+    let meta = meta_of(spec_with(|s| s.database = false).build()).unwrap();
+    assert_eq!((meta.layout, meta.spot_count), (ArchiveLayout::Table, 10));
+}
+
+#[test]
+fn per_row_spot_descriptor_and_quality_column() {
+    let meta = meta_of(
+        spec_with(|s| {
+            s.per_row_lengths = true;
+            s.quality_column = Some("QUALITY".into());
+            s.checksum = column::Checksum::None;
+            s.static_read_filter = false;
+        })
+        .build(),
+    )
+    .unwrap();
+    assert_eq!(meta.spot_descriptor, SpotDescriptorSource::PerRow);
+    assert_eq!(meta.read_lengths, None);
+    assert_eq!(meta.quality_column, "QUALITY");
+    assert_eq!(meta.read_filter, ReadFilterSource::None);
+    assert_eq!(meta.blob_checksum, BlobChecksum::None);
+}
+
+#[test]
+fn codec_comes_from_schema_expr() {
+    use column::Codec;
+    let run = open(spec_with(|s| s.per_row_lengths = true).build()).unwrap();
+    let codecs: Vec<(&str, Codec)> = run.table.columns().map(|c| (c.name.as_str(), c.codec)).collect();
+    assert_eq!(
+        codecs,
+        [
+            ("READ", Codec::Raw),
+            ("ALTREAD", Codec::Zip),
+            ("ORIGINAL_QUALITY", Codec::Zip),
+            ("READ_LEN", Codec::Raw),
+            ("READ_START", Codec::Raw)
+        ]
+    );
+    let mut ar = RunSpec::paired(4, 4).archive();
+    let expr = "<INSDC:quality:phred>delta_average_zip_encoding#1";
+    replace_column_md(&mut ar, "ORIGINAL_QUALITY", "INSDC:quality:phred", Some(expr));
+    assert_eq!(open(ar.build()).unwrap().table.quality.codec, Codec::DeltaAverageZip);
+    let mut ar = RunSpec::paired(4, 4).archive();
+    replace_column_md(&mut ar, "ORIGINAL_QUALITY", "INSDC:quality:phred", Some("<ascii>zip_encoding#1<0,1>"));
+    assert_eq!(open(ar.build()).unwrap().table.quality.codec, Codec::Zip);
+}
+
+#[test]
+fn original_quality_wins_over_quality() {
+    let mut ar = RunSpec::paired(10, 7).archive();
+    ar.dir("tbl/SEQUENCE/col/QUALITY");
+    assert_eq!(meta_of(ar.build()).unwrap().quality_column, "ORIGINAL_QUALITY");
+}
+
+#[test]
+fn technical_segments_are_not_read_lengths() {
+    let spec = spec_with(|s| {
+        s.spots = (0..6).map(|_| segments(&[TECHNICAL, BIOLOGICAL, TECHNICAL, BIOLOGICAL], 5)).collect();
+        s.spots.iter_mut().for_each(|sp| sp[3].bases.push(b'C'));
+        s.spots.iter_mut().for_each(|sp| sp[3].quals.push(30));
+    });
+    let meta = meta_of(spec.build()).unwrap();
+    assert_eq!(meta.read_lengths, Some(vec![5, 6]));
+}
+
+#[test]
+fn json_shape() {
+    let meta = meta_of(RunSpec::paired(3, 4).build()).unwrap();
+    let json: serde_json::Value = serde_json::to_value(&meta).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "layout": "database",
+            "schema": "NCBI:SRA:Illumina:tbl:phred:v2#2",
+            "spot_count": 3,
+            "first_row_id": 1,
+            "read_lengths": [4, 4],
+            "quality_column": "ORIGINAL_QUALITY",
+            "spot_descriptor": "static",
+            "read_filter": "static",
+            "blob_checksum": "crc32"
+        })
+    );
+}
+
+#[test]
+fn byte_swapped_archive_reads_the_same() {
+    let plain = meta_of(RunSpec::paired(9, 5).build()).unwrap();
+    let swapped = meta_of(RunSpec { swap: true, ..RunSpec::paired(9, 5) }.build()).unwrap();
+    assert_eq!(plain, swapped);
+}
+
+// ---- typed errors ----------------------------------------------------------------------------
+
+fn err_of(bytes: Vec<u8>) -> SraError {
+    open(bytes).expect_err("should not open")
+}
+
+#[test]
+fn not_sra() {
+    for bytes in [Vec::new(), b"NCBI.sr".to_vec(), vec![0u8; 4096], b"\x1f\x8b\x08\x00 gzip, not sra".repeat(4)] {
+        assert_eq!(err_of(bytes).code(), "not-sra");
+    }
+    let mut bad_version = RunSpec::paired(2, 4).build();
+    bad_version[12] = 2;
+    assert!(matches!(err_of(bad_version), SraError::NotSra { detail } if detail.contains("version 2")));
+    let mut bad_order = RunSpec::paired(2, 4).build();
+    bad_order[8] = 0x77;
+    assert_eq!(err_of(bad_order).code(), "not-sra");
+}
+
+#[test]
+fn aligned_by_table_or_cmp_read() {
+    for table in ["PRIMARY_ALIGNMENT", "REFERENCE"] {
+        let e = err_of(spec_with(|s| s.extra_tables = vec![table.into()]).build());
+        assert!(matches!(&e, SraError::AlignedSraNotSupported { detail } if detail.contains(table)), "{e:?}");
+    }
+    let e = err_of(
+        spec_with(|s| {
+            s.omit_columns = vec!["READ".into()];
+            s.extra_columns = vec!["CMP_READ".into()];
+        })
+        .build(),
+    );
+    assert!(matches!(&e, SraError::AlignedSraNotSupported { detail } if detail.contains("CMP_READ")), "{e:?}");
+}
+
+#[test]
+fn unaligned_with_align_schema_name_is_accepted() {
+    // SRR11867614's table schema is `NCBI:align:tbl:seq#1.1`, yet it is unaligned.
+    let meta = meta_of(spec_with(|s| s.schema = "NCBI:align:tbl:seq#1.1".into()).build()).unwrap();
+    assert_eq!(meta.schema, "NCBI:align:tbl:seq#1.1");
+}
+
+#[test]
+fn no_quality_scores() {
+    assert_eq!(err_of(spec_with(|s| s.quality_column = None).build()), SraError::NoQualityScores);
+}
+
+#[test]
+fn single_end() {
+    let one = spec_with(|s| s.spots = (0..5).map(|_| segments(&[BIOLOGICAL], 8)).collect());
+    assert_eq!(err_of(one.build()), SraError::SingleEndOnly);
+    let with_index = spec_with(|s| s.spots = (0..5).map(|_| segments(&[TECHNICAL, BIOLOGICAL], 8)).collect());
+    assert_eq!(err_of(with_index.build()), SraError::SingleEndOnly);
+}
+
+#[test]
+fn three_biological_segments() {
+    let spec = spec_with(|s| s.spots = (0..5).map(|_| segments(&[BIOLOGICAL; 3], 8)).collect());
+    assert!(matches!(err_of(spec.build()), SraError::UnsupportedLayout { detail } if detail.contains("3 biological")));
+}
+
+#[test]
+fn zero_length_static_mate() {
+    let spec = spec_with(|s| {
+        s.spots = (0..5).map(|_| segments(&[BIOLOGICAL, BIOLOGICAL], 8)).collect();
+        s.spots.iter_mut().for_each(|sp| {
+            sp[1].bases.clear();
+            sp[1].quals.clear();
+        });
+    });
+    assert!(matches!(err_of(spec.build()), SraError::UnsupportedLayout { detail } if detail.contains("length 0")));
+}
+
+#[test]
+fn non_2na_read_and_log_odds_quality() {
+    let mut ar = RunSpec::paired(4, 4).archive();
+    replace_column_md(&mut ar, "READ", "INSDC:color:2cs:packed", None);
+    assert_eq!(err_of(ar.build()).code(), "unsupported-layout");
+    let mut ar = RunSpec::paired(4, 4).archive();
+    replace_column_md(&mut ar, "ORIGINAL_QUALITY", "INSDC:quality:log_odds", Some("zip_encoding#1"));
+    assert_eq!(err_of(ar.build()).code(), "unsupported-layout");
+}
+
+#[test]
+fn unknown_codec_names_the_column() {
+    let mut ar = RunSpec::paired(4, 4).archive();
+    replace_column_md(&mut ar, "ORIGINAL_QUALITY", "INSDC:quality:phred", Some("<INSDC:quality:phred>zstd_encoding#1"));
+    assert_eq!(
+        err_of(ar.build()),
+        SraError::UnsupportedCodec {
+            column: "ORIGINAL_QUALITY".into(),
+            codec: "<INSDC:quality:phred>zstd_encoding#1".into()
+        }
+    );
+}
+
+/// Rewrites a column's `md/cur` (and drops its now-stale `md5` file).
+fn replace_column_md(ar: &mut Archive, col: &str, ty: &str, expr: Option<&str>) {
+    let mut schema = MetaNode::new("schema").attr("type", ty);
+    if let Some(e) = expr {
+        schema = schema.attr("expr", e);
+    }
+    let dir = format!("tbl/SEQUENCE/col/{col}");
+    ar.file(&format!("{dir}/md/cur"), MetaNode::new("/").child(schema).to_file(false));
+    ar.files.remove(&format!("{dir}/md5"));
+}
+
+#[test]
+fn error_messages_name_the_alternative() {
+    let all = [
+        SraError::NotSra { detail: "x".into() },
+        SraError::AlignedSraNotSupported { detail: "x".into() },
+        SraError::NoQualityScores,
+        SraError::SingleEndOnly,
+        SraError::UnsupportedLayout { detail: "x".into() },
+        SraError::UnsupportedCodec { column: "c".into(), codec: "z".into() },
+        SraError::Corrupt { column: "c".into(), detail: "x".into() },
+    ];
+    let codes: Vec<&str> = all.iter().map(SraError::code).collect();
+    assert_eq!(
+        codes,
+        ["not-sra", "aligned", "no-quality", "single-end", "unsupported-layout", "unsupported-codec", "corrupt"]
+    );
+    for e in &all[1..] {
+        let msg = e.to_string();
+        assert!(msg.contains("fasterq-dump") || msg.contains("ENA FASTQ"), "{msg}");
+    }
+}
+
+// ---- integrity -------------------------------------------------------------------------------
+
+/// Position of `path`'s contents in a built archive.
+fn file_pos(bytes: &[u8], path: &str) -> (usize, usize) {
+    let kar = kar::Kar::read(bytes).unwrap();
+    let (pos, size) = kar.file(path, bytes.len() as u64).unwrap().unwrap();
+    (pos as usize, size as usize)
+}
+
+fn read_all_blobs<R: ReadAt>(run: &SraRun<R>) -> Result<usize, SraError> {
+    let mut buf = Vec::new();
+    let mut verified = 0;
+    for col in run.table.columns() {
+        for i in 0..col.blobs.len() {
+            verified += col.read_blob(&run.reader, i, &mut buf)? as usize;
+        }
+    }
+    Ok(verified)
+}
+
+#[test]
+fn blob_checksums_verify_and_catch_corruption() {
+    for checksum in [column::Checksum::Crc32, column::Checksum::Md5] {
+        let mut bytes = spec_with(|s| s.checksum = checksum).build();
+        let run = open(bytes.clone()).unwrap();
+        // 10 spots / 4 per blob = 3 blobs in each of READ, ALTREAD, ORIGINAL_QUALITY.
+        assert_eq!(read_all_blobs(&run).unwrap(), 9);
+
+        let (pos, _) = file_pos(&bytes, "tbl/SEQUENCE/col/ORIGINAL_QUALITY/data");
+        bytes[pos + 5] ^= 0x10;
+        let run = open(bytes).expect("index and metadata are intact");
+        let e = read_all_blobs(&run).unwrap_err();
+        assert!(
+            matches!(&e, SraError::Corrupt { column, detail }
+                if column == "ORIGINAL_QUALITY" && detail.contains("mismatch")),
+            "{e:?}"
+        );
+    }
+}
+
+#[test]
+fn unchecksummed_blobs_read_unverified() {
+    let run = open(spec_with(|s| s.checksum = column::Checksum::None).build()).unwrap();
+    assert_eq!(read_all_blobs(&run).unwrap(), 0);
+}
+
+#[test]
+fn corrupt_index_or_metadata_fails_its_md5() {
+    for path in ["tbl/SEQUENCE/col/READ/idx2", "tbl/SEQUENCE/col/READ/idx", "tbl/SEQUENCE/md/cur"] {
+        let mut bytes = RunSpec::paired(10, 7).build();
+        let (pos, size) = file_pos(&bytes, path);
+        bytes[pos + size - 1] ^= 0x01;
+        let e = err_of(bytes);
+        assert!(matches!(&e, SraError::Corrupt { detail, .. } if detail.contains("MD5")), "{path}: {e:?}");
+    }
+}
+
+#[test]
+fn truncated_archive_never_panics_and_is_typed() {
+    let bytes = RunSpec::paired(10, 7).build();
+    for cut in 0..bytes.len() {
+        let e = err_of(bytes[..cut].to_vec());
+        let ok = if cut < 24 { e.code() == "not-sra" } else { e.code() == "corrupt" };
+        assert!(ok, "cut at {cut}: {e:?}");
+    }
+    let (pos, _) = file_pos(&bytes, "tbl/SEQUENCE/col/READ/data");
+    assert!(matches!(err_of(bytes[..pos + 3].to_vec()), SraError::Corrupt { detail, .. } if detail.contains("truncated")));
+}
+
+#[test]
+fn every_single_byte_flip_in_the_toc_and_indexes_is_handled() {
+    // Corruption anywhere in TOC or metadata must be an error or a clean open, never a panic.
+    let bytes = RunSpec::paired(6, 5).build();
+    let toc_end = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    for i in 0..toc_end {
+        let mut b = bytes.clone();
+        b[i] ^= 0xFF;
+        let _ = open(b);
+    }
+}
+
+// ---- column index ----------------------------------------------------------------------------
+
+/// A single column with `n` equal-sized blobs of `rows` rows each.
+fn equal_blobs_column(n: usize, rows: u64) -> ColumnSpec {
+    let mut spec = ColumnSpec::new("U8", Encoding::Raw);
+    spec.first_row = 101;
+    spec.blobs = (0..n).map(|i| (rows, rows_blob(&vec![vec![i as u8; 3]; rows as usize], Encoding::Raw))).collect();
+    spec
+}
+
+fn open_column(spec: &ColumnSpec) -> Result<(Vec<u8>, column::Column), SraError> {
+    let mut ar = Archive::default();
+    for (file, bytes) in spec.files(false) {
+        ar.file(&format!("col/X/{file}"), bytes);
+    }
+    let bytes = ar.build();
+    let kar = kar::Kar::read(&bytes[..])?;
+    let col = column::Column::open(&kar, &bytes[..], "", "X")?;
+    Ok((bytes, col))
+}
+
+#[test]
+fn all_idx2_block_types_locate_every_blob() {
+    use BlockType::*;
+    for id in [Random, Uniform, Magnitude, Predictable] {
+        for pg in [Random, Uniform, Magnitude, Predictable] {
+            let mut spec = equal_blobs_column(7, 5);
+            spec.blocks = vec![(id, pg, 4), (id, pg, 3)];
+            let (bytes, col) = open_column(&spec).unwrap_or_else(|e| panic!("{id:?}/{pg:?}: {e:?}"));
+            assert_eq!(col.row_range(), (101, 136), "{id:?}/{pg:?}");
+            let mut buf = Vec::new();
+            for (i, (_, payload)) in spec.blobs.iter().enumerate() {
+                let row = 101 + 5 * i as i64 + 2;
+                assert_eq!(col.blob_for_row(row), Some(i));
+                col.read_blob(&bytes[..], i, &mut buf).unwrap();
+                assert_eq!(&buf, payload, "{id:?}/{pg:?} blob {i}");
+            }
+            assert_eq!(col.blob_for_row(100), None);
+            assert_eq!(col.blob_for_row(136), None);
+        }
+    }
+}
+
+#[test]
+fn idx0_blobs_are_indexed() {
+    let mut spec = equal_blobs_column(3, 2);
+    spec.in_idx0 = true;
+    let (bytes, col) = open_column(&spec).unwrap();
+    assert_eq!(col.row_range(), (101, 107));
+    let mut buf = Vec::new();
+    col.read_blob(&bytes[..], 2, &mut buf).unwrap();
+    assert_eq!(buf, spec.blobs[2].1);
+}
+
+#[test]
+fn blob_index_gap_is_corrupt() {
+    let mut spec = equal_blobs_column(3, 2);
+    spec.blocks = vec![(BlockType::Random, BlockType::Random, 3)];
+    let mut ar = Archive::default();
+    for (file, mut bytes) in spec.files(false) {
+        if file == "idx2" {
+            // Second blob's start_id (random id section starts at 0): 103 -> 104.
+            bytes[8] = 104;
+        }
+        if file != "md5" {
+            ar.file(&format!("col/X/{file}"), bytes);
+        }
+    }
+    let bytes = ar.build();
+    let kar = kar::Kar::read(&bytes[..]).unwrap();
+    let e = column::Column::open(&kar, &bytes[..], "", "X").unwrap_err();
+    assert!(matches!(&e, SraError::Corrupt { detail, .. } if detail.contains("gap")), "{e:?}");
+}
+
+// ---- bytes read ------------------------------------------------------------------------------
+
+/// Counts the bytes a reader hands out.
+struct Counting<R> {
+    inner: R,
+    read: std::cell::Cell<u64>,
+}
+
+impl<R: ReadAt> ReadAt for Counting<R> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SraError> {
+        self.read.set(self.read.get() + buf.len() as u64);
+        self.inner.read_exact_at(offset, buf)
+    }
+}
+
+#[test]
+fn open_reads_only_toc_metadata_and_indexes() {
+    let bytes = RunSpec { rows_per_blob: 500, ..RunSpec::paired(5000, 150) }.build();
+    let total = bytes.len() as u64;
+    let run = open(Counting { inner: bytes, read: Default::default() }).unwrap();
+    let read = run.reader.read.get();
+    assert!(read * 50 < total, "read {read} of {total} bytes");
+}
+
+// ---- real fixtures (gated) -------------------------------------------------------------------
+
+#[cfg(feature = "native")]
+fn fixture(acc: &str) -> Option<std::path::PathBuf> {
+    let Ok(dir) = std::env::var("TWAIN_SRA_FIXTURE_DIR") else {
+        eprintln!("TWAIN_SRA_FIXTURE_DIR not set; skipping {acc}");
+        return None;
+    };
+    Some(std::path::Path::new(&dir).join(format!("{acc}.sra")))
+}
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn fixture_2025_meta() {
+    let Some(path) = fixture("SRR33216516") else { return };
+    let file = SraFile::open(&path).unwrap();
+    let total = file.len();
+    let run = open(Counting { inner: file, read: Default::default() }).unwrap();
+    assert_eq!(
+        *run.meta(),
+        SraMeta {
+            layout: ArchiveLayout::Database,
+            schema: "NCBI:SRA:Illumina:tbl:phred:v2#2".into(),
+            spot_count: 178_206,
+            first_row_id: 1,
+            read_lengths: Some(vec![151, 151]),
+            quality_column: "ORIGINAL_QUALITY".into(),
+            spot_descriptor: SpotDescriptorSource::Static,
+            read_filter: ReadFilterSource::Static,
+            blob_checksum: BlobChecksum::None,
+        }
+    );
+    let read = run.reader.read.get();
+    assert!(read * 100 < total, "read {read} of {total} bytes");
+    eprintln!("SRR33216516: open read {read} of {total} bytes");
+}
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn fixture_2020_meta_and_crc() {
+    let Some(path) = fixture("SRR11867614") else { return };
+    let file = SraFile::open(&path).unwrap();
+    let total = file.len();
+    let run = open(Counting { inner: file, read: Default::default() }).unwrap();
+    assert_eq!(
+        *run.meta(),
+        SraMeta {
+            layout: ArchiveLayout::Database,
+            schema: "NCBI:align:tbl:seq#1.1".into(),
+            spot_count: 167_608,
+            first_row_id: 1,
+            read_lengths: None,
+            quality_column: "QUALITY".into(),
+            spot_descriptor: SpotDescriptorSource::PerRow,
+            read_filter: ReadFilterSource::Static,
+            blob_checksum: BlobChecksum::Crc32,
+        }
+    );
+    let read = run.reader.read.get();
+    assert!(read * 100 < total, "read {read} of {total} bytes");
+    eprintln!("SRR11867614: open read {read} of {total} bytes");
+    // Every blob of the needed columns verifies (notes: all 2,975 CRC'd blobs of the run do).
+    let verified = read_all_blobs(&run).unwrap();
+    assert_eq!(verified, 496 + 495 + 496 + 496 + 496);
+}
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn fixture_blob_counts_and_crc_vector() {
+    let Some(path) = fixture("SRR11867614") else { return };
+    let run = open(SraFile::open(&path).unwrap()).unwrap();
+    let SpotField::PerRow(read_len) = &run.table.read_len else { panic!("READ_LEN should be per-row") };
+    // notes/ncbi-vdb-format.md §5.1: READ_LEN blob 0 = rows 1..332, 537 bytes, CRC 0x267119F4.
+    assert_eq!((read_len.blobs[0].start_id, read_len.blobs[0].rows, read_len.blobs[0].size), (1, 332, 537));
+    let mut buf = Vec::new();
+    assert!(read_len.read_blob(&run.reader, 0, &mut buf).unwrap());
+    assert_eq!(buf.len(), 533);
+    assert_eq!(crc32::crc32(&buf), 0x2671_19F4);
+    assert_eq!(&buf[..4], &[0x80, 0x15, 0x02, 0x00]);
+    assert_eq!(run.table.altread.as_ref().unwrap().blobs.len(), 495);
+}
+
+// ---- committed tiny archives -----------------------------------------------------------------
+
+/// Tiny synthetic archives committed under `tests/data/sra/` for tests outside this crate's unit
+/// tests (the `sra-info` CLI test, WASM contract tests). Regenerate with
+/// `TWAIN_REGEN_SRA_FIXTURES=1 cargo test --lib committed_synthetic_archives`.
+fn committed_archives() -> [(&'static str, Vec<u8>); 2] {
+    let single = RunSpec { spots: (0..3).map(|_| segments(&[BIOLOGICAL], 8)).collect(), ..RunSpec::default() };
+    [("paired.sra", RunSpec::paired(3, 8).build()), ("single_end.sra", single.build())]
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn committed_synthetic_archives() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sra");
+    for (name, bytes) in committed_archives() {
+        let path = dir.join(name);
+        if std::env::var_os("TWAIN_REGEN_SRA_FIXTURES").is_some() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        // Compare what they read as, not bytes, so a DEFLATE implementation change can't break it.
+        let committed = std::fs::read(&path).unwrap();
+        assert_eq!(open(committed).map(|r| r.meta().clone()), open(bytes).map(|r| r.meta().clone()), "{name}");
+    }
+}
