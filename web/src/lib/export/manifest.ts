@@ -156,7 +156,8 @@ export type RunManifestValidation =
   | { ok: true; manifest: RunManifest; errors: [] }
   | { ok: false; errors: string[] };
 
-function isRunManifestShape(x: unknown): x is RunManifest {
+/** The shape of a `twain_run.json` (schema version not checked). */
+export function isRunManifestShape(x: unknown): x is RunManifest {
   if (!x || typeof x !== "object") return false;
   const m = x as Record<string, unknown>;
   return (

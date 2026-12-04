@@ -17,9 +17,18 @@ import { GoogleConnect } from "./GoogleConnect";
 
 export interface DriveImportDialogProps {
   existingRuns: readonly RunRecord[];
-  onImported(run: RunRecord): void;
+  /** `note`: why the run came in read-only although its export had evidence. */
+  onImported(run: RunRecord, note?: string): void;
   onOpenExisting(run: RunRecord): void;
   onClose(): void;
+}
+
+/** The notice for a run imported without the evidence files its export lists. */
+export function missingEvidenceNote(count: number): string {
+  return (
+    `${count} Pass-1 evidence file${count === 1 ? " wasn't" : "s weren't"} readable, so the run was imported read-only ` +
+    "(re-call is off). To re-call it, import again and select every .tpe1 file inside the export's evidence folder."
+  );
 }
 
 /** Long enough for a large evidence download to finish. */
@@ -46,6 +55,17 @@ export function DriveImportDialog({ existingRuns, onImported, onOpenExisting, on
     onClose();
   };
 
+  // Escape closes the dialog (and cancels an import in progress), like the Close button.
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const handleImport = async (mode: Extract<PickMode, "exportFolder" | "exportFiles">) => {
     setErrors([]);
     setProgress(null);
@@ -70,6 +90,9 @@ export function DriveImportDialog({ existingRuns, onImported, onOpenExisting, on
         existingRuns,
         signal: ac.signal,
         onProgress: setProgress,
+        // A shared folder's evidence files may be out of reach (not selected under drive.file):
+        // bring in the compact run read-only rather than nothing.
+        evidenceOptional: true,
         onDuplicate: (existing) =>
           new Promise<DuplicateChoice>((resolve) =>
             setDuplicate({
@@ -81,7 +104,9 @@ export function DriveImportDialog({ existingRuns, onImported, onOpenExisting, on
             })
           ),
       });
-      if (result.kind === "imported") onImported(result.run);
+      if (result.kind === "imported") {
+        onImported(result.run, result.missingEvidence ? missingEvidenceNote(result.missingEvidence.length) : undefined);
+      }
       else if (result.kind === "opened") onOpenExisting(result.run);
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err)) return;
@@ -150,8 +175,9 @@ export function DriveImportDialog({ existingRuns, onImported, onOpenExisting, on
                   </div>
                   <div style={{ color: "var(--fg-2)", lineHeight: 1.5 }}>
                     Pick the <code>&lt;run&gt;_twain_&lt;date&gt;</code> folder. For a folder shared from another account, open it
-                    with “Select files instead…” and select every file, plus the <code>evidence</code> folder if there is one.
-                    Runs exported with Pass-1 evidence can be re-called here.
+                    with “Select files instead…” and select every file; then open its <code>evidence</code> folder and select
+                    every <code>.tpe1</code> file in it too (twain can only read files you select). Runs exported with Pass-1
+                    evidence can be re-called here; without the evidence files the run is imported read-only.
                   </div>
                 </>
               )}

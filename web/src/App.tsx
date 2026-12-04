@@ -1440,15 +1440,17 @@ export function App() {
   );
 
   const handleRunImported = useCallback(
-    async (run: RunRecord) => {
+    async (run: RunRecord, note?: string) => {
       setDriveImportOpen(false);
       const nextRuns = [run, ...runsRef.current];
       setRuns(nextRuns);
       navigateRoute({ kind: "run", runId: run.id });
       notify(
-        run.hasEvidenceCache
-          ? `Imported ${run.name} with Pass-1 evidence — re-call is available`
-          : `Imported ${run.name} (read-only: the export has no Pass-1 evidence)`
+        note
+          ? `Imported ${run.name}. ${note}`
+          : run.hasEvidenceCache
+            ? `Imported ${run.name} with Pass-1 evidence — re-call is available`
+            : `Imported ${run.name} (read-only: the export has no Pass-1 evidence)`
       );
       await refreshStorage(nextRuns);
     },
@@ -1815,7 +1817,7 @@ export function App() {
           {driveImportOpen && (
             <DriveImportDialog
               existingRuns={runs}
-              onImported={(run) => void handleRunImported(run)}
+              onImported={(run, note) => void handleRunImported(run, note)}
               onOpenExisting={handleOpenImportedRun}
               onClose={() => setDriveImportOpen(false)}
             />

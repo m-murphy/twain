@@ -301,3 +301,65 @@ describe("duplicate imports", () => {
     expect(mem.files.size + mem.saved.length).toBe(0);
   });
 });
+
+describe("importing a shared export whose evidence files aren't reachable", () => {
+  it("without evidenceOptional, a missing evidence file still fails the import", async () => {
+    const files = await exportFiles(true);
+    files.delete("evidence/S1.tpe1");
+    const mem = memoryStore();
+    const err = await rejection(importRun(memorySource(files).source, options(mem.store)));
+    expect(err.errors.join("\n")).toMatch(/evidence\/S1\.tpe1/);
+    expect(mem.saved).toEqual([]);
+  });
+
+  it("imports the compact run read-only when the only missing files are evidence, and says which", async () => {
+    const files = await exportFiles(true);
+    files.delete("evidence/S1.tpe1");
+    files.delete("evidence/NTC1.tpe1");
+    const mem = memoryStore();
+    const src = memorySource(files);
+    const res = await importRun(src.source, options(mem.store, { evidenceOptional: true }));
+    expect(res).toMatchObject({ kind: "imported", missingEvidence: ["evidence/S1.tpe1", "evidence/NTC1.tpe1"] });
+    const run = mem.saved[0]!;
+    expect(run.hasEvidenceCache).toBe(false);
+    expect(run.evidenceBytes).toBe(0);
+    expect(recallUnavailableReason(run)).toMatch(/without Pass-1 evidence/);
+    expect(src.reads.some((p) => p.startsWith("evidence/"))).toBe(false);
+  });
+
+  it("keeps the compact run, without any evidence, when an evidence file is listed but can't be downloaded", async () => {
+    const files = await exportFiles(true);
+    const mem = memoryStore();
+    const deletedEvidence: string[] = [];
+    mem.store.deleteRunEvidence = async (runId) => {
+      deletedEvidence.push(runId);
+      for (const key of [...(mem.files.get(runId)?.keys() ?? [])]) if (key.startsWith("evidence/")) mem.files.get(runId)!.delete(key);
+    };
+    const src = memorySource(files);
+    const read = src.source.read;
+    src.source.read = async (path, signal) => {
+      if (path === "evidence/NTC1.tpe1") throw new Error("HTTP 404: File not found");
+      return read(path, signal);
+    };
+    const res = await importRun(src.source, options(mem.store, { evidenceOptional: true }));
+    expect(res).toMatchObject({ kind: "imported", missingEvidence: ["evidence/NTC1.tpe1"] });
+    expect(mem.saved[0]!.hasEvidenceCache).toBe(false);
+    expect(deletedEvidence).toEqual(["run_new"]);
+    expect([...mem.files.get("run_new")!.keys()].some((k) => k.startsWith("evidence/"))).toBe(false);
+  });
+
+  it("still fails when a non-evidence file is missing, even with evidenceOptional", async () => {
+    const files = await exportFiles(true);
+    files.delete("calls.tsv");
+    files.delete("evidence/S1.tpe1");
+    const mem = memoryStore();
+    const err = await rejection(importRun(memorySource(files).source, options(mem.store, { evidenceOptional: true })));
+    expect(err.errors.join("\n")).toMatch(/calls\.tsv/);
+    expect(mem.saved).toEqual([]);
+  });
+
+  it("the dialog's notice says how to get re-call back", async () => {
+    const { missingEvidenceNote } = await import("../src/components/google/DriveImportDialog");
+    expect(missingEvidenceNote(2)).toMatch(/2 Pass-1 evidence files weren't readable.*read-only.*\.tpe1.*evidence folder/);
+  });
+});

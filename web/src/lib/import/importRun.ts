@@ -5,6 +5,7 @@
  * the record last; any failure deletes the new run's files, so a failed import leaves nothing behind.
  */
 import {
+  isRunManifestShape,
   reconstructRunFromManifest,
   RUN_MANIFEST_FILE,
   sha256Hex,
@@ -27,6 +28,8 @@ export interface RunImportSource {
 export interface RunImportStore {
   writeOutput(runId: string, fileName: string, bytes: Uint8Array): Promise<{ compressedBytes: number }>;
   writeEvidence(runId: string, sample: string, bytes: Uint8Array): Promise<void>;
+  /** Drops the run's evidence only (an import that keeps the compact run without it). */
+  deleteRunEvidence?(runId: string): Promise<void>;
   deleteRunFiles(runId: string): Promise<void>;
   saveRun(run: RunRecord): Promise<void>;
 }
@@ -49,10 +52,17 @@ export interface ImportRunOptions {
   newRunId?: () => string;
   /** Epoch milliseconds. */
   now?: () => number;
+  /**
+   * When the only listed files missing or unreadable are Pass-1 evidence (`evidence/*.tpe1`, say a
+   * Drive folder shared under `drive.file` whose evidence files weren't selected), import the
+   * compact run read-only instead of failing; the result names what was left out.
+   */
+  evidenceOptional?: boolean;
 }
 
 export type ImportRunResult =
-  | { kind: "imported"; run: RunRecord }
+  /** `missingEvidence`: listed evidence files that couldn't be read, so the run was imported without evidence. */
+  | { kind: "imported"; run: RunRecord; missingEvidence?: string[] }
   | { kind: "opened"; run: RunRecord }
   | { kind: "cancelled" };
 
@@ -118,6 +128,21 @@ async function readManifest(source: RunImportSource, signal?: AbortSignal): Prom
   }
 }
 
+/** The manifest without its evidence: the run imports read-only. */
+function withoutEvidence(manifest: RunManifest): RunManifest {
+  return { ...manifest, includesEvidence: false, files: manifest.files.filter((f) => !EVIDENCE_FILE.test(f.path)) };
+}
+
+/** Listed evidence paths the source doesn't have (none when the manifest isn't readable yet). */
+function missingEvidencePaths(manifest: unknown, source: RunImportSource): string[] {
+  const files: unknown = typeof manifest === "object" && manifest !== null ? Reflect.get(manifest, "files") : undefined;
+  if (!Array.isArray(files)) return [];
+  return files.flatMap((f) => {
+    const path: unknown = typeof f === "object" && f !== null ? Reflect.get(f, "path") : undefined;
+    return typeof path === "string" && EVIDENCE_FILE.test(path) && !source.paths.has(path) ? [path] : [];
+  });
+}
+
 /**
  * Checks schema version, shape and that every listed file exists, before downloading anything:
  * present files stand in with the manifest's own size and hash.
@@ -147,16 +172,26 @@ async function copyFiles(
   source: RunImportSource,
   run: RunRecord,
   opts: ImportRunOptions
-): Promise<{ hashes: Map<string, ManifestFileEvidence>; compressed: Map<string, number> }> {
+): Promise<{ hashes: Map<string, ManifestFileEvidence>; compressed: Map<string, number>; unreadableEvidence: string[] }> {
   const hashes = new Map<string, ManifestFileEvidence>();
   const compressed = new Map<string, number>();
+  const unreadableEvidence: string[] = [];
   const outputs = new Set(run.outputs.map((o) => o.fileName));
   const total = manifest.files.length;
   opts.onProgress?.({ done: 0, total, path: "" });
   for (const [i, { path }] of manifest.files.entries()) {
-    const bytes = await source.read(path, opts.signal);
-    hashes.set(path, { bytes: bytes.byteLength, sha256: await sha256Hex(bytes) });
     const evidence = EVIDENCE_FILE.exec(path);
+    let bytes: Uint8Array;
+    try {
+      bytes = await source.read(path, opts.signal);
+    } catch (err) {
+      // Evidence the source lists but won't hand over (no access): the run can come in without it.
+      if (!evidence || !opts.evidenceOptional || opts.signal?.aborted) throw err;
+      unreadableEvidence.push(path);
+      opts.onProgress?.({ done: i + 1, total, path });
+      continue;
+    }
+    hashes.set(path, { bytes: bytes.byteLength, sha256: await sha256Hex(bytes) });
     if (evidence) {
       await opts.store.writeEvidence(run.id, evidence[1]!, bytes);
     } else if (outputs.has(path)) {
@@ -164,7 +199,7 @@ async function copyFiles(
     }
     opts.onProgress?.({ done: i + 1, total, path });
   }
-  return { hashes, compressed };
+  return { hashes, compressed, unreadableEvidence };
 }
 
 /**
@@ -174,7 +209,11 @@ async function copyFiles(
  * after deleting anything written.
  */
 export async function importRun(source: RunImportSource, opts: ImportRunOptions): Promise<ImportRunResult> {
-  const manifest = await preflight(await readManifest(source, opts.signal), source);
+  const raw = await readManifest(source, opts.signal);
+  const absentEvidence = opts.evidenceOptional ? missingEvidencePaths(raw, source) : [];
+  // Evidence missing from the source: check everything else, and the run comes in without any
+  // evidence (re-call needs all of it).
+  const manifest = await preflight(absentEvidence.length > 0 && isRunManifestShape(raw) ? withoutEvidence(raw) : raw, source);
 
   let copy = false;
   const existing = findDuplicateImport(opts.existingRuns, manifest);
@@ -193,12 +232,26 @@ export async function importRun(source: RunImportSource, opts: ImportRunOptions)
   if (copy) run.name = `${run.name} (copy)`;
 
   try {
-    const { hashes, compressed } = await copyFiles(manifest, source, run, opts);
-    const checked = await validateRunManifest(manifest, hashes);
+    const copied = await copyFiles(manifest, source, run, opts);
+    const { compressed, unreadableEvidence } = copied;
+    let { hashes } = copied;
+    let checkedManifest = manifest;
+    const missingEvidence = [...absentEvidence, ...unreadableEvidence];
+    if (unreadableEvidence.length > 0) {
+      // Some evidence couldn't be downloaded: keep the compact run, drop the evidence that came.
+      checkedManifest = withoutEvidence(manifest);
+      await opts.store.deleteRunEvidence?.(run.id);
+      hashes = new Map([...hashes].filter(([path]) => !EVIDENCE_FILE.test(path)));
+    }
+    if (missingEvidence.length > 0) {
+      run.hasEvidenceCache = false;
+      run.evidenceBytes = 0;
+    }
+    const checked = await validateRunManifest(checkedManifest, hashes);
     if (!checked.ok) throw new RunImportError(checked.errors);
     run.outputs = run.outputs.map((o) => ({ ...o, compressedBytes: compressed.get(o.fileName) ?? o.compressedBytes }));
     await opts.store.saveRun(run);
-    return { kind: "imported", run };
+    return missingEvidence.length > 0 ? { kind: "imported", run, missingEvidence } : { kind: "imported", run };
   } catch (err) {
     // A failed cleanup must not mask the failure the user needs to see.
     await opts.store.deleteRunFiles(run.id).catch((cleanupErr: unknown) => {

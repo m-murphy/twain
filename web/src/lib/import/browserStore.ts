@@ -1,6 +1,6 @@
 /** The app's `RunImportStore`: outputs and evidence in OPFS, the record in IndexedDB. */
 import { saveRun } from "../../storage/db";
-import { deleteRunFiles, writeEvidenceBlob, writeRunOutputText } from "../../storage/opfs";
+import { deleteRunEvidence, deleteRunFiles, writeEvidenceBlob, writeRunOutputText } from "../../storage/opfs";
 import type { RunImportStore } from "./importRun";
 
 export const browserRunImportStore: RunImportStore = {
@@ -12,6 +12,7 @@ export const browserRunImportStore: RunImportStore = {
   async writeEvidence(runId, sample, bytes) {
     await writeEvidenceBlob(runId, sample, bytes);
   },
+  deleteRunEvidence,
   deleteRunFiles,
   saveRun,
 };
