@@ -79,4 +79,17 @@ describe("matchStagePayload", () => {
     const none = matchStagePayload({ files: [ena("SRR1", 1, 1), ena("SRR1", 2, 1)], sourceLabel: "ENA" });
     expect(none.pairs[0]).not.toHaveProperty("inputSourceHints");
   });
+
+  it("merges an explicit pair's own hints over the payload's, dropping secret-bearing ones", () => {
+    const res = matchStagePayload({
+      pairs: [
+        { sample: "P", r1: ena("SRR2", 1, 1), r2: ena("SRR2", 2, 1), inputSourceHints: { read_count: "7", study: "own", token: "Bearer x" } },
+        { sample: "Q", r1: ena("SRR3", 1, 1), r2: ena("SRR3", 2, 1) },
+      ],
+      sourceLabel: "ENA",
+      inputSourceHints: { study: "PRJEB1" },
+    });
+    expect(res.pairs[0]!.inputSourceHints).toEqual({ study: "own", read_count: "7" });
+    expect(res.pairs[1]!.inputSourceHints).toEqual({ study: "PRJEB1" });
+  });
 });

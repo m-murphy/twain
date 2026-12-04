@@ -123,4 +123,11 @@ describe("enaStagePayload", () => {
     expect(enaInput(res.pairs[0]!.r2).chemistryHint).toBe("2colour");
     expect(enaInput(res.pairs[2]!.r1)).not.toHaveProperty("chemistryHint");
   });
+
+  it("carries each run's ENA read_count in its pair's input-source hints (the .sra spot check)", async () => {
+    const run = await stageable();
+    const res = matchStagePayload(enaStagePayload([variant(run, { readCount: 6340 }), variant(run, { runAccession: "SRR2", sampleAlias: "B", readCount: null })]));
+    expect(res.pairs[0]!.inputSourceHints).toEqual({ read_count: "6340" });
+    expect(res.pairs[1]).not.toHaveProperty("inputSourceHints");
+  });
 });

@@ -13,6 +13,8 @@ export interface ExplicitFastqPair {
   r1: FastqInput;
   r2: FastqInput;
   chemistryHint?: ChemistryHint;
+  /** Non-secret hints for this pair only (e.g. ENA's `read_count`), over the payload's. */
+  inputSourceHints?: Record<string, string>;
 }
 
 export interface StagePayload {
@@ -63,12 +65,14 @@ export function matchStagePayload(
     };
     if (det.strain) pair.detectedStrain = det.strain;
     if (p.chemistryHint) pair.chemistryHint = p.chemistryHint;
+    const own = secretFreeHints(p.inputSourceHints);
+    if (own) pair.inputSourceHints = own;
     return pair;
   });
   const explicitSamples = new Set(explicit.map((p) => p.sample));
   const hints = secretFreeHints(payload.inputSourceHints);
   const pairs = [...explicit, ...byName.pairs.filter((p) => !explicitSamples.has(p.sample))].map((p) =>
-    hints ? { ...p, inputSourceHints: { ...hints } } : p
+    hints ? { ...p, inputSourceHints: { ...hints, ...p.inputSourceHints } } : p
   );
   return {
     pairs,

@@ -89,6 +89,8 @@ export function enaStagePayload(runs: readonly EnaRun[]): StagePayload {
       r2: descriptor(run, run.mates[1], 2),
     };
     if (run.chemistryHint) pair.chemistryHint = run.chemistryHint;
+    // ENA's spot count: an AWS ODP `.sra` of this run must hold exactly this many.
+    if (run.readCount !== null) pair.inputSourceHints = { read_count: String(run.readCount) };
     return pair;
   });
   const payload: StagePayload = { pairs, sourceLabel: ENA_SOURCE_LABEL };
