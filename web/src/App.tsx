@@ -1117,8 +1117,8 @@ export function App() {
   }, [refreshCheckpoints]);
 
   const handleEnqueueRuns = useCallback(
-    async (submissions: RunSubmission[]) => {
-      if (submissions.length === 0) return;
+    async (submissions: RunSubmission[]): Promise<boolean> => {
+      if (submissions.length === 0) return false;
       const willQueue = Boolean(activeRun || runningRef.current);
       try {
         // Each run is saved as a queued checkpoint (in order) before anything starts, so the batch
@@ -1137,7 +1137,7 @@ export function App() {
         );
       } catch (err) {
         notify(err instanceof Error ? `Couldn't queue the run: ${err.message}` : "Couldn't queue the run");
-        return;
+        return false;
       }
       await kickQueue();
       if (willQueue) {
@@ -1152,6 +1152,7 @@ export function App() {
         }
         navigateRoute({ kind: "running" }, "push");
       }
+      return true;
     },
     [activeRun, notify, navigateRoute, controller, kickQueue]
   );

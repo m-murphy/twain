@@ -17,6 +17,7 @@ import { listSampleSheetProducers } from "../sampleSheet/registry";
 import { SampleSheetPanel } from "./SampleSheetPanel";
 import { detectWorkerHardware } from "../lib/workers";
 import { groupPairsByRun, splitRunName } from "../lib/runGroups";
+import { createLatestOnly } from "../lib/latestOnly";
 import {
   buildCustomPanelPayload,
   normalizeCustomAmpliconInfo,
@@ -59,7 +60,8 @@ interface NewRunViewProps {
   onUploadPrior: (file: File) => Promise<PriorDbRecord>;
   onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onSaveCustomPanel: (name: string, ampliconInfo: string, referenceFasta: string) => Promise<CustomPanelRecord>;
-  onStartRuns: (submissions: RunSubmission[]) => void;
+  /** Queues the runs; resolves `true` once they're queued (`false` when that failed and was reported). */
+  onStartRuns: (submissions: RunSubmission[]) => Promise<boolean>;
 }
 
 export function NewRunView({
@@ -95,6 +97,7 @@ export function NewRunView({
   const [workersManual, setWorkersManual] = useState(false);
   const [sheetLayers, setSheetLayers] = useState<SampleSheetLayer[]>([]);
   const stagingAbortRef = useRef<AbortController | null>(null);
+  const probeGateRef = useRef(createLatestOnly());
   const [customAmpFile, setCustomAmpFile] = useState<File | null>(null);
   const [customFastaFile, setCustomFastaFile] = useState<File | null>(null);
   const [customPanelName, setCustomPanelName] = useState("Custom Panel");
@@ -171,8 +174,11 @@ export function NewRunView({
     }
     setProbedMeta(null);
     setProbing(true);
+    // A newer staging may start before this probe settles: only the latest one updates the view.
+    const probe = probeGateRef.current.begin();
     void probeFastqPairs(res.pairs, effectiveWorkers)
       .then((metaMap) => {
+        if (!probe.isCurrent()) return;
         setProbedMeta(metaMap);
         // If exactly 1 canonical flowcell/run was detected and user hasn't typed a custom run name, suggest it
         const runs = [...new Set(Object.values(metaMap).map((m) => m.sequencing_run).filter((r): r is string => Boolean(r)))];
@@ -184,7 +190,9 @@ export function NewRunView({
       .catch(() => {
         // Non-fatal: demux itself still runs per-file detection in Rust
       })
-      .finally(() => setProbing(false));
+      .finally(() => {
+        if (probe.isCurrent()) setProbing(false);
+      });
   };
 
   /** The one staging callback every FASTQ source tab uses. */
@@ -317,10 +325,13 @@ export function NewRunView({
           },
         ];
 
-    onStartRuns(submissions);
+    // Staging stays until the runs are safely queued, so a failed submission loses nothing.
+    if (!(await onStartRuns(submissions))) return;
 
     // If we queued behind an active run (or submitted multiple split runs), reset staged files
     if (activeRunName || submissions.length > 1) {
+      probeGateRef.current.begin(); // a probe still running belongs to the staging just cleared
+      setProbing(false);
       setMatch(null);
       setMatchSource(null);
       setStagedFolder(null);
