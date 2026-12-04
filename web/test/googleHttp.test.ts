@@ -46,6 +46,32 @@ describe("googleFetch", () => {
     expect(f.calls).toHaveLength(1);
   });
 
+  it("retries a 403 whose body says userRateLimitExceeded or rateLimitExceeded, as a rate limit", async () => {
+    for (const reason of ["userRateLimitExceeded", "rateLimitExceeded"]) {
+      const body = JSON.stringify({ error: { code: 403, errors: [{ domain: "usageLimits", reason }] } });
+      let n = 0;
+      const fetch = (async () => (++n < 3 ? new Response(body, { status: 403 }) : new Response('{"ok":true}', { status: 200 }))) as typeof globalThis.fetch;
+      const googleFetch = createGoogleFetch({ fetch, getToken: async () => "tok", retry: noSleep });
+      const res = await googleFetch("https://www.googleapis.com/drive/v3/files/abc", { what: "read the file" });
+      expect(res.status).toBe(200);
+      expect(n).toBe(3);
+    }
+    // Still rate-limited after the retries: rate_limited, not forbidden (so it's never a credential failure).
+    const limited = JSON.stringify({ error: { errors: [{ reason: "userRateLimitExceeded" }] } });
+    const always = (async () => new Response(limited, { status: 403 })) as typeof globalThis.fetch;
+    const googleFetch = createGoogleFetch({ fetch: always, getToken: async () => "tok", retry: noSleep });
+    await expect(googleFetch("https://www.googleapis.com/x", { what: "list files" })).rejects.toMatchObject({ kind: "rate_limited", status: 403 });
+  });
+
+  it("keeps a 403 without a rate-limit reason as forbidden, without retrying", async () => {
+    let n = 0;
+    const body = JSON.stringify({ error: { errors: [{ reason: "insufficientFilePermissions" }] } });
+    const fetch = (async () => (n++, new Response(body, { status: 403 }))) as typeof globalThis.fetch;
+    const googleFetch = createGoogleFetch({ fetch, getToken: async () => "tok", retry: noSleep });
+    await expect(googleFetch("https://www.googleapis.com/x", { what: "list files" })).rejects.toMatchObject({ kind: "forbidden" });
+    expect(n).toBe(1);
+  });
+
   it("gives up on persistent rate limiting with a rate_limited error", async () => {
     const f = scripted([429, 429, 429]);
     const googleFetch = createGoogleFetch({ fetch: f.fetch, getToken: async () => "tok", retry: noSleep });

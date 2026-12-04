@@ -93,6 +93,8 @@ async function openResponse(plan: FetchPlan, deps: PipelineDeps, extraHeaders?: 
     res = await deps.fetch(plan.url, {
       method: "GET",
       headers: { ...(plan.headers ?? {}), ...(extraHeaders ?? {}) },
+      // FASTQs are read once and can be gigabytes: keep them out of the browser's HTTP disk cache.
+      cache: "no-store",
       signal: deps.signal,
     });
   } catch (err) {

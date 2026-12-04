@@ -121,9 +121,11 @@ const KIND_MESSAGES: Record<GoogleApiErrorKind, string> = {
   network: "Couldn't reach Google. Check your connection.",
 };
 
-/** Maps an HTTP status to a typed error. `what` is a short verb phrase, e.g. "read the spreadsheet". */
-export function mapGoogleHttpError(status: number, what: string): GoogleApiError {
-  const kind = googleApiErrorKind(status);
+/**
+ * Maps an HTTP status to a typed error. `what` is a short verb phrase, e.g. "read the spreadsheet".
+ * `kind` overrides the status's usual kind (a 403 whose body says it's a rate limit).
+ */
+export function mapGoogleHttpError(status: number, what: string, kind: GoogleApiErrorKind = googleApiErrorKind(status)): GoogleApiError {
   return new GoogleApiError({ kind, status, message: `Couldn't ${what} (HTTP ${status}). ${KIND_MESSAGES[kind]}` });
 }
 

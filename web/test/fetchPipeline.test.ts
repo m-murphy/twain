@@ -130,6 +130,18 @@ describe("downloadRemoteFastq", () => {
     expect(w.events).toEqual(["open", "close"]);
   });
 
+  it("asks the browser not to keep the FASTQ in its HTTP cache", async () => {
+    const inits: RequestInit[] = [];
+    const f = fakeFetch([
+      (init) => {
+        inits.push(init);
+        return new Response(BODY, { status: 200 });
+      },
+    ]);
+    await downloadRemoteFastq(plan(), fakeWriter().writer, deps(f));
+    expect(inits.map((i) => i.cache)).toEqual(["no-store"]);
+  });
+
   it("reports bytesVerified false when no expected size is known", async () => {
     const f = fakeFetch([200]);
     const res = await downloadRemoteFastq(plan({ expected: undefined }), fakeWriter().writer, deps(f));
