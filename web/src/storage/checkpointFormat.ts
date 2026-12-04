@@ -384,6 +384,7 @@ export function normalizeRunCheckpoint(raw: unknown): RunCheckpoint {
     failedSamples: normalizeFailedSamples(r.failedSamples) ?? [],
     demuxElapsedMs: typeof r.demuxElapsedMs === "number" && Number.isFinite(r.demuxElapsedMs) ? r.demuxElapsedMs : 0,
     ...(r.localSource === "directory-handle" || r.localSource === "files" ? { localSource: r.localSource } : {}),
+    ...(typeof r.sraFastPath === "boolean" ? { sraFastPath: r.sraFastPath } : {}),
     ...(typeof r.lastError === "string" && r.lastError ? { lastError: checkpointErrorMessage(r.lastError) } : {}),
   };
 }

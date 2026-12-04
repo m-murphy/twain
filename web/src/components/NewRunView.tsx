@@ -21,6 +21,9 @@ import { detectWorkerHardware } from "../lib/workers";
 import { groupPairsByRun, needsHeaderProbe, splitRunName } from "../lib/runGroups";
 import { createLatestOnly } from "../lib/latestOnly";
 import { createSingleFlight } from "../lib/singleFlight";
+import { fastPathAtSubmit } from "../lib/sraFastPath";
+import { sraProxyBaseUrl } from "../lib/sraProxy";
+import { enaPairRunAccession } from "../lib/sraTransport";
 import {
   buildCustomPanelPayload,
   PANEL_PRESETS,
@@ -51,6 +54,8 @@ export interface RunSubmission {
   /** Sample-sheet layers that supplied `sampleMeta` (filtered to this submission's samples). */
   sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
+  /** The ENA tab's fast-path switch at submit time, for runs with ENA pairs in a deployment with a proxy. */
+  sraFastPath?: boolean;
   /** The folder the local pairs were staged from through a directory handle (resumable by permission). */
   localFolder?: Pick<LocalFolderSelection, "handle" | "relativePaths">;
 }
@@ -332,6 +337,10 @@ export function NewRunView({
     };
     const allMeta = sheetMerge.metaBySample;
     const allSources = layersToSourceRefs(sheetLayers, sheetMerge);
+    // The fast-path switch as it is now is recorded on runs that have ENA pairs (resumes keep it).
+    const fastPath = fastPathAtSubmit(sraProxyBaseUrl());
+    const fastPathFor = (pairs: readonly MatchedFastqPair[]) =>
+      fastPath !== undefined && pairs.some((p) => enaPairRunAccession(p) !== null) ? { sraFastPath: fastPath } : {};
 
     const submissions: RunSubmission[] = willSplit
       ? runGroups.map((g, i) => {
@@ -349,6 +358,7 @@ export function NewRunView({
             sampleMeta: slice.sampleMeta,
             sampleSheetSources: slice.sampleSheetSources,
             options: resolvedOpts,
+            ...fastPathFor(g.pairs),
             ...(stagedFolder ? { localFolder: stagedFolder } : {}),
           };
         })
@@ -361,6 +371,7 @@ export function NewRunView({
             sampleMeta: allMeta,
             sampleSheetSources: allSources,
             options: resolvedOpts,
+            ...fastPathFor(match.pairs),
             ...(stagedFolder ? { localFolder: stagedFolder } : {}),
           },
         ];

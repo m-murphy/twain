@@ -136,6 +136,11 @@ export interface NewRunCheckpoint extends CheckpointBase {
   demuxElapsedMs: number;
   localSource?: "directory-handle" | "files";
   /**
+   * The ENA tab's "Fast download via AWS Open Data" switch as it was at submit time. Absent on
+   * runs submitted before the switch existed, which keep the default (on).
+   */
+  sraFastPath?: boolean;
+  /**
    * Why the run last failed in a tab (secret-free, one line; see `checkpointErrorMessage`). A failed
    * run is `paused`, so it never auto-resumes; the card offers Resume (retry) and Discard.
    */
@@ -206,6 +211,8 @@ export interface NewRunCheckpointArgs {
   relativePathOf?: (file: File) => string | undefined;
   /** The folder's directory handle is stored for this run, so local mates resume by permission. */
   dirHandleStored?: boolean;
+  /** The fast-path switch at submit time. */
+  sraFastPath?: boolean;
 }
 
 /** A fresh `new-run` checkpoint for a submitted job (nothing completed yet, stage `demux`). */
@@ -241,6 +248,7 @@ export function newRunCheckpoint(args: NewRunCheckpointArgs): NewRunCheckpoint {
     failedSamples: [],
     demuxElapsedMs: 0,
     ...(hasLocal ? { localSource: args.dirHandleStored ? ("directory-handle" as const) : ("files" as const) } : {}),
+    ...(args.sraFastPath !== undefined ? { sraFastPath: args.sraFastPath } : {}),
   };
 }
 

@@ -543,6 +543,35 @@ describe("resuming interrupted Pass 1 runs", () => {
     expect(await done).toEqual({ status: "completed", record: record("run_ena") });
   });
 
+  it("records the fast-path switch at submit time: the run and its resume both get it", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const locks = registry.tab();
+    const tab = tabOver(store, locks);
+    const pairs = ["E1", "E2"].map(enaPair);
+    void tab.controller.startNewRun(job("run_off", { pairs, sraFastPath: false }), { onProgress: () => {} });
+    await tick();
+    expect(tab.runner.calls[0]!.args.sraFastPath).toBe(false);
+    expect(await stored(store, "run_off")).toMatchObject({ sraFastPath: false });
+    locks.kill();
+
+    const { controller, runner } = tabOver(store, registry.tab());
+    await controller.recover();
+    void controller.resume("run_off", { onProgress: () => {} });
+    await tick();
+    await tick();
+    expect(runner.calls[0]!.args.sraFastPath).toBe(false);
+  });
+
+  it("a run submitted before the switch existed keeps the default (on)", async () => {
+    const store = createMemoryCheckpointStore();
+    const { controller, runner } = tabOver(store, memoryLockRegistry().tab());
+    void controller.startNewRun(job("run_on", { pairs: ["E1"].map(enaPair) }), { onProgress: () => {} });
+    await tick();
+    expect(runner.calls[0]!.args.sraFastPath).toBeUndefined();
+    expect(await stored(store, "run_on")).not.toHaveProperty("sraFastPath");
+  });
+
   it("before resuming, deletes temp FASTQs under every run directory no tab holds", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();

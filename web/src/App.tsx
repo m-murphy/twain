@@ -1343,6 +1343,7 @@ export function App() {
             sampleMeta: s.sampleMeta,
             sampleSheetSources: s.sampleSheetSources,
             options: s.options,
+            ...(s.sraFastPath !== undefined ? { sraFastPath: s.sraFastPath } : {}),
             ...(s.localFolder ? { localFolder: s.localFolder } : {}),
           }))
         );

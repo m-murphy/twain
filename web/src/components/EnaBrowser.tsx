@@ -18,10 +18,13 @@ import {
 } from "../lib/ena/catalogView";
 import { CHEMISTRY_HINT_LABELS } from "../lib/ena/chemistry";
 import { enaDeepLinkFromCatalog, enaShareUrl } from "../lib/ena/deepLink";
-import { ENA_FASTQ_HOST, enaBrowserUrl } from "../lib/ena/endpoints";
+import { enaBrowserUrl } from "../lib/ena/endpoints";
 import { enaStagePayload } from "../lib/ena/staging";
 import { PANEL_PRESETS } from "../panels/catalog";
 import { EnaDiscover } from "./EnaDiscover";
+import { EnaFastPathSwitch } from "./EnaFastPathSwitch";
+import { sraFastPathSwitch } from "../lib/sraFastPath";
+import { sraProxyBaseUrl } from "../lib/sraProxy";
 import { formatBytes } from "../lib/format";
 import { isBrowserOnline, subscribeOnline } from "../lib/online";
 import type { StagePayload } from "../sources/staging";
@@ -168,6 +171,8 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
   const online = useOnline();
   const [copied, copy] = useCopy();
   const hintedPanel = PANEL_PRESETS.find((p) => p.id === panelHint);
+  const fastPath = useSyncExternalStore(sraFastPathSwitch.subscribe, sraFastPathSwitch.getSnapshot);
+  const proxyBaseUrl = useMemo(() => sraProxyBaseUrl(), []);
 
   const typed = useMemo(() => classifyAccessions(text), [text]);
   const runs: readonly EnaRun[] = useMemo(() => catalog?.runs ?? [], [catalog]);
@@ -197,9 +202,11 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
       <div style={{ fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.5 }}>
         Paste ENA, SRA or DDBJ accessions: studies (<code>PRJNA…</code>, <code>SRP…</code>), experiments (
         <code>SRX…</code>), samples (<code>SAMN…</code>, <code>SRS…</code>) or runs (<code>SRR…</code>). twain looks them
-        up in the ENA Portal API and, when you start the run, downloads the public paired <code>.fastq.gz</code> files
-        from <code>{ENA_FASTQ_HOST}</code> straight into this browser. Data only flows in; nothing is uploaded.
+        up in the ENA Portal API and, when you start the run, downloads each run's public paired reads straight into this
+        browser. Data only flows in; nothing is uploaded.
       </div>
+
+      <EnaFastPathSwitch proxyBaseUrl={proxyBaseUrl} on={fastPath} onChange={sraFastPathSwitch.set} />
 
       {!online && (
         <div className="alert-banner warn" role="status" style={{ display: "flex", alignItems: "center", gap: 6 }}>

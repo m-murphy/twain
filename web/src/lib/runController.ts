@@ -77,6 +77,8 @@ export interface NewRunJob {
   sampleMeta: Record<string, SampleMeta>;
   sampleSheetSources?: SampleSheetSourceRef[];
   options: RunOptions;
+  /** The ENA tab's fast-path switch at submit time (absent: on). Stored on the checkpoint for resumes. */
+  sraFastPath?: boolean;
   /**
    * The folder the local pairs were staged from through a directory handle. When every local mate
    * is under it, the handle is stored so the run resumes with one permission click.
@@ -539,6 +541,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         sampleSheetSources: job.sampleSheetSources,
         relativePathOf,
         dirHandleStored,
+        sraFastPath: job.sraFastPath,
       })
     );
   };
@@ -569,6 +572,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       sampleMeta: job.sampleMeta,
       sampleSheetSources: job.sampleSheetSources,
       options: job.options,
+      ...(job.sraFastPath !== undefined ? { sraFastPath: job.sraFastPath } : {}),
     });
     if (outcome.status === "completed") forget(job.runId);
     return outcome;
@@ -636,6 +640,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         sampleMeta: cp.sampleMeta,
         sampleSheetSources: cp.sampleSheetSources,
         options: cp.options,
+        ...(cp.sraFastPath !== undefined ? { sraFastPath: cp.sraFastPath } : {}),
         ...(fresh && skipped.length === 0 ? {} : { resume: resumeOf(cp) }),
       });
       if (outcome.status === "completed") forget(runId);
@@ -669,6 +674,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
         sampleMeta: cp.sampleMeta,
         sampleSheetSources: cp.sampleSheetSources,
         options: cp.options,
+        ...(cp.sraFastPath !== undefined ? { sraFastPath: cp.sraFastPath } : {}),
         resume: resumeOf(cp),
         subset: "completed-only",
       });

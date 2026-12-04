@@ -590,6 +590,12 @@ describe("run checkpoint normaliser", () => {
     expect(normalizeRunCheckpoint(base([pairOf(local)], { lastError: 5 }))).not.toHaveProperty("lastError");
   });
 
+  it("keeps the fast-path switch recorded at submit, and drops a mistyped one (the default, on, applies)", () => {
+    expect(normalizeRunCheckpoint(base([pairOf(local)], { sraFastPath: false }))).toMatchObject({ sraFastPath: false });
+    expect(normalizeRunCheckpoint(base([pairOf(local)], { sraFastPath: true }))).toMatchObject({ sraFastPath: true });
+    expect(normalizeRunCheckpoint(base([pairOf(local)], { sraFastPath: "no" }))).not.toHaveProperty("sraFastPath");
+  });
+
   it("round-trips a queued re-call", () => {
     const recall = {
       version: 1, runId: "run_2", runName: "Re-call", status: "queued", queueOrder: 3, createdAt: 1, updatedAt: 1,
