@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseDemuxSummary } from "../src/lib/demuxSummary";
+import { normalizeDemuxSummary, parseDemuxSummary } from "../src/lib/demuxSummary";
 
 // Exactly the §C9 key order emitted by the WASM.
 const WASM_JSON = `{"input_pairs":100,"dropped_no_fwd_primer":3,"dropped_no_rev_primer":2,
@@ -64,5 +64,29 @@ describe("parseDemuxSummary", () => {
     const badDimer = JSON.parse(WASM_JSON);
     badDimer.dropped_primer_dimer = -1;
     expect(() => parseDemuxSummary("S1", JSON.stringify(badDimer))).toThrow(/dropped_primer_dimer/);
+  });
+
+  const SRA = { spots: 6340, schema: "NCBI:SRA:Illumina:tbl:phred:v2", quality_column: "ORIGINAL_QUALITY", blob_checksum: "none", blobs_verified: 0 };
+  const withSra = (sra: unknown) => JSON.stringify({ ...JSON.parse(WASM_JSON), sra });
+
+  it("keeps a .sra demux's trailing sra object; FASTQ summaries have none", () => {
+    expect(parseDemuxSummary("S1", withSra(SRA)).sra).toEqual(SRA);
+    expect(parseDemuxSummary("S1", WASM_JSON)).not.toHaveProperty("sra");
+  });
+
+  it("throws on a malformed sra object", () => {
+    expect(() => parseDemuxSummary("S1", withSra({ ...SRA, blob_checksum: "sha1" }))).toThrow(/sra.blob_checksum/);
+    expect(() => parseDemuxSummary("S1", withSra({ ...SRA, spots: -1 }))).toThrow(/sra.spots/);
+    expect(() => parseDemuxSummary("S1", withSra("x"))).toThrow(/sra/);
+  });
+});
+
+describe("normalizeDemuxSummary sra", () => {
+  it("keeps a well-formed stored sra object and drops a malformed one", () => {
+    const base = parseDemuxSummary("S1", WASM_JSON);
+    expect(normalizeDemuxSummary({ ...base, sra: { spots: 5, schema: "s", quality_column: "QUALITY", blob_checksum: "crc32", blobs_verified: 3 } }).sra)
+      .toEqual({ spots: 5, schema: "s", quality_column: "QUALITY", blob_checksum: "crc32", blobs_verified: 3 });
+    expect(normalizeDemuxSummary({ ...base, sra: { spots: "5" } })).not.toHaveProperty("sra");
+    expect(normalizeDemuxSummary(base)).not.toHaveProperty("sra");
   });
 });

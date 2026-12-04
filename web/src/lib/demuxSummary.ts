@@ -1,4 +1,4 @@
-import type { DemuxSummary, FunnelTotals } from "../types";
+import type { DemuxSummary, FunnelTotals, SraBlobChecksum, SraDemuxSummary } from "../types";
 
 function finiteNum(v: unknown, fallback = 0): number {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
@@ -64,7 +64,35 @@ export function normalizeDemuxSummary(raw: unknown): DemuxSummary {
     flowcell_id: typeof d.flowcell_id === "string" ? d.flowcell_id : null,
     sequencing_run: typeof d.sequencing_run === "string" ? d.sequencing_run : null,
     multiple_runs_in_file: Boolean(d.multiple_runs_in_file),
+    ...sraOf(d.sra),
   };
+}
+
+const SRA_BLOB_CHECKSUMS: readonly SraBlobChecksum[] = ["none", "crc32", "md5", "mixed"];
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+/** Checks a `.sra` summary object; the error names the offending key. */
+function checkSra(raw: unknown): SraDemuxSummary | string {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return "sra";
+  const r = raw as Record<string, unknown>;
+  if (!isCount(r.spots)) return "sra.spots";
+  if (typeof r.schema !== "string") return "sra.schema";
+  if (typeof r.quality_column !== "string") return "sra.quality_column";
+  if (!(SRA_BLOB_CHECKSUMS as readonly unknown[]).includes(r.blob_checksum)) return "sra.blob_checksum";
+  if (!isCount(r.blobs_verified)) return "sra.blobs_verified";
+  return {
+    spots: r.spots,
+    schema: r.schema,
+    quality_column: r.quality_column,
+    blob_checksum: r.blob_checksum as SraBlobChecksum,
+    blobs_verified: r.blobs_verified,
+  };
+}
+
+/** A stored summary's `sra` object when well-formed (absent otherwise). */
+function sraOf(raw: unknown): { sra?: SraDemuxSummary } {
+  const sra = raw === undefined ? null : checkSra(raw);
+  return sra && typeof sra === "object" ? { sra } : {};
 }
 
 type CounterKey = {
@@ -137,6 +165,14 @@ export function parseDemuxSummary(sample: string, json: string): DemuxSummary {
     if (typeof obj[key] !== "boolean") fail(key, "a boolean");
   }
   if (typeof obj.chemistry_source !== "string") fail("chemistry_source", "a string");
+  let sra: SraDemuxSummary | undefined;
+  if (obj.sra !== undefined) {
+    const checked = checkSra(obj.sra);
+    if (typeof checked === "string") {
+      throw new Error(`demux summary for ${sample}: "${checked}" is malformed in ${JSON.stringify(obj.sra)}`);
+    }
+    sra = checked;
+  }
 
   return {
     sample,
@@ -145,5 +181,6 @@ export function parseDemuxSummary(sample: string, json: string): DemuxSummary {
     chemistry_source: obj.chemistry_source as string,
     ...strings,
     multiple_runs_in_file: obj.multiple_runs_in_file as boolean,
+    ...(sra ? { sra } : {}),
   };
 }

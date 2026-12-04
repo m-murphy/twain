@@ -49,6 +49,20 @@ export interface DemuxSummary {
   flowcell_id: string | null;
   sequencing_run: string | null;
   multiple_runs_in_file: boolean;
+  /** Present only when the sample was demuxed from a `.sra` (`demux_sra_stream`). */
+  sra?: SraDemuxSummary;
+}
+
+/** How a `.sra`'s blobs were checksummed: 2025-era runs carry none, so nothing can be verified. */
+export type SraBlobChecksum = "none" | "crc32" | "md5" | "mixed";
+
+/** The `sra` object `demux_sra_stream` appends to the demux summary. */
+export interface SraDemuxSummary {
+  spots: number;
+  schema: string;
+  quality_column: string;
+  blob_checksum: SraBlobChecksum;
+  blobs_verified: number;
 }
 
 export interface CallSummary {

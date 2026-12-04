@@ -1,0 +1,65 @@
+/**
+ * Transport planner (pure, main thread): decides how a staged pair's reads reach the worker.
+ * A paired ENA run can download as one `.sra` from the AWS Open Data bucket through the SRA proxy
+ * (`aws-odp-sra`) instead of as two `.fastq.gz` from ENA (`ena-fastq`). Staging is unchanged; the
+ * choice is made per dispatch, so a later fallback can flip one sample back to ENA.
+ */
+import type { FetchPlan } from "./remote/fetchPlan";
+import { sraProxyRunUrl } from "./sraProxy";
+import { isRemoteFastq, type FastqInput } from "../types";
+
+/** How a sample's reads reach the worker. Pairs that aren't ENA runs have none (`null`). */
+export type SampleTransport = "aws-odp-sra" | "ena-fastq";
+
+/** Run accessions the proxy serves (it refuses anything else with 400). */
+const ODP_RUN_ACCESSION = /^[SED]RR\d{1,12}$/;
+
+/** The public AWS Open Data bucket that mirrors SRA runs. */
+export const AWS_ODP_SRA_ORIGIN = "https://sra-pub-run-odp.s3.amazonaws.com";
+
+export interface TransportContext {
+  /** `sraProxyBaseUrl()`: `null` when the build has no proxy. */
+  proxyBaseUrl: string | null;
+  /** The run's fast-path switch (defaults on; the ENA tab sets it). */
+  fastPath: boolean;
+  /** The run's fast-path breaker opened after repeated proxy failures. */
+  breakerOpen?: boolean;
+  /** This sample already fell back to ENA FASTQ in this run. */
+  fellBack?: boolean;
+}
+
+/** The run accession both mates share when the pair is two `ena` descriptors, else `null`. */
+export function enaPairRunAccession(pair: { r1: FastqInput; r2: FastqInput }): string | null {
+  const { r1, r2 } = pair;
+  if (!isRemoteFastq(r1) || !isRemoteFastq(r2) || r1.kind !== "ena" || r2.kind !== "ena") return null;
+  return r1.runAccession === r2.runAccession ? r1.runAccession : null;
+}
+
+function isEnaPair(pair: { r1: FastqInput; r2: FastqInput }): boolean {
+  return isRemoteFastq(pair.r1) && isRemoteFastq(pair.r2) && pair.r1.kind === "ena" && pair.r2.kind === "ena";
+}
+
+/** `aws-odp-sra` when the pair is eligible for the fast path, `ena-fastq` for other ENA pairs, `null` otherwise. */
+export function planTransport(pair: { r1: FastqInput; r2: FastqInput }, ctx: TransportContext): SampleTransport | null {
+  if (!isEnaPair(pair)) return null;
+  const acc = enaPairRunAccession(pair);
+  const eligible =
+    ctx.proxyBaseUrl !== null &&
+    ctx.fastPath &&
+    !ctx.breakerOpen &&
+    !ctx.fellBack &&
+    acc !== null &&
+    ODP_RUN_ACCESSION.test(acc);
+  return eligible ? "aws-odp-sra" : "ena-fastq";
+}
+
+/** The fetch plan for a run's `.sra` through the proxy. The bucket publishes no MD5, and the size comes from `Content-Length`. */
+export function odpSraFetchPlan(proxyBaseUrl: string, runAccession: string): FetchPlan {
+  return { url: sraProxyRunUrl(proxyBaseUrl, runAccession), displayName: `${runAccession}.sra` };
+}
+
+/** The canonical public URL of a run's `.sra`, recorded in provenance instead of the deployment's proxy. */
+export function odpSraUrl(runAccession: string): string {
+  const acc = encodeURIComponent(runAccession);
+  return `${AWS_ODP_SRA_ORIGIN}/sra/${acc}/${acc}`;
+}
