@@ -21,6 +21,7 @@ const DELTA_BOTH: i64 = 0x7fff_ffff_ffff_fff2;
 
 /// Decodes one `izip_encoding` blob's data into `out` (cleared). `scratch` holds one plane.
 /// Returns the decoded data bits.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn iunzip(
     z: &mut Decompress,
     frame: &Frame,
@@ -161,7 +162,6 @@ fn irzip(
 /// izip version 0 (`iunzip_func_v0`): `u8 flags`, `u32 data_count`, then by `flags & 3`:
 /// 1 = DEFLATEd array, 2 = `i64 min` + plain array, 3 = `i64 min` + DEFLATEd array. The array's
 /// element width is its byte length over `data_count`. Values go through NCBI's `(int32_t)` cast.
-#[allow(clippy::too_many_arguments)]
 fn izip_v0(
     z: &mut Decompress,
     data: &[u8],

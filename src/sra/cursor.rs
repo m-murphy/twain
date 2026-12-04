@@ -141,7 +141,7 @@ impl ColumnCursor {
                 self.raw_data = None;
                 let frame = next_frame()?;
                 let elem_bytes = (self.elem_bits / 8) as usize;
-                if self.elem_bits % 8 != 0 {
+                if !self.elem_bits.is_multiple_of(8) {
                     return Err(unsupported(format!("izip_encoding on {}-bit elements", self.elem_bits)));
                 }
                 izip::iunzip(&mut self.z, frame, framed.data, framed.data_bits, elem_bytes, &mut self.decoded, &mut self.scratch, name)?

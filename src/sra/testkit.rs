@@ -877,6 +877,10 @@ pub(crate) struct RunSpec {
     pub(crate) per_row_lengths: bool,
     /// Encoding of per-row READ_LEN/READ_START (raw by default; real loads use `izip_encoding`).
     pub(crate) spot_descriptor_encoding: Encoding,
+    /// Store READ_TYPE per row (zipped u8) instead of static.
+    pub(crate) per_row_read_type: bool,
+    /// Store RD_FILTER per row (zipped u8, these values per spot) instead of static/absent.
+    pub(crate) per_row_read_filter: Option<Vec<Vec<u8>>>,
     pub(crate) checksum: Checksum,
     /// Extra tables in the database (e.g. `PRIMARY_ALIGNMENT`).
     pub(crate) extra_tables: Vec<String>,
@@ -952,13 +956,20 @@ impl RunSpec {
         let le32 = |v: Vec<u32>| v.iter().flat_map(|x| int_bytes(*x as u64, 4, false)).collect::<Vec<u8>>();
         let mut statics = Vec::new();
         let types: Vec<u8> = first.iter().map(|g| g.read_type).collect();
-        statics.push(static_column("READ_TYPE", "INSDC:SRA:xread_type", types.clone(), 1, n, swap));
-        if self.static_read_filter {
+        let seg = Some(first.len() as u64);
+        if self.per_row_read_type {
+            let rows = self.spots.iter().map(|s| s.iter().map(|g| g.read_type).collect()).collect();
+            column("READ_TYPE", "INSDC:SRA:xread_type", Encoding::Zip, seg, rows);
+        } else {
+            statics.push(static_column("READ_TYPE", "INSDC:SRA:xread_type", types.clone(), 1, n, swap));
+        }
+        if let Some(filters) = &self.per_row_read_filter {
+            column("RD_FILTER", "INSDC:SRA:read_filter", Encoding::Zip, seg, filters.clone());
+        } else if self.static_read_filter {
             statics.push(static_column("RD_FILTER", "INSDC:SRA:read_filter", vec![0; types.len()], 1, n, swap));
         }
         let mstatic = |v: Vec<u32>| v.iter().flat_map(|x| int_bytes(*x as u64, 4, swap)).collect::<Vec<u8>>();
         if self.per_row_lengths {
-            let seg = Some(first.len() as u64);
             let enc = self.spot_descriptor_encoding;
             column("READ_LEN", "INSDC:coord:len", enc, seg, self.spots.iter().map(|s| le32(lens(s))).collect());
             column(
@@ -1024,6 +1035,8 @@ impl Default for RunSpec {
             quality_column: Some("ORIGINAL_QUALITY".to_string()),
             per_row_lengths: false,
             spot_descriptor_encoding: Encoding::Raw,
+            per_row_read_type: false,
+            per_row_read_filter: None,
             checksum: Checksum::Crc32,
             extra_tables: Vec::new(),
             omit_columns: Vec::new(),

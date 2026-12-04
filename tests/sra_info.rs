@@ -33,6 +33,19 @@ fn prints_meta_as_json() {
 }
 
 #[test]
+fn reports_a_2020_per_row_layout() {
+    // Rows cut from SRR11867614 (per-row READ_LEN/READ_START, QUALITY, CRC-32 blobs).
+    let out = sra_info("SRR11867614_rows840-871.sra");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["spot_descriptor"], "per-row");
+    assert_eq!(json["quality_column"], "QUALITY");
+    assert_eq!(json["read_lengths"], serde_json::Value::Null);
+    assert_eq!(json["blob_checksum"], "crc32");
+    assert_eq!(json["schema"], "NCBI:align:tbl:seq#1.1");
+}
+
+#[test]
 fn unsupported_file_exits_non_zero_with_the_reason() {
     let out = sra_info("single_end.sra");
     assert!(!out.status.success());

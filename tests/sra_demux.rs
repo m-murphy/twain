@@ -130,14 +130,46 @@ fn parquet_content(path: &Path) -> ParquetContent {
 #[test]
 #[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
 fn sra_and_ena_fastq_give_identical_outputs() {
+    golden_demux("SRR33216516", mad4hatter_panel, 1_000_000);
+}
+
+/// The 2020 layout: per-row spot descriptor (mates of 35..251 bases), `QUALITY`, CRC-32 blobs.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn sra_and_ena_fastq_give_identical_outputs_2020() {
+    golden_demux("SRR11867614", srr11867614_panel, 5_000);
+}
+
+/// SRR11867614's reads are primer-trimmed and match no bundled panel, so this panel's "primers"
+/// are the run's most common distinct R1/R2 20-mer read starts. That's enough to drive the whole
+/// pipeline (matching, trimming, derep, Pass 1) over real per-row-length reads.
+fn srr11867614_panel(work: &Path) -> PathBuf {
+    let pairs = [
+        ("TATATGTATTTACCATTATC", "CAGTATATCCTCCACATATC"),
+        ("TGTTGTAACTGCACGAAAAT", "GAACAAGTCTGCGACGTTTT"),
+        ("GTTCTAGACAATATAACATT", "GTTACAACATATGTGAATGA"),
+        ("ATATATATGTTTAATCACAT", "GTATTTATGTATTTCTTTTC"),
+    ];
+    let mut tsv = String::from("target_name\tfwd_primer\trev_primer\n");
+    for (i, (f, r)) in pairs.iter().enumerate() {
+        tsv.push_str(&format!("T{}\t{f}\t{r}\n", i + 1));
+    }
+    let path = work.join("srr11867614_amplicon_info.tsv");
+    fs::write(&path, tsv).unwrap();
+    path
+}
+
+/// `demux --sra` on the fixture run vs `-1/-2` on its ENA FASTQs.
+#[cfg(unix)]
+fn golden_demux(acc: &str, panel: fn(&Path) -> PathBuf, min_derep_bytes: u64) {
     let Ok(dir) = std::env::var("TWAIN_SRA_FIXTURE_DIR") else {
         eprintln!("TWAIN_SRA_FIXTURE_DIR not set; skipping");
         return;
     };
-    let acc = "SRR33216516";
     let fixtures = Path::new(&dir);
-    let work = workdir("golden");
-    let amp = mad4hatter_panel(&work);
+    let work = workdir(&format!("golden-{acc}"));
+    let amp = panel(&work);
     // `-1/-2` names the sample from `<sample>_R1`; link ENA's `_1`/`_2` files under that pattern.
     for m in [1, 2] {
         std::os::unix::fs::symlink(fixtures.join(format!("{acc}_{m}.fastq.gz")), work.join(format!("{acc}_R{m}.fastq.gz")))
@@ -175,5 +207,6 @@ fn sra_and_ena_fastq_give_identical_outputs() {
         }
     }
     let bin = fs::metadata(sra_derep.join(format!("{acc}.derep.bin"))).unwrap().len();
-    assert!(bin > 1_000_000, "the panel should match the run's reads ({bin}-byte derep store)");
+    assert!(bin > min_derep_bytes, "the panel should match the run's reads ({bin}-byte derep store)");
+    eprintln!("{acc}: --sra and -1/-2 outputs identical ({bin}-byte derep store)");
 }
