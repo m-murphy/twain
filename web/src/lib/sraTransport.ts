@@ -39,6 +39,32 @@ export function isOdpFailureReason(v: unknown): v is OdpFailureReason {
   return typeof v === "string" && odpFailureReasons.has(v);
 }
 
+/** The transport chip and Sources card label. */
+export const TRANSPORT_LABELS: Record<SampleTransport, string> = {
+  "aws-odp-sra": "AWS Open Data · .sra",
+  "ena-fastq": "ENA · .fastq.gz",
+};
+
+/** Why a sample fell back to ENA FASTQ, in words. */
+export const FALLBACK_REASON_LABELS: Record<OdpFailureReason, string> = {
+  "not-in-odp": "not in AWS Open Data",
+  "proxy-unavailable": "SRA proxy unavailable",
+  "spot-count-mismatch": "spot count differs from ENA",
+  "sra-error": "unexpected .sra error",
+  "not-sra": "not an .sra file",
+  aligned: "aligned cSRA",
+  "no-quality": "no quality scores",
+  "single-end": "single-end .sra",
+  "unsupported-layout": "unsupported .sra layout",
+  "unsupported-codec": "unsupported .sra encoding",
+  corrupt: "corrupt .sra",
+  io: ".sra read error",
+};
+
+export function isSampleTransport(v: unknown): v is SampleTransport {
+  return v === "aws-odp-sra" || v === "ena-fastq";
+}
+
 /** How a sample's reads arrived, kept on its completed checkpoint entry and recorded in provenance. */
 export interface SampleTransportResult {
   transport: SampleTransport;

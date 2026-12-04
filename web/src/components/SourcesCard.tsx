@@ -1,7 +1,14 @@
 import { useMemo, useState } from "react";
 import { Copy } from "lucide-react";
-import { INPUT_PROVIDER_LABELS, inputSourceLinks, summarizeInputSources } from "../lib/inputSources";
+import {
+  INPUT_PROVIDER_LABELS,
+  inputSourceLinks,
+  summarizeInputSources,
+  summarizeTransports,
+  type RunTransports,
+} from "../lib/inputSources";
 import { formatBytes } from "../lib/format";
+import { FALLBACK_REASON_LABELS, TRANSPORT_LABELS } from "../lib/sraTransport";
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
 import type { InputSourceRecord } from "../types";
 
@@ -19,6 +26,7 @@ export function SourcesCard({
   const rows = useMemo(() => summarizeInputSources(inputSources), [inputSources]);
   const links = useMemo(() => inputSourceLinks(inputSources, registry), [inputSources, registry]);
   const citations = useMemo(() => registry.citeInputSources(inputSources), [inputSources, registry]);
+  const transports = useMemo(() => summarizeTransports(inputSources), [inputSources]);
   const [copied, setCopied] = useState<string | null>(null);
   const copy = (provider: string, text: string) => {
     void navigator.clipboard
@@ -67,6 +75,7 @@ export function SourcesCard({
           ))}
         </tbody>
       </table>
+      {transports && <TransportsSection transports={transports} />}
       {links.length > 0 && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 10, fontSize: 12 }}>
           {links.slice(0, MAX_LINKS).map((l) => (
@@ -95,6 +104,83 @@ export function SourcesCard({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+const subtle = { color: "var(--fg-2)" } as const;
+
+/** ENA runs: how each sample's reads arrived (AWS Open Data `.sra` or ENA FASTQ) and why any fell back. */
+function TransportsSection({ transports }: { transports: RunTransports }) {
+  const fellBack = transports.fallbacks.reduce((n, f) => n + f.samples, 0);
+  return (
+    <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px" }}>
+        <span style={{ fontWeight: 600 }}>Transport</span>
+        {transports.byTransport.map((t) => (
+          <span key={t.transport}>
+            {TRANSPORT_LABELS[t.transport]}: {t.samples.toLocaleString()} {t.samples === 1 ? "sample" : "samples"}
+          </span>
+        ))}
+      </div>
+      {fellBack > 0 && (
+        <div style={subtle}>
+          {fellBack.toLocaleString()} fell back to ENA:{" "}
+          {transports.fallbacks.map((f) => `${FALLBACK_REASON_LABELS[f.reason]} ×${f.samples}`).join(", ")}
+        </div>
+      )}
+      <details>
+        <summary style={{ cursor: "pointer", ...subtle }}>Per-sample transport</summary>
+        <table className="data-table compact" style={{ marginTop: 6 }}>
+          <thead>
+            <tr>
+              <th>Sample</th>
+              <th>Transport</th>
+              <th>File</th>
+              <th className="num">Size</th>
+              <th>MD5 (streamed)</th>
+              <th>Verified</th>
+              <th>Fell back because</th>
+            </tr>
+          </thead>
+          <tbody>
+            {transports.samples.map((s) => {
+              const c = s.container;
+              return (
+                <tr key={s.sample}>
+                  <td>{s.sample}</td>
+                  <td>{TRANSPORT_LABELS[s.transport]}</td>
+                  <td className="mono">{c?.name ?? "–"}</td>
+                  <td className="num">{c && c.bytes !== null ? formatBytes(c.bytes) : "–"}</td>
+                  <td className="mono" title={c?.md5 ? "Computed while streaming; AWS Open Data publishes no MD5 to check it against" : undefined}>
+                    {c?.md5 ?? "–"}
+                  </td>
+                  <td>
+                    {c ? (
+                      <>
+                        <span title="Bytes received equal the response's Content-Length">{c.bytesVerified ? "size ✓" : "size –"}</span>
+                        {" · "}
+                        <span
+                          title={
+                            c.crcVerified
+                              ? "Every blob's checksum matched"
+                              : "The archive carries no blob checksums (common for recent runs), or not every blob had one"
+                          }
+                        >
+                          {c.crcVerified ? "CRC ✓" : "no CRC"}
+                        </span>
+                      </>
+                    ) : (
+                      "–"
+                    )}
+                  </td>
+                  <td>{s.fallbackReason ? FALLBACK_REASON_LABELS[s.fallbackReason] : "–"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </details>
     </div>
   );
 }

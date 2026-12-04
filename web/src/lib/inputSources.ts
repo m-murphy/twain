@@ -17,7 +17,15 @@ import {
   type InputSourceRecord,
 } from "../types";
 import type { LocalFileFingerprint, ResumablePair } from "./runCheckpoint";
-import { enaPairRunAccession, odpSraUrl, type SampleTransportResult } from "./sraTransport";
+import {
+  enaPairRunAccession,
+  isOdpFailureReason,
+  isSampleTransport,
+  odpSraUrl,
+  type OdpFailureReason,
+  type SampleTransport,
+  type SampleTransportResult,
+} from "./sraTransport";
 
 /** A worker's per-mate demux verification result. */
 export type MateResult = MateVerification & { mate: 1 | 2 };
@@ -242,6 +250,54 @@ export function summarizeInputSources(records: readonly InputSourceRecord[]): In
     }
   }
   return [...byProvider.values()];
+}
+
+/** How many of a run's samples arrived by one transport. */
+export interface TransportSummary {
+  transport: SampleTransport;
+  samples: number;
+}
+
+/** One sample's transport, for the Sources card's per-sample list. */
+export interface SampleTransportRow {
+  sample: string;
+  transport: SampleTransport;
+  fallbackReason?: OdpFailureReason;
+  container?: InputSourceContainer;
+}
+
+export interface RunTransports {
+  byTransport: TransportSummary[];
+  /** Fallback reasons, most common first. */
+  fallbacks: Array<{ reason: OdpFailureReason; samples: number }>;
+  samples: SampleTransportRow[];
+}
+
+/** How a run's samples arrived, from their `transport` attributes; `null` when none has one (older and non-ENA runs). */
+export function summarizeTransports(records: readonly InputSourceRecord[]): RunTransports | null {
+  const samples: SampleTransportRow[] = [];
+  for (const r of records) {
+    const transport = r.attributes.transport;
+    if (!isSampleTransport(transport)) continue;
+    const reason = r.attributes.fallback_reason;
+    samples.push({
+      sample: r.sample,
+      transport,
+      ...(transport === "ena-fastq" && isOdpFailureReason(reason) ? { fallbackReason: reason } : {}),
+      ...(r.container ? { container: r.container } : {}),
+    });
+  }
+  if (samples.length === 0) return null;
+  const count = <K extends string>(keys: K[]) => {
+    const m = new Map<K, number>();
+    for (const k of keys) m.set(k, (m.get(k) ?? 0) + 1);
+    return m;
+  };
+  const byTransport = [...count(samples.map((s) => s.transport))].map(([transport, n]) => ({ transport, samples: n }));
+  const fallbacks = [...count(samples.flatMap((s) => (s.fallbackReason ? [s.fallbackReason] : [])))]
+    .map(([reason, n]) => ({ reason, samples: n }))
+    .sort((a, b) => b.samples - a.samples);
+  return { byTransport, fallbacks, samples };
 }
 
 /** Human label for a provider in the Sources card and inspector. */
