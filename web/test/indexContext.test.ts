@@ -180,6 +180,28 @@ describe("lane-split libraries and multiple flowcells", () => {
     expect(buildIndexContext(m).samples.get("A_S1")!.sharesI7With).toEqual(["B_S1"]);
   });
 
+  it("treats an unknown flowcell the same way in partner lists and pairwise checks", () => {
+    const m = meta([
+      { sample: "A_S1", i7: "ATTACTCG", i5: "TATAGCCT" },
+      { sample: "U_S1", i7: "ATTACTCG", i5: "GGCTCTGA" },
+      { sample: "U_S2", i7: "ATTACTCG", i5: "AGGCGAAG" },
+    ]);
+    // A_S1 is on a known flowcell; the U_ samples' flowcell is unknown.
+    const ctx = buildIndexContext(m, (s) => (s.startsWith("A_") ? "HFLOWA" : undefined));
+    const names = [...ctx.samples.keys()];
+    for (const a of names) {
+      for (const b of names) {
+        if (a === b) continue;
+        const listed = ctx.samples.get(a)!.sharesI7With.includes(b);
+        expect(sharedIndexBetween(ctx, a, b)?.i7 !== undefined, `${a} vs ${b}`).toBe(listed);
+      }
+    }
+    expect(ctx.samples.get("A_S1")!.sharesI7With).toEqual([]);
+    expect(sharedIndexBetween(ctx, "A_S1", "U_S1")).toBeNull();
+    expect(ctx.samples.get("U_S1")!.sharesI7With).toEqual(["U_S2"]);
+    expect(sharedIndexBetween(ctx, "U_S1", "U_S2")).toEqual({ i7: "ATTACTCG" });
+  });
+
   it("flowcellOf reads the flowcell, else the sequencing run, from demux summaries", async () => {
     const { flowcellOf } = await import("../src/lib/indexContext");
     const of = flowcellOf([

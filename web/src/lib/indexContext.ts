@@ -49,13 +49,21 @@ interface IndexedSample {
   i5?: string;
 }
 
-/** Index sequence -> samples, within one run (or across all when the run isn't known). */
+/**
+ * The run bucket index sharing is compared within. A sample whose flowcell is unknown is only
+ * compared with other unknown-flowcell samples (never with one on a known flowcell), so a run with
+ * no flowcell information compares every sample. `groupBy`/`partners` and `sharedIndexBetween`
+ * both use this, so the partner lists and the pairwise check always agree.
+ */
+const runBucket = (r: { runKey?: string }): string => r.runKey ?? "";
+
+/** Index sequence -> samples, within one run bucket (see `runBucket`). */
 function groupBy(entries: IndexedSample[], seqOf: (r: IndexedSample) => string | undefined): Map<string, IndexedSample[]> {
   const groups = new Map<string, IndexedSample[]>();
   for (const r of entries) {
     const seq = seqOf(r);
     if (!seq) continue;
-    const key = `${r.runKey ?? ""}\u0000${seq}`;
+    const key = `${runBucket(r)}\u0000${seq}`;
     const g = groups.get(key);
     if (g) g.push(r);
     else groups.set(key, [r]);
@@ -66,7 +74,7 @@ function groupBy(entries: IndexedSample[], seqOf: (r: IndexedSample) => string |
 /** Other libraries on the same run with the same index (lane splits of one library aren't partners). */
 function partners(groups: Map<string, IndexedSample[]>, seq: string | undefined, self: IndexedSample): string[] {
   if (!seq) return [];
-  return (groups.get(`${self.runKey ?? ""}\u0000${seq}`) ?? [])
+  return (groups.get(`${runBucket(self)}\u0000${seq}`) ?? [])
     .filter((r) => r.library !== self.library)
     .map((r) => r.sample)
     .sort(naturalCompare);
@@ -155,9 +163,9 @@ export function sharedIndexBetween(ctx: IndexContext, a: string, b: string): Sha
   const ia = ctx.samples.get(a);
   const ib = ctx.samples.get(b);
   if (!ia || !ib) return null;
-  // One library on several lanes, or two different runs: neither is index sharing.
+  // One library on several lanes, or two different run buckets: neither is index sharing.
   if (ia.library !== undefined && ia.library === ib.library) return null;
-  if (ia.runKey && ib.runKey && ia.runKey !== ib.runKey) return null;
+  if (runBucket(ia) !== runBucket(ib)) return null;
   const shared: SharedIndex = {};
   if (ia.i7 && ia.i7 === ib.i7) shared.i7 = ia.i7;
   if (ia.i5 && ia.i5 === ib.i5) shared.i5 = ia.i5;
