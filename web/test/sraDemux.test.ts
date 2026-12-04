@@ -219,6 +219,38 @@ describe("demuxSraDownload", () => {
     expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
   });
 
+  it("reports the attempt's raw download bytes and the file's Content-Length, then the switch to reading it back", async () => {
+    const seen: Array<{ downloadBytes: number; containerBytes: number | null; downloading: boolean }> = [];
+    const { args } = setup({
+      onDownloadProgress: (p) => seen.push({ ...p }),
+      demux: async (file, size, onChunk) => {
+        onChunk(size);
+        return fakeDemux()(file, size, () => {});
+      },
+    });
+    await demuxSraDownload(args);
+    expect(seen[0]).toEqual({ downloadBytes: 0, containerBytes: SRA.byteLength, downloading: true });
+    expect(seen.filter((p) => p.downloading).at(-1)).toEqual({ downloadBytes: SRA.byteLength, containerBytes: SRA.byteLength, downloading: true });
+    expect(seen.at(-1)).toEqual({ downloadBytes: SRA.byteLength, containerBytes: SRA.byteLength, downloading: false });
+  });
+
+  it("drops the download bytes back to zero when a corrupt read sends the file round again", async () => {
+    const seen: number[] = [];
+    let demuxCalls = 0;
+    const { args } = setup({
+      onDownloadProgress: (p) => seen.push(p.downloadBytes),
+      demux: async (file, size, onChunk) => {
+        demuxCalls += 1;
+        if (demuxCalls === 1) throw Object.assign(new Error("corrupt: bad blob"), { name: "SraUnsupportedError" });
+        return fakeDemux()(file, size, onChunk);
+      },
+    });
+    await demuxSraDownload(args);
+    const drop = seen.indexOf(0, seen.indexOf(SRA.byteLength));
+    expect(drop).toBeGreaterThan(0);
+    expect(seen.at(-1)).toBe(SRA.byteLength);
+  });
+
   it("reports half-weight byte progress for the download and the demux read", async () => {
     let total = 0;
     const { args } = setup({ onBytes: (d) => (total += d) });

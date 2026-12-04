@@ -154,6 +154,7 @@ export class LiveTelemetryCollector {
   /** Every byte any attempt received (bytes taken back from failed attempts aren't subtracted). */
   private readonly runDownload = new SlidingRate();
   private runDownloadBytes = 0;
+  private fastPathOff = false;
 
   constructor(args: LiveTelemetryCollectorArgs) {
     this.targetCount = Math.max(1, args.targetCount);
@@ -307,6 +308,11 @@ export class LiveTelemetryCollector {
     state.rate.record(bytes, d.atMs);
     const entry = this.sampleMap.get(sample);
     if (entry) entry.downloadBytes = bytes;
+  }
+
+  /** The run's fast-path breaker opened: the progress view says so in one line. */
+  noteFastPathOff(): void {
+    this.fastPathOff = true;
   }
 
   /** The sample's attempt is over: no rate from here on (its bytes stay in the run's aggregate). */
@@ -505,6 +511,7 @@ export class LiveTelemetryCollector {
       lastCompletedSample: this.lastCompletedSample,
       isRecall: this.isRecall,
       downloadRate: this.runDownload.rate(nowMs),
+      ...(this.fastPathOff ? { fastPathOff: true } : {}),
     };
   }
 }

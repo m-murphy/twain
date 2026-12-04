@@ -147,8 +147,8 @@ function reply(msg: Msg): Record<string, unknown> {
 /** Worker message types and checkpoint/storage calls, interleaved in the order they happened. */
 let eventLog: string[] = [];
 
-/** Optional async stand-in for demux replies (a reply, or a worker error payload). */
-let demuxOverride: ((msg: Msg) => Promise<Record<string, unknown>>) | null = null;
+/** Optional async stand-in for demux replies (a reply, or a worker error payload); `post` sends a message first (progress). */
+let demuxOverride: ((msg: Msg, post: (data: Record<string, unknown>) => void) => Promise<Record<string, unknown>>) | null = null;
 
 /** Every fake worker created, so a test can see that all of them were stopped. */
 let fakeWorkers: FakeWorker[] = [];
@@ -171,7 +171,7 @@ class FakeWorker {
     workerMessages.push(msg);
     eventLog.push(`worker:${msg.type}`);
     if ((msg.type === "demux" || msg.type === "demux-sra") && demuxOverride) {
-      void demuxOverride(msg).then((data) => this.deliver({ id: msg.id, ...data }));
+      void demuxOverride(msg, (data) => this.deliver({ id: msg.id, ...data })).then((data) => this.deliver({ id: msg.id, ...data }));
       return;
     }
     queueMicrotask(() => {
@@ -549,6 +549,53 @@ describe("ENA runs via AWS Open Data (.sra)", () => {
       expect(record.inputSources![0]!.attributes.transport).toBe("ena-fastq");
       expect(record.inputSources![0]!.mates).toHaveLength(2);
     }
+  });
+
+  describe("live progress", () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const demuxingSnapshots = (seen: ActiveRunProgress[], sample: string) =>
+      seen.flatMap((p) => p.telemetry?.samples.filter((s) => s.sample === sample && s.stage === "demuxing") ?? []);
+
+    it("shows an ODP sample's transport, raw download bytes and rate, with its bar scaled from the .sra's size", async () => {
+      const sraSize = 21_000_000; // the pair's two ENA FASTQs total 28 MB
+      demuxOverride = async (msg, post) => {
+        // Past the runner's 150 ms progress throttle, two messages a second apart: half the .sra downloaded.
+        await sleep(160);
+        const progress = { progress: true, wasmMemoryBytes: 0, transport: "aws-odp-sra", containerBytes: sraSize, downloading: true };
+        post({ ...progress, bytesRead: sraSize * 0.125, downloadBytes: sraSize / 4 });
+        await sleep(160);
+        post({ ...progress, bytesRead: sraSize * 0.25, downloadBytes: sraSize / 2 });
+        return { ok: true, ...reply(msg) };
+      };
+      const seen: ActiveRunProgress[] = [];
+      await odpRun({ pairs: [enaPair(accs[0]!)], options: { ...options, workers: 1 }, onProgress: (p) => seen.push(p) });
+      const last = demuxingSnapshots(seen, accs[0]!).at(-1)!;
+      expect(last).toMatchObject({ transport: "aws-odp-sra", downloadBytes: sraSize / 2, totalBytes: 28_000_000 });
+      // A quarter of the way (half downloaded, nothing demuxed), as a FASTQ sample would read.
+      expect(last.bytesRead).toBe(7_000_000);
+      expect(last.downloadRate).toBeGreaterThan(0);
+      expect(seen.some((p) => (p.telemetry?.downloadRate ?? 0) > 0)).toBe(true);
+    });
+
+    it("shows a fallback sample as ENA FASTQ with its reason, and notes when the breaker turns the fast path off", async () => {
+      demuxOverride = async (msg, post) => {
+        if (msg.type === "demux-sra") return odpFailure(String(msg.sample), "proxy-unavailable");
+        await sleep(160);
+        post({ progress: true, wasmMemoryBytes: 0, transport: "ena-fastq", bytesRead: 1000, downloadBytes: 2000, downloading: true });
+        return { ok: true, ...reply(msg) };
+      };
+      const seen: ActiveRunProgress[] = [];
+      await odpRun({ options: { ...options, workers: 1 }, onProgress: (p) => seen.push(p) });
+      expect(demuxingSnapshots(seen, accs[0]!).at(-1)).toMatchObject({ transport: "ena-fastq", fallbackReason: "proxy-unavailable" });
+      // The fourth sample never tried ODP: plain ENA FASTQ, no reason.
+      const fourth = demuxingSnapshots(seen, accs[3]!).at(-1)!;
+      expect(fourth.transport).toBe("ena-fastq");
+      expect(fourth.fallbackReason).toBeUndefined();
+      const firstOff = seen.findIndex((p) => p.telemetry?.fastPathOff);
+      expect(firstOff).toBeGreaterThan(0);
+      expect(seen.slice(0, firstOff).every((p) => !p.telemetry?.fastPathOff)).toBe(true);
+      expect(seen.at(-1)!.telemetry?.fastPathOff).toBe(true);
+    });
   });
 
   /** The worker's reply when a `demux-sra` attempt fails with `reason`. */

@@ -532,6 +532,8 @@ export interface LiveRunTelemetry {
   isRecall: boolean;
   /** Bytes per second downloaded across the run over the last few seconds. */
   downloadRate?: number;
+  /** The fast-path breaker opened: the rest of this run downloads from ENA because the SRA proxy kept failing. */
+  fastPathOff?: boolean;
 }
 
 export interface ActiveRunProgress {

@@ -54,6 +54,7 @@ import {
 import type { RemoteFastqKind } from "../types";
 import { RemoteFetchError, probeRemoteFastq, withRemoteTempFastqs, type RemoteMate } from "../lib/remote/fetchPipeline";
 import { demuxSraDownload, OdpTransportError, type OdpFailureReason } from "./sraDemux";
+import type { SampleTransport } from "../lib/sraTransport";
 
 let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
 let wasmMem: WebAssembly.Memory | null = null;
@@ -143,9 +144,54 @@ export interface PlanRequestMessage {
 export interface WorkerProgressMessage {
   id: number;
   progress: true;
+  /** Weighted progress: download and demux read count half each for remote inputs (ETA and the bar). */
   bytesRead: number;
   wasmMemoryBytes: number;
+  /** Remote inputs: raw bytes the current download attempt has received (drops back after a failed one). */
+  downloadBytes?: number;
+  /** Remote inputs: still downloading (false once the demux reads the files back). */
+  downloading?: boolean;
+  /** How the sample's reads arrive, for ENA pairs. */
+  transport?: SampleTransport;
+  /**
+   * `aws-odp-sra`: the `.sra`'s size from `Content-Length`, the unit its `bytesRead` counts in
+   * (`null` until a response declares it).
+   */
+  containerBytes?: number | null;
   planRequest?: undefined;
+}
+
+type ProgressFields = Omit<WorkerProgressMessage, "id" | "progress" | "bytesRead" | "wasmMemoryBytes" | "planRequest">;
+
+/** Throttled byte progress for one request: `read` adds weighted bytes, `set` updates the download fields. */
+function progressReporter(id: number, fields: ProgressFields = {}) {
+  let bytesRead = 0;
+  let lastReport = performance.now();
+  const post = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastReport < 250) return;
+    lastReport = now;
+    const progress: WorkerProgressMessage = {
+      id,
+      progress: true,
+      bytesRead: Math.max(0, bytesRead),
+      wasmMemoryBytes: wasmBytes(),
+      ...fields,
+    };
+    self.postMessage(progress);
+  };
+  return {
+    read(delta: number) {
+      bytesRead += delta;
+      post();
+    },
+    set(update: ProgressFields) {
+      // The switch from download to demux is posted at once, so the rate stops promptly.
+      const phaseChanged = update.downloading !== undefined && update.downloading !== fields.downloading;
+      Object.assign(fields, update);
+      post(phaseChanged);
+    },
+  };
 }
 
 /** Runner → worker control messages (no `id` reply expected). */
@@ -214,6 +260,8 @@ export type PwaWorkerPayload =
       ampliconInfo: string;
       referenceFasta: string;
       optionsJson: string;
+      /** Set for an ENA pair (`ena-fastq`), echoed on progress messages. */
+      transport?: SampleTransport;
     }
   | {
       /** One AWS ODP sample: download its `.sra` through the proxy plan and demux it. */
@@ -374,24 +422,15 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
       const inputs = [demux.r1, demux.r2] as const;
       const hasRemote = inputs.some(isFetchPlan);
 
-      let bytesRead = 0;
-      let lastReport = performance.now();
-      const reportProgress = (delta: number) => {
-        bytesRead += delta;
-        const now = performance.now();
-        if (now - lastReport >= 250) {
-          lastReport = now;
-          const progress: WorkerProgressMessage = {
-            id,
-            progress: true,
-            bytesRead: Math.max(0, bytesRead),
-            wasmMemoryBytes: wasmBytes(),
-          };
-          self.postMessage(progress);
-        }
-      };
+      const progress = progressReporter(
+        id,
+        hasRemote ? { downloadBytes: 0, downloading: true, ...(demux.transport ? { transport: demux.transport } : {}) } : {}
+      );
+      const reportProgress = (delta: number) => progress.read(delta);
+      let downloaded = 0;
 
       const runDemux = async (files: [Blob, Blob], verification: DemuxMateResult[]) => {
+        if (hasRemote) progress.set({ downloading: false });
         const demuxWeight = hasRemote ? 0.5 : 1.0;
         const reportDemuxChunk = (delta: number) => reportProgress(delta * demuxWeight);
         const out = demux_and_merge_stream(
@@ -444,7 +483,11 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
       }));
       await withRemoteTempFastqs(
         mates,
-        pipelineDeps(controller.signal, (d) => reportProgress(d * 0.5)),
+        pipelineDeps(controller.signal, (d) => {
+          downloaded = Math.max(0, downloaded + d);
+          progress.set({ downloadBytes: downloaded });
+          reportProgress(d * 0.5);
+        }),
         async (downloaded, verifications) => {
           const files = inputs.map((input) => input) as [Blob | FetchPlan, Blob | FetchPlan];
           const results: DemuxMateResult[] = [];
@@ -465,16 +508,7 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
 
     if (msg.type === "demux-sra") {
       const req = msg;
-      let bytesRead = 0;
-      let lastReport = performance.now();
-      const reportProgress = (delta: number) => {
-        bytesRead += delta;
-        const now = performance.now();
-        if (now - lastReport < 250) return;
-        lastReport = now;
-        const progress: WorkerProgressMessage = { id, progress: true, bytesRead: Math.max(0, bytesRead), wasmMemoryBytes: wasmBytes() };
-        self.postMessage(progress);
-      };
+      const progress = progressReporter(id, { transport: "aws-odp-sra", downloadBytes: 0, downloading: true, containerBytes: null });
       const result = await demuxSraDownload({
         plan: req.plan,
         sample: req.sample,
@@ -482,7 +516,8 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
         ...(req.expectedSpots !== undefined ? { expectedSpots: req.expectedSpots } : {}),
         writer: tempSraWriter(req.runId, req.sample),
         pipeline: { ...pipelineDeps(controller.signal), requestFreshPlan: () => requestFreshPlan(id, 0) },
-        onBytes: reportProgress,
+        onBytes: (d) => progress.read(d),
+        onDownloadProgress: (p) => progress.set(p),
         demux: (file, totalBytes, onChunk) => {
           const out = demux_sra_stream(
             makeBlobChunkReader(file, onChunk),

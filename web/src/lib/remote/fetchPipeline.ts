@@ -244,6 +244,8 @@ export interface DownloadOptions {
    * a mismatch is a retryable size failure, and a match makes `bytesVerified` true.
    */
   verifyContentLength?: boolean;
+  /** Called on each attempt once the response arrives, with its declared body length (`null` when none). */
+  onContentLength?: (bytes: number | null) => void;
 }
 
 /** The response's declared body length, when it states one for the raw (unencoded) bytes. */
@@ -274,6 +276,7 @@ export async function downloadRemoteFastq(
       try {
         const res = await openResponse(p, deps);
         if (opts.verifyContentLength) contentLength = declaredLength(res);
+        opts.onContentLength?.(declaredLength(res));
         const write = async (chunk: Uint8Array) => {
           if (chunk.byteLength === 0) return;
           await sink.write(chunk);

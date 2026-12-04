@@ -70,9 +70,20 @@ export interface DemuxSraArgs {
   pipeline: Omit<PipelineDeps, "onBytes">;
   /** Byte progress: the download and the demux read each count half, like the FASTQ path. */
   onBytes?: (delta: number) => void;
+  /** The current attempt's raw download progress, on every change (for live throughput). */
+  onDownloadProgress?: (p: SraDownloadProgress) => void;
   demux: SraDemuxFn;
   /** Writes the `.tpe1` and returns its byte length. */
   writeEvidence(bytes: Uint8Array): Promise<number>;
+}
+
+export interface SraDownloadProgress {
+  /** Bytes received so far by this attempt; drops back when an attempt's bytes are discarded. */
+  downloadBytes: number;
+  /** The `.sra`'s size from `Content-Length`, once a response declares it. */
+  containerBytes: number | null;
+  /** False once the file is downloaded and the reader is reading it back. */
+  downloading: boolean;
 }
 
 export interface SraDemuxResult {
@@ -99,7 +110,7 @@ export async function demuxSraDownload(args: DemuxSraArgs): Promise<SraDemuxResu
         args.onBytes?.(d * 0.5);
       };
       try {
-        return await downloadAndDemux(args, half);
+        return await downloadAndDemux(args, half, downloadMeter(args.onDownloadProgress));
       } catch (err) {
         if (attempt >= CORRUPT_ATTEMPTS || !isCorruptReadError(err) || args.pipeline.signal?.aborted) throw err;
         args.onBytes?.(-reported);
@@ -117,15 +128,50 @@ export async function demuxSraDownload(args: DemuxSraArgs): Promise<SraDemuxResu
   }
 }
 
+interface DownloadMeter {
+  bytes(delta: number): void;
+  contentLength(bytes: number | null): void;
+  demuxing(): void;
+}
+
+/** Tracks one attempt's raw download progress and reports each change. */
+function downloadMeter(report: ((p: SraDownloadProgress) => void) | undefined): DownloadMeter {
+  const p: SraDownloadProgress = { downloadBytes: 0, containerBytes: null, downloading: true };
+  const emit = () => report?.({ ...p });
+  return {
+    bytes(delta) {
+      p.downloadBytes = Math.max(0, p.downloadBytes + delta);
+      p.downloading = true;
+      emit();
+    },
+    contentLength(bytes) {
+      p.containerBytes = bytes;
+      emit();
+    },
+    demuxing() {
+      if (!p.downloading) return;
+      p.downloading = false;
+      emit();
+    },
+  };
+}
+
 /** One download of the `.sra` and one demux of it; any failure propagates as thrown. */
-async function downloadAndDemux(args: DemuxSraArgs, half: (delta: number) => void): Promise<SraDemuxResult> {
+async function downloadAndDemux(args: DemuxSraArgs, half: (delta: number) => void, meter: DownloadMeter): Promise<SraDemuxResult> {
   const { plan, writer, pipeline } = args;
   const { file, verification } = await downloadRemoteFastq(
     plan,
     writer,
-    { ...pipeline, onBytes: half },
-    { alwaysMd5: true, verifyContentLength: true }
+    {
+      ...pipeline,
+      onBytes: (d) => {
+        meter.bytes(d);
+        half(d);
+      },
+    },
+    { alwaysMd5: true, verifyContentLength: true, onContentLength: (n) => meter.contentLength(n) }
   );
+  meter.demuxing();
   const out = await args.demux(file, file.size, half);
   try {
     const summary = parseDemuxSummary(args.sample, out.summaryJson);

@@ -105,6 +105,32 @@ interface WorkerResultReply {
 /** Everything a worker posts back: byte progress, a fresh-plan request, or the final reply. */
 type WorkerReplyMessage = WorkerProgressMessage | PlanRequestMessage | WorkerResultReply;
 
+/** A worker progress message's payload. */
+export type WorkerProgress = Omit<WorkerProgressMessage, "id" | "progress" | "planRequest">;
+
+/** Reads a progress message defensively (it crossed a worker boundary). */
+function workerProgressOf(msg: WorkerProgressMessage): WorkerProgress {
+  const out: WorkerProgress = {
+    bytesRead: Number(msg.bytesRead ?? 0),
+    wasmMemoryBytes: typeof msg.wasmMemoryBytes === "number" ? msg.wasmMemoryBytes : 0,
+  };
+  if (typeof msg.downloadBytes === "number") out.downloadBytes = msg.downloadBytes;
+  if (typeof msg.downloading === "boolean") out.downloading = msg.downloading;
+  if (msg.transport === "aws-odp-sra" || msg.transport === "ena-fastq") out.transport = msg.transport;
+  if (typeof msg.containerBytes === "number" && msg.containerBytes > 0) out.containerBytes = msg.containerBytes;
+  return out;
+}
+
+/**
+ * A sample's progress in its pair's bytes (`totalBytes`, the ENA FASTQ sizes), which the bar and
+ * ETA count in. An ODP sample's worker counts in `.sra` bytes, so they are scaled by the file's
+ * size once known; the download/demux split stays the same as for FASTQ.
+ */
+function progressInPairBytes(p: WorkerProgress, pairTotalBytes: number): number {
+  if (p.transport !== "aws-odp-sra" || !p.containerBytes || pairTotalBytes <= 0) return p.bytesRead;
+  return (p.bytesRead / p.containerBytes) * pairTotalBytes;
+}
+
 /** One pooled Web Worker and its in-flight requests. Exported for tests. */
 export class ManagedWorker {
   private worker: Worker;
@@ -115,7 +141,7 @@ export class ManagedWorker {
     {
       resolve: (r: WorkerResultReply) => void;
       reject: (e: Error) => void;
-      onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void;
+      onProgress?: (p: WorkerProgress) => void;
       remote?: RemoteSendOptions;
     }
   >();
@@ -135,7 +161,7 @@ export class ManagedWorker {
         return;
       }
       if (msg.progress === true) {
-        p.onProgress?.(Number(msg.bytesRead ?? 0), typeof msg.wasmMemoryBytes === "number" ? msg.wasmMemoryBytes : undefined);
+        p.onProgress?.(workerProgressOf(msg));
         return;
       }
       this.pending.delete(msg.id);
@@ -168,7 +194,7 @@ export class ManagedWorker {
 
   send(
     req: PwaWorkerPayload,
-    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void,
+    onProgress?: (p: WorkerProgress) => void,
     remote?: RemoteSendOptions
   ): Promise<WorkerResultReply> {
     return new Promise((resolve, reject) => {
@@ -307,17 +333,15 @@ class Pool {
     index: number,
     req: PwaWorkerPayload,
     allowRecycle = false,
-    onProgress?: (bytesRead: number, wasmMemoryBytes?: number) => void,
+    onProgress?: (p: WorkerProgress) => void,
     remote?: RemoteSendOptions
   ): Promise<WorkerResultReply> {
     const mw = this.workers[index % this.workers.length]!;
     const reply = await mw.send(
       req,
-      (bytesRead, memBytes) => {
-        if (typeof memBytes === "number" && memBytes > this.peakWasmBytes) {
-          this.peakWasmBytes = memBytes;
-        }
-        onProgress?.(bytesRead, memBytes);
+      (p) => {
+        if (p.wasmMemoryBytes > this.peakWasmBytes) this.peakWasmBytes = p.wasmMemoryBytes;
+        onProgress?.(p);
       },
       remote
     );
@@ -871,16 +895,16 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       requeueWithFallback: (item, err) => {
         if (!(err instanceof OdpTransportError) || item.fallbackReason !== undefined) return false;
         item.fallbackReason = err.reason;
-        breaker.record(err.reason);
+        if (breaker.record(err.reason)) telemetry.noteFastPathOff();
         return true;
       },
       run: async (item, ctx) => {
         const { pair, origIdx } = item;
         const wi = ctx.slot;
-        telemetry.startDemux(pair.sample, wi);
         // The inputs were prepared under the transport planned then: one prebuilt `.sra` plan for ODP.
         const odp = ctx.inputs.length === 1 && !(ctx.inputs[0] instanceof Blob);
         const transport: SampleTransport | null = odp ? "aws-odp-sra" : transportOf(item) === null ? null : "ena-fastq";
+        telemetry.startDemux(pair.sample, wi, { transport, fallbackReason: item.fallbackReason, atMs: Date.now() });
         // Whatever ends an ODP worker request (bar an abort) is a fallback, even a failure outside the download.
         const asFallback = <V>(p: Promise<V>): Promise<V> =>
           !odp
@@ -914,12 +938,22 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
                   ampliconInfo: panel.ampliconInfo,
                   referenceFasta: panel.referenceFasta,
                   optionsJson: buildDemuxOptionsJson(options, pair),
+                  ...(transport ? { transport } : {}),
                 },
             true, // recycle worker if WASM linear memory exceeded 160 MB
-            (bytesRead, memBytes) => {
+            (p) => {
+              const bytesRead = progressInPairBytes(p, pair.totalBytes);
               inFlightBytes[wi] = Math.min(pair.totalBytes, bytesRead);
-              telemetry.progressDemux(pair.sample, wi, bytesRead, memBytes);
               const nowMs = Date.now();
+              telemetry.progressDemux(
+                pair.sample,
+                wi,
+                bytesRead,
+                p.wasmMemoryBytes,
+                p.downloadBytes !== undefined
+                  ? { downloadBytes: p.downloadBytes, downloading: p.downloading ?? true, atMs: nowMs }
+                  : undefined
+              );
               if (nowMs - lastProgressEmitMs < 150) return;
               const snap = eta.updateDemux({
                 bytesReadTotal: completedBytes + sumInFlight(),
