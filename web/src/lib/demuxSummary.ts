@@ -96,7 +96,7 @@ function sraOf(raw: unknown): { sra?: SraDemuxSummary } {
 }
 
 type CounterKey = {
-  [K in keyof DemuxSummary]: DemuxSummary[K] extends number ? K : never;
+  [K in keyof DemuxSummary]-?: DemuxSummary[K] extends number ? K : never;
 }[keyof DemuxSummary];
 type NullableStringKey = "instrument_id" | "platform" | "flowcell_id" | "sequencing_run";
 
