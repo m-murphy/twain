@@ -899,6 +899,7 @@ pub fn build_plate_provenance_json(
         markers_tsv: Option<String>,
         cds_tsv: Option<String>,
         default_projection: Option<String>,
+        markers_schema_version: Option<u32>,
     }
     let rich_annotate = match rich_annotate_json.as_deref() {
         Some(s) if !s.trim().is_empty() => {
@@ -924,6 +925,10 @@ pub fn build_plate_provenance_json(
                 default_projection: r
                     .default_projection
                     .unwrap_or_else(|| "on_demand".to_string()),
+                markers_schema_version: Some(
+                    r.markers_schema_version
+                        .unwrap_or(provenance::MARKERS_SCHEMA_VERSION),
+                ),
             })
         }
         _ => None,

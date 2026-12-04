@@ -1,0 +1,4059 @@
+{
+  "catalog_version": 2,
+  "markers_schema_version": 2,
+  "genes": [
+    {
+      "gene": "ubp1",
+      "gene_id": "0104300",
+      "plasmodb_id": "PF3D7_0104300.1",
+      "product": "Ubiquitin carboxyl-terminal hydrolase 1 (PfUBP1)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "artemisinin"
+    },
+    {
+      "gene": "atp6",
+      "gene_id": "0106300",
+      "plasmodb_id": "PF3D7_0106300.1",
+      "product": "Calcium-transporting ATPase (PfATP6 / SERCA)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "product": "Circumsporozoite protein (PfCSP Th2R/Th3R vaccine epitopes)",
+      "default_category": "vaccine_antigen",
+      "default_drug_group": "vaccine_csp"
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "product": "Bifunctional dihydrofolate reductase-thymidylate synthase (PfDHFR)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "sp"
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "product": "Multidrug resistance protein 1 (PfMDR1)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "lumefantrine"
+    },
+    {
+      "gene": "aat1",
+      "gene_id": "0629500",
+      "plasmodb_id": "PF3D7_0629500.1",
+      "product": "Amino acid transporter 1 (PfAAT1)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "cq_aq"
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "product": "Chloroquine resistance transporter (PfCRT)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "cq_aq"
+    },
+    {
+      "gene": "pib7",
+      "gene_id": "0720700",
+      "plasmodb_id": "PF3D7_0720700.1",
+      "product": "Phosphoinositide-binding protein (PfPIB7)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "product": "Hydroxymethyldihydropterin pyrophosphokinase-dihydropteroate synthase (PfDHPS)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "sp"
+    },
+    {
+      "gene": "pph",
+      "gene_id": "1012700",
+      "plasmodb_id": "PF3D7_1012700.1",
+      "product": "Protein phosphatase (PfPPH)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "coronin",
+      "gene_id": "1251200",
+      "plasmodb_id": "PF3D7_1251200.1",
+      "product": "Actin-binding protein coronin (PfCoronin)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "artemisinin"
+    },
+    {
+      "gene": "fd",
+      "gene_id": "1318100",
+      "plasmodb_id": "PF3D7_1318100.1",
+      "product": "Ferredoxin (PfFD)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "PF3D7_1322700",
+      "gene_id": "1322700",
+      "plasmodb_id": "PF3D7_1322700.1",
+      "product": "Conserved Plasmodium protein (PF3D7_1322700)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "product": "Kelch protein K13 (PfKelch13)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "artemisinin"
+    },
+    {
+      "gene": "exo",
+      "gene_id": "1362500",
+      "plasmodb_id": "PF3D7_1362500.1",
+      "product": "Exonuclease (PfExo)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "piperaquine"
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "product": "Multidrug resistance protein 2 (PfMDR2)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "PF3D7_1451200",
+      "gene_id": "1451200",
+      "plasmodb_id": "PF3D7_1451200.1",
+      "product": "Conserved Plasmodium protein (PF3D7_1451200)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "arps10",
+      "gene_id": "1460900",
+      "plasmodb_id": "PF3D7_1460900.1",
+      "product": "Apicoplast ribosomal protein S10 (PfARPS10)",
+      "default_category": "background",
+      "default_drug_group": "background"
+    },
+    {
+      "gene": "cytb",
+      "gene_id": "mal_mito",
+      "plasmodb_id": "mal_mito_3",
+      "product": "Cytochrome b (PfCYTB)",
+      "default_category": "drug_resistance",
+      "default_drug_group": "atovaquone"
+    }
+  ],
+  "markers": [
+    {
+      "gene": "ubp1",
+      "gene_id": "0104300",
+      "plasmodb_id": "PF3D7_0104300.1",
+      "aa_position": 1525,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "ubp1",
+      "gene_id": "0104300",
+      "plasmodb_id": "PF3D7_0104300.1",
+      "aa_position": 1528,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "atp6",
+      "gene_id": "0106300",
+      "plasmodb_id": "PF3D7_0106300.1",
+      "aa_position": 263,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "atp6",
+      "gene_id": "0106300",
+      "plasmodb_id": "PF3D7_0106300.1",
+      "aa_position": 431,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "atp6",
+      "gene_id": "0106300",
+      "plasmodb_id": "PF3D7_0106300.1",
+      "aa_position": 623,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "atp6",
+      "gene_id": "0106300",
+      "plasmodb_id": "PF3D7_0106300.1",
+      "aa_position": 769,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 293,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 294,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 295,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 296,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 297,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 298,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 299,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 300,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 301,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 302,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 314,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "K",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 317,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "K",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 352,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 354,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "P",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 356,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 357,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "csp",
+      "gene_id": "0304600",
+      "plasmodb_id": "PF3D7_0304600.1",
+      "aa_position": 380,
+      "category": "vaccine_antigen",
+      "drug_group": "vaccine_csp",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "aa_position": 16,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "aa_position": 51,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "N",
+      "key_marker": true
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "aa_position": 59,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "C",
+      "key_marker": true
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "aa_position": 108,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "S",
+      "key_marker": true
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "aa_position": 164,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "I",
+      "key_marker": true
+    },
+    {
+      "gene": "dhfr",
+      "gene_id": "0417200",
+      "plasmodb_id": "PF3D7_0417200.1",
+      "aa_position": 185,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 86,
+      "category": "drug_resistance",
+      "drug_group": "lumefantrine",
+      "sensitive_aa": "N",
+      "key_marker": true
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 184,
+      "category": "drug_resistance",
+      "drug_group": "lumefantrine",
+      "sensitive_aa": "Y",
+      "key_marker": true
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 186,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "W",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 371,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 500,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "Y",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 1034,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "S",
+      "key_marker": true
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 1042,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "N",
+      "key_marker": true
+    },
+    {
+      "gene": "mdr1",
+      "gene_id": "0523000",
+      "plasmodb_id": "PF3D7_0523000.1",
+      "aa_position": 1246,
+      "category": "drug_resistance",
+      "drug_group": "lumefantrine",
+      "sensitive_aa": "D",
+      "key_marker": true
+    },
+    {
+      "gene": "aat1",
+      "gene_id": "0629500",
+      "plasmodb_id": "PF3D7_0629500.1",
+      "aa_position": 258,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "aat1",
+      "gene_id": "0629500",
+      "plasmodb_id": "PF3D7_0629500.1",
+      "aa_position": 313,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 72,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "C",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 73,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "V",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 74,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "M",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 75,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "N",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 76,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "K",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 93,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "T",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 97,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "H",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 145,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "F",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 218,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "I",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 220,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 271,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "Q",
+      "key_marker": false
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 326,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 343,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "M",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 350,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "C",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 353,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "G",
+      "key_marker": true
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 356,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "crt",
+      "gene_id": "0709000",
+      "plasmodb_id": "PF3D7_0709000.1",
+      "aa_position": 371,
+      "category": "drug_resistance",
+      "drug_group": "cq_aq",
+      "sensitive_aa": "R",
+      "key_marker": false
+    },
+    {
+      "gene": "pib7",
+      "gene_id": "0720700",
+      "plasmodb_id": "PF3D7_0720700.1",
+      "aa_position": 1484,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "C",
+      "key_marker": false
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "aa_position": 431,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "I",
+      "key_marker": true
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "aa_position": 436,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "S",
+      "key_marker": true
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "aa_position": 437,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "A",
+      "key_marker": true,
+      "sensitive_codon": "GCT"
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "aa_position": 540,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "K",
+      "key_marker": true
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "aa_position": 581,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "A",
+      "key_marker": true
+    },
+    {
+      "gene": "dhps",
+      "gene_id": "0810800",
+      "plasmodb_id": "PF3D7_0810800.1",
+      "aa_position": 613,
+      "category": "drug_resistance",
+      "drug_group": "sp",
+      "sensitive_aa": "A",
+      "key_marker": true
+    },
+    {
+      "gene": "pph",
+      "gene_id": "1012700",
+      "plasmodb_id": "PF3D7_1012700.1",
+      "aa_position": 1157,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "coronin",
+      "gene_id": "1251200",
+      "plasmodb_id": "PF3D7_1251200.1",
+      "aa_position": 50,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "G",
+      "key_marker": true
+    },
+    {
+      "gene": "coronin",
+      "gene_id": "1251200",
+      "plasmodb_id": "PF3D7_1251200.1",
+      "aa_position": 76,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "P",
+      "key_marker": false
+    },
+    {
+      "gene": "coronin",
+      "gene_id": "1251200",
+      "plasmodb_id": "PF3D7_1251200.1",
+      "aa_position": 100,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "R",
+      "key_marker": true
+    },
+    {
+      "gene": "coronin",
+      "gene_id": "1251200",
+      "plasmodb_id": "PF3D7_1251200.1",
+      "aa_position": 107,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "E",
+      "key_marker": true
+    },
+    {
+      "gene": "fd",
+      "gene_id": "1318100",
+      "plasmodb_id": "PF3D7_1318100.1",
+      "aa_position": 193,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "PF3D7_1322700",
+      "gene_id": "1322700",
+      "plasmodb_id": "PF3D7_1322700.1",
+      "aa_position": 236,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 348,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 441,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "P",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 442,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 446,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "F",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 449,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "G",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 454,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 458,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "N",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 469,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "C",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 476,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "M",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 480,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "K",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 481,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "A",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 483,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 485,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 493,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "Y",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 494,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 515,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "R",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 520,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 527,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "P",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 537,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "N",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 538,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "G",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 539,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "R",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 543,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "I",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 544,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "G",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 546,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "Y",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 553,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "P",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 561,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "R",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 568,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "V",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 574,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "P",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 578,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 580,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "C",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 596,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 597,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "R",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 598,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 599,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 605,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 607,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "K",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 622,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "R",
+      "key_marker": true
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 631,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 641,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 656,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 659,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "R",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 661,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "Q",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 662,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "k13",
+      "gene_id": "1343700",
+      "plasmodb_id": "PF3D7_1343700.1",
+      "aa_position": 675,
+      "category": "drug_resistance",
+      "drug_group": "artemisinin",
+      "sensitive_aa": "A",
+      "key_marker": true
+    },
+    {
+      "gene": "exo",
+      "gene_id": "1362500",
+      "plasmodb_id": "PF3D7_1362500.1",
+      "aa_position": 415,
+      "category": "drug_resistance",
+      "drug_group": "piperaquine",
+      "sensitive_aa": "E",
+      "key_marker": true
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 463,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 464,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "R",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 465,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "G",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 466,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 467,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 468,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 469,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 470,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 471,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 472,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 473,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "M",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 474,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 475,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 476,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 477,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 478,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "M",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 479,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "Y",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 480,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 481,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 482,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "P",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 483,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "A",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 484,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 485,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 486,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "E",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 487,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "G",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 488,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 489,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 490,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 491,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "C",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 492,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 493,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 494,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 495,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 496,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 497,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "K",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 498,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "Y",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 499,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "K",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 500,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 501,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 502,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 503,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 504,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "G",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 505,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "S",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 506,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 507,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 508,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "F",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 509,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 510,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "G",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 511,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 512,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "T",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 513,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "L",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 514,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "Y",
+      "key_marker": false
+    },
+    {
+      "gene": "mdr2",
+      "gene_id": "1447900",
+      "plasmodb_id": "PF3D7_1447900.1",
+      "aa_position": 515,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "PF3D7_1451200",
+      "gene_id": "1451200",
+      "plasmodb_id": "PF3D7_1451200.1",
+      "aa_position": 71,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "N",
+      "key_marker": false
+    },
+    {
+      "gene": "arps10",
+      "gene_id": "1460900",
+      "plasmodb_id": "PF3D7_1460900.1",
+      "aa_position": 127,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "V",
+      "key_marker": false
+    },
+    {
+      "gene": "arps10",
+      "gene_id": "1460900",
+      "plasmodb_id": "PF3D7_1460900.1",
+      "aa_position": 128,
+      "category": "background",
+      "drug_group": "background",
+      "sensitive_aa": "D",
+      "key_marker": false
+    },
+    {
+      "gene": "cytb",
+      "gene_id": "mal_mito",
+      "plasmodb_id": "mal_mito_3",
+      "aa_position": 133,
+      "category": "drug_resistance",
+      "drug_group": "atovaquone",
+      "sensitive_aa": "M",
+      "key_marker": false
+    },
+    {
+      "gene": "cytb",
+      "gene_id": "mal_mito",
+      "plasmodb_id": "mal_mito_3",
+      "aa_position": 258,
+      "category": "drug_resistance",
+      "drug_group": "atovaquone",
+      "sensitive_aa": "I",
+      "key_marker": false
+    },
+    {
+      "gene": "cytb",
+      "gene_id": "mal_mito",
+      "plasmodb_id": "mal_mito_3",
+      "aa_position": 268,
+      "category": "drug_resistance",
+      "drug_group": "atovaquone",
+      "sensitive_aa": "Y",
+      "key_marker": true
+    },
+    {
+      "gene": "cytb",
+      "gene_id": "mal_mito",
+      "plasmodb_id": "mal_mito_3",
+      "aa_position": 284,
+      "category": "drug_resistance",
+      "drug_group": "atovaquone",
+      "sensitive_aa": "V",
+      "key_marker": false
+    }
+  ],
+  "alleles": [
+    {
+      "gene": "k13",
+      "aa_position": 446,
+      "aa": "I",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 458,
+      "aa": "Y",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 469,
+      "aa": "Y",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 476,
+      "aa": "I",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 493,
+      "aa": "H",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 539,
+      "aa": "T",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 543,
+      "aa": "T",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 553,
+      "aa": "L",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 561,
+      "aa": "H",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 574,
+      "aa": "L",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 580,
+      "aa": "Y",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 622,
+      "aa": "I",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 675,
+      "aa": "V",
+      "tier": "who_validated",
+      "direction": "resistance",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 441,
+      "aa": "L",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 449,
+      "aa": "A",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 469,
+      "aa": "F",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 481,
+      "aa": "V",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 515,
+      "aa": "K",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 527,
+      "aa": "H",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 537,
+      "aa": "I",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 537,
+      "aa": "D",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 538,
+      "aa": "V",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 568,
+      "aa": "G",
+      "tier": "who_candidate",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium"
+    },
+    {
+      "gene": "k13",
+      "aa_position": 578,
+      "aa": "S",
+      "tier": "benign",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "WHO Compendium; Menard et al. 2016"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 72,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 74,
+      "aa": "I",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 75,
+      "aa": "E",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 76,
+      "aa": "T",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000; WHO"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 220,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 271,
+      "aa": "E",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 326,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 326,
+      "aa": "D",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 356,
+      "aa": "T",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 356,
+      "aa": "L",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 371,
+      "aa": "I",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Fidock et al. 2000"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 93,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Ross et al. 2018; Hamilton et al. 2019"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 97,
+      "aa": "Y",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Ross et al. 2018"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 97,
+      "aa": "L",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Ross et al. 2018"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 145,
+      "aa": "I",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Ross et al. 2018; Agrawal et al. 2017"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 218,
+      "aa": "F",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Hamilton et al. 2019; Dhingra et al. 2019"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 343,
+      "aa": "L",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Ross et al. 2018"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 350,
+      "aa": "R",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Pelleau et al. 2015"
+    },
+    {
+      "gene": "crt",
+      "aa_position": 353,
+      "aa": "V",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Ross et al. 2018"
+    },
+    {
+      "gene": "exo",
+      "aa_position": 415,
+      "aa": "G",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "piperaquine"
+      ],
+      "source": "Amato et al. 2017"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 86,
+      "aa": "N",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "lumefantrine",
+        "mefloquine"
+      ],
+      "source": "Venkatesan et al. 2014"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 86,
+      "aa": "Y",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Foote et al. 1990; Venkatesan et al. 2014"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 86,
+      "aa": "F",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Venkatesan et al. 2014"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 184,
+      "aa": "F",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "lumefantrine"
+      ],
+      "source": "Venkatesan et al. 2014"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 1034,
+      "aa": "C",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "mefloquine"
+      ],
+      "source": "Reed et al. 2000"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 1042,
+      "aa": "D",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "mefloquine"
+      ],
+      "source": "Reed et al. 2000"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 1246,
+      "aa": "D",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "lumefantrine"
+      ],
+      "source": "Venkatesan et al. 2014"
+    },
+    {
+      "gene": "mdr1",
+      "aa_position": 1246,
+      "aa": "Y",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "chloroquine",
+        "amodiaquine"
+      ],
+      "source": "Venkatesan et al. 2014"
+    },
+    {
+      "gene": "dhfr",
+      "aa_position": 16,
+      "aa": "V",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "cycloguanil"
+      ],
+      "source": "Peterson et al. 1990"
+    },
+    {
+      "gene": "dhfr",
+      "aa_position": 51,
+      "aa": "I",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "pyrimethamine",
+        "sp"
+      ],
+      "source": "WHO; Plowe et al. 1997"
+    },
+    {
+      "gene": "dhfr",
+      "aa_position": 59,
+      "aa": "R",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "pyrimethamine",
+        "sp"
+      ],
+      "source": "WHO; Plowe et al. 1997"
+    },
+    {
+      "gene": "dhfr",
+      "aa_position": 108,
+      "aa": "N",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "pyrimethamine",
+        "sp"
+      ],
+      "source": "WHO; Peterson et al. 1988"
+    },
+    {
+      "gene": "dhfr",
+      "aa_position": 108,
+      "aa": "T",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "cycloguanil"
+      ],
+      "source": "Peterson et al. 1990"
+    },
+    {
+      "gene": "dhfr",
+      "aa_position": 164,
+      "aa": "L",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "pyrimethamine",
+        "sp"
+      ],
+      "source": "WHO; Plowe et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 431,
+      "aa": "V",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Sutherland et al. 2009; Oguike et al. 2016"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 436,
+      "aa": "A",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 436,
+      "aa": "F",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 436,
+      "aa": "C",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 436,
+      "aa": "H",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 437,
+      "aa": "G",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "WHO; Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 540,
+      "aa": "E",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "WHO; Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 540,
+      "aa": "N",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "WHO"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 581,
+      "aa": "G",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "WHO; Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 613,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Triglia et al. 1997"
+    },
+    {
+      "gene": "dhps",
+      "aa_position": 613,
+      "aa": "T",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "sulfadoxine",
+        "sp"
+      ],
+      "source": "Triglia et al. 1997"
+    },
+    {
+      "gene": "coronin",
+      "aa_position": 50,
+      "aa": "E",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Demas et al. 2018"
+    },
+    {
+      "gene": "coronin",
+      "aa_position": 76,
+      "aa": "S",
+      "tier": "exploratory",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Velumani et al. 2021"
+    },
+    {
+      "gene": "coronin",
+      "aa_position": 100,
+      "aa": "K",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Demas et al. 2018"
+    },
+    {
+      "gene": "coronin",
+      "aa_position": 107,
+      "aa": "V",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Demas et al. 2018"
+    },
+    {
+      "gene": "ubp1",
+      "aa_position": 1525,
+      "aa": "E",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Henriques et al. 2014"
+    },
+    {
+      "gene": "ubp1",
+      "aa_position": 1528,
+      "aa": "D",
+      "tier": "associated",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Henriques et al. 2014"
+    },
+    {
+      "gene": "aat1",
+      "aa_position": 258,
+      "aa": "L",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "chloroquine"
+      ],
+      "source": "Amambua-Ngwa et al. 2023"
+    },
+    {
+      "gene": "aat1",
+      "aa_position": 313,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "chloroquine"
+      ],
+      "source": "Amambua-Ngwa et al. 2023"
+    },
+    {
+      "gene": "cytb",
+      "aa_position": 133,
+      "aa": "I",
+      "tier": "exploratory",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "atovaquone"
+      ],
+      "source": "Korsinczky et al. 2000"
+    },
+    {
+      "gene": "cytb",
+      "aa_position": 258,
+      "aa": "M",
+      "tier": "exploratory",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "atovaquone"
+      ],
+      "source": "Korsinczky et al. 2000"
+    },
+    {
+      "gene": "cytb",
+      "aa_position": 268,
+      "aa": "S",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "atovaquone"
+      ],
+      "source": "WHO; Fivelman et al. 2002"
+    },
+    {
+      "gene": "cytb",
+      "aa_position": 268,
+      "aa": "N",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "atovaquone"
+      ],
+      "source": "WHO; Fivelman et al. 2002"
+    },
+    {
+      "gene": "cytb",
+      "aa_position": 268,
+      "aa": "C",
+      "tier": "associated",
+      "direction": "resistance",
+      "drugs": [
+        "atovaquone"
+      ],
+      "source": "WHO; Fivelman et al. 2002"
+    },
+    {
+      "gene": "cytb",
+      "aa_position": 284,
+      "aa": "K",
+      "tier": "exploratory",
+      "direction": "reduced_susceptibility",
+      "drugs": [
+        "atovaquone"
+      ],
+      "source": "Korsinczky et al. 2000"
+    },
+    {
+      "gene": "fd",
+      "aa_position": 193,
+      "aa": "Y",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    },
+    {
+      "gene": "arps10",
+      "aa_position": 127,
+      "aa": "M",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    },
+    {
+      "gene": "arps10",
+      "aa_position": 128,
+      "aa": "Y",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    },
+    {
+      "gene": "arps10",
+      "aa_position": 128,
+      "aa": "H",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    },
+    {
+      "gene": "mdr2",
+      "aa_position": 484,
+      "aa": "I",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    },
+    {
+      "gene": "pib7",
+      "aa_position": 1484,
+      "aa": "F",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    },
+    {
+      "gene": "pph",
+      "aa_position": 1157,
+      "aa": "L",
+      "tier": "exploratory",
+      "direction": "neutral",
+      "drugs": [
+        "artemisinin"
+      ],
+      "source": "Miotto et al. 2015"
+    }
+  ],
+  "windows": [
+    {
+      "window_id": "crt_72_76",
+      "label": "crt 72\u201376",
+      "gene": "crt",
+      "positions": [
+        72,
+        73,
+        74,
+        75,
+        76
+      ],
+      "sensitive_haplotype": "CVMNK",
+      "named_haplotypes": {
+        "CVMNK": "Sensitive (WT)",
+        "CVIET": "Old World CQR (CVIET)",
+        "SVMNT": "South American / PNG CQR (SVMNT)",
+        "CVMNT": "CQR variant (CVMNT)",
+        "CVIKT": "CQR variant (CVIKT)"
+      }
+    },
+    {
+      "window_id": "dhfr_16_51_59",
+      "label": "dhfr 16/51/59",
+      "gene": "dhfr",
+      "positions": [
+        16,
+        51,
+        59
+      ],
+      "sensitive_haplotype": "ANC",
+      "named_haplotypes": {
+        "ANC": "Sensitive (WT)",
+        "AIR": "Double mutant (N51I+C59R)",
+        "AIC": "Single mutant (N51I)",
+        "ANR": "Single mutant (C59R)",
+        "VNC": "Cycloguanil variant (A16V)"
+      }
+    },
+    {
+      "window_id": "dhfr_51_59",
+      "label": "dhfr 51/59",
+      "gene": "dhfr",
+      "positions": [
+        51,
+        59
+      ],
+      "sensitive_haplotype": "NC",
+      "fallback_for": "dhfr_16_51_59",
+      "named_haplotypes": {
+        "NC": "Sensitive (WT)",
+        "IR": "Double mutant (N51I+C59R)",
+        "IC": "Single mutant (N51I)",
+        "NR": "Single mutant (C59R)"
+      }
+    },
+    {
+      "window_id": "dhfr_108_164",
+      "label": "dhfr 108/164",
+      "gene": "dhfr",
+      "positions": [
+        108,
+        164
+      ],
+      "sensitive_haplotype": "SI",
+      "named_haplotypes": {
+        "SI": "Sensitive (WT)",
+        "NI": "Pyrimethamine mutant (S108N)",
+        "NL": "High-level mutant (S108N+I164L)",
+        "TI": "Cycloguanil mutant (S108T)"
+      }
+    },
+    {
+      "window_id": "dhps_431_436_437",
+      "label": "dhps 431/436/437",
+      "gene": "dhps",
+      "positions": [
+        431,
+        436,
+        437
+      ],
+      "sensitive_haplotype": "ISA",
+      "named_haplotypes": {
+        "ISA": "Sensitive (WT)",
+        "ISG": "Single mutant (A437G; 3D7-like)",
+        "IAG": "Double mutant (S436A+A437G)",
+        "IFG": "Double mutant (S436F+A437G)",
+        "VAG": "West African (I431V+S436A+A437G)"
+      }
+    },
+    {
+      "window_id": "dhps_436_437",
+      "label": "dhps 436/437",
+      "gene": "dhps",
+      "positions": [
+        436,
+        437
+      ],
+      "sensitive_haplotype": "SA",
+      "fallback_for": "dhps_431_436_437",
+      "named_haplotypes": {
+        "SA": "Sensitive (WT)",
+        "SG": "Single mutant (A437G)",
+        "AG": "Double mutant (S436A+A437G)",
+        "FG": "Double mutant (S436F+A437G)"
+      }
+    },
+    {
+      "window_id": "dhps_540_581",
+      "label": "dhps 540/581",
+      "gene": "dhps",
+      "positions": [
+        540,
+        581
+      ],
+      "sensitive_haplotype": "KA",
+      "named_haplotypes": {
+        "KA": "Sensitive (WT)",
+        "EA": "Single mutant (K540E)",
+        "EG": "Double mutant (K540E+A581G)",
+        "KG": "Single mutant (A581G)"
+      }
+    },
+    {
+      "window_id": "dhps_581_613",
+      "label": "dhps 581/613",
+      "gene": "dhps",
+      "positions": [
+        581,
+        613
+      ],
+      "sensitive_haplotype": "AA",
+      "named_haplotypes": {
+        "AA": "Sensitive (WT)",
+        "GA": "Single mutant (A581G)",
+        "GS": "Double mutant (A581G+A613S)",
+        "GT": "Double mutant (A581G+A613T)",
+        "AS": "Single mutant (A613S)",
+        "AT": "Single mutant (A613T)"
+      }
+    },
+    {
+      "window_id": "mdr1_1034_1042",
+      "label": "mdr1 1034/1042",
+      "gene": "mdr1",
+      "positions": [
+        1034,
+        1042
+      ],
+      "sensitive_haplotype": "SN",
+      "named_haplotypes": {
+        "SN": "Sensitive (WT)",
+        "CD": "South American double (S1034C+N1042D)",
+        "SD": "Single mutant (N1042D)",
+        "CN": "Single mutant (S1034C)"
+      }
+    },
+    {
+      "window_id": "coronin_100_107",
+      "label": "coronin 100/107",
+      "gene": "coronin",
+      "positions": [
+        100,
+        107
+      ],
+      "sensitive_haplotype": "RE",
+      "named_haplotypes": {
+        "RE": "Sensitive (WT)",
+        "KE": "Single mutant (R100K)",
+        "RV": "Single mutant (E107V)",
+        "KV": "Double mutant (R100K+E107V)"
+      }
+    },
+    {
+      "window_id": "ubp1_1525_1528",
+      "label": "ubp1 1525/1528",
+      "gene": "ubp1",
+      "positions": [
+        1525,
+        1528
+      ],
+      "sensitive_haplotype": "DE",
+      "named_haplotypes": {
+        "DE": "Sensitive (WT)",
+        "EE": "Single mutant (D1525E)",
+        "DD": "Single mutant (E1528D)",
+        "ED": "Double mutant (D1525E+E1528D)"
+      }
+    }
+  ],
+  "profiles": [
+    {
+      "profile_id": "dhfr_triple",
+      "label": "dhfr Triple (IRN)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhfr",
+          "aa_position": 51,
+          "aa": "I"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 59,
+          "aa": "R"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 108,
+          "aa": "N"
+        }
+      ],
+      "preferred_windows": [
+        "dhfr_16_51_59",
+        "dhfr_51_59"
+      ]
+    },
+    {
+      "profile_id": "dhfr_quadruple",
+      "label": "dhfr Quadruple (IRNL)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhfr",
+          "aa_position": 51,
+          "aa": "I"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 59,
+          "aa": "R"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 108,
+          "aa": "N"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 164,
+          "aa": "L"
+        }
+      ],
+      "preferred_windows": [
+        "dhfr_16_51_59",
+        "dhfr_51_59",
+        "dhfr_108_164"
+      ]
+    },
+    {
+      "profile_id": "dhps_double",
+      "label": "dhps Double (GE)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhps",
+          "aa_position": 437,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 540,
+          "aa": "E"
+        }
+      ],
+      "preferred_windows": []
+    },
+    {
+      "profile_id": "dhps_triple",
+      "label": "dhps Triple (GEG)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhps",
+          "aa_position": 437,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 540,
+          "aa": "E"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 581,
+          "aa": "G"
+        }
+      ],
+      "preferred_windows": [
+        "dhps_540_581"
+      ]
+    },
+    {
+      "profile_id": "dhps_west_africa",
+      "label": "dhps West Africa (VAGKGS)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhps",
+          "aa_position": 431,
+          "aa": "V"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 436,
+          "aa": "A"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 437,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 540,
+          "aa": "K"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 581,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 613,
+          "aa": "S"
+        }
+      ],
+      "preferred_windows": [
+        "dhps_431_436_437",
+        "dhps_540_581",
+        "dhps_581_613"
+      ]
+    },
+    {
+      "profile_id": "sp_quintuple",
+      "label": "SP Quintuple (IRN + GE)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhfr",
+          "aa_position": 51,
+          "aa": "I"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 59,
+          "aa": "R"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 108,
+          "aa": "N"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 437,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 540,
+          "aa": "E"
+        }
+      ],
+      "preferred_windows": [
+        "dhfr_16_51_59",
+        "dhfr_51_59"
+      ]
+    },
+    {
+      "profile_id": "sp_sextuple_581g",
+      "label": "SP Sextuple (+ dhps A581G)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhfr",
+          "aa_position": 51,
+          "aa": "I"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 59,
+          "aa": "R"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 108,
+          "aa": "N"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 437,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 540,
+          "aa": "E"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 581,
+          "aa": "G"
+        }
+      ],
+      "preferred_windows": [
+        "dhfr_16_51_59",
+        "dhfr_51_59",
+        "dhps_540_581"
+      ]
+    },
+    {
+      "profile_id": "sp_sextuple_164l",
+      "label": "SP Sextuple (+ dhfr I164L)",
+      "drug_group": "sp",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "dhfr",
+          "aa_position": 51,
+          "aa": "I"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 59,
+          "aa": "R"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 108,
+          "aa": "N"
+        },
+        {
+          "gene": "dhfr",
+          "aa_position": 164,
+          "aa": "L"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 437,
+          "aa": "G"
+        },
+        {
+          "gene": "dhps",
+          "aa_position": 540,
+          "aa": "E"
+        }
+      ],
+      "preferred_windows": [
+        "dhfr_16_51_59",
+        "dhfr_51_59",
+        "dhfr_108_164"
+      ]
+    },
+    {
+      "profile_id": "mdr1_nfd",
+      "label": "mdr1 NFD (Lumefantrine-selected)",
+      "drug_group": "lumefantrine",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "mdr1",
+          "aa_position": 86,
+          "aa": "N"
+        },
+        {
+          "gene": "mdr1",
+          "aa_position": 184,
+          "aa": "F"
+        },
+        {
+          "gene": "mdr1",
+          "aa_position": 1246,
+          "aa": "D"
+        }
+      ],
+      "preferred_windows": []
+    },
+    {
+      "profile_id": "mdr1_nyd",
+      "label": "mdr1 NYD (Wild-type)",
+      "drug_group": "lumefantrine",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "mdr1",
+          "aa_position": 86,
+          "aa": "N"
+        },
+        {
+          "gene": "mdr1",
+          "aa_position": 184,
+          "aa": "Y"
+        },
+        {
+          "gene": "mdr1",
+          "aa_position": 1246,
+          "aa": "D"
+        }
+      ],
+      "preferred_windows": []
+    },
+    {
+      "profile_id": "mdr1_yyy",
+      "label": "mdr1 YYY (AQ/CQ-selected)",
+      "drug_group": "cq_aq",
+      "kind": "and",
+      "components": [
+        {
+          "gene": "mdr1",
+          "aa_position": 86,
+          "aa": "Y"
+        },
+        {
+          "gene": "mdr1",
+          "aa_position": 184,
+          "aa": "Y"
+        },
+        {
+          "gene": "mdr1",
+          "aa_position": 1246,
+          "aa": "Y"
+        }
+      ],
+      "preferred_windows": []
+    },
+    {
+      "profile_id": "k13_who_validated_any",
+      "label": "Any WHO-Validated k13 Mutation",
+      "drug_group": "artemisinin",
+      "kind": "any",
+      "components": [
+        {
+          "gene": "k13",
+          "aa_position": 446,
+          "aa": "I"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 458,
+          "aa": "Y"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 469,
+          "aa": "Y"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 476,
+          "aa": "I"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 493,
+          "aa": "H"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 539,
+          "aa": "T"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 543,
+          "aa": "T"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 553,
+          "aa": "L"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 561,
+          "aa": "H"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 574,
+          "aa": "L"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 580,
+          "aa": "Y"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 622,
+          "aa": "I"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 675,
+          "aa": "V"
+        }
+      ],
+      "preferred_windows": []
+    },
+    {
+      "profile_id": "k13_who_candidate_any",
+      "label": "Any WHO-Candidate k13 Mutation",
+      "drug_group": "artemisinin",
+      "kind": "any",
+      "components": [
+        {
+          "gene": "k13",
+          "aa_position": 441,
+          "aa": "L"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 449,
+          "aa": "A"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 469,
+          "aa": "F"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 481,
+          "aa": "V"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 515,
+          "aa": "K"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 527,
+          "aa": "H"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 537,
+          "aa": "I"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 537,
+          "aa": "D"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 538,
+          "aa": "V"
+        },
+        {
+          "gene": "k13",
+          "aa_position": 568,
+          "aa": "G"
+        }
+      ],
+      "preferred_windows": []
+    },
+    {
+      "profile_id": "crt_ppq_any",
+      "label": "Any crt Piperaquine Mutation",
+      "drug_group": "piperaquine",
+      "kind": "any",
+      "components": [
+        {
+          "gene": "crt",
+          "aa_position": 93,
+          "aa": "S"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 97,
+          "aa": "Y"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 97,
+          "aa": "L"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 145,
+          "aa": "I"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 218,
+          "aa": "F"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 343,
+          "aa": "L"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 350,
+          "aa": "R"
+        },
+        {
+          "gene": "crt",
+          "aa_position": 353,
+          "aa": "V"
+        }
+      ],
+      "preferred_windows": []
+    }
+  ],
+  "controls": [
+    {
+      "strain": "3D7",
+      "aliases": [
+        "3d7"
+      ],
+      "origin": "West Africa (NF54 clone)",
+      "source": "PlasmoDB Pf3D7 v3; Fidock et al. 2000; Triglia et al. 1997",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "M",
+        "crt:75": "N",
+        "crt:76": "K",
+        "crt:220": "A",
+        "crt:271": "Q",
+        "crt:326": "N",
+        "crt:356": "I",
+        "crt:371": "R",
+        "mdr1:86": "N",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "N",
+        "dhfr:59": "C",
+        "dhfr:108": "S",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVMNK"
+      },
+      "notes": "Reference genome carries dhps A437G (GGT)."
+    },
+    {
+      "strain": "NF54",
+      "aliases": [
+        "nf54"
+      ],
+      "origin": "West Africa (Amsterdam airport isolate; parent of 3D7)",
+      "source": "PlasmoDB Pf3D7/NF54; BEI Resources MRA-1000",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "M",
+        "crt:75": "N",
+        "crt:76": "K",
+        "crt:220": "A",
+        "crt:271": "Q",
+        "crt:326": "N",
+        "crt:356": "I",
+        "crt:371": "R",
+        "mdr1:86": "N",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "N",
+        "dhfr:59": "C",
+        "dhfr:108": "S",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVMNK"
+      },
+      "notes": "Parent line of 3D7; shares dhps A437G."
+    },
+    {
+      "strain": "Dd2",
+      "aliases": [
+        "dd2"
+      ],
+      "origin": "Indochina (clone of W2mef)",
+      "source": "PlasmoDB PfDd2; Fidock et al. 2000; Triglia et al. 1997; BEI MRA-150",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "I",
+        "crt:75": "E",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "E",
+        "crt:326": "S",
+        "crt:356": "T",
+        "crt:371": "I",
+        "mdr1:86": "Y",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "I",
+        "dhfr:59": "R",
+        "dhfr:108": "N",
+        "dhfr:164": "I",
+        "dhps:436": "F",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "S",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVIET"
+      },
+      "notes": "Multi-copy pfmdr1 (3\u20134 copies); some laboratory stocks carry N86F in one copy alongside N86Y."
+    },
+    {
+      "strain": "W2",
+      "aliases": [
+        "w2",
+        "W2mef",
+        "w2mef"
+      ],
+      "origin": "Indochina (parent of W2mef/Dd2)",
+      "source": "Fidock et al. 2000; Brooks et al. 1994; Triglia et al. 1997; BEI MRA-157",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "I",
+        "crt:75": "E",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "E",
+        "crt:326": "S",
+        "crt:356": "T",
+        "crt:371": "I",
+        "mdr1:86": "Y",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "I",
+        "dhfr:59": "R",
+        "dhfr:108": "N",
+        "dhfr:164": "I",
+        "dhps:436": "F",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "S",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVIET"
+      }
+    },
+    {
+      "strain": "HB3",
+      "aliases": [
+        "hb3"
+      ],
+      "origin": "Honduras (Central America)",
+      "source": "PlasmoDB PfHB3; Fidock et al. 2000; Foote et al. 1990; Triglia et al. 1997; BEI MRA-155",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "M",
+        "crt:75": "N",
+        "crt:76": "K",
+        "crt:220": "A",
+        "crt:271": "Q",
+        "crt:326": "N",
+        "crt:356": "I",
+        "crt:371": "R",
+        "mdr1:86": "N",
+        "mdr1:184": "F",
+        "mdr1:1034": "S",
+        "mdr1:1042": "D",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "N",
+        "dhfr:59": "C",
+        "dhfr:108": "N",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "A",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVMNK"
+      },
+      "notes": "Fully sulfadoxine-sensitive dhps (A437); single-mutant dhfr S108N."
+    },
+    {
+      "strain": "7G8",
+      "aliases": [
+        "7g8"
+      ],
+      "origin": "Brazil (South America)",
+      "source": "PlasmoDB Pf7G8; Fidock et al. 2000; Foote et al. 1990; BEI MRA-152",
+      "expected_markers": {
+        "crt:72": "S",
+        "crt:73": "V",
+        "crt:74": "M",
+        "crt:75": "N",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "Q",
+        "crt:326": "D",
+        "crt:356": "L",
+        "crt:371": "R",
+        "mdr1:86": "N",
+        "mdr1:184": "F",
+        "mdr1:1034": "C",
+        "mdr1:1042": "D",
+        "mdr1:1246": "Y",
+        "dhfr:16": "A",
+        "dhfr:51": "I",
+        "dhfr:59": "C",
+        "dhfr:108": "N",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "SVMNT"
+      },
+      "notes": "Canonical South American SVMNT crt and NFCDY mdr1 reference."
+    },
+    {
+      "strain": "K1",
+      "aliases": [
+        "k1"
+      ],
+      "origin": "Thailand (Southeast Asia)",
+      "source": "Fidock et al. 2000; Triglia et al. 1997; BEI MRA-159",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "I",
+        "crt:75": "E",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "E",
+        "crt:326": "S",
+        "crt:356": "I",
+        "crt:371": "I",
+        "mdr1:86": "Y",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "N",
+        "dhfr:59": "R",
+        "dhfr:108": "N",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "G",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVIET"
+      },
+      "notes": "Carries crt I356 (unlike Dd2 T356) and dhps A437G+A581G."
+    },
+    {
+      "strain": "V1/S",
+      "aliases": [
+        "V1S",
+        "V1-S",
+        "V1_S",
+        "v1/s"
+      ],
+      "origin": "Vietnam (Southeast Asia)",
+      "source": "Fidock et al. 2000; Triglia et al. 1997; PDB 6JWT; BEI MRA-176",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "I",
+        "crt:75": "E",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "E",
+        "crt:326": "S",
+        "crt:356": "T",
+        "crt:371": "I",
+        "mdr1:86": "Y",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "I",
+        "dhfr:59": "R",
+        "dhfr:108": "N",
+        "dhfr:164": "L",
+        "dhps:436": "F",
+        "dhps:437": "G",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "T",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVIET"
+      },
+      "notes": "Quadruple-mutant dhfr (I164L) and triple-mutant dhps (S436F/A437G/A613T)."
+    },
+    {
+      "strain": "GB4",
+      "aliases": [
+        "gb4"
+      ],
+      "origin": "Ghana (West Africa)",
+      "source": "PlasmoDB PfGB4; Jiang et al. 2008; Sa et al. 2009; BEI MRA-925",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "I",
+        "crt:75": "E",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "E",
+        "crt:326": "N",
+        "crt:356": "I",
+        "crt:371": "I",
+        "mdr1:86": "Y",
+        "mdr1:184": "F",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "A",
+        "dhfr:51": "N",
+        "dhfr:59": "C",
+        "dhfr:108": "S",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "A",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVIET"
+      },
+      "notes": "African CVIET crt (N326/I356/I371) and mdr1 Y86/F184."
+    },
+    {
+      "strain": "FCR3",
+      "aliases": [
+        "fcr3",
+        "FCR-3"
+      ],
+      "origin": "The Gambia (West Africa)",
+      "source": "Fidock et al. 2000; Peterson et al. 1990; Triglia et al. 1997; BEI MRA-731",
+      "expected_markers": {
+        "crt:72": "C",
+        "crt:73": "V",
+        "crt:74": "I",
+        "crt:75": "E",
+        "crt:76": "T",
+        "crt:220": "S",
+        "crt:271": "E",
+        "crt:326": "S",
+        "crt:356": "I",
+        "crt:371": "I",
+        "mdr1:86": "Y",
+        "mdr1:184": "Y",
+        "mdr1:1034": "S",
+        "mdr1:1042": "N",
+        "mdr1:1246": "D",
+        "dhfr:16": "V",
+        "dhfr:51": "N",
+        "dhfr:59": "C",
+        "dhfr:108": "T",
+        "dhfr:164": "I",
+        "dhps:436": "S",
+        "dhps:437": "A",
+        "dhps:540": "K",
+        "dhps:581": "A",
+        "dhps:613": "A",
+        "k13:580": "C"
+      },
+      "expected_windows": {
+        "crt_72_76": "CVIET"
+      },
+      "notes": "Canonical cycloguanil-resistant dhfr A16V+S108T."
+    }
+  ]
+}

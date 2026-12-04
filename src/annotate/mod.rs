@@ -4,6 +4,7 @@
 //!   typing, deterministic `core_asv`, and `haplotypes.tsv` + `alleles.tsv`).
 
 pub mod aa;
+pub mod catalog;
 pub mod project;
 pub mod rich;
 pub mod trf;

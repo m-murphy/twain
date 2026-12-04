@@ -96,8 +96,10 @@ for (const pool of POOLS) {
 
 const markersPath = path.join(panelRoot, "principal_resistance_marker_info_table.tsv");
 const cdsPath = path.join(panelRoot, "cds.tsv");
+const catalogPath = path.join(panelRoot, "resistance_catalog.json");
 const markersTsv = fs.existsSync(markersPath) ? fs.readFileSync(markersPath, "utf8") : "";
 const cdsTsv = fs.existsSync(cdsPath) ? fs.readFileSync(cdsPath, "utf8") : "";
+const resistanceCatalogJson = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : "";
 
 fs.mkdirSync(path.dirname(outPath), { recursive: true });
 const out =
@@ -110,7 +112,8 @@ const out =
   "}\n\n" +
   `export const EMBEDDED_POOLS: Record<string, RawPoolFiles> = ${JSON.stringify(data)};\n` +
   `export const EMBEDDED_MARKERS_TSV: string = ${JSON.stringify(markersTsv)};\n` +
-  `export const EMBEDDED_CDS_TSV: string = ${JSON.stringify(cdsTsv)};\n`;
+  `export const EMBEDDED_CDS_TSV: string = ${JSON.stringify(cdsTsv)};\n` +
+  `export const EMBEDDED_RESISTANCE_CATALOG_JSON: string = ${JSON.stringify(resistanceCatalogJson)};\n`;
 
 if (!fs.existsSync(outPath) || fs.readFileSync(outPath, "utf8") !== out) {
   fs.writeFileSync(outPath, out);

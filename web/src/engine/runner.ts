@@ -1232,6 +1232,7 @@ async function runPass2Stages(args: {
         markers_tsv: panel.markersTsv ?? null,
         cds_tsv: panel.cdsTsv ?? null,
         default_projection: "on_demand",
+        markers_schema_version: 2,
       })
     : null;
   const provReply = await pool.runOn(0, {
@@ -1497,6 +1498,7 @@ export async function executeReannotateRun(
             default_projection: "on_demand",
             has_markers: Boolean(panel.markersTsv),
             has_cds: Boolean(panel.cdsTsv),
+            markers_schema_version: 2,
           };
           filesToSave.push({ fileName: "provenance.json", text: JSON.stringify(rawProv, null, 2) + "\n" });
         }
