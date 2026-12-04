@@ -40,6 +40,10 @@ export interface ResistanceViewProps {
   /** Keep only rows with discordant overlapping-target calls (set by the Alerts strip). */
   discordantOnly: boolean;
   prefs: ResistanceViewPrefs;
+  /** Updates the `View ▾` layout preferences (e.g. the matrix Controls section collapse). */
+  onChangePrefs?: (prefs: ResistanceViewPrefs) => void;
+  /** The shared `brushedSamples` (unscoped; may include non-cohort samples). */
+  brushedSamples?: readonly string[];
   /** Raw `rsel` plus its parsed form. */
   selection: string | null;
   parsedSelection: ResSelection | null;

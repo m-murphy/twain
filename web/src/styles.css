@@ -4557,6 +4557,332 @@ button.geno-cell {
   outline-offset: 1px;
 }
 
+/* Sample × marker matrix (rv=matrix) */
+.res-matrix-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.res-matrix-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--bd);
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.res-matrix-bar select {
+  font-size: 12px;
+}
+.res-matrix-meta {
+  font-family: var(--f-mono);
+  font-size: 11px;
+}
+.res-matrix-brush {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.res-matrix-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.res-matrix {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+  outline: none;
+  font-size: 12px;
+}
+.res-matrix:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--brand-soft);
+}
+.res-matrix-line {
+  display: flex;
+  align-items: center;
+  height: 24px;
+}
+.res-matrix-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--bd);
+}
+.res-matrix-groups {
+  height: 20px;
+}
+.res-matrix-codons {
+  height: 54px;
+  align-items: flex-end;
+}
+.res-matrix-corner {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  align-self: stretch;
+  display: flex;
+  align-items: flex-end;
+  flex-shrink: 0;
+  background: var(--bg-card);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.res-matrix-corner > span {
+  padding: 0 8px 4px;
+  flex-shrink: 0;
+}
+.res-matrix-gene {
+  flex-shrink: 0;
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--fg-2);
+  text-align: center;
+  border-left: 1px solid var(--bd);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0 2px;
+}
+.res-matrix-gene.composite {
+  color: var(--geno-mut);
+}
+.res-matrix-colhead {
+  flex-shrink: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 1px;
+  padding: 0 0 4px;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-family: var(--f-mono);
+  font-size: 10px;
+  color: var(--fg-2);
+}
+.res-matrix-colhead > span {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  max-height: 48px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.res-matrix-colhead > i {
+  font-style: normal;
+  font-size: 9px;
+  color: var(--brand);
+}
+.res-matrix-colhead:hover,
+.res-matrix-colhead.selected {
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+.res-matrix-colhead.selected {
+  box-shadow: inset 0 -2px 0 var(--brand);
+}
+.res-matrix-sample,
+.res-matrix-qc,
+.res-matrix-group {
+  position: sticky;
+  z-index: 1;
+  flex-shrink: 0;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  background: var(--bg-card);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.res-matrix-sample {
+  left: 0;
+  padding: 0 8px;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+}
+.res-matrix-qc .pill {
+  font-size: 10px;
+  padding: 0 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.res-matrix-group {
+  padding: 0 6px;
+  font-size: 11px;
+  color: var(--fg-2);
+  text-overflow: ellipsis;
+}
+.res-matrix-group,
+.res-matrix-corner > span:last-child {
+  box-shadow: inset -1px 0 0 var(--bd);
+}
+.res-matrix-qc {
+  box-shadow: inset -1px 0 0 var(--bd);
+}
+.res-matrix-row:hover .res-matrix-sample,
+.res-matrix-row:hover .res-matrix-qc,
+.res-matrix-row:hover .res-matrix-group,
+.res-matrix-row:hover {
+  background: var(--bg-hover);
+}
+.res-matrix-row.selected .res-matrix-sample {
+  box-shadow: inset 3px 0 0 var(--brand);
+  font-weight: 700;
+}
+.res-matrix-row.brushed .res-matrix-sample,
+.res-matrix-row.brushed {
+  background: var(--brand-soft);
+}
+.res-matrix-row.excluded > * {
+  opacity: 0.45;
+}
+.res-matrix-row.excluded > .res-matrix-qc {
+  opacity: 1;
+}
+.res-matrix-cell {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+}
+.res-matrix-cell.cursor {
+  box-shadow: inset 0 0 0 1.5px var(--fg-2);
+  border-radius: 4px;
+}
+.res-matrix-blank {
+  width: 22px;
+  height: 22px;
+  border: 1px dotted var(--bd-strong);
+  border-radius: 4px;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+.res-matrix-ghost .res-matrix-sample {
+  cursor: default;
+}
+.res-matrix-ghost-label {
+  font-family: var(--f-sans, inherit);
+  font-size: 10.5px;
+  color: var(--fg-3);
+  padding-left: 12px;
+}
+.res-matrix-section {
+  background: var(--bg-sub);
+  border-top: 1px solid var(--bd);
+  border-bottom: 1px solid var(--bd);
+}
+.res-matrix-section-label {
+  position: sticky;
+  left: 0;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.res-matrix-section-label .link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-2);
+  font-weight: 600;
+}
+.res-matrix-n {
+  color: var(--fg-3);
+  font-weight: 400;
+}
+.res-matrix-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--fg-2);
+  font-size: 12.5px;
+}
+
+/* Cell / sample resistance inspectors, SampleInspector card, LocusInspector codons */
+.res-insp-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+}
+.res-insp-links .link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.res-insp-mismatch {
+  border-left: 3px solid var(--err);
+}
+.res-insp-flags {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--fg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.res-insp-flags .mono {
+  font-size: 10.5px;
+  color: var(--fg-3);
+}
+.res-sample-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.res-sample-card-genes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+}
+.res-sample-card-gene {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.res-sample-card-gene-name {
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  color: var(--fg-2);
+  margin-right: 3px;
+}
+.res-sample-card-foot {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.res-codons-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.res-codons-line .link-btn {
+  font-size: 11.5px;
+}
+
 /* Tier & phasing badges */
 .tier-badge {
   display: inline-flex;

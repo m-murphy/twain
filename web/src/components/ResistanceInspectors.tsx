@@ -2,7 +2,8 @@
  * Docked Resistance inspectors (`.inspector-pane`), dispatched by the `rsel` selection kind.
  *
  * - `marker:` → `MarkerInspector` (this ticket).
- * - `cell:` / `sample:` → CellInspector (Ticket 06), `hap:` → HaplotypeInspector (Ticket 07),
+ * - `cell:` → `CellInspector`, `sample:` → `SampleResistanceInspector` (both in
+ *   `resistance/CellSampleInspectors.tsx`), `hap:` → HaplotypeInspector (Ticket 07),
  *   `control:` → ControlInspector (Ticket 08). Until then they render `PendingInspector`.
  *   Add a case to `ResistanceInspector` and keep each inspector in this file.
  */
@@ -18,6 +19,7 @@ import {
 import { fmtCi, fmtPct, fmtWsaf, NAIVE_FREQ_NOTE } from "../lib/resistance/format";
 import { formatResSelection, type ResSelection } from "../lib/resistance/selection";
 import { shortSampleName } from "../lib/sampleNames";
+import { CellInspector, SampleResistanceInspector } from "./resistance/CellSampleInspectors";
 import { TierBadge } from "./resistance/OverviewView";
 import type { ResistanceInspectorProps } from "./resistance/types";
 
@@ -278,9 +280,9 @@ export function ResistanceInspector(props: ResistanceInspectorProps) {
     case "marker":
       return <MarkerInspector {...props} selection={sel} />;
     case "cell":
-      return <PendingInspector title={`${sel.sample} · ${sel.gene} ${sel.aaPosition}`} onClose={props.onClose} />;
+      return <CellInspector {...props} selection={sel} />;
     case "sample":
-      return <PendingInspector title={sel.sample} onClose={props.onClose} />;
+      return <SampleResistanceInspector {...props} selection={sel} />;
     case "hap":
       return <PendingInspector title={sel.id} onClose={props.onClose} />;
     case "control":

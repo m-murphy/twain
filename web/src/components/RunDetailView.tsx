@@ -83,6 +83,9 @@ import { QcThresholdsPopover } from "./QcThresholdsPopover";
 import { ResistanceTab, type ResistanceExportKind } from "./ResistanceTab";
 import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
 import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
+import { panelHasResistanceMarkers } from "../lib/resistance/aggregate";
+import { buildTargetCodonIndex, summarizeSampleResistance, type SampleResistanceSummary } from "../lib/resistance/matrix";
+import { formatResSelection } from "../lib/resistance/selection";
 import {
   getAllResistanceProfiles,
   resistanceSettingsToExportSettings,
@@ -322,12 +325,33 @@ export function RunDetailView({
     [qc.samples]
   );
 
-  // Lazy: projects through the warm query worker only while the Resistance tab is open.
+  // Lazy: projects through the warm query worker only while the Resistance tab is open, or a
+  // Sample / Locus inspector on a run with resistance calls needs its resistance card / codon links.
+  const runHasResistance = hasAaCalls && panelHasResistanceMarkers(run.panel);
+  const resistanceInspectorOpen =
+    runHasResistance &&
+    ((viewState.tab === "samples" && viewState.expandedSample !== null) || (viewState.tab === "loci" && viewState.expandedLocus !== null));
   const resistanceBundle = useResistanceBundle(run, resistance.settings, {
-    enabled: viewState.tab === "resistance",
+    enabled: viewState.tab === "resistance" || resistanceInspectorOpen,
     samples: qc.samples,
     sampleMeta: run.sampleMeta,
   });
+  const scopedResistanceCalls = useMemo(() => {
+    const cats = new Set<string>(resistance.settings.categories);
+    return resistanceBundle.calls.filter((c) => cats.has(c.category));
+  }, [resistanceBundle.calls, resistance.settings.categories]);
+  const expandedSampleResistance = useMemo((): SampleResistanceSummary | "loading" | undefined => {
+    const sample = viewState.expandedSample;
+    if (!runHasResistance || !sample) return undefined;
+    if (!resistanceBundle.bundle) return resistanceBundle.status === "error" ? undefined : "loading";
+    return (
+      summarizeSampleResistance({ calls: scopedResistanceCalls, profiles: resistanceBundle.bundle.sample_profiles, sample }) ?? undefined
+    );
+  }, [runHasResistance, viewState.expandedSample, resistanceBundle.bundle, resistanceBundle.status, scopedResistanceCalls]);
+  const resistanceCodonIndex = useMemo(
+    () => (runHasResistance && resistanceBundle.bundle ? buildTargetCodonIndex(scopedResistanceCalls) : undefined),
+    [runHasResistance, resistanceBundle.bundle, scopedResistanceCalls]
+  );
 
   const rerunSummary = useMemo(() => {
     const rows: SampleQcRow[] = [];
@@ -474,6 +498,20 @@ export function RunDetailView({
         brushedSamples: [...ids],
         expandedSample: null,
       },
+      "push"
+    );
+  };
+
+  const openSampleInResistance = (sample: string) => {
+    patchView(
+      { ...tabSwitchPatch(viewStateRef.current, "resistance"), resView: "matrix", resSelection: formatResSelection({ kind: "sample", sample }) },
+      "push"
+    );
+  };
+
+  const openMarkerInResistance = (gene: string, aaPosition: number) => {
+    patchView(
+      { ...tabSwitchPatch(viewStateRef.current, "resistance"), resSelection: formatResSelection({ kind: "marker", gene, aaPosition, allele: null }) },
       "push"
     );
   };
@@ -1761,6 +1799,8 @@ export function RunDetailView({
           filter={viewState.sampleFilter}
           onFilterChange={(f) => patchView({ sampleFilter: f, expandedSample: null }, "push")}
           brushedSamples={brushedSamples}
+          sampleResistance={expandedSampleResistance}
+          onOpenResistance={openSampleInResistance}
           onChangeBrush={(next) => patchView({ brushedSamples: [...next] }, "none")}
           onCommitBrush={(final) => patchView({ brushedSamples: [...final] }, "push")}
           plotConfig={viewState.samplePlot}
@@ -1788,6 +1828,8 @@ export function RunDetailView({
           statusFilter={viewState.locusStatus}
           onStatusFilterChange={(st) => patchView({ locusStatus: st }, "push")}
           brushedLoci={brushedLoci}
+          resistanceCodons={resistanceCodonIndex}
+          onOpenResistanceMarker={openMarkerInResistance}
           onChangeBrush={(next) => patchView({ brushedLoci: [...next] }, "none")}
           onCommitBrush={(final) => patchView({ brushedLoci: [...final] }, "push")}
           plotConfig={viewState.locusPlot}

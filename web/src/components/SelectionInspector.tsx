@@ -18,6 +18,8 @@ import type { SampleIndexInfo } from "../lib/indexContext";
 import type { InputSourceLink } from "../lib/remote/resolver";
 import { readRunOutputText } from "../storage/opfs";
 import type { InputSourceRecord, LocusQcRow, RunRecord, SampleQcRow, SampleRole } from "../types";
+import type { SampleResistanceSummary, TargetCodon } from "../lib/resistance/matrix";
+import { ResistanceCodonsLine, SampleResistanceCard } from "./resistance/CellSampleInspectors";
 import { sampleStatusPill } from "./PlateQcCard";
 import { InspectSampleButton } from "./InspectSampleButton";
 import { SampleIndexNote } from "./SampleIndexNote";
@@ -65,6 +67,10 @@ interface SampleInspectorProps {
   inputSourceLinks?: InputSourceLink[];
   /** i7/i5 and shared-index partners from the sample sheet; omitted when the sample has no index. */
   indexInfo?: SampleIndexInfo;
+  /** Compact resistance card; omitted when the run has no resistance markers. */
+  resistance?: SampleResistanceSummary | "loading";
+  /** `Open in Resistance ›`: the matrix with this sample selected. */
+  onOpenResistance?: (sample: string) => void;
 }
 
 export function SampleInspector({
@@ -85,6 +91,8 @@ export function SampleInspector({
   onJumpToLocus,
   onInspectSample,
   onChangeRole,
+  resistance,
+  onOpenResistance,
 }: SampleInspectorProps) {
   const [callQuery, setCallQuery] = useState("");
   const [showMajors, setShowMajors] = useState(false);
@@ -432,6 +440,19 @@ export function SampleInspector({
           )}
         </div>
 
+        {resistance && (
+          <SampleResistanceCard
+            summary={resistance}
+            action={
+              onOpenResistance && (
+                <button type="button" className="link-btn" style={{ fontSize: 11.5 }} onClick={() => onOpenResistance(sample.sample)}>
+                  Open in Resistance ›
+                </button>
+              )
+            }
+          />
+        )}
+
         {/* Per-pool coverage strip */}
         {sample.poolCoverage && Object.keys(sample.poolCoverage).length > 1 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11.5, color: "var(--fg-2)" }}>
@@ -723,6 +744,9 @@ interface LocusInspectorProps {
   onClose: () => void;
   onInspectSample: (sample: string) => void;
   onViewDroppedInSamples?: (samples: string[]) => void;
+  /** Curated resistance codons this target covers (from the resistance bundle). */
+  resistanceCodons?: readonly TargetCodon[];
+  onOpenResistanceMarker?: (gene: string, aaPosition: number) => void;
 }
 
 export function LocusInspector({
@@ -736,6 +760,8 @@ export function LocusInspector({
   onClose,
   onInspectSample,
   onViewDroppedInSamples,
+  resistanceCodons,
+  onOpenResistanceMarker,
 }: LocusInspectorProps) {
   const [dropQuery, setDropQuery] = useState("");
   const [showAllDropped, setShowAllDropped] = useState(false);
@@ -849,6 +875,7 @@ export function LocusInspector({
           <code className="inspector-title-id" style={{ display: "block", marginTop: 5 }} title={locus.locus}>
             {locus.locus}
           </code>
+          {resistanceCodons && onOpenResistanceMarker && <ResistanceCodonsLine codons={resistanceCodons} onOpenMarker={onOpenResistanceMarker} />}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>

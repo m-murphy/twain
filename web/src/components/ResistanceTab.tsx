@@ -750,6 +750,8 @@ export function ResistanceTab(props: ResistanceTabProps) {
       novelMode: viewState.resNovelMode,
       discordantOnly,
       prefs,
+      onChangePrefs: setPrefs,
+      brushedSamples: viewState.brushedSamples,
       selection: viewState.resSelection,
       parsedSelection,
       onSelect,

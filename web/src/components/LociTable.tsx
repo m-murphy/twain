@@ -12,6 +12,7 @@ import {
   buildLocusAxes,
 } from "./charts/scales";
 import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
+import type { TargetCodon } from "../lib/resistance/matrix";
 import { LocusInspector } from "./SelectionInspector";
 
 const COMPACT_FMT = new Intl.NumberFormat("en-US", {
@@ -53,6 +54,9 @@ interface LociTableProps {
   onStatusFilterChange: (s: LocusStatusFilter) => void;
   brushedLoci: Set<string>;
   onChangeBrush: (next: Set<string>) => void;
+  /** Curated resistance codons per target, from the resistance bundle (for LocusInspector). */
+  resistanceCodons?: ReadonlyMap<string, readonly TargetCodon[]>;
+  onOpenResistanceMarker?: (gene: string, aaPosition: number) => void;
   onCommitBrush?: (final: Set<string>) => void;
   plotConfig?: PlotViewConfig;
   onChangePlotConfig?: (next: PlotViewConfig) => void;
@@ -102,6 +106,8 @@ export function LociTable({
   onStatusFilterChange,
   brushedLoci,
   onChangeBrush,
+  resistanceCodons,
+  onOpenResistanceMarker,
   onCommitBrush,
   plotConfig,
   onChangePlotConfig,
@@ -675,6 +681,8 @@ export function LociTable({
               onClose={() => onExpandedLocusChange(null)}
               onInspectSample={onInspectSample}
               onViewDroppedInSamples={onViewDroppedInSamples}
+              resistanceCodons={resistanceCodons?.get(selectedLocusObj.locus)}
+              onOpenResistanceMarker={onOpenResistanceMarker}
             />
           </>
         )}
