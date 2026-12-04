@@ -495,9 +495,33 @@ describe("stratified prevalence, matrix, and meta:<key> exports via real WASM", 
     });
     const parsedMat = parseTsvObjects(matOut.primaryTsv);
     expect(parsedMat.headers.slice(0, 7)).toEqual(["sample", "role", "qc_status", "plate", "well", "arm", "site"]);
+    // Matrix respects brush scoping (only S1 brushed) & category scoping (no csp_ / mdr2_ columns)
+    expect(parsedMat.rows.map((r) => r.sample)).toEqual(["S1"]);
+    expect(parsedMat.headers.some((h) => h.startsWith("csp_") || h.startsWith("mdr2_"))).toBe(false);
     const s1Row = parsedMat.rows.find((r) => r.sample === "S1")!;
+    expect(s1Row.qc_status).toBe("PASS");
     expect(s1Row.site).toBe("Kisumu");
     expect(s1Row.arm).toBe("AL");
     expect(s1Row.crt_K76).toBe("K76K/T");
+
+    // Unbrushed all_clinical matrix prints PASS / WARN / FAIL accurately (never labelling WARN as FAIL)
+    const allClin = buildResistanceExportCohort({
+      samples: [
+        ...QC_SAMPLES,
+        { sample: "3D7_pos_auto", role: "pos", status: "pos-ok" } as SampleQcRow,
+      ],
+      sampleMeta: SAMPLE_META,
+      cohortScope: "all_clinical",
+    });
+    expect(allClin.cohort.samples["3D7_pos_auto"]?.strain).toBe("3D7");
+    expect(allClin.cohort.samples.S2?.qc_status).toBe("warn");
+    const matAllOut = await projectRunExport(run, null, {
+      ...exportSettingsToProjectOptions(matSettings),
+      universe: allClin.universe,
+      cohort: allClin.cohort,
+    });
+    const parsedMatAll = parseTsvObjects(matAllOut.primaryTsv);
+    const qcBySample = Object.fromEntries(parsedMatAll.rows.map((r) => [r.sample, r.qc_status]));
+    expect(qcBySample).toEqual({ S1: "PASS", S2: "WARN", S3: "FAIL" });
   });
 });

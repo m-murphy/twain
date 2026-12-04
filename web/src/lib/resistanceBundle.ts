@@ -250,6 +250,7 @@ export interface ResistanceSampleContext {
   role?: "clinical" | "positive" | "negative" | null;
   strain?: string | null;
   qc_pass?: boolean | null;
+  qc_status?: "pass" | "warn" | "fail" | null;
   brushed?: boolean | null;
   plate?: string | null;
   well?: string | null;

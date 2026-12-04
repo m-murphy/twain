@@ -20,6 +20,7 @@ import { getMarkerMeta } from "../../panels/resistanceCatalog";
 import type { RunRecord } from "../../types";
 import { resolveCohort, type CohortSampleInput } from "../resistance/aggregate";
 import {
+  fingerprintResistanceSettings,
   normalizeResistanceSettings,
   resistanceSettingsToFilterPolicyJson,
   type ResistanceFilterSettings,
@@ -121,6 +122,41 @@ export interface PlasmodiumDrugResBundleResult {
     loci: number;
     groups: number;
     groupRows: number;
+  };
+}
+
+/**
+ * Profile provenance + calling settings passed when the ZIP bundle is triggered from Export Studio
+ * (so `report.json` and `run_plasmodiumdrugres.sh` record Export Studio's effective profile rather
+ * than the Resistance tab's profile when unlinked or different).
+ */
+export interface PlasmodiumDrugResExportOverride {
+  settings: ResistanceFilterSettings;
+  profileId: string;
+  profileName: string;
+  modified: boolean;
+  orphaned?: boolean;
+  scope?: "default" | "run";
+}
+
+export function resolvePlasmodiumDrugResOverride(
+  base: ResolvedResistance,
+  override?: PlasmodiumDrugResExportOverride | null
+): ResolvedResistance {
+  if (!override) return base;
+  const settings = normalizeResistanceSettings(override.settings);
+  return {
+    profile: {
+      id: override.profileId,
+      name: override.profileName,
+      builtIn: false,
+      settings,
+    },
+    settings,
+    scope: override.scope ?? "default",
+    modified: override.modified,
+    orphaned: override.orphaned ?? false,
+    fingerprint: fingerprintResistanceSettings(settings),
   };
 }
 

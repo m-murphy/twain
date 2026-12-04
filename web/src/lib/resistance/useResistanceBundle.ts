@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { queryResistanceBundle } from "../../engine/queryWorker";
 import { readRunOutputText } from "../../storage/opfs";
 import type { ResistanceBundle, ResistanceCall } from "../resistanceBundle";
-import { resistanceSettingsToFilterPolicyJson, type ResistanceFilterSettings } from "../resistanceProfiles";
+import { MARKER_CATEGORIES, resistanceSettingsToFilterPolicyJson, type ResistanceFilterSettings } from "../resistanceProfiles";
 import type { RunRecord, SampleMeta } from "../../types";
 import { buildResistanceQueryInputs, markersSchemaVersionFromProvenance, type BundleSampleInput } from "./bundleInputs";
 
@@ -56,7 +56,12 @@ export function useResistanceBundle(
   const aaCalls = run.outputs.find((o) => o.fileName === "aa_calls.tsv");
   const provenance = run.outputs.find((o) => o.fileName === "provenance.json");
   const filesKey = aaCalls ? `${aaCalls.opfsKey}:${aaCalls.rawBytes}:${aaCalls.compressedBytes}` : null;
-  const policyJson = useMemo(() => resistanceSettingsToFilterPolicyJson(settings), [settings]);
+  // Keep all marker categories in the interactive tab's warm bundle so category checkboxes
+  // toggle instantaneously without re-projecting and `liveCounts.categories` stays accurate.
+  const policyJson = useMemo(
+    () => resistanceSettingsToFilterPolicyJson({ ...settings, categories: [...MARKER_CATEGORIES] }),
+    [settings]
+  );
   const inputs = useMemo(() => buildResistanceQueryInputs(opts.samples, opts.sampleMeta), [opts.samples, opts.sampleMeta]);
   const inputsRef = useRef(inputs);
   inputsRef.current = inputs;

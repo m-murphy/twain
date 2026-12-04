@@ -358,6 +358,7 @@ export function resistanceSettingsToFilterPolicyJson(settings: ResistanceFilterS
     wsaf_divergence_warn: s.wsafDivergenceWarn,
     pigeonhole_min_cis: s.pigeonholeMinCis,
     profile_denominator: s.profileDenominator,
+    categories: [...s.categories],
   };
   if (s.minAlnIdentityPct !== null) payload.min_aln_identity = roundShare(s.minAlnIdentityPct / 100);
   if (s.minAlnScore !== null) payload.min_aln_score = s.minAlnScore;

@@ -26,10 +26,11 @@ const STRAIN_PATTERNS: Array<{ re: RegExp; strain: string }> = [
 ];
 
 /**
- * `K1` is also a 384-well coordinate and a common site prefix (`K1_001`), so in free text it only
- * counts when it is the whole name or tagged as a control/strain/density (`pos_K1`, `K1-ctrl`, `K1_10k`).
+ * `K1` is also a 384-well coordinate and a common site prefix (`K1_001`, `K1_S12_...`), so on
+ * filenames / free text it only counts when explicitly tagged as a control/strain/density
+ * (`pos_K1`, `K1-ctrl`, `Pf_K1`, `K1_10k`). Bare `K1` matches only when `explicit === true`
+ * (a dedicated `role` / `strain` sample-sheet column).
  */
-const K1_EXACT = /^k1$/i;
 const K1_TAGGED = token("(?:pos|ctrl|control|strain|ref|pf)[_-]?k1|k1[_-]?(?:pos|ctrl|control|strain|ref|\\d+[km])");
 const K1_BARE = token("k1");
 
@@ -39,7 +40,7 @@ const K1_BARE = token("k1");
  */
 export function matchControlStrain(text: string, opts: { explicit?: boolean } = {}): string | undefined {
   for (const p of STRAIN_PATTERNS) if (p.re.test(text)) return p.strain;
-  if (K1_EXACT.test(text.trim()) || K1_TAGGED.test(text) || (opts.explicit && K1_BARE.test(text))) return "K1";
+  if (K1_TAGGED.test(text) || (opts.explicit && K1_BARE.test(text))) return "K1";
   return undefined;
 }
 

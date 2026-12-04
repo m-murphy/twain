@@ -139,6 +139,10 @@ pub struct SampleContextEntry {
     pub strain: Option<String>,
     /// `true` by default when omitted.
     pub qc_pass: Option<bool>,
+    /// Optional explicit QC status (`"pass"`, `"warn"`, or `"fail"`), preserving `WARN`
+    /// distinctly from `PASS`/`FAIL` in matrix exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc_status: Option<String>,
     /// `true` by default when omitted.
     pub brushed: Option<bool>,
     pub plate: Option<String>,
@@ -607,6 +611,15 @@ impl<'a> MetricIndex<'a> {
         let (aln_identity, aln_score) = self.hap_metrics.get(&(locus, hap_id)).copied().unwrap_or((None, None));
         RowMetricValues { aln_identity, aln_score, ..Default::default() }
     }
+}
+
+fn marker_category(catalog: &ResistanceCatalog, gene: &str, pos: i64) -> &'static str {
+    let cat_m = catalog.marker(gene, pos);
+    let cat_g = catalog.genes.iter().find(|g| g.gene.eq_ignore_ascii_case(gene));
+    cat_m
+        .map(|cm| marker_category_str(cm.category))
+        .or_else(|| cat_g.map(|cg| marker_category_str(cg.default_category)))
+        .unwrap_or("background")
 }
 
 fn marker_max_tier(catalog: &ResistanceCatalog, gene: &str, pos: i64) -> &'static str {
@@ -1368,6 +1381,9 @@ fn project_novel_variants(
             .map(|cg| marker_category_str(cg.default_category))
             .unwrap_or("background")
             .to_string();
+        if !policy.allows_category(&category) {
+            continue;
+        }
         let group = cat_g
             .map(|cg| drug_group_str(cg.default_drug_group))
             .unwrap_or("background")
@@ -1753,6 +1769,9 @@ pub fn project_resistance_bundle(
             .or_else(|| cat_g.map(|cg| marker_category_str(cg.default_category)))
             .unwrap_or("background")
             .to_string();
+        if !policy.allows_category(&category) {
+            continue;
+        }
         let group = cat_m
             .map(|cm| drug_group_str(cm.drug_group))
             .or_else(|| cat_g.map(|cg| drug_group_str(cg.default_drug_group)))
@@ -2140,6 +2159,13 @@ pub fn project_resistance_bundle(
         let mut emitted_primary: BTreeSet<String> = BTreeSet::new();
         // Pass 1: primary windows (fallback_for == None)
         for w in catalog.windows.iter().filter(|w| w.fallback_for.is_none()) {
+            if !w
+                .positions
+                .iter()
+                .all(|&p| policy.allows_category(marker_category(catalog, &w.gene, p)))
+            {
+                continue;
+            }
             let Some(targets_for_gene) = hap_store.get(&(sample.clone(), w.gene.clone())) else {
                 continue;
             };
@@ -2167,6 +2193,13 @@ pub fn project_resistance_bundle(
         }
         // Pass 2: fallback windows (only when parent window was NOT emitted for this sample)
         for w in catalog.windows.iter().filter(|w| w.fallback_for.is_some()) {
+            if !w
+                .positions
+                .iter()
+                .all(|&p| policy.allows_category(marker_category(catalog, &w.gene, p)))
+            {
+                continue;
+            }
             if let Some(parent) = &w.fallback_for {
                 if emitted_primary.contains(parent) {
                     continue;
@@ -2199,6 +2232,7 @@ pub fn project_resistance_bundle(
 
         // Dynamic `k13_cis_double`: emit ONLY when >=2 nonsynonymous k13 variants co-occur on the same
         // surviving (target, hap_id) passing per-target min_reads / min_share / min_locus_reads.
+        if policy.allows_category("drug_resistance") {
         if let Some(k13_targets) = hap_store.get(&(sample.clone(), "k13".to_string())) {
             let mut cis_positions: BTreeSet<i64> = BTreeSet::new();
             let mut sens_by_pos: BTreeMap<i64, String> = BTreeMap::new();
@@ -2282,7 +2316,14 @@ pub fn project_resistance_bundle(
                 }
             }
         }
+        }
     }
+
+    // Scope observed markers to policy.categories so prevalence & profile rollups respect categories.
+    let scoped_markers: BTreeMap<(String, i64), (String, String, String)> = observed_markers
+        .into_iter()
+        .filter(|((gene, pos), _)| policy.allows_category(marker_category(catalog, gene, *pos)))
+        .collect();
 
     // Filtered novel CDS variants (when aa_variants_tsv is supplied).
     let novel_variants = if let Some(vtsv) = input.aa_variants_tsv {
@@ -2294,7 +2335,7 @@ pub fn project_resistance_bundle(
     // Cross-amplicon multi-locus profiles & OR rollups.
     let sample_profiles = evaluate_sample_profiles(
         &observed_samples,
-        &observed_markers,
+        &scoped_markers,
         &calls,
         &phased_windows,
         catalog,
@@ -2307,7 +2348,7 @@ pub fn project_resistance_bundle(
     // Per-allele prevalence with Wilson 95% CIs and naive allele frequencies.
     let allele_prevalence = compute_allele_prevalence(
         &strata,
-        &observed_markers,
+        &scoped_markers,
         &calls,
         catalog,
         input.cohort,
@@ -2483,7 +2524,14 @@ fn evaluate_sample_profiles(
 
     let mut out: Vec<SampleProfileCall> = Vec::new();
     for prof in &catalog.profiles {
-        // Emit a profile iff at least one of its component markers is present in the run's marker universe.
+        // Emit a profile iff its component categories are allowed and at least one component marker is present.
+        if !prof
+            .components
+            .iter()
+            .all(|c| policy.allows_category(marker_category(catalog, &c.gene, c.aa_position)))
+        {
+            continue;
+        }
         let any_in_panel = prof
             .components
             .iter()
@@ -2727,11 +2775,11 @@ fn evaluate_sample_profiles(
     out
 }
 
-/// Resolves eligible sample lists per stratum `(stratum_key, stratum_value, samples)`.
-fn resolve_strata(
+/// Filters `observed_samples` to the active cohort scope (clinical/controls, QC pass, and optional brush).
+fn resolve_eligible_samples(
     observed_samples: &BTreeSet<String>,
     cohort: Option<&CohortConfig>,
-) -> Vec<(String, String, Vec<String>)> {
+) -> Vec<String> {
     let exclude_qc_fail = cohort.and_then(|c| c.exclude_qc_fail).unwrap_or(true);
     let include_controls = cohort
         .and_then(|c| c.controls.as_deref())
@@ -2755,6 +2803,15 @@ fn resolve_strata(
         }
         eligible.push(s.clone());
     }
+    eligible
+}
+
+/// Resolves eligible sample lists per stratum `(stratum_key, stratum_value, samples)`.
+fn resolve_strata(
+    observed_samples: &BTreeSet<String>,
+    cohort: Option<&CohortConfig>,
+) -> Vec<(String, String, Vec<String>)> {
+    let eligible = resolve_eligible_samples(observed_samples, cohort);
 
     let stratify_key = cohort
         .and_then(|c| c.stratify_by.as_deref())
@@ -3484,14 +3541,20 @@ pub fn format_genotype_matrix_tsv(
     cohort: Option<&CohortConfig>,
     wsaf_mode: bool,
 ) -> Result<String> {
-    let mut samples: BTreeSet<&str> = BTreeSet::new();
+    let mut all_samples: BTreeSet<String> = BTreeSet::new();
     let mut markers: BTreeMap<(&str, i64), &str> = BTreeMap::new();
     let mut call_map: HashMap<(&str, &str, i64), &ResistanceCall> = HashMap::new();
     for c in &bundle.calls {
-        samples.insert(c.sample.as_str());
+        all_samples.insert(c.sample.clone());
         markers.entry((c.gene.as_str(), c.aa_position)).or_insert(c.sensitive_aa.as_str());
         call_map.insert((c.sample.as_str(), c.gene.as_str(), c.aa_position), c);
     }
+
+    let samples: Vec<String> = if let Some(ch) = cohort {
+        resolve_eligible_samples(&all_samples, Some(ch))
+    } else {
+        all_samples.into_iter().collect()
+    };
 
     let mut attr_keys: BTreeSet<String> = BTreeSet::new();
     if let Some(ch) = cohort {
@@ -3512,13 +3575,19 @@ pub fn format_genotype_matrix_tsv(
     }
     out.push('\n');
 
-    for s in samples {
-        let entry = cohort.and_then(|c| c.samples.get(s));
+    for s in &samples {
+        let entry = cohort.and_then(|c| c.samples.get(s.as_str()));
         let role = entry.and_then(|e| e.role.as_deref()).unwrap_or("clinical");
-        let qc = match entry.and_then(|e| e.qc_pass) {
-            Some(true) => "PASS",
-            Some(false) => "FAIL",
-            None => ".",
+        let qc = match entry.and_then(|e| e.qc_status.as_deref()) {
+            Some(st) if st.eq_ignore_ascii_case("pass") => "PASS",
+            Some(st) if st.eq_ignore_ascii_case("warn") => "WARN",
+            Some(st) if st.eq_ignore_ascii_case("fail") => "FAIL",
+            Some(st) if !st.trim().is_empty() => st.trim(),
+            _ => match entry.and_then(|e| e.qc_pass) {
+                Some(true) => "PASS",
+                Some(false) => "FAIL",
+                None => ".",
+            },
         };
         let plate = entry.and_then(|e| e.plate.as_deref()).unwrap_or(".");
         let well = entry.and_then(|e| e.well.as_deref()).unwrap_or(".");
@@ -3530,7 +3599,7 @@ pub fn format_genotype_matrix_tsv(
         }
         for &(gene, pos) in markers.keys() {
             out.push('\t');
-            match call_map.get(&(s, gene, pos)) {
+            match call_map.get(&(s.as_str(), gene, pos)) {
                 Some(c) if wsaf_mode => out.push_str(&fmt_opt_f64_4(c.mutant_wsaf)),
                 Some(c) => out.push_str(&c.genotype),
                 None => out.push_str("NA"),
@@ -4677,5 +4746,117 @@ S_CIS\tdhfr\t0417200\tT_dhfr\th2\t51/59\tN/C\tI/C\talt\t60\t0.50\tok\tchimera\tN
         .unwrap();
         assert!(mhap_tsv.contains("I/R\tALT\t60"));
         assert!(!mhap_tsv.contains("I/C"), "chimera mhap must be excluded");
+    }
+
+    #[test]
+    fn policy_categories_scopes_summary_prevalence_haplotypes_and_matrix() {
+        let aa_calls = format!(
+            "{V2_AA_HEADER}\
+            S1\tcrt\t0709000\t72\tT_crt\th1\tTGT\tTGT\tC\tC\tC\tref\tfalse\t80\t1.000\tok\t\twt\n\
+            S1\tcrt\t0709000\t73\tT_crt\th1\tGTA\tGTA\tV\tV\tV\tref\tfalse\t80\t1.000\tok\t\twt\n\
+            S1\tcrt\t0709000\t74\tT_crt\th1\tATG\tATT\tM\tM\tI\tnonsyn\tfalse\t80\t1.000\tok\t\tnonsyn\n\
+            S1\tcrt\t0709000\t75\tT_crt\th1\tAAT\tGAA\tN\tN\tE\tnonsyn\tfalse\t80\t1.000\tok\t\tnonsyn\n\
+            S1\tcrt\t0709000\t76\tT_crt\th1\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t80\t1.000\tok\t\tnonsyn\n\
+            S1\tcsp\t0304600\t318\tT_csp\th2\tAAA\tGAA\tK\tK\tE\tnonsyn\tfalse\t60\t1.000\tok\t\tnonsyn\n\
+            S1\tmdr2\t1447900\t492\tT_mdr2\th3\tATC\tGTC\tI\tI\tV\tnonsyn\tfalse\t50\t1.000\tok\t\tnonsyn\n"
+        );
+        // Default None keeps all 3 categories (backward-compatible)
+        let pol_all = FilterPolicy::from_json_with_preset_defaults(r#"{"min_reads":5,"min_locus_reads":20}"#).unwrap();
+        assert!(pol_all.categories.is_none());
+        let b_all = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &pol_all).unwrap();
+        assert!(b_all.calls.iter().any(|c| c.gene == "csp"));
+        assert!(b_all.calls.iter().any(|c| c.gene == "mdr2"));
+        assert!(b_all.calls.iter().any(|c| c.gene == "crt"));
+
+        // drug_resistance excludes csp (vaccine_antigen) and mdr2 (background) across all formatters
+        let pol_dr = FilterPolicy::from_json_with_preset_defaults(
+            r#"{"min_reads":5,"min_locus_reads":20,"categories":["drug_resistance"]}"#,
+        )
+        .unwrap();
+        let b_dr = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &pol_dr).unwrap();
+        assert!(b_dr.calls.iter().all(|c| c.category == "drug_resistance"));
+        assert!(!format_resistance_summary_tsv(&b_dr, &[]).unwrap().contains("\tcsp\t"));
+        assert!(!format_allele_prevalence_tsv(&b_dr).unwrap().contains("\tmdr2\t"));
+        assert!(!format_genotype_matrix_tsv(&b_dr, None, false).unwrap().contains("csp_"));
+        assert!(b_dr.phased_windows.iter().any(|w| w.window_id == "crt_72_76"));
+        assert!(b_dr.haplotype_prevalence.iter().any(|h| h.group_id == "crt_72_76"));
+
+        // vaccine_antigen keeps only csp and drops drug-resistance windows/profiles
+        let pol_vax = FilterPolicy::from_json_with_preset_defaults(
+            r#"{"min_reads":5,"min_locus_reads":20,"categories":["vaccine_antigen"]}"#,
+        )
+        .unwrap();
+        let b_vax = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &pol_vax).unwrap();
+        assert_eq!(b_vax.calls.len(), 1);
+        assert_eq!(b_vax.calls[0].gene, "csp");
+        assert!(b_vax.phased_windows.is_empty());
+        assert!(b_vax.sample_profiles.is_empty());
+        assert!(b_vax.haplotype_prevalence.is_empty());
+        assert!(format_genotype_matrix_tsv(&b_vax, None, false).unwrap().contains("csp_K318"));
+        assert!(!format_genotype_matrix_tsv(&b_vax, None, false).unwrap().contains("crt_K76"));
+    }
+
+    #[test]
+    fn genotype_matrix_preserves_warn_qc_status_and_scopes_to_cohort_and_brush() {
+        let aa_calls = format!(
+            "{V2_AA_HEADER}\
+            S_PASS\tcrt\t0709000\t76\tT1\th1\tAAA\tAAA\tK\tK\tK\tref\tfalse\t80\t1.0\tok\t\twt\n\
+            S_WARN\tcrt\t0709000\t76\tT1\th1\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n\
+            S_FAIL\tcrt\t0709000\t76\tT1\th1\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n\
+            POS_3D7\tcrt\t0709000\t76\tT1\th1\tAAA\tAAA\tK\tK\tK\tref\tfalse\t80\t1.0\tok\t\twt\n"
+        );
+        let mut cohort = CohortConfig {
+            exclude_qc_fail: Some(true),
+            controls: Some("separate".into()),
+            scope: Some("all".into()),
+            ..Default::default()
+        };
+        cohort.samples.insert(
+            "S_PASS".into(),
+            SampleContextEntry { qc_pass: Some(true), qc_status: Some("pass".into()), brushed: Some(true), ..Default::default() },
+        );
+        cohort.samples.insert(
+            "S_WARN".into(),
+            SampleContextEntry { qc_pass: Some(true), qc_status: Some("warn".into()), brushed: Some(false), ..Default::default() },
+        );
+        cohort.samples.insert(
+            "S_FAIL".into(),
+            SampleContextEntry { qc_pass: Some(false), qc_status: Some("fail".into()), brushed: Some(true), ..Default::default() },
+        );
+        cohort.samples.insert(
+            "POS_3D7".into(),
+            SampleContextEntry { role: Some("positive".into()), strain: Some("3D7".into()), qc_pass: Some(true), qc_status: Some("pass".into()), ..Default::default() },
+        );
+
+        let b = project_resistance_bundle(
+            &ResistanceProjectInput { cohort: Some(&cohort), ..ResistanceProjectInput::from_aa_calls(&aa_calls) },
+            &FilterPolicy::resistance_standard(),
+        )
+        .unwrap();
+
+        // Full pass+warn clinical cohort: S_PASS=PASS, S_WARN=WARN; S_FAIL and POS_3D7 excluded.
+        let mat_all = format_genotype_matrix_tsv(&b, Some(&cohort), false).unwrap();
+        let rows_all: Vec<&str> = mat_all.lines().skip(1).collect();
+        assert_eq!(rows_all.len(), 2);
+        assert!(rows_all.iter().any(|r| r.starts_with("S_PASS\tclinical\tPASS\t")));
+        assert!(rows_all.iter().any(|r| r.starts_with("S_WARN\tclinical\tWARN\t")));
+        assert!(!mat_all.contains("S_FAIL"));
+        assert!(!mat_all.contains("POS_3D7"));
+
+        // Brushed scope: only S_PASS (S_WARN unbrushed, S_FAIL excluded by QC).
+        let brushed_cohort = CohortConfig { scope: Some("brushed".into()), ..cohort.clone() };
+        let mat_brushed = format_genotype_matrix_tsv(&b, Some(&brushed_cohort), false).unwrap();
+        let rows_brushed: Vec<&str> = mat_brushed.lines().skip(1).collect();
+        assert_eq!(rows_brushed.len(), 1);
+        assert!(rows_brushed[0].starts_with("S_PASS\tclinical\tPASS\t"));
+
+        // All-clinical cohort where S_WARN has qc_pass=false (e.g. passing_clinical turned off):
+        // WARN must still print WARN, never FAIL!
+        let mut all_clin = cohort.clone();
+        all_clin.exclude_qc_fail = Some(false);
+        all_clin.samples.get_mut("S_WARN").unwrap().qc_pass = Some(false);
+        let mat_clin = format_genotype_matrix_tsv(&b, Some(&all_clin), false).unwrap();
+        assert!(mat_clin.contains("S_WARN\tclinical\tWARN\t"));
+        assert!(mat_clin.contains("S_FAIL\tclinical\tFAIL\t"));
     }
 }

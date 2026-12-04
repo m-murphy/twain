@@ -202,7 +202,7 @@ export function ResistanceProfilePopover({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
     };
     const onDown = (e: MouseEvent) => {
       const anchor = rootRef.current?.parentElement;
@@ -386,7 +386,12 @@ export function ResistanceProfilePopover({
             onChange={(e) => setNaming({ ...naming, value: e.target.value })}
             onKeyDown={(e) => {
               if (e.key === "Enter") submitName();
-              if (e.key === "Escape") setNaming(null);
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopPropagation();
+                setNaming(null);
+              }
             }}
             style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}
           />

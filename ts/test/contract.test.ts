@@ -206,4 +206,100 @@ describe("WASM resistance projection & CLI byte-for-byte parity contract", () =>
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("matches CLI --categories and --stratify meta.tsv:plate byte-for-byte with WASM", async () => {
+    const bin = resolveNativeBin();
+    expect(bin, "native twain binary must be built for CLI<->WASM parity").not.toBeNull();
+    await initNodeWasm();
+
+    const aaWithMultiCat =
+      AA_CALLS_FIXTURE +
+      "S1\tcsp\t0304600\t318\tT_csp\th7\tAAA\tGAA\tK\tK\tE\tnonsyn\tfalse\t60\t1.00\tok\t\tnonsyn\n" +
+      "S1\tmdr2\t1447900\t492\tT_mdr2\th8\tATC\tGTC\tI\tI\tV\tnonsyn\tfalse\t50\t1.00\tok\t\tnonsyn\n";
+    const plateMeta = "sample\tplate\nS1\tPlate1\nS2\tPlate2\n";
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "twain-res-cat-plate-"));
+    try {
+      const fromDir = path.join(tmp, "from");
+      const outDir = path.join(tmp, "out");
+      fs.mkdirSync(fromDir, { recursive: true });
+      fs.writeFileSync(path.join(fromDir, "aa_calls.tsv"), aaWithMultiCat);
+      const metaPath = path.join(tmp, "meta.tsv");
+      fs.writeFileSync(metaPath, plateMeta);
+
+      execFileSync(
+        bin!,
+        [
+          "export",
+          "--from",
+          fromDir,
+          "--table",
+          "resistance",
+          "--format",
+          "all",
+          "--min-reads",
+          "5",
+          "--min-share",
+          "0.01",
+          "--min-locus-reads",
+          "20",
+          "--categories",
+          "drug_resistance",
+          "--stratify",
+          `${metaPath}:plate`,
+          "-o",
+          outDir,
+        ],
+        { stdio: "pipe" }
+      );
+
+      const policyJson = JSON.stringify({
+        min_reads: 5,
+        min_share: 0.01,
+        min_locus_reads: 20,
+        categories: ["drug_resistance"],
+      });
+      const cohortJson = JSON.stringify({
+        stratify_by: "plate",
+        samples: {
+          S1: { plate: "Plate1", attributes: { plate: "Plate1" } },
+          S2: { plate: "Plate2", attributes: { plate: "Plate2" } },
+        },
+      });
+
+      for (const [fmt, fileName] of [
+        ["summary", "resistance_summary.tsv"],
+        ["allele_prev", "resistance_allele_prevalence.tsv"],
+        ["haplotype_prev", "resistance_haplotype_prevalence.tsv"],
+        ["matrix", "resistance_genotype_matrix.tsv"],
+      ] as const) {
+        const wasmOut = project_resistance_export_wasm(
+          aaWithMultiCat,
+          null,
+          null,
+          null,
+          null,
+          policyJson,
+          fmt,
+          null,
+          cohortJson
+        );
+        try {
+          const cliBytes = fs.readFileSync(path.join(outDir, fileName), "utf8");
+          expect(wasmOut.primary_tsv, `parity mismatch on ${fileName}`).toBe(cliBytes);
+          expect(cliBytes).not.toContain("csp");
+          expect(cliBytes).not.toContain("mdr2");
+          if (fmt === "allele_prev") {
+            expect(cliBytes).toContain("plate\tPlate1\t");
+            expect(cliBytes).toContain("plate\tPlate2\t");
+            expect(cliBytes).not.toContain("Unassigned");
+          }
+        } finally {
+          wasmOut.free();
+        }
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

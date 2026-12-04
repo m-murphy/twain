@@ -248,6 +248,8 @@ export function MatrixView(props: ResistanceViewProps) {
 
   const onGridKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (navRows.length === 0 || columns.length === 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest?.(".res-matrix-head button, .res-matrix-section button")) return;
     const delta: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
     const cur = cursor ?? { row: 0, col: 0 };
     if (e.key in delta) {

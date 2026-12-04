@@ -371,6 +371,10 @@ enum Command {
         /// Multi-locus profile denominator rule: `complete_only` or `all_resolved`.
         #[arg(long)]
         profile_denominator: Option<String>,
+        /// Comma-separated resistance marker categories to include (e.g. `drug_resistance`,
+        /// `vaccine_antigen`, `background`). Default: all categories.
+        #[arg(long)]
+        categories: Option<String>,
         /// Resistance export format: `summary` (default), `allele_prev`, `haplotype_prev`,
         /// `sample_profiles`, `matrix`, `wsaf_matrix`, `novel`, `resmarker`, `resmarker_mhap`,
         /// `mad4hatter`, or `all`.
@@ -578,6 +582,58 @@ fn resolve_max_ee(from_level1: bool, max_ee: Option<f64>) -> Result<f64> {
         anyhow::bail!("--max-ee applies to Pass 1; --from-level1 reuses stored Pass-1 evidence");
     }
     call::validate_max_ee(max_ee.unwrap_or(call::DEFAULT_MAX_EE))
+}
+
+/// Parses `--stratify <metadata.tsv>:<column>` TSV content into a `CohortConfig`,
+/// populating `entry.plate` / `entry.project` alongside `entry.attributes` so
+/// `resolve_strata` matches the browser identically for all stratifiable fields.
+fn parse_stratify_cohort(
+    meta_text: &str,
+    col_name: &str,
+    meta_path: &str,
+) -> Result<annotate::resistance::CohortConfig> {
+    use annotate::resistance::{CohortConfig, SampleContextEntry};
+    let mut mlines = meta_text.lines();
+    let mh: Vec<&str> = mlines
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .split('\t')
+        .collect();
+    let c_samp = mh
+        .iter()
+        .position(|&x| matches!(x, "sample" | "sample_name" | "specimen_name"))
+        .ok_or_else(|| anyhow::anyhow!("metadata file '{meta_path}' missing sample column"))?;
+    let c_val = mh
+        .iter()
+        .position(|&x| x == col_name)
+        .ok_or_else(|| anyhow::anyhow!("metadata file '{meta_path}' missing column '{col_name}'"))?;
+    let mut cfg = CohortConfig {
+        stratify_by: Some(col_name.to_string()),
+        ..Default::default()
+    };
+    for line in mlines {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let r: Vec<&str> = line.split('\t').collect();
+        let s = r.get(c_samp).copied().unwrap_or("").trim();
+        if s.is_empty() {
+            continue;
+        }
+        let v = r.get(c_val).copied().unwrap_or("").trim();
+        let entry = cfg.samples.entry(s.to_string()).or_insert_with(SampleContextEntry::default);
+        if !v.is_empty() {
+            match col_name {
+                "plate" => entry.plate = Some(v.to_string()),
+                "project" => entry.project = Some(v.to_string()),
+                _ => {}
+            }
+            entry.attributes.insert(col_name.to_string(), v.to_string());
+        }
+    }
+    Ok(cfg)
 }
 
 fn main() -> Result<()> {
@@ -994,6 +1050,7 @@ fn main() -> Result<()> {
             wsaf_divergence_warn,
             pigeonhole_min_cis,
             profile_denominator,
+            categories,
             format,
             stratify,
             trf_mask,
@@ -1011,7 +1068,6 @@ fn main() -> Result<()> {
                 format_mad4hatter_resmarker_tsv, format_novel_variants_tsv,
                 format_resistance_summary_tsv, format_sample_profiles_tsv,
                 project_resistance_bundle, CohortConfig, ResistanceProjectInput,
-                SampleContextEntry,
             };
             let table_lc = table.to_ascii_lowercase();
             if table_lc != "alleles" && table_lc != "resistance" {
@@ -1156,6 +1212,16 @@ fn main() -> Result<()> {
                     ),
                 };
             }
+            if let Some(cats) = categories {
+                let parsed: Vec<String> = cats
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !parsed.is_empty() {
+                    fp.categories = Some(parsed);
+                }
+            }
 
             std::fs::create_dir_all(&out_dir)?;
             let report = if table_lc == "resistance" {
@@ -1180,42 +1246,7 @@ fn main() -> Result<()> {
                     })?;
                     let meta_text = std::fs::read_to_string(meta_path)
                         .map_err(|e| anyhow::anyhow!("reading --stratify file '{meta_path}': {e}"))?;
-                    let mut mlines = meta_text.lines();
-                    let mh: Vec<&str> = mlines
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches('\r')
-                        .split('\t')
-                        .collect();
-                    let c_samp = mh
-                        .iter()
-                        .position(|&x| matches!(x, "sample" | "sample_name" | "specimen_name"))
-                        .ok_or_else(|| anyhow::anyhow!("metadata file '{meta_path}' missing sample column"))?;
-                    let c_val = mh
-                        .iter()
-                        .position(|&x| x == col_name)
-                        .ok_or_else(|| anyhow::anyhow!("metadata file '{meta_path}' missing column '{col_name}'"))?;
-                    let mut cfg = CohortConfig {
-                        stratify_by: Some(col_name.to_string()),
-                        ..Default::default()
-                    };
-                    for line in mlines {
-                        let line = line.trim_end_matches('\r');
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let r: Vec<&str> = line.split('\t').collect();
-                        let s = r.get(c_samp).copied().unwrap_or("").trim();
-                        if s.is_empty() {
-                            continue;
-                        }
-                        let v = r.get(c_val).copied().unwrap_or("").trim();
-                        let entry = cfg.samples.entry(s.to_string()).or_insert_with(SampleContextEntry::default);
-                        if !v.is_empty() {
-                            entry.attributes.insert(col_name.to_string(), v.to_string());
-                        }
-                    }
-                    Some(cfg)
+                    Some(parse_stratify_cohort(&meta_text, col_name, meta_path)?)
                 } else {
                     None
                 };
@@ -1475,5 +1506,73 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(demux_args(flag)).is_err(), "{flag:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn export_stratify_populates_plate_and_project_fields_for_resolve_strata() {
+        let meta = "sample\tplate\tproject\tsite\nS1\tPlateA\tStudy1\tKisumu\nS2\tPlateB\tStudy2\tMombasa\n";
+        let plate_cfg = parse_stratify_cohort(meta, "plate", "meta.tsv").unwrap();
+        assert_eq!(plate_cfg.stratify_by.as_deref(), Some("plate"));
+        assert_eq!(plate_cfg.samples["S1"].plate.as_deref(), Some("PlateA"));
+        assert_eq!(plate_cfg.samples["S1"].attributes.get("plate").map(String::as_str), Some("PlateA"));
+        assert_eq!(plate_cfg.samples["S2"].plate.as_deref(), Some("PlateB"));
+
+        let proj_cfg = parse_stratify_cohort(meta, "project", "meta.tsv").unwrap();
+        assert_eq!(proj_cfg.stratify_by.as_deref(), Some("project"));
+        assert_eq!(proj_cfg.samples["S1"].project.as_deref(), Some("Study1"));
+        assert_eq!(proj_cfg.samples["S1"].attributes.get("project").map(String::as_str), Some("Study1"));
+
+        // Verify end-to-end projection produces real plate & project strata (not "Unassigned")
+        let aa_calls = "\
+sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\tsensitive_effect\n\
+S1\tcrt\t0709000\t76\tT1\th1\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n\
+S2\tcrt\t0709000\t76\tT1\th1\tAAA\tAAA\tK\tK\tK\tref\tfalse\t80\t1.0\tok\t\twt\n";
+        let fp = annotate::project::FilterPolicy::resistance_standard();
+        let b_plate = annotate::resistance::project_resistance_bundle(
+            &annotate::resistance::ResistanceProjectInput {
+                cohort: Some(&plate_cfg),
+                ..annotate::resistance::ResistanceProjectInput::from_aa_calls(aa_calls)
+            },
+            &fp,
+        )
+        .unwrap();
+        let plate_strata: std::collections::BTreeSet<&str> =
+            b_plate.allele_prevalence.iter().map(|r| r.stratum_value.as_str()).collect();
+        assert!(plate_strata.contains("PlateA") && plate_strata.contains("PlateB"));
+        assert!(!plate_strata.contains("Unassigned"));
+
+        let b_proj = annotate::resistance::project_resistance_bundle(
+            &annotate::resistance::ResistanceProjectInput {
+                cohort: Some(&proj_cfg),
+                ..annotate::resistance::ResistanceProjectInput::from_aa_calls(aa_calls)
+            },
+            &fp,
+        )
+        .unwrap();
+        let proj_strata: std::collections::BTreeSet<&str> =
+            b_proj.allele_prevalence.iter().map(|r| r.stratum_value.as_str()).collect();
+        assert!(proj_strata.contains("Study1") && proj_strata.contains("Study2"));
+        assert!(!proj_strata.contains("Unassigned"));
+    }
+
+    #[test]
+    fn export_categories_flag_parses() {
+        let cli = Cli::try_parse_from([
+            "twain",
+            "export",
+            "--from",
+            "d",
+            "--table",
+            "resistance",
+            "--categories",
+            "drug_resistance,vaccine_antigen",
+            "-o",
+            "out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Export { categories: Some(ref c), .. } if c == "drug_resistance,vaccine_antigen"
+        ));
     }
 }

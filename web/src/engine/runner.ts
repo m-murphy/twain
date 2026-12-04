@@ -1418,8 +1418,6 @@ export interface ProjectRunResult {
   report: ExportReportJson | null;
 }
 
-const ALL_RESISTANCE_CATEGORIES_COUNT = 3;
-
 function buildFilterPolicyJson(opts: ProjectRunOptions, rustColumns?: ExportColumnSpec[]): string {
   // Send explicit filter fields whenever provided; omitted fields fall back to Rust's
   // `FilterPolicy::from_json_with_preset_defaults`.
@@ -1475,6 +1473,9 @@ function buildFilterPolicyJson(opts: ProjectRunOptions, rustColumns?: ExportColu
     if (opts.wsafDivergenceWarn !== undefined) payload.wsaf_divergence_warn = opts.wsafDivergenceWarn;
     if (opts.pigeonholeMinCis !== undefined) payload.pigeonhole_min_cis = opts.pigeonholeMinCis;
     if (opts.profileDenominator !== undefined) payload.profile_denominator = opts.profileDenominator;
+    if (Array.isArray(opts.categories) && opts.categories.length > 0) {
+      payload.categories = [...opts.categories];
+    }
   }
   const cols = rustColumns ?? opts.columns;
   if (cols && cols.length > 0) {
@@ -1497,7 +1498,7 @@ const EXPORT_ROLE_MAP: Record<SampleQcRow["role"], ResistanceSampleContext["role
  * honoring `cohortScope`, active `brushedSamples`, and `Group by` stratification.
  */
 export function buildResistanceExportCohort(params: {
-  samples: readonly Pick<SampleQcRow, "sample" | "role" | "status">[];
+  samples: readonly (Pick<SampleQcRow, "sample" | "role" | "status"> & { strain?: string })[];
   sampleMeta: Readonly<Record<string, SampleMeta | undefined>>;
   cohortScope: CohortScope;
   brushedSamples?: ReadonlySet<string> | null;
@@ -1511,12 +1512,19 @@ export function buildResistanceExportCohort(params: {
       params.cohortScope === "pass_warn_clinical"
         ? s.status === "pass" || s.status === "warn"
         : s.status === "pass";
+    const qcStatus: ResistanceSampleContext["qc_status"] =
+      s.status === "pass" || s.status === "pos-ok" || s.status === "neg-ok"
+        ? "pass"
+        : s.status === "warn" || s.status === "pos-warn"
+          ? "warn"
+          : "fail";
     const entry: ResistanceSampleContext = {
       role: EXPORT_ROLE_MAP[s.role],
       qc_pass: qcPass,
+      qc_status: qcStatus,
     };
     if (hasBrush) entry.brushed = params.brushedSamples!.has(s.sample);
-    const strain = meta?.strain;
+    const strain = s.strain || meta?.strain || (s.role === "pos" ? detectRoleFromName(s.sample).strain : undefined);
     if (strain) entry.strain = strain;
     if (meta?.plate) entry.plate = meta.plate;
     if (meta?.well) entry.well = meta.well;
@@ -1540,36 +1548,6 @@ export function buildResistanceExportCohort(params: {
       controls: "separate",
       scope: hasBrush ? "brushed" : "all",
     },
-  };
-}
-
-function filterTsvByCategories(
-  tsv: string,
-  categories: readonly MarkerCategory[],
-  catColIdxOverride?: number,
-  dropCatCol = false
-): { tsv: string; rowCount: number } {
-  const hasTrailingNewline = tsv.endsWith("\n");
-  const lines = tsv.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  if (lines.length === 0) return { tsv, rowCount: 0 };
-  const headers = lines[0]!.split("\t");
-  const catIdx = catColIdxOverride !== undefined ? catColIdxOverride : headers.indexOf("category");
-  if (catIdx < 0) return { tsv, rowCount: Math.max(0, lines.length - 1) };
-
-  const allowed = new Set<string>(categories);
-  const keepHeader = dropCatCol ? headers.filter((_, i) => i !== catIdx).join("\t") : lines[0]!;
-  const out: string[] = [keepHeader];
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!line) continue;
-    const cells = line.split("\t");
-    if (!allowed.has(cells[catIdx] ?? "")) continue;
-    out.push(dropCatCol ? cells.filter((_, idx) => idx !== catIdx).join("\t") : line);
-  }
-  return {
-    tsv: out.join("\n") + (hasTrailingNewline ? "\n" : ""),
-    rowCount: out.length - 1,
   };
 }
 
@@ -1710,36 +1688,15 @@ export async function projectRunExport(
   const supportsCustomCols = opts.dataset === "alleles" || format === "summary";
   const requestedCols = supportsCustomCols ? opts.columns : undefined;
   const hasMetaCols = Boolean(requestedCols?.some((c) => isSampleMetaColumn(c.source)));
-  const needsCategoryFilter =
-    opts.dataset === "resistance" &&
-    (format === "summary" || format === "allele_prev") &&
-    Array.isArray(opts.categories) &&
-    opts.categories.length > 0 &&
-    opts.categories.length < ALL_RESISTANCE_CATEGORIES_COUNT;
 
   let rustCols: ExportColumnSpec[] | undefined = requestedCols;
   let injectedSample = false;
-  let injectedCategory = false;
-  let rustCatIdx: number | undefined;
 
-  if (supportsCustomCols && requestedCols && requestedCols.length > 0) {
-    const nonMeta = requestedCols.filter((c) => !isSampleMetaColumn(c.source));
-    if (hasMetaCols || (needsCategoryFilter && !nonMeta.some((c) => c.source === "category"))) {
-      rustCols = [...nonMeta];
-      if (hasMetaCols && !rustCols.some((c) => c.source === "sample")) {
-        rustCols.unshift({ source: "sample" });
-        injectedSample = true;
-      }
-      if (needsCategoryFilter) {
-        rustCatIdx = rustCols.findIndex((c) => c.source === "category");
-        if (rustCatIdx < 0) {
-          rustCatIdx = rustCols.length;
-          rustCols.push({ source: "category" });
-          injectedCategory = true;
-        }
-      }
-    } else if (needsCategoryFilter) {
-      rustCatIdx = nonMeta.findIndex((c) => c.source === "category");
+  if (supportsCustomCols && requestedCols && requestedCols.length > 0 && hasMetaCols) {
+    rustCols = requestedCols.filter((c) => !isSampleMetaColumn(c.source));
+    if (!rustCols.some((c) => c.source === "sample")) {
+      rustCols.unshift({ source: "sample" });
+      injectedSample = true;
     }
   }
 
@@ -1763,15 +1720,7 @@ export async function projectRunExport(
 
   let primaryTsv = res.primaryTsv;
   let uncollapsedTsv = res.uncollapsedTsv;
-  let report = res.report;
-
-  if (needsCategoryFilter && opts.categories) {
-    const filtered = filterTsvByCategories(primaryTsv, opts.categories, rustCatIdx, injectedCategory);
-    primaryTsv = filtered.tsv;
-    if (report) {
-      report = { ...report, output_rows: filtered.rowCount };
-    }
-  }
+  const report = res.report;
 
   if (hasMetaCols && requestedCols) {
     const injectedIdx = injectedSample ? 0 : undefined;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { UNASSIGNED_STRATUM, summarizeMarkerTargets, buildPrevalenceTable, buildDrugClassCards, computeProfilePrevalence, classifyEmptyState, needsMarkerRefresh, panelHasResistanceMarkers, computeAlerts, computeAllelePrevalence, computeGroupedPrevalence, resolveCohort, stratifyCohort, wilsonCi95 } from "../src/lib/resistance/aggregate";
-import type { CallStatus, ProfileState, ResistanceCall, SampleProfileCall } from "../src/lib/resistanceBundle";
+import type { CallStatus, PhasedWindowCall, ProfileState, ResistanceCall, SampleProfileCall } from "../src/lib/resistanceBundle";
 import { call } from "./resistanceFixtures";
 
 const f4 = (ci: readonly [number, number] | null) => ci && ci.map((v) => v.toFixed(4));
@@ -329,6 +329,139 @@ describe("buildDrugClassCards", () => {
     expect(cards[0]!.lines[1]).toMatchObject({ kind: "allele", key: "k13:580:Y", label: "k13 C580Y", value: 0.5 });
     expect(cards[1]!.lines[0]).toMatchObject({ kind: "allele", key: "crt:76:T", value: 1 });
     for (const c of cards) expect(c.lines.length).toBeLessThanOrEqual(3);
+  });
+
+  it("uses curated headline priority order for SP, CQ/AQ, Artemisinin, Lumefantrine and Piperaquine", () => {
+    const cohort = new Set(["S1", "S2"]);
+    const calls = [
+      // Artemisinin: two validated k13 mutations (469Y at 100%, 580Y at 50%)
+      call("S1", "k13:469", "MUT", { Y: 1 }, { sensitive_aa: "C", group: "artemisinin" }),
+      call("S2", "k13:469", "MUT", { Y: 1 }, { sensitive_aa: "C", group: "artemisinin" }),
+      call("S1", "k13:580", "MUT", { Y: 1 }, { sensitive_aa: "C", group: "artemisinin" }),
+      call("S2", "k13:580", "WT", { C: 1 }, { sensitive_aa: "C", group: "artemisinin" }),
+      // CQ/AQ & Lumefantrine: crt K76T + mdr1 N86 / N86Y
+      call("S1", "crt:76", "MUT", { T: 1 }, { sensitive_aa: "K", group: "cq_aq" }),
+      call("S2", "crt:76", "WT", { K: 1 }, { sensitive_aa: "K", group: "cq_aq" }),
+      call("S1", "mdr1:86", "MUT", { Y: 1 }, { sensitive_aa: "N", group: "lumefantrine" }),
+      call("S2", "mdr1:86", "WT", { N: 1 }, { sensitive_aa: "N", group: "lumefantrine" }),
+      // Piperaquine: exo E415G
+      call("S1", "exo:415", "MUT", { G: 1 }, { sensitive_aa: "E", group: "piperaquine" }),
+      call("S2", "exo:415", "WT", { E: 1 }, { sensitive_aa: "E", group: "piperaquine" }),
+      // SP: dhps A581G
+      call("S1", "dhps:581", "MUT", { G: 1 }, { sensitive_aa: "A", group: "sp" }),
+      call("S2", "dhps:581", "WT", { A: 1 }, { sensitive_aa: "A", group: "sp" }),
+    ];
+    const prevalence = computeAllelePrevalence(calls, { cohort, convention: "carrier", categories: ["drug_resistance"] });
+    const allProfiles = computeProfilePrevalence(
+      [
+        // Intentionally supply SP profiles in raw catalog order (dhfr_quadruple, dhps_west_africa before sp_quintuple)
+        profile("S1", "dhfr_triple", "CONFIRMED", true, { drug_group: "sp", label: "dhfr Triple (IRN)" }),
+        profile("S2", "dhfr_triple", "ABSENT", true, { drug_group: "sp", label: "dhfr Triple (IRN)" }),
+        profile("S1", "dhfr_quadruple", "CONFIRMED", true, { drug_group: "sp", label: "dhfr Quadruple (IRNL)" }),
+        profile("S2", "dhfr_quadruple", "ABSENT", true, { drug_group: "sp", label: "dhfr Quadruple (IRNL)" }),
+        profile("S1", "dhps_double", "CONFIRMED", true, { drug_group: "sp", label: "dhps Double (GE)" }),
+        profile("S2", "dhps_double", "ABSENT", true, { drug_group: "sp", label: "dhps Double (GE)" }),
+        profile("S1", "dhps_west_africa", "CONFIRMED", true, { drug_group: "sp", label: "dhps West Africa" }),
+        profile("S2", "dhps_west_africa", "ABSENT", true, { drug_group: "sp", label: "dhps West Africa" }),
+        profile("S1", "sp_quintuple", "CONFIRMED", true, { drug_group: "sp", label: "SP Quintuple (IRN + GE)" }),
+        profile("S2", "sp_quintuple", "ABSENT", true, { drug_group: "sp", label: "SP Quintuple (IRN + GE)" }),
+        profile("S1", "k13_who_validated_any", "CONFIRMED", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Validated k13 Mutation" }),
+        profile("S2", "k13_who_validated_any", "CONFIRMED", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Validated k13 Mutation" }),
+        profile("S1", "k13_who_candidate_any", "ABSENT", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Candidate k13 Mutation" }),
+        profile("S2", "k13_who_candidate_any", "ABSENT", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Candidate k13 Mutation" }),
+        profile("S1", "mdr1_nfd", "ABSENT", true, { drug_group: "lumefantrine", label: "mdr1 NFD" }),
+        profile("S2", "mdr1_nfd", "CONFIRMED", true, { drug_group: "lumefantrine", label: "mdr1 NFD" }),
+        profile("S1", "crt_ppq_any", "ABSENT", true, { drug_group: "piperaquine", kind: "any", label: "Any crt Piperaquine Mutation" }),
+        profile("S2", "crt_ppq_any", "ABSENT", true, { drug_group: "piperaquine", kind: "any", label: "Any crt Piperaquine Mutation" }),
+      ],
+      cohort,
+      "complete_only"
+    );
+    const phasedWindows: PhasedWindowCall[] = [
+      {
+        sample: "S1",
+        window_id: "crt_72_76",
+        label: "crt 72–76",
+        gene: "crt",
+        gene_id: "0709000",
+        positions: [72, 73, 74, 75, 76],
+        sensitive_haplotype: "CVMNK",
+        status: "MUT" as const,
+        haplotypes: { CVIET: 1 },
+        haplotype_reads: { CVIET: 80 },
+        haplotype_labels: { CVIET: "CVIET" },
+        top_haplotype: "CVIET",
+        total_reads: 80,
+        artefact_reads: 0,
+        no_call_reads: 0,
+        pre_filter_reads: 80,
+        mutant_wsaf: 1,
+        n_targets: 1,
+        targets: ["T1"],
+        concordance: "single_target" as const,
+        concordant: true,
+        max_delta_wsaf: null,
+        wsaf_divergent: false,
+        no_call_reason: ".",
+        target_breakdown: "",
+        flags: [],
+      },
+      {
+        sample: "S2",
+        window_id: "crt_72_76",
+        label: "crt 72–76",
+        gene: "crt",
+        gene_id: "0709000",
+        positions: [72, 73, 74, 75, 76],
+        sensitive_haplotype: "CVMNK",
+        status: "WT" as const,
+        haplotypes: { CVMNK: 1 },
+        haplotype_reads: { CVMNK: 80 },
+        haplotype_labels: { CVMNK: "CVMNK" },
+        top_haplotype: "CVMNK",
+        total_reads: 80,
+        artefact_reads: 0,
+        no_call_reads: 0,
+        pre_filter_reads: 80,
+        mutant_wsaf: 0,
+        n_targets: 1,
+        targets: ["T1"],
+        concordance: "single_target" as const,
+        concordant: true,
+        max_delta_wsaf: null,
+        wsaf_divergent: false,
+        no_call_reason: ".",
+        target_breakdown: "",
+        flags: [],
+      },
+    ];
+
+    const cards = buildDrugClassCards(prevalence, allProfiles, { phasedWindows, cohort });
+    const byGroup = Object.fromEntries(cards.map((c) => [c.group, c]));
+
+    expect(byGroup.sp!.lines.map((l) => l.key)).toEqual(["sp_quintuple", "dhfr_triple", "dhps_double"]);
+    expect(byGroup.cq_aq!.lines.map((l) => [l.kind, l.key, l.label])).toEqual([
+      ["allele", "crt:76:T", "crt K76T"],
+      ["window", "crt_72_76", "crt CVIET"],
+      ["allele", "mdr1:86:Y", "mdr1 N86Y"],
+    ]);
+    expect(byGroup.cq_aq!.lines[1]!.value).toBe(0.5);
+    expect(byGroup.artemisinin!.lines.map((l) => l.key)).toEqual([
+      "k13_who_validated_any",
+      "k13_who_candidate_any",
+      "k13:469:Y",
+    ]);
+    expect(byGroup.lumefantrine!.lines.map((l) => l.key)).toEqual(["mdr1:86:N", "mdr1_nfd"]);
+    expect(byGroup.piperaquine!.lines.map((l) => l.key)).toEqual(["crt_ppq_any", "exo:415:G"]);
+
+    // When sp_quintuple is absent, SP falls through to dhps A581G as the 3rd headline.
+    const noQuintuple = allProfiles.filter((p) => p.profileId !== "sp_quintuple");
+    const cardsNoQuin = buildDrugClassCards(prevalence, noQuintuple, { phasedWindows, cohort });
+    expect(cardsNoQuin.find((c) => c.group === "sp")!.lines.map((l) => l.key)).toEqual([
+      "dhfr_triple",
+      "dhps_double",
+      "dhps:581:G",
+    ]);
   });
 });
 

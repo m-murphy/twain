@@ -315,6 +315,28 @@ describe("buildControlsView: negative controls", () => {
     });
     expect(v.summary).toEqual({ posOk: 1, posTotal: 2, negOk: 1, negTotal: 2 });
   });
+
+  it("never counts unknown-strain or all-no-call positive controls as OK in summary", () => {
+    const unknown = buildControlsView({
+      qcSamples: [{ sample: "POS_UNKNOWN", role: "pos" }],
+      sampleMeta: {},
+      validations: [],
+      leaks: [],
+      calls: [],
+    });
+    expect(unknown.summary).toEqual({ posOk: 0, posTotal: 1, negOk: 0, negTotal: 0 });
+    expect(unknown.positives[0]!.verdict).toBe("unknown_strain");
+
+    const allNoCall = buildControlsView({
+      qcSamples: [{ sample: "POS_3D7", role: "pos", strain: "3D7" }],
+      sampleMeta: {},
+      validations: [],
+      leaks: [],
+      calls: [],
+    });
+    expect(allNoCall.summary).toEqual({ posOk: 0, posTotal: 1, negOk: 0, negTotal: 0 });
+    expect(allNoCall.positives[0]!.verdict).toBe("no_call");
+  });
 });
 
 describe("controls never enter clinical denominators", () => {

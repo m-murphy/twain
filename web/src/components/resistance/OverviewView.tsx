@@ -100,12 +100,20 @@ function CardLine({ line, onClick }: { line: DrugClassCardLine; onClick: () => v
 }
 
 export function OverviewView(props: ResistanceViewProps) {
-  const { calls, settings, cohort, prevalence, profilePrevalence, sampleMeta, gene, query, groupBy, expandWt, prefs, selection, onSelect, onPatchView } =
+  const { bundle, calls, settings, cohort, prevalence, profilePrevalence, sampleMeta, gene, query, groupBy, expandWt, prefs, selection, onSelect, onPatchView } =
     props;
   const [sortKey, setSortKey] = useState<SortKey>("marker");
   const [desc, setDesc] = useState(false);
 
-  const cards = useMemo(() => buildDrugClassCards(prevalence, profilePrevalence), [prevalence, profilePrevalence]);
+  const cards = useMemo(
+    () =>
+      buildDrugClassCards(prevalence, profilePrevalence, {
+        phasedWindows: bundle.phased_windows,
+        cohort: cohort.samples,
+        convention: settings.mixedConvention,
+      }),
+    [prevalence, profilePrevalence, bundle.phased_windows, cohort.samples, settings.mixedConvention]
+  );
 
   const groups: PrevalenceGroup[] = useMemo(() => {
     if (!groupBy) return [];
@@ -147,6 +155,10 @@ export function OverviewView(props: ResistanceViewProps) {
       onSelect(`hap:${line.key}`);
       props.onSwitchView("haplotypes");
       onPatchView({ resHapMode: "multi" }, "replace");
+    } else if (line.kind === "window") {
+      onSelect(`hap:${line.key}`);
+      props.onSwitchView("haplotypes");
+      onPatchView({ resHapMode: "within" }, "replace");
     } else {
       const [g, pos, allele] = line.key.split(":");
       onSelect(formatResSelection({ kind: "marker", gene: g!, aaPosition: Number(pos), allele: allele ?? null }));

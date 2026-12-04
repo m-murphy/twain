@@ -111,6 +111,7 @@ describe("resistanceSettingsToFilterPolicyJson", () => {
       wsaf_divergence_warn: 0.2,
       pigeonhole_min_cis: 0.5,
       profile_denominator: "complete_only",
+      categories: ["drug_resistance"],
     });
   });
 
@@ -154,6 +155,20 @@ describe("resistanceSettingsToFilterPolicyJson", () => {
     };
     expect(status(DEFAULT_RESISTANCE_SETTINGS)).toBe("WT");
     expect(status(BUILTIN_RESISTANCE_PROFILES[3]!.settings)).toBe("MIXED");
+  });
+
+  it("Standard policy filters non-drug_resistance categories natively in WASM", () => {
+    const multiCat =
+      AA_CALLS +
+      "S1\tcsp\tPF3D7_0304600\t318\tR1\th3\tAAA\tGAA\tK\tK\tE\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n" +
+      "S1\tmdr2\tPF3D7_1447900\t492\tR1\th4\tATC\tGTC\tI\tI\tV\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n";
+    const stdTsv = project_resistance_tsv(multiCat, resistanceSettingsToFilterPolicyJson(DEFAULT_RESISTANCE_SETTINGS)).primary_tsv;
+    expect(stdTsv).toContain("\tcrt\t");
+    expect(stdTsv).not.toContain("\tcsp\t");
+    expect(stdTsv).not.toContain("\tmdr2\t");
+    const rawTsv = project_resistance_tsv(multiCat, resistanceSettingsToFilterPolicyJson(BUILTIN_RESISTANCE_PROFILES[3]!.settings)).primary_tsv;
+    expect(rawTsv).toContain("\tcsp\t");
+    expect(rawTsv).toContain("\tmdr2\t");
   });
 });
 

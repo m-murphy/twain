@@ -77,7 +77,10 @@ import {
   type UpstreamFsHandling,
 } from "../lib/resistanceProfiles";
 import { triggerDownload } from "../lib/format";
-import { plasmodiumDrugResDisabledReason } from "../lib/export/plasmodiumdrugres";
+import {
+  plasmodiumDrugResDisabledReason,
+  type PlasmodiumDrugResExportOverride,
+} from "../lib/export/plasmodiumdrugres";
 import { resolveCohort } from "../lib/resistance/aggregate";
 import type { RunRecord, SampleQcRow } from "../types";
 
@@ -107,8 +110,8 @@ export interface ExportModalProps {
   onDeleteProfile: (id: string) => void;
   /** Round-trip save of unlinked Export Studio resistance filters back to `ResistanceProfileStore`. */
   onSaveResistanceProfile?: (name: string, settings: ResistanceFilterSettings) => void;
-  /** One-click `nf-core/plasmodiumdrugres` ZIP bundle export synced to active settings. */
-  onExportPlasmodiumDrugRes?: (settings?: ResistanceFilterSettings) => void | Promise<void>;
+  /** One-click `nf-core/plasmodiumdrugres` ZIP bundle export synced to active settings & provenance. */
+  onExportPlasmodiumDrugRes?: (override?: PlasmodiumDrugResExportOverride) => void | Promise<void>;
   onRunProjection: (opts: ProjectRunOptions) => Promise<ProjectRunResult>;
   onClose: () => void;
   onNotify: (msg: string) => void;
@@ -373,6 +376,44 @@ function parsePreviewTsv(tsv: string, maxRows = 5): { headers: string[]; rows: s
 function truncateCell(s: string, maxLen = 28): string {
   if (s.length <= maxLen) return s;
   return `${s.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Resolves the exact profile provenance metadata (`profileId`, `profileName`, `modified`, `scope`,
+ * `orphaned`) for an Export Studio-initiated `nf-core/plasmodiumdrugres` ZIP bundle.
+ */
+export function buildExportStudioBundleOverride(params: {
+  effectiveSettings: ExportProfileSettings;
+  selectedProfile: Pick<ExportProfile, "id" | "name">;
+  effectiveProfileName: string;
+  settingsChanged: boolean;
+  isLinked: boolean;
+  isLinkedOrphaned: boolean;
+  linkedProfile: Pick<ResistanceProfile, "id" | "name"> | null;
+  linkedDisplayName: string;
+  seed: ResistanceExportSeed | null;
+  seedModifiedActive: boolean;
+}): PlasmodiumDrugResExportOverride {
+  const settings = exportSettingsToResistanceSettings(params.effectiveSettings);
+  if (params.isLinked && params.effectiveSettings.resistanceLink) {
+    const link = params.effectiveSettings.resistanceLink;
+    return {
+      settings,
+      profileId: params.linkedProfile?.id ?? link.profileId,
+      profileName: params.linkedDisplayName || link.profileName,
+      modified: params.seedModifiedActive,
+      orphaned: params.isLinkedOrphaned,
+      scope: params.seed && link.profileId === params.seed.profileId ? params.seed.scope : "default",
+    };
+  }
+  return {
+    settings,
+    profileId: params.selectedProfile.id,
+    profileName: params.effectiveProfileName || params.selectedProfile.name,
+    modified: params.settingsChanged,
+    orphaned: false,
+    scope: "default",
+  };
 }
 
 export function ExportModal({
@@ -791,11 +832,14 @@ export function ExportModal({
           setPreviewing(false);
         })
         .catch((err: unknown) => {
-          if (reqIdRef.current !== myReq || ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          if (reqIdRef.current !== myReq || ctrl.signal.aborted) {
+            return;
+          }
+          setPreviewing(false);
+          if (err instanceof Error && err.name === "AbortError") {
             return;
           }
           setPreviewError(err instanceof Error ? err.message : String(err));
-          setPreviewing(false);
         });
     }, 150);
     return () => {
@@ -807,11 +851,17 @@ export function ExportModal({
   async function handleDownload() {
     setDownloading(true);
     setPreviewError(null);
+    const needsProjection = !(previewResult && previewResult.key === optionsKey);
+    if (needsProjection) {
+      // Supersede any in-flight debounced preview on the shared "export-studio" channel so its
+      // cancellation cannot leave the preview spinner stuck if this download fails.
+      reqIdRef.current += 1;
+      setPreviewing(false);
+    }
     try {
-      const result =
-        previewResult && previewResult.key === optionsKey
-          ? previewResult.result
-          : await onRunProjectionRef.current({ ...projectOpts, channel: "export-studio" });
+      const result = needsProjection
+        ? await onRunProjectionRef.current({ ...projectOpts, channel: "export-studio" })
+        : previewResult!.result;
       setPreviewResult({ key: optionsKey, result });
       const text = isUncollapsed ? result.uncollapsedTsv : result.primaryTsv;
       const rowCount = parsePreviewTsv(text, 0).totalRows;
@@ -829,6 +879,7 @@ export function ExportModal({
       setPreviewError(msg);
       onNotify(`Export failed: ${msg}`);
     } finally {
+      setPreviewing(false);
       setDownloading(false);
     }
   }
@@ -851,7 +902,20 @@ export function ExportModal({
     if (!onExportPlasmodiumDrugRes || bundleDisabledReason !== null) return;
     setBundleExporting(true);
     try {
-      await onExportPlasmodiumDrugRes(exportSettingsToResistanceSettings(effectiveSettings));
+      await onExportPlasmodiumDrugRes(
+        buildExportStudioBundleOverride({
+          effectiveSettings,
+          selectedProfile,
+          effectiveProfileName,
+          settingsChanged,
+          isLinked,
+          isLinkedOrphaned,
+          linkedProfile: linkedResolution.linkedProfile,
+          linkedDisplayName,
+          seed,
+          seedModifiedActive,
+        })
+      );
     } finally {
       setBundleExporting(false);
     }

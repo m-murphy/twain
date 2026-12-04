@@ -16,7 +16,10 @@ import {
   PLASMODIUMDRUGRES_FILES,
   buildPlasmodiumDrugResBundle,
   plasmodiumDrugResDisabledReason,
+  resolvePlasmodiumDrugResOverride,
 } from "../src/lib/export/plasmodiumdrugres";
+import { buildExportStudioBundleOverride } from "../src/components/ExportModal";
+import { normalizeExportSettings } from "../src/lib/exportProfiles";
 import {
   BUILTIN_RESISTANCE_PROFILES,
   DEFAULT_RESISTANCE_SETTINGS,
@@ -54,6 +57,10 @@ function readZipArchive(bytes: Uint8Array): Map<string, Uint8Array> {
     const commentLen = view.getUint16(pos + 32, true);
     const localOffset = view.getUint32(pos + 42, true);
     const name = dec.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    if (name.endsWith(".sh")) {
+      expect(view.getUint16(pos + 4, true)).toBe(0x0314);
+      expect(view.getUint32(pos + 38, true)).toBe((0o100755 << 16) >>> 0);
+    }
 
     // Verify local file header at localOffset
     expect(view.getUint32(localOffset, true)).toBe(0x04034b50);
@@ -654,5 +661,70 @@ describe("nf-core/plasmodiumdrugres ZIP bundle export", () => {
         projectAlleles: (opts) => projectRunExport(runRecord, PANEL_R12_R21, opts),
       })
     ).rejects.toThrow(/eligible clinical/i);
+  });
+
+  it("records Export Studio's unlinked or linked profile metadata in report.json and run_plasmodiumdrugres.sh", async () => {
+    const tabResistance = resolvedOf(DEFAULT_RESISTANCE_SETTINGS, "Standard");
+    const customExportSettings = normalizeExportSettings({
+      dataset: "resistance",
+      collapse: "core",
+      minReads: 12,
+      minSharePct: 3,
+      minLocusReads: 40,
+      resistanceLink: null,
+    });
+    const unlinkedOverride = buildExportStudioBundleOverride({
+      effectiveSettings: customExportSettings,
+      selectedProfile: { id: "export:custom-strict", name: "Kenya Reporting Export" },
+      effectiveProfileName: "Kenya Reporting Export",
+      settingsChanged: false,
+      isLinked: false,
+      isLinkedOrphaned: false,
+      linkedProfile: null,
+      linkedDisplayName: "",
+      seed: null,
+      seedModifiedActive: false,
+    });
+    const effectiveUnlinked = resolvePlasmodiumDrugResOverride(tabResistance, unlinkedOverride);
+
+    const res = await buildPlasmodiumDrugResBundle({
+      run: runRecord,
+      panel: PANEL_R12_R21,
+      resistance: effectiveUnlinked,
+      qcSamples: QC_SAMPLES,
+      projectAlleles: (opts) => projectRunExport(runRecord, PANEL_R12_R21, opts),
+    });
+    const zipTexts = await readZipTexts(res.blob);
+    const report = JSON.parse(zipTexts.get("report.json")!) as {
+      resistance_profile: { id: string; name: string; modified: boolean };
+    };
+    expect(report.resistance_profile.id).toBe("export:custom-strict");
+    expect(report.resistance_profile.name).toBe("Kenya Reporting Export");
+    expect(report.resistance_profile.name).not.toBe("Standard");
+    expect(zipTexts.get("run_plasmodiumdrugres.sh")).toContain("Kenya Reporting Export");
+    expect(zipTexts.get("run_plasmodiumdrugres.sh")).not.toContain("Standard");
+
+    // Linked to a different Resistance profile than the Resistance tab's active profile:
+    const strictRes = BUILTIN_RESISTANCE_PROFILES[1]!;
+    const linkedSettings = normalizeExportSettings({
+      dataset: "resistance",
+      collapse: "core",
+      resistanceLink: { profileId: strictRes.id, profileName: strictRes.name },
+    });
+    const linkedOverride = buildExportStudioBundleOverride({
+      effectiveSettings: linkedSettings,
+      selectedProfile: { id: "builtin:resistance-summary", name: "Resistance Summary" },
+      effectiveProfileName: strictRes.name,
+      settingsChanged: false,
+      isLinked: true,
+      isLinkedOrphaned: false,
+      linkedProfile: strictRes,
+      linkedDisplayName: strictRes.name,
+      seed: null,
+      seedModifiedActive: false,
+    });
+    const effectiveLinked = resolvePlasmodiumDrugResOverride(tabResistance, linkedOverride);
+    expect(effectiveLinked.profile.id).toBe(strictRes.id);
+    expect(effectiveLinked.profile.name).toBe("Strict (Clinical)");
   });
 });

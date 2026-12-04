@@ -17,6 +17,7 @@ import type {
   ConcordanceState,
   ControlValidationRow,
   NegativeControlLeak,
+  PhasedWindowCall,
   ResistanceCall,
   SampleProfileCall,
 } from "../resistanceBundle";
@@ -703,8 +704,8 @@ export function computeProfilePrevalence(
 // ---------------------------------------------------------------------------
 
 export interface DrugClassCardLine {
-  kind: "allele" | "profile";
-  /** Allele key (`gene:pos:aa`) or profile id. */
+  kind: "allele" | "profile" | "window";
+  /** Allele key (`gene:pos:aa`), profile id, or phased window id (`crt_72_76`). */
   key: string;
   label: string;
   /** Point prevalence (profiles: Confirmed %). */
@@ -713,6 +714,12 @@ export interface DrugClassCardLine {
   /** Profiles only: (Confirmed + Possible) %, the upper end of the phasing range. */
   upper?: number | null;
   n: number;
+}
+
+export interface DrugClassCardOptions {
+  phasedWindows?: readonly PhasedWindowCall[];
+  cohort?: ReadonlySet<string>;
+  convention?: MixedConvention;
 }
 
 export interface DrugClassCard {
@@ -740,22 +747,131 @@ export function prevalenceRowLabel(r: AllelePrevalence): string {
   return r.alleleRole === "sensitive" ? `${r.gene} ${r.sensitiveAa}${r.aaPosition}` : `${r.gene} ${alleleLabel(r)}`;
 }
 
+type CuratedHeadlineSpec =
+  | { kind: "profile"; id: string }
+  | { kind: "allele"; key: string }
+  | { kind: "window"; windowId: string; haplotype: string; label: string }
+  | { kind: "top_k13_validated" };
+
+const CURATED_DRUG_CLASS_HEADLINES: Readonly<Record<string, readonly CuratedHeadlineSpec[]>> = {
+  sp: [
+    { kind: "profile", id: "sp_quintuple" },
+    { kind: "profile", id: "dhfr_triple" },
+    { kind: "profile", id: "dhps_double" },
+    { kind: "allele", key: "dhps:581:G" },
+  ],
+  cq_aq: [
+    { kind: "allele", key: "crt:76:T" },
+    { kind: "window", windowId: "crt_72_76", haplotype: "CVIET", label: "crt CVIET" },
+    { kind: "allele", key: "mdr1:86:Y" },
+  ],
+  artemisinin: [
+    { kind: "profile", id: "k13_who_validated_any" },
+    { kind: "profile", id: "k13_who_candidate_any" },
+    { kind: "top_k13_validated" },
+  ],
+  lumefantrine: [
+    { kind: "allele", key: "mdr1:86:N" },
+    { kind: "profile", id: "mdr1_nfd" },
+  ],
+  piperaquine: [
+    { kind: "profile", id: "crt_ppq_any" },
+    { kind: "allele", key: "exo:415:G" },
+  ],
+};
+
+function profileCardLine(p: ProfilePrevalence): DrugClassCardLine {
+  return { kind: "profile", key: p.profileId, label: p.label, value: p.lower, ci: p.lowerCi, upper: p.upper, n: p.n };
+}
+
+function alleleCardLine(r: AllelePrevalence): DrugClassCardLine {
+  return { kind: "allele", key: r.key, label: prevalenceRowLabel(r), value: r.prevalence, ci: r.ci, n: r.n };
+}
+
+function windowHaplotypeCardLine(
+  windowId: string,
+  haplotype: string,
+  label: string,
+  opts?: DrugClassCardOptions
+): DrugClassCardLine | null {
+  const windows = opts?.phasedWindows;
+  if (!windows || windows.length === 0) return null;
+  const genotyped = windows.filter(
+    (w) => w.window_id === windowId && isGenotyped(w.status) && (!opts?.cohort || opts.cohort.has(w.sample))
+  );
+  if (genotyped.length === 0) return null;
+  const convention = opts?.convention ?? "carrier";
+  let k = 0;
+  let n = genotyped.length;
+  if (convention === "exclude_mixed") {
+    const single = genotyped.filter((w) => Object.keys(w.haplotypes).length === 1);
+    n = single.length;
+    k = single.filter((w) => (w.haplotypes[haplotype] ?? 0) > 0).length;
+  } else if (convention === "pure_only") {
+    k = genotyped.filter((w) => Object.keys(w.haplotypes).length === 1 && (w.haplotypes[haplotype] ?? 0) > 0).length;
+  } else {
+    k = genotyped.filter((w) => (w.haplotypes[haplotype] ?? 0) > 0).length;
+  }
+  if (n === 0) return null;
+  return { kind: "window", key: windowId, label, value: k / n, ci: wilsonCi95(k, n), n };
+}
+
 /**
- * One card per drug class with genotyped data, in `DRUG_GROUP_ORDER`. Lines: multi-locus rollups
- * (`any` first), then curated key-marker alleles by tier and prevalence; at most 3.
+ * One card per drug class with genotyped data, in `DRUG_GROUP_ORDER`. Uses an explicit curated
+ * headline priority order per major drug class (falling back to group profiles and curated
+ * key-marker alleles by tier and prevalence); at most 3 lines per card.
  */
 export function buildDrugClassCards(
   prevalence: readonly AllelePrevalence[],
-  profiles: readonly ProfilePrevalence[]
+  profiles: readonly ProfilePrevalence[],
+  opts?: DrugClassCardOptions
 ): DrugClassCard[] {
   const groups = new Set<string>();
   for (const r of prevalence) if (r.nGenotyped > 0) groups.add(r.drugGroup);
+
+  const alleleByKey = new Map<string, AllelePrevalence>();
+  for (const r of prevalence) if (r.n > 0) alleleByKey.set(r.key, r);
+  const profileById = new Map<string, ProfilePrevalence>();
+  for (const p of profiles) if (p.n > 0) profileById.set(p.profileId, p);
+
   return [...groups]
     .sort((a, b) => drugGroupRank(a) - drugGroupRank(b))
     .map((group) => {
+      const specs = CURATED_DRUG_CLASS_HEADLINES[group];
+      const curated: DrugClassCardLine[] = [];
+      if (specs) {
+        for (const spec of specs) {
+          if (curated.length >= 3) break;
+          if (spec.kind === "profile") {
+            const p = profileById.get(spec.id);
+            if (p) curated.push(profileCardLine(p));
+          } else if (spec.kind === "allele") {
+            const r = alleleByKey.get(spec.key);
+            if (r) curated.push(alleleCardLine(r));
+          } else if (spec.kind === "window") {
+            const w = windowHaplotypeCardLine(spec.windowId, spec.haplotype, spec.label, opts);
+            if (w) curated.push(w);
+          } else if (spec.kind === "top_k13_validated") {
+            const top = prevalence
+              .filter((r) => r.gene.toLowerCase() === "k13" && r.tier === "who_validated" && r.n > 0)
+              .sort((a, b) => (b.prevalence ?? 0) - (a.prevalence ?? 0) || comparePrevalenceRows(a, b))[0];
+            if (top) curated.push(alleleCardLine(top));
+          }
+        }
+      }
+
+      if (curated.length > 0) {
+        return {
+          group,
+          label: DRUG_GROUP_LABELS[group] ?? group,
+          lines: curated.slice(0, 3),
+          footnote: CARD_FOOTNOTES[group],
+        };
+      }
+
       const profileLines: DrugClassCardLine[] = profiles
         .filter((p) => p.drugGroup === group && p.n > 0)
-        .map((p) => ({ kind: "profile", key: p.profileId, label: p.label, value: p.lower, ci: p.lowerCi, upper: p.upper, n: p.n }));
+        .map(profileCardLine);
       const alleleLines: DrugClassCardLine[] = prevalence
         .filter((r) => r.drugGroup === group && r.keyMarker && r.tier !== null && r.tier !== "benign" && r.n > 0)
         .sort(
@@ -764,7 +880,7 @@ export function buildDrugClassCards(
             (b.prevalence ?? 0) - (a.prevalence ?? 0) ||
             comparePrevalenceRows(a, b)
         )
-        .map((r) => ({ kind: "allele", key: r.key, label: prevalenceRowLabel(r), value: r.prevalence, ci: r.ci, n: r.n }));
+        .map(alleleCardLine);
       return {
         group,
         label: DRUG_GROUP_LABELS[group] ?? group,

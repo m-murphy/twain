@@ -188,6 +188,15 @@ where
     Option::<f64>::deserialize(de).map(Some)
 }
 
+fn deserialize_nullable_vec_string<'de, D>(
+    de: D,
+) -> std::result::Result<Option<Option<Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Vec<String>>::deserialize(de).map(Some)
+}
+
 /// Complete resolved filter & collapse policy (serializable for `export.json` provenance).
 #[derive(Debug, Clone, Serialize)]
 pub struct FilterPolicy {
@@ -254,6 +263,10 @@ pub struct FilterPolicy {
     /// Denominator rule for multi-locus profile & OR-rollup prevalence.
     #[serde(default)]
     pub profile_denominator: ProfileDenominator,
+    /// Optional resistance marker category filter (e.g. `["drug_resistance"]`).
+    /// `None` includes all categories (backward-compatible default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
 }
 
 impl Default for FilterPolicy {
@@ -319,6 +332,7 @@ impl FilterPolicy {
             wsaf_divergence_warn: Some(0.20),
             pigeonhole_min_cis: Some(0.50),
             profile_denominator: ProfileDenominator::CompleteOnly,
+            categories: None,
         }
     }
 
@@ -357,6 +371,14 @@ impl FilterPolicy {
 
     pub fn allows_aln_status(&self, status: &str) -> bool {
         self.allowed_aln_status.contains(status)
+    }
+
+    /// Returns `true` iff `category` is permitted by `self.categories` (`None` permits all).
+    pub fn allows_category(&self, category: &str) -> bool {
+        match &self.categories {
+            None => true,
+            Some(cats) => cats.iter().any(|c| c.eq_ignore_ascii_case(category)),
+        }
     }
 
     pub fn effective_drop_flags(&self) -> BTreeSet<&str> {
@@ -410,6 +432,8 @@ impl FilterPolicy {
             )]
             pigeonhole_min_cis: Option<Option<f64>>,
             profile_denominator: Option<ProfileDenominator>,
+            #[serde(default, deserialize_with = "deserialize_nullable_vec_string")]
+            categories: Option<Option<Vec<String>>>,
         }
         let p: Patch = serde_json::from_str(json)?;
         let preset = p.preset.unwrap_or(PolicyPreset::Default);
@@ -492,6 +516,14 @@ impl FilterPolicy {
         }
         if let Some(v) = p.profile_denominator {
             base.profile_denominator = v;
+        }
+        if let Some(v) = p.categories {
+            base.categories = v.map(|list| {
+                list.into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
         }
         Ok(base)
     }

@@ -22,6 +22,8 @@ function crc32(bytes: Uint8Array): number {
 export interface ZipEntry {
   name: string;
   data: Uint8Array;
+  /** Write Unix 0755 permissions in the central directory (defaults to `true` for `.sh` entries). */
+  executable?: boolean;
 }
 
 export function buildZipBlob(entries: ZipEntry[]): Blob {
@@ -35,6 +37,9 @@ export function buildZipBlob(entries: ZipEntry[]): Blob {
     const data = entry.data;
     const crc = crc32(data);
     const size = data.byteLength;
+    const isExecutable = entry.executable ?? entry.name.endsWith(".sh");
+    const versionMadeBy = isExecutable ? 0x0314 : 20;
+    const externalAttrs = isExecutable ? ((0o100755 << 16) >>> 0) : 0;
 
     // Local file header (30 bytes + name)
     const lh = new Uint8Array(30 + nameBytes.length);
@@ -58,7 +63,7 @@ export function buildZipBlob(entries: ZipEntry[]): Blob {
     const ch = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(ch.buffer);
     cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);
+    cv.setUint16(4, versionMadeBy, true);
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, 0, true);
@@ -72,7 +77,7 @@ export function buildZipBlob(entries: ZipEntry[]): Blob {
     cv.setUint16(32, 0, true);
     cv.setUint16(34, 0, true);
     cv.setUint16(36, 0, true);
-    cv.setUint32(38, 0, true);
+    cv.setUint32(38, externalAttrs, true);
     cv.setUint32(42, offset, true);
     ch.set(nameBytes, 46);
 

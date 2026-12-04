@@ -50,6 +50,7 @@ import {
   type QcThresholds,
 } from "../lib/qcThresholds";
 import { buildSampleDisplayMap } from "../lib/sampleNames";
+import { getStratifiableFields } from "../lib/sampleAttributes";
 import { INDEX_EXPORT_COLUMNS, buildIndexContext, indexExportCells } from "../lib/indexContext";
 import { runIndexNote } from "../lib/qcIndexContext";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
@@ -63,6 +64,8 @@ import {
 import {
   buildPlasmodiumDrugResBundle,
   plasmodiumDrugResDisabledReason,
+  resolvePlasmodiumDrugResOverride,
+  type PlasmodiumDrugResExportOverride,
 } from "../lib/export/plasmodiumdrugres";
 import {
   buildEmbeddedPanel,
@@ -101,11 +104,8 @@ import { buildTargetCodonIndex, summarizeSampleResistance, type SampleResistance
 import { resistanceLabFindings } from "../lib/resistance/novelControls";
 import { formatResSelection } from "../lib/resistance/selection";
 import {
-  fingerprintResistanceSettings,
   getAllResistanceProfiles,
-  resistanceSettingsEqual,
   resistanceSettingsToExportSettings,
-  type ResistanceFilterSettings,
   type ResistanceProfileStore,
   type ResolvedResistance,
 } from "../lib/resistanceProfiles";
@@ -297,7 +297,7 @@ export function RunDetailView({
                 sampleMeta: run.sampleMeta,
                 cohortScope: settings.cohortScope,
                 brushedSamples,
-                groupBy: viewState.resGroupBy,
+                groupBy: effectiveGroupBy,
               }),
             }
           : baseOpts;
@@ -845,6 +845,30 @@ export function RunDetailView({
   const majorContamNegs = contamNegs.filter((s) => s.lociCalled >= 10 || s.mergedPairs >= 500).length;
   const traceContamNegs = contamNegs.length - majorContamNegs;
 
+  const resistanceClinicalCohort = useMemo(
+    () =>
+      resolveCohort({
+        samples: qc.samples,
+        scope: resistance.settings.cohortScope,
+        brushed: brushedSamples,
+      }),
+    [qc.samples, resistance.settings.cohortScope, brushedSamples]
+  );
+
+  // Validate `resGroupBy` once against stratifiable cohort fields so ResistanceTab, quick exports,
+  // Export Studio, and the nf-core/plasmodiumdrugres ZIP bundle always share one `effectiveGroupBy`.
+  const resistanceGroupFields = useMemo(
+    () =>
+      getStratifiableFields(
+        [...resistanceClinicalCohort.scoped].map((s) => run.sampleMeta[s] ?? { sample: s })
+      ),
+    [resistanceClinicalCohort.scoped, run.sampleMeta]
+  );
+  const effectiveGroupBy =
+    viewState.resGroupBy && resistanceGroupFields.some((f) => f.id === viewState.resGroupBy)
+      ? viewState.resGroupBy
+      : null;
+
   // Resistance toolbar `Export ▾`: synced 1:1 quick exports + Linked Export Studio handoff.
   const resistanceExportKinds: ResistanceExportKind[] =
     onRunProjection && hasAaCalls
@@ -862,7 +886,7 @@ export function RunDetailView({
         modified: resistance.modified,
         scope: resistance.scope,
         fingerprint: resistance.fingerprint,
-        groupBy: viewState.resGroupBy,
+        groupBy: effectiveGroupBy,
       });
       setExportModalOpen(true);
       return;
@@ -886,7 +910,7 @@ export function RunDetailView({
       sampleMeta: run.sampleMeta,
       cohortScope: resistance.settings.cohortScope,
       brushedSamples,
-      groupBy: viewState.resGroupBy,
+      groupBy: effectiveGroupBy,
     });
     const fileName = buildExportProfileFilename(
       run.name,
@@ -913,23 +937,13 @@ export function RunDetailView({
       .finally(() => setExporting(false));
   };
 
-  const resistanceClinicalCohort = useMemo(
-    () =>
-      resolveCohort({
-        samples: qc.samples,
-        scope: resistance.settings.cohortScope,
-        brushed: brushedSamples,
-      }),
-    [qc.samples, resistance.settings.cohortScope, brushedSamples]
-  );
-
   const pdrDisabledReason = plasmodiumDrugResDisabledReason({
     hasRichOutputs,
     eligibleClinicalCount: resistanceClinicalCohort.samples.size,
     hasProjection: Boolean(onRunProjection),
   });
 
-  const handleExportPlasmodiumDrugRes = async (overrideSettings?: ResistanceFilterSettings) => {
+  const handleExportPlasmodiumDrugRes = async (override?: PlasmodiumDrugResExportOverride) => {
     if (!onRunProjection || !hasRichOutputs) {
       onNotify(
         plasmodiumDrugResDisabledReason({
@@ -940,15 +954,7 @@ export function RunDetailView({
       );
       return;
     }
-    const effectiveRes: ResolvedResistance =
-      overrideSettings && !resistanceSettingsEqual(overrideSettings, resistance.settings)
-        ? {
-            ...resistance,
-            settings: overrideSettings,
-            modified: true,
-            fingerprint: fingerprintResistanceSettings(overrideSettings),
-          }
-        : resistance;
+    const effectiveRes = resolvePlasmodiumDrugResOverride(resistance, override);
     setExporting(true);
     try {
       const panel: MergedPanelPayload = resolvePanel
@@ -963,7 +969,7 @@ export function RunDetailView({
         qcSamples: qc.samples,
         qcProfileName: activeQcProfile.name,
         brushedSamples,
-        groupBy: viewState.resGroupBy,
+        groupBy: effectiveGroupBy,
         projectAlleles: (opts) => onRunProjection({ ...opts, channel: "plasmodiumdrugres" }),
       });
       triggerDownload(bundle.blob, bundle.filename);
@@ -1896,6 +1902,8 @@ export function RunDetailView({
           onInspectSample={jumpToSample}
           onJumpToLocus={jumpToLocus}
           onViewPools={() => jumpToLociFilter({})}
+          groupBy={effectiveGroupBy}
+          groupFields={resistanceGroupFields}
           onExport={handleResistanceExport}
           exportKinds={resistanceExportKinds}
           extraExportItems={resistanceExtraExportItems}
@@ -1980,7 +1988,7 @@ export function RunDetailView({
           resistanceProfiles={allResistanceProfiles}
           qcSamples={qc.samples}
           brushedSamples={brushedSamples}
-          groupBy={viewState.resGroupBy}
+          groupBy={effectiveGroupBy}
           onSelectProfile={onSelectExportProfile ?? (() => {})}
           onSaveNewProfile={
             onSaveNewExportProfile ??

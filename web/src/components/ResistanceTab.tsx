@@ -18,6 +18,7 @@ import {
   type AlertAction,
   type ResistanceEmptyState,
 } from "../lib/resistance/aggregate";
+import { buildControlsView } from "../lib/resistance/novelControls";
 import { parseResSelection } from "../lib/resistance/selection";
 import type { ResistanceBundleState } from "../lib/resistance/useResistanceBundle";
 import {
@@ -36,7 +37,7 @@ import {
   type ResistanceProfileStore,
   type ResolvedResistance,
 } from "../lib/resistanceProfiles";
-import { getStratifiableFields } from "../lib/sampleAttributes";
+import { getStratifiableFields, type StratifiableField } from "../lib/sampleAttributes";
 import type { SampleDisplayMap } from "../lib/sampleNames";
 import type { ResistanceView, RunViewState } from "../lib/urlState";
 import type { RunQcSummary, RunRecord, SampleMeta } from "../types";
@@ -84,6 +85,9 @@ export interface ResistanceTabProps {
   onInspectSample: (sample: string) => void;
   onJumpToLocus: (target: string) => void;
   onViewPools: () => void;
+  /** Optional validated `Group by` field & candidates computed once by parent `RunDetailView`. */
+  groupBy?: string | null;
+  groupFields?: readonly StratifiableField[];
   /** Export menu handler; items without a handler are disabled. */
   onExport?: (kind: ResistanceExportKind) => void;
   exportKinds?: readonly ResistanceExportKind[];
@@ -284,11 +288,19 @@ export function ResistanceTab(props: ResistanceTabProps) {
   }, [calls]);
 
   const sampleMeta: Readonly<Record<string, SampleMeta | undefined>> = run.sampleMeta;
-  const groupFields = useMemo(
-    () => getStratifiableFields([...cohort.scoped].map((s) => sampleMeta[s] ?? { sample: s })),
-    [cohort.scoped, sampleMeta]
+  const computedGroupFields = useMemo(
+    () =>
+      props.groupFields ??
+      getStratifiableFields([...cohort.scoped].map((s) => sampleMeta[s] ?? { sample: s })),
+    [props.groupFields, cohort.scoped, sampleMeta]
   );
-  const groupBy = viewState.resGroupBy && groupFields.some((f) => f.id === viewState.resGroupBy) ? viewState.resGroupBy : null;
+  const groupFields = computedGroupFields;
+  const groupBy =
+    props.groupBy !== undefined
+      ? props.groupBy
+      : viewState.resGroupBy && groupFields.some((f) => f.id === viewState.resGroupBy)
+        ? viewState.resGroupBy
+        : null;
 
   const hasAaCalls = run.outputs.some((o) => o.fileName === "aa_calls.tsv");
   const emptyState = classifyEmptyState({
@@ -340,6 +352,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
       if (popover || menu) return;
+      if (typeof document !== "undefined" && document.querySelector('[role="dialog"]')) return;
       if (e.key === "Escape") onSelect(null);
       else if ((e.key === "ArrowDown" || e.key === "j") && selIdx >= 0 && selIdx < visibleSelections.length - 1) {
         e.preventDefault();
@@ -381,19 +394,21 @@ export function ResistanceTab(props: ResistanceTabProps) {
   const togglePopover = (at: "chip" | "toolbar" | "cohort") => setPopover((p) => (p?.at === at ? null : { at }));
 
   // ---- Trust bar -----------------------------------------------------------
-  const controls = useMemo(() => {
-    const posSamples = qc.samples.filter((s) => s.role === "pos").map((s) => s.sample);
-    const negSamples = qc.samples.filter((s) => s.role === "neg").map((s) => s.sample);
-    const validations = bundle.bundle?.control_validations ?? [];
-    const badPos = new Set(validations.filter((v) => v.verdict === "mismatch" || v.verdict === "mixed_unexpected").map((v) => v.sample));
-    const leaking = new Set((bundle.bundle?.negative_control_leaks ?? []).map((l) => l.sample));
-    return {
-      posOk: posSamples.filter((s) => !badPos.has(s)).length,
-      posTotal: posSamples.length,
-      negOk: negSamples.filter((s) => !leaking.has(s)).length,
-      negTotal: negSamples.length,
-    };
-  }, [qc.samples, bundle.bundle]);
+  // Share `buildControlsView` as the single source of truth with Novel & Controls so unknown-strain
+  // or all-no-call controls never report `1/1 OK` in the Trust bar.
+  const controls = useMemo(
+    () =>
+      bundle.bundle
+        ? buildControlsView({
+            qcSamples: qc.samples,
+            sampleMeta,
+            validations: bundle.bundle.control_validations,
+            leaks: bundle.bundle.negative_control_leaks,
+            calls: allCalls,
+          }).summary
+        : { posOk: 0, posTotal: 0, negOk: 0, negTotal: 0 },
+    [qc.samples, sampleMeta, bundle.bundle, allCalls]
+  );
   const controlsBad = controls.posOk < controls.posTotal || controls.negOk < controls.negTotal;
   const profileLabel = `${resistance.profile.name}${resistance.orphaned ? " (deleted · snapshot)" : resistance.modified ? " (modified)" : ""}`;
   const isRaw = resistance.profile.id === RAW_RESISTANCE_PROFILE_ID;
