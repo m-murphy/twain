@@ -60,6 +60,15 @@ import {
   runExportDestination,
   type ExportDestinationPlugin,
 } from "../lib/export/destinationRegistry";
+import {
+  buildPlasmodiumDrugResBundle,
+  plasmodiumDrugResDisabledReason,
+} from "../lib/export/plasmodiumdrugres";
+import {
+  buildEmbeddedPanel,
+  resolvePresetPanel,
+  type MergedPanelPayload,
+} from "../panels/catalog";
 import { opfsRunBundleReader, readRunOutputBytes, readRunOutputText } from "../storage/opfs";
 import type {
   ExportReceipt,
@@ -80,7 +89,11 @@ import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
-import { ResistanceTab, type ResistanceExportKind } from "./ResistanceTab";
+import {
+  ResistanceTab,
+  type ExtraResistanceExportItem,
+  type ResistanceExportKind,
+} from "./ResistanceTab";
 import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
 import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
 import { panelHasResistanceMarkers, resolveCohort } from "../lib/resistance/aggregate";
@@ -88,8 +101,11 @@ import { buildTargetCodonIndex, summarizeSampleResistance, type SampleResistance
 import { resistanceLabFindings } from "../lib/resistance/novelControls";
 import { formatResSelection } from "../lib/resistance/selection";
 import {
+  fingerprintResistanceSettings,
   getAllResistanceProfiles,
+  resistanceSettingsEqual,
   resistanceSettingsToExportSettings,
+  type ResistanceFilterSettings,
   type ResistanceProfileStore,
   type ResolvedResistance,
 } from "../lib/resistanceProfiles";
@@ -118,6 +134,7 @@ interface RunDetailViewProps {
   reannotating?: boolean;
   onReannotate?: () => void;
   onRunProjection?: (opts: ProjectRunOptions) => Promise<ProjectRunResult>;
+  resolvePanel?: () => MergedPanelPayload;
   exportProfiles?: ExportProfile[];
   activeExportProfileId?: string;
   onSelectExportProfile?: (id: string) => void;
@@ -207,6 +224,7 @@ export function RunDetailView({
   reannotating = false,
   onReannotate,
   onRunProjection,
+  resolvePanel,
   exportProfiles = BUILTIN_EXPORT_PROFILES,
   activeExportProfileId = BUILTIN_EXPORT_PROFILES[0]!.id,
   onSelectExportProfile,
@@ -894,6 +912,82 @@ export function RunDetailView({
       })
       .finally(() => setExporting(false));
   };
+
+  const resistanceClinicalCohort = useMemo(
+    () =>
+      resolveCohort({
+        samples: qc.samples,
+        scope: resistance.settings.cohortScope,
+        brushed: brushedSamples,
+      }),
+    [qc.samples, resistance.settings.cohortScope, brushedSamples]
+  );
+
+  const pdrDisabledReason = plasmodiumDrugResDisabledReason({
+    hasRichOutputs,
+    eligibleClinicalCount: resistanceClinicalCohort.samples.size,
+    hasProjection: Boolean(onRunProjection),
+  });
+
+  const handleExportPlasmodiumDrugRes = async (overrideSettings?: ResistanceFilterSettings) => {
+    if (!onRunProjection || !hasRichOutputs) {
+      onNotify(
+        plasmodiumDrugResDisabledReason({
+          hasRichOutputs,
+          eligibleClinicalCount: resistanceClinicalCohort.samples.size,
+          hasProjection: Boolean(onRunProjection),
+        }) ?? "Cannot export nf-core/plasmodiumdrugres bundle."
+      );
+      return;
+    }
+    const effectiveRes: ResolvedResistance =
+      overrideSettings && !resistanceSettingsEqual(overrideSettings, resistance.settings)
+        ? {
+            ...resistance,
+            settings: overrideSettings,
+            modified: true,
+            fingerprint: fingerprintResistanceSettings(overrideSettings),
+          }
+        : resistance;
+    setExporting(true);
+    try {
+      const panel: MergedPanelPayload = resolvePanel
+        ? resolvePanel()
+        : run.panel.pools && run.panel.pools.length > 0
+          ? buildEmbeddedPanel(run.panel.pools, run.panel.id, run.panel.label)
+          : resolvePresetPanel(run.panel.id);
+      const bundle = await buildPlasmodiumDrugResBundle({
+        run,
+        panel,
+        resistance: effectiveRes,
+        qcSamples: qc.samples,
+        qcProfileName: activeQcProfile.name,
+        brushedSamples,
+        groupBy: viewState.resGroupBy,
+        projectAlleles: (opts) => onRunProjection({ ...opts, channel: "plasmodiumdrugres" }),
+      });
+      triggerDownload(bundle.blob, bundle.filename);
+      onNotify(
+        `Downloaded ${bundle.filename} (${bundle.counts.specimens} specimens, ${bundle.counts.loci} loci, ${bundle.counts.groups} groups)`
+      );
+    } catch (err) {
+      onNotify(`Bundle export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const resistanceExtraExportItems: ExtraResistanceExportItem[] = [
+    {
+      id: "plasmodiumdrugres",
+      label: "nf-core/plasmodiumdrugres Bundle (.zip)",
+      disabled: exporting || pdrDisabledReason !== null,
+      title:
+        pdrDisabledReason ??
+        `Download ready-to-run nf-core/plasmodiumdrugres ZIP bundle (${resistanceClinicalCohort.samples.size} clinical specimens)`,
+      onClick: () => void handleExportPlasmodiumDrugRes(),
+    },
+  ];
 
   const switchTab = (nextTab: RunSubTab) => {
     patchView(tabSwitchPatch(viewState, nextTab), "push");
@@ -1804,6 +1898,7 @@ export function RunDetailView({
           onViewPools={() => jumpToLociFilter({})}
           onExport={handleResistanceExport}
           exportKinds={resistanceExportKinds}
+          extraExportItems={resistanceExtraExportItems}
         />
       )}
 
@@ -1905,6 +2000,7 @@ export function RunDetailView({
               settings
             )
           }
+          onExportPlasmodiumDrugRes={handleExportPlasmodiumDrugRes}
           onRunProjection={onRunProjection}
           onClose={() => {
             setExportModalOpen(false);

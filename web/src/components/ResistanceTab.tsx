@@ -62,6 +62,7 @@ export interface ExtraResistanceExportItem {
   id: string;
   label: string;
   disabled?: boolean;
+  title?: string;
   onClick: () => void;
 }
 
@@ -686,18 +687,21 @@ export function ResistanceTab(props: ResistanceTabProps) {
                 <>
                   <div className="res-menu-sep" />
                   {props.extraExportItems.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="menuitem"
-                      disabled={item.disabled}
-                      onClick={() => {
-                        setMenu(null);
-                        item.onClick();
-                      }}
-                    >
-                      {item.label}
-                    </button>
+                    <span key={item.id} title={item.title} style={{ display: "block" }}>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={item.disabled}
+                        title={item.title}
+                        style={{ width: "100%" }}
+                        onClick={() => {
+                          setMenu(null);
+                          item.onClick();
+                        }}
+                      >
+                        {item.label}
+                      </button>
+                    </span>
                   ))}
                 </>
               )}

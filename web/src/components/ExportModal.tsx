@@ -77,6 +77,8 @@ import {
   type UpstreamFsHandling,
 } from "../lib/resistanceProfiles";
 import { triggerDownload } from "../lib/format";
+import { plasmodiumDrugResDisabledReason } from "../lib/export/plasmodiumdrugres";
+import { resolveCohort } from "../lib/resistance/aggregate";
 import type { RunRecord, SampleQcRow } from "../types";
 
 export interface ExportModalProps {
@@ -105,8 +107,8 @@ export interface ExportModalProps {
   onDeleteProfile: (id: string) => void;
   /** Round-trip save of unlinked Export Studio resistance filters back to `ResistanceProfileStore`. */
   onSaveResistanceProfile?: (name: string, settings: ResistanceFilterSettings) => void;
-  /** Optional Ticket 10 slot for one-click `nf-core/plasmodiumdrugres` ZIP bundle export. */
-  onExportPlasmodiumDrugRes?: () => void | Promise<void>;
+  /** One-click `nf-core/plasmodiumdrugres` ZIP bundle export synced to active settings. */
+  onExportPlasmodiumDrugRes?: (settings?: ResistanceFilterSettings) => void | Promise<void>;
   onRunProjection: (opts: ProjectRunOptions) => Promise<ProjectRunResult>;
   onClose: () => void;
   onNotify: (msg: string) => void;
@@ -831,11 +833,25 @@ export function ExportModal({
     }
   }
 
+  const eligibleClinicalCount = useMemo(() => {
+    const samples = qcSamples ?? run.qc?.samples ?? [];
+    return resolveCohort({
+      samples,
+      scope: effectiveSettings.cohortScope,
+      brushed: brushedSamples,
+    }).samples.size;
+  }, [qcSamples, run.qc?.samples, effectiveSettings.cohortScope, brushedSamples]);
+
+  const bundleDisabledReason = plasmodiumDrugResDisabledReason({
+    hasRichOutputs,
+    eligibleClinicalCount,
+  });
+
   async function handleExportBundle() {
-    if (!onExportPlasmodiumDrugRes) return;
+    if (!onExportPlasmodiumDrugRes || bundleDisabledReason !== null) return;
     setBundleExporting(true);
     try {
-      await onExportPlasmodiumDrugRes();
+      await onExportPlasmodiumDrugRes(exportSettingsToResistanceSettings(effectiveSettings));
     } finally {
       setBundleExporting(false);
     }
@@ -1153,18 +1169,30 @@ export function ExportModal({
                       <div style={{ minWidth: 0 }}>
                         <strong style={{ fontSize: 12.5 }}>nf-core/plasmodiumdrugres Bundle (.zip)</strong>
                         <div style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
-                          Ready-to-run allele table, frame-exact panel BED, loci BED, groups, population map, and Nextflow runner.
+                          {bundleDisabledReason ??
+                            "Ready-to-run allele table, frame-exact panel BED, loci BED, groups, population map, and Nextflow runner."}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn sm"
-                        disabled={bundleExporting || !hasRichOutputs}
-                        onClick={() => void handleExportBundle()}
+                      <span
+                        title={
+                          bundleDisabledReason ??
+                          `Download ready-to-run nf-core/plasmodiumdrugres ZIP bundle (${eligibleClinicalCount} clinical specimens)`
+                        }
                       >
-                        {bundleExporting ? <Loader2 size={12} className="spin" /> : <Package size={12} />}
-                        {bundleExporting ? "Building ZIP…" : "Download ZIP"}
-                      </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={bundleExporting || bundleDisabledReason !== null}
+                          title={
+                            bundleDisabledReason ??
+                            `Download ready-to-run nf-core/plasmodiumdrugres ZIP bundle (${eligibleClinicalCount} clinical specimens)`
+                          }
+                          onClick={() => void handleExportBundle()}
+                        >
+                          {bundleExporting ? <Loader2 size={12} className="spin" /> : <Package size={12} />}
+                          {bundleExporting ? "Building ZIP…" : "Download ZIP"}
+                        </button>
+                      </span>
                     </div>
                   )}
                 </>

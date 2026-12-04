@@ -1606,6 +1606,7 @@ export function App() {
               reannotating={reannotatingRunId === selectedRun.id}
               onReannotate={() => void handleReannotateRun(selectedRun)}
               onRunProjection={(opts) => handleRunProjection(selectedRun, opts)}
+              resolvePanel={() => resolvePanelForRun(selectedRun)}
               exportProfiles={exportProfiles}
               activeExportProfileId={exportProfileStore.activeProfileId}
               onSelectExportProfile={handleSelectExportProfile}
