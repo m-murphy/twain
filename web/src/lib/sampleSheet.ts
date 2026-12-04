@@ -1,4 +1,6 @@
 import type { SampleMeta, SampleRole } from "../types";
+import { matchControlStrain } from "./fastqMatch";
+import { attributeColumns, sanitizeAttributeValue } from "./sampleAttributes";
 import { DEFAULT_PLATE, mergeLayers, type SampleSheetLayer } from "./sampleSheetMerge";
 
 export { DEFAULT_PLATE };
@@ -37,8 +39,23 @@ export function parseDensity(raw: string | undefined): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-/** Role classifier for an explicit role/control cell (`NTC`, `blank`, `pos`, `3D7` …). */
-export function parseRole(raw: string | undefined): { role?: SampleRole; strain?: string } {
+const LEGACY_STRAINS: Array<[RegExp, string]> = [
+  [/3d7/i, "3D7"],
+  [/dd2/i, "Dd2"],
+  [/hb3/i, "HB3"],
+  [/nf54/i, "NF54"],
+  [/w2/i, "W2"],
+];
+
+/**
+ * Role classifier for a role/control cell (`NTC`, `blank`, `pos`, `3D7` …), returning canonical
+ * strain names. `explicit` marks a dedicated role/strain column, where a bare `K1` means the strain;
+ * elsewhere (grid cells hold sample names) `K1` is a well or site code.
+ */
+export function parseRole(
+  raw: string | undefined,
+  opts: { explicit?: boolean } = {}
+): { role?: SampleRole; strain?: string } {
   if (!raw) return {};
   const v = raw.trim();
   const low = v.toLowerCase();
@@ -51,9 +68,8 @@ export function parseRole(raw: string | undefined): { role?: SampleRole; strain?
   if (["pos", "positive", "pos_ctrl", "control"].includes(low)) {
     return { role: "pos" };
   }
-  if (/(3d7|dd2|hb3|nf54|w2)/i.test(v)) {
-    return { role: "pos", strain: v };
-  }
+  const strain = matchControlStrain(v, opts) ?? LEGACY_STRAINS.find(([re]) => re.test(v))?.[1];
+  if (strain) return { role: "pos", strain };
   return {};
 }
 
@@ -257,6 +273,9 @@ function parseLongFormat(cells: string[][]): SampleSheetRow[] {
   const iI7Id = col(I7_ID_NAMES);
   const iI5Id = col(I5_ID_NAMES);
   const iProject = col(PROJECT_NAMES);
+  // A dedicated `strain` column alongside a separate role column still supplies the strain.
+  const iStrainCol = head.indexOf("strain");
+  const iStrain = iStrainCol >= 0 && iStrainCol !== iRole ? iStrainCol : -1;
 
   if (!hasHeader) {
     // twain's headerless 2-column `sample<TAB>density` (or `sample<TAB>well`)
@@ -264,6 +283,12 @@ function parseLongFormat(cells: string[][]): SampleSheetRow[] {
     if (Number.isFinite(Number(second))) iDensity = 1;
     else if (normalizeWell(second)) iWell = 1;
   }
+
+  const builtinCols = new Set(
+    head.flatMap((c, i) => (ALL_HEADER_SETS.some((set) => set.has(c)) ? [i] : []))
+  );
+  builtinCols.add(iSample);
+  const attrCols = hasHeader ? attributeColumns(rows[headerIdx]!, builtinCols) : [];
 
   const text = (cols: string[], i: number) => (i >= 0 ? cols[i]?.trim() || undefined : undefined);
   const out: SampleSheetRow[] = [];
@@ -277,9 +302,16 @@ function parseLongFormat(cells: string[][]): SampleSheetRow[] {
     if (well) row.well = well;
     if (plate) row.plate = plate;
     if (iRole >= 0) {
-      const { role, strain } = parseRole(cols[iRole]);
+      const { role, strain } = parseRole(cols[iRole], { explicit: true });
       if (role) row.role = role;
       if (strain) row.strain = strain;
+    }
+    if (iStrain >= 0 && !row.strain) {
+      const { role, strain } = parseRole(cols[iStrain], { explicit: true });
+      if (strain) {
+        row.strain = strain;
+        if (!row.role && role) row.role = role;
+      }
     }
     const density = iDensity >= 0 ? parseDensity(cols[iDensity]) : undefined;
     if (density !== undefined) row.density = density;
@@ -293,6 +325,12 @@ function parseLongFormat(cells: string[][]): SampleSheetRow[] {
     if (i7Id) row.i7Id = i7Id;
     if (i5Id) row.i5Id = i5Id;
     if (project) row.project = project;
+    const attributes: Record<string, string> = {};
+    for (const [ci, key] of attrCols) {
+      const value = sanitizeAttributeValue(cols[ci] ?? "");
+      if (value !== undefined) attributes[key] = value;
+    }
+    if (Object.keys(attributes).length > 0) row.attributes = attributes;
     out.push(row);
   }
   return out;

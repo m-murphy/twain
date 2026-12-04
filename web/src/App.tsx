@@ -11,7 +11,23 @@ import { RunProgressView } from "./components/RunProgressView";
 import { CheckpointView } from "./components/CheckpointView";
 import { CancelChoice } from "./components/CancelChoice";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
-import { compilePriorFromRuns, executeNewRun, executeRecallRun, type PausedState } from "./engine/runner";
+import { UsageNoticeBar } from "./components/UsageNoticeBar";
+import { UsagePrivacyModal } from "./components/UsagePrivacyModal";
+import {
+  classifyInputSources,
+  classifyPanel,
+  usageAnalytics,
+} from "./analytics";
+import {
+  compilePriorFromRuns,
+  executeNewRun,
+  executeReannotateRun,
+  executeRecallRun,
+  projectRunExport,
+  type PausedState,
+  type ProjectRunOptions,
+} from "./engine/runner";
+import { invalidateQueryCache } from "./engine/queryWorker";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { cancelledWhilePausedMessage } from "./lib/remote/reconnect";
@@ -37,6 +53,36 @@ import { installLeaveGuard } from "./lib/runPause";
 import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
 import { computeRunQc, reapplyQcThresholds, reapplyRunsQc } from "./lib/qc";
+import {
+  clearRunOverride,
+  deleteResistanceProfile,
+  duplicateResistanceProfile,
+  getAllResistanceProfiles,
+  loadResistanceProfileStore,
+  pruneRunOverrides,
+  renameResistanceProfile,
+  resetResistanceProfile,
+  resolveRunResistance,
+  saveResistanceProfile,
+  saveResistanceProfileAsNew,
+  saveResistanceProfileStore,
+  selectResistanceProfile,
+  setDefaultResistanceProfile,
+  updateResistanceSettings,
+  type ResistanceProfileStore,
+} from "./lib/resistanceProfiles";
+import type { ResistanceProfileActions } from "./components/ResistanceProfilePopover";
+import {
+  BUILTIN_EXPORT_PROFILES,
+  createCustomExportProfile,
+  getAllExportProfiles,
+  loadExportProfileStore,
+  normalizeExportSettings,
+  saveExportProfileStore,
+  type ExportProfile,
+  type ExportProfileSettings,
+  type ExportProfileStore,
+} from "./lib/exportProfiles";
 import {
   BUILTIN_QC_PROFILES,
   getActiveProfile,
@@ -69,6 +115,7 @@ import {
 } from "./lib/version";
 import {
   buildCustomPanelPayload,
+  buildEmbeddedPanel,
   normalizeCustomAmpliconInfo,
   resolvePresetPanel,
   type MergedPanelPayload,
@@ -102,18 +149,19 @@ import {
   writePriorSnapshot,
   type TwainStorageBreakdown,
 } from "./storage/opfs";
-import type {
-  ActiveRunProgress,
-  CustomPanelRecord,
-  ExportReceipt,
-  MatchedFastqPair,
-  PriorDbRecord,
-  QueuedRunSummary,
-  RunOptions,
-  RunRecord,
-  SampleMeta,
-  SampleRole,
-  SampleSheetSourceRef,
+import {
+  isRemoteFastq,
+  type ActiveRunProgress,
+  type CustomPanelRecord,
+  type ExportReceipt,
+  type MatchedFastqPair,
+  type PriorDbRecord,
+  type QueuedRunSummary,
+  type RunOptions,
+  type RunRecord,
+  type SampleMeta,
+  type SampleRole,
+  type SampleSheetSourceRef,
 } from "./types";
 
 /** Where the app lands when nothing else applies: the latest run, else New Run. */
@@ -143,6 +191,10 @@ class ViewErrorBoundary extends Component<ViewErrorBoundaryProps, { error: Error
 
   static getDerivedStateFromError(error: Error) {
     return { error };
+  }
+
+  override componentDidCatch() {
+    usageAnalytics.recordError("view-crash");
   }
 
   override componentDidUpdate(prevProps: ViewErrorBoundaryProps) {
@@ -190,6 +242,8 @@ class ViewErrorBoundary extends Component<ViewErrorBoundaryProps, { error: Error
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
+  const [initialRouteResolved, setInitialRouteResolved] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("twain-sidebar-collapsed") === "true";
@@ -206,6 +260,13 @@ export function App() {
   const activeQcProfile = useMemo(() => getActiveProfile(qcProfileStore), [qcProfileStore]);
   const qcThresholds = useMemo(() => getEffectiveThresholds(qcProfileStore), [qcProfileStore]);
 
+  const [exportProfileStore, setExportProfileStore] = useState<ExportProfileStore>(() => loadExportProfileStore());
+  const exportProfiles = useMemo(() => getAllExportProfiles(exportProfileStore), [exportProfileStore]);
+
+  useEffect(() => {
+    saveExportProfileStore(exportProfileStore);
+  }, [exportProfileStore]);
+
   // Runs with verdicts dynamically evaluated against the active global QC profile (keeps Sidebar dots in sync!)
   // A corrupt stored record keeps its stored QC instead of crashing the app shell.
   const evaluatedRuns = useMemo(() => reapplyRunsQc(runs, qcThresholds), [runs, qcThresholds]);
@@ -213,6 +274,13 @@ export function App() {
   useEffect(() => {
     saveQcProfileStore(qcProfileStore);
   }, [qcProfileStore]);
+
+  const [resistanceStore, setResistanceStore] = useState<ResistanceProfileStore>(loadResistanceProfileStore);
+  const resistanceStoreRef = useRef(resistanceStore);
+  resistanceStoreRef.current = resistanceStore;
+  useEffect(() => {
+    saveResistanceProfileStore(resistanceStore);
+  }, [resistanceStore]);
   const initialParsed = useMemo(
     () => parseAppLocation(window.location.hash, window.history.state),
     []
@@ -223,6 +291,7 @@ export function App() {
   const runView = navState.runView;
 
   const [activeRun, setActiveRun] = useState<ActiveRunProgress | null>(null);
+  const [reannotatingRunId, setReannotatingRunId] = useState<string | null>(null);
   /** Jobs waiting their turn (queued checkpoints and this session's requests), in order. */
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   /** A Pause here holds the queue until the user's next run action (see `RunController.queueHeld`). */
@@ -526,6 +595,8 @@ export function App() {
       notify("Wait for the active run to finish (or pause it) before reloading");
       return;
     }
+    usageAnalytics.recordAction("update-applied");
+    usageAnalytics.flushSession({ preferBeacon: true });
     if (updateSWRef.current) {
       await updateSWRef.current(true);
       return;
@@ -554,11 +625,26 @@ export function App() {
 
   // A database upgrade waits for older twain tabs to close: say so instead of loading forever.
   useEffect(() => onDbBlocked((message) => notify(message)), [notify]);
+  // Initialize anonymous usage counts (opt-out, offline-queued, honors GPC/DNT)
+  useEffect(() => {
+    usageAnalytics.init();
+  }, []);
+
+  // Track which top-level views and run tabs users visit (wait until initial route settles)
+  useEffect(() => {
+    if (!initialRouteResolved) return;
+    if (route.kind === "run") {
+      usageAnalytics.recordView(`run:${runView.tab}`);
+    } else {
+      usageAnalytics.recordView(route.kind);
+    }
+  }, [initialRouteResolved, route.kind, runView.tab]);
 
   useEffect(() => {
     void (async () => {
       try {
         const [r, p, cp] = await Promise.all([listRuns(), listPriors(), listCustomPanels()]);
+        setResistanceStore((prev) => pruneRunOverrides(prev, r.map((run) => run.id)));
         setRuns(r);
         setPriors(p);
         setCustomPanels(cp);
@@ -625,9 +711,12 @@ export function App() {
         }
         await refreshStorage(r, p);
       } catch (err) {
+        usageAnalytics.recordError("storage-init-failed");
         notify(err instanceof Error ? err.message : "Failed to initialize local storage");
         drainReadyRef.current = true;
         setDrainTick((t) => t + 1);
+      } finally {
+        setInitialRouteResolved(true);
       }
     })();
 
@@ -730,6 +819,9 @@ export function App() {
         }
         return buildCustomPanelPayload(found);
       }
+      if (run.panel.pools && run.panel.pools.length > 0) {
+        return buildEmbeddedPanel(run.panel.pools, run.panel.id, run.panel.label);
+      }
       return resolvePresetPanel(run.panel.id);
     },
     [customPanels]
@@ -742,6 +834,50 @@ export function App() {
     abortRef.current = ac;
     const stop = new AbortController();
     const checkpointed = job.kind !== "recall";
+    // Snapshot what usage telemetry needs before the job can discard its checkpoint or run.
+    const runStartedAt = Date.now();
+    const startCheckpoint = checkpointsRef.current.find((c) => c.runId === job.runId)?.checkpoint;
+    const recallTarget = job.kind === "recall" ? runsRef.current.find((r) => r.id === job.runId) : undefined;
+    let runRecorded = false;
+    const recordRunEnded = (outcome: "failed" | "cancelled") => {
+      if (runRecorded) return;
+      runRecorded = true;
+      const elapsedSec = Math.max(0, (Date.now() - runStartedAt) / 1000);
+      if (job.kind === "recall") {
+        usageAnalytics.recordRunEvent({
+          runKind: "recall",
+          outcome,
+          source: classifyInputSources((recallTarget?.inputSources ?? []).map((s) => s.provider)),
+          panel: classifyPanel(recallTarget?.panel),
+          samples: recallTarget?.sampleNames.length ?? 0,
+          loci: recallTarget?.panel.targetCount ?? 0,
+          elapsedSec,
+          usedPrior: Boolean(recallTarget?.prior),
+          contamination: recallTarget?.options?.contamination ?? false,
+          annotate: recallTarget?.options?.annotate ?? false,
+          keepEvidence: recallTarget?.options?.keepEvidence ?? false,
+        });
+        return;
+      }
+      const cp = startCheckpoint?.job === "new-run" ? startCheckpoint : undefined;
+      if (!cp) return;
+      const metaValues = Object.values(cp.sampleMeta);
+      usageAnalytics.recordRunEvent({
+        runKind: "new-run",
+        outcome,
+        source: classifyInputSources(cp.pairs.map((p) => (isRemoteFastq(p.r1) ? p.r1.kind : "local"))),
+        panel: classifyPanel(cp.panel),
+        samples: cp.pairs.length,
+        loci: cp.panel.targetCount,
+        elapsedSec,
+        usedPrior: Boolean(cp.prior),
+        usedSampleSheet: (cp.sampleSheetSources?.length ?? 0) > 0 || metaValues.length > 0,
+        usedPlateMap: metaValues.some((m) => Boolean(m.well)),
+        contamination: cp.options.contamination,
+        annotate: cp.options.annotate,
+        keepEvidence: cp.options.keepEvidence,
+      });
+    };
     if (checkpointed) currentJobRef.current = { runId: job.runId, runName: job.runName, kind: job.kind };
     if (job.kind === "new-run" || job.kind === "resume") {
       stopRef.current = stop;
@@ -793,6 +929,12 @@ export function App() {
       });
       switch (outcome.status) {
         case "completed":
+          runRecorded = true;
+          usageAnalytics.recordCompletedRun(
+            outcome.record,
+            job.kind === "recall" ? "recall" : "new-run",
+            job.kind === "recall" ? Math.max(0, (Date.now() - runStartedAt) / 1000) : undefined,
+          );
           if (job.kind === "recall") {
             const prior = outcome.record.prior;
             await finishRun(outcome.record, `Re-called ${outcome.record.name} (${prior ? prior.name : "neutral prior"})`);
@@ -828,6 +970,8 @@ export function App() {
         }
       }
     } catch (err) {
+      recordRunEnded(isAbortError(err) ? "cancelled" : "failed");
+      if (!isAbortError(err)) usageAnalytics.recordError(job.kind === "recall" ? "recall-failed" : "run-failed");
       if (isAbortError(err) && !checkpointed) {
         notify(`Cancelled ${job.runName}`);
       } else if (isAbortError(err) && job.kind === "call-completed") {
@@ -982,88 +1126,100 @@ export function App() {
 
   const handleUploadPrior = useCallback(
     async (file: File): Promise<PriorDbRecord> => {
-      const text = await file.text();
-      const parsed = await inspectPriorDb(text);
-      if (parsed.rowCount === 0) {
-        throw new Error("No allele rows found in db.tsv file.");
+      try {
+        const text = await file.text();
+        const parsed = await inspectPriorDb(text);
+        if (parsed.rowCount === 0) {
+          throw new Error("No allele rows found in db.tsv file.");
+        }
+        const existing = priors.find((p) => p.contentHash === parsed.contentHash);
+        if (existing) {
+          notify(`Prior '${existing.name}' is already saved locally`);
+          return existing;
+        }
+        const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, text);
+        const record: PriorDbRecord = {
+          id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name.replace(/\.(tsv|txt)$/i, ""),
+          fileName: file.name,
+          contentHash: parsed.contentHash,
+          rowCount: parsed.rowCount,
+          byteSize: file.size,
+          compressedBytes,
+          runs: parsed.runs,
+          headerLines: parsed.headerLines,
+          createdAt: Date.now(),
+        };
+        await savePriorRecord(record);
+        const nextPriors = [record, ...priorsRef.current];
+        priorsRef.current = nextPriors;
+        setPriors(nextPriors);
+        await refreshStorage(undefined, nextPriors);
+        usageAnalytics.recordAction("prior-uploaded");
+        notify(`Imported ${record.name} (${record.rowCount.toLocaleString()} alleles)`);
+        return record;
+      } catch (err) {
+        usageAnalytics.recordError("prior-upload-failed");
+        throw err;
       }
-      const existing = priors.find((p) => p.contentHash === parsed.contentHash);
-      if (existing) {
-        notify(`Prior '${existing.name}' is already saved locally`);
-        return existing;
-      }
-      const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, text);
-      const record: PriorDbRecord = {
-        id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name.replace(/\.(tsv|txt)$/i, ""),
-        fileName: file.name,
-        contentHash: parsed.contentHash,
-        rowCount: parsed.rowCount,
-        byteSize: file.size,
-        compressedBytes,
-        runs: parsed.runs,
-        headerLines: parsed.headerLines,
-        createdAt: Date.now(),
-      };
-      await savePriorRecord(record);
-      const nextPriors = [record, ...priorsRef.current];
-      priorsRef.current = nextPriors;
-      setPriors(nextPriors);
-      await refreshStorage(undefined, nextPriors);
-      notify(`Imported ${record.name} (${record.rowCount.toLocaleString()} alleles)`);
-      return record;
     },
     [priors, notify, refreshStorage]
   );
 
   const handleBuildPriorFromRuns = useCallback(
     async (runIds: string[], customName?: string): Promise<PriorDbRecord> => {
-      const selected = runIds
-        .map((id) => runsRef.current.find((r) => r.id === id))
-        .filter((r): r is RunRecord => Boolean(r));
-      if (selected.length === 0) {
-        throw new Error("Select at least one completed run to build a prior.");
+      try {
+        const selected = runIds
+          .map((id) => runsRef.current.find((r) => r.id === id))
+          .filter((r): r is RunRecord => Boolean(r));
+        if (selected.length === 0) {
+          throw new Error("Select at least one completed run to build a prior.");
+        }
+        const dbTsv = await compilePriorFromRuns(selected);
+        const parsed = await inspectPriorDb(dbTsv);
+        if (parsed.rowCount === 0) {
+          throw new Error(
+            "Selected run(s) had no qualifying loci/alleles (requires ≥100 pairs per locus)."
+          );
+        }
+        const existing = priorsRef.current.find((p) => p.contentHash === parsed.contentHash);
+        if (existing) {
+          notify(`Using existing prior '${existing.name}' (${existing.rowCount.toLocaleString()} alleles)`);
+          return existing;
+        }
+        const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, dbTsv);
+        const defaultName =
+          selected.length === 1
+            ? `Prior: ${selected[0]!.name}`
+            : selected.length === 2
+              ? `Prior: ${selected[0]!.name} + ${selected[1]!.name}`
+              : `Prior: ${selected[0]!.name} + ${selected.length - 1} runs`;
+        const name = customName?.trim() || defaultName;
+        const byteSize = new TextEncoder().encode(dbTsv).byteLength;
+        const record: PriorDbRecord = {
+          id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          fileName: `${name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.db.tsv`,
+          contentHash: parsed.contentHash,
+          rowCount: parsed.rowCount,
+          byteSize,
+          compressedBytes,
+          runs: parsed.runs.length > 0 ? parsed.runs : selected.map((r) => r.name),
+          headerLines: parsed.headerLines,
+          createdAt: Date.now(),
+        };
+        await savePriorRecord(record);
+        const nextPriors = [record, ...priorsRef.current];
+        priorsRef.current = nextPriors;
+        setPriors(nextPriors);
+        await refreshStorage(undefined, nextPriors);
+        usageAnalytics.recordAction("prior-built-from-runs");
+        notify(`Built '${record.name}' (${record.rowCount.toLocaleString()} alleles from ${selected.length} run${selected.length === 1 ? "" : "s"})`);
+        return record;
+      } catch (err) {
+        usageAnalytics.recordError("prior-build-failed");
+        throw err;
       }
-      const dbTsv = await compilePriorFromRuns(selected);
-      const parsed = await inspectPriorDb(dbTsv);
-      if (parsed.rowCount === 0) {
-        throw new Error(
-          "Selected run(s) had no qualifying loci/alleles (requires ≥100 pairs per locus)."
-        );
-      }
-      const existing = priorsRef.current.find((p) => p.contentHash === parsed.contentHash);
-      if (existing) {
-        notify(`Using existing prior '${existing.name}' (${existing.rowCount.toLocaleString()} alleles)`);
-        return existing;
-      }
-      const { compressedBytes } = await writePriorSnapshot(parsed.contentHash, dbTsv);
-      const defaultName =
-        selected.length === 1
-          ? `Prior: ${selected[0]!.name}`
-          : selected.length === 2
-            ? `Prior: ${selected[0]!.name} + ${selected[1]!.name}`
-            : `Prior: ${selected[0]!.name} + ${selected.length - 1} runs`;
-      const name = customName?.trim() || defaultName;
-      const byteSize = new TextEncoder().encode(dbTsv).byteLength;
-      const record: PriorDbRecord = {
-        id: `prior_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        fileName: `${name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.db.tsv`,
-        contentHash: parsed.contentHash,
-        rowCount: parsed.rowCount,
-        byteSize,
-        compressedBytes,
-        runs: parsed.runs.length > 0 ? parsed.runs : selected.map((r) => r.name),
-        headerLines: parsed.headerLines,
-        createdAt: Date.now(),
-      };
-      await savePriorRecord(record);
-      const nextPriors = [record, ...priorsRef.current];
-      priorsRef.current = nextPriors;
-      setPriors(nextPriors);
-      await refreshStorage(undefined, nextPriors);
-      notify(`Built '${record.name}' (${record.rowCount.toLocaleString()} alleles from ${selected.length} run${selected.length === 1 ? "" : "s"})`);
-      return record;
     },
     [notify, refreshStorage]
   );
@@ -1082,19 +1238,25 @@ export function App() {
 
   const handleSaveCustomPanel = useCallback(
     async (name: string, ampliconInfo: string, referenceFasta: string): Promise<CustomPanelRecord> => {
-      const norm = normalizeCustomAmpliconInfo(ampliconInfo, name);
-      const record: CustomPanelRecord = {
-        id: `custom:${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        targetCount: norm.targetCount,
-        ampliconInfo: norm.tsv,
-        referenceFasta,
-        createdAt: Date.now(),
-      };
-      await saveCustomPanelRecord(record);
-      setCustomPanels((prev) => [record, ...prev]);
-      notify(`Saved custom panel '${name}' (${norm.targetCount} loci)`);
-      return record;
+      try {
+        const norm = normalizeCustomAmpliconInfo(ampliconInfo, name);
+        const record: CustomPanelRecord = {
+          id: `custom:${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          targetCount: norm.targetCount,
+          ampliconInfo: norm.tsv,
+          referenceFasta,
+          createdAt: Date.now(),
+        };
+        await saveCustomPanelRecord(record);
+        setCustomPanels((prev) => [record, ...prev]);
+        usageAnalytics.recordAction("custom-panel-saved");
+        notify(`Saved custom panel '${name}' (${norm.targetCount} loci)`);
+        return record;
+      } catch (err) {
+        usageAnalytics.recordError("custom-panel-failed");
+        throw err;
+      }
     },
     [notify]
   );
@@ -1240,6 +1402,7 @@ export function App() {
         };
         await saveRun(updated);
         setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        usageAnalytics.recordAction("plate-map-attached");
         const negsChanged =
           run.options.contamination &&
           qc.negTotal !== (run.contamSummary?.negatives ?? 0);
@@ -1248,12 +1411,14 @@ export function App() {
         if (negsChanged && run.hasEvidenceCache) notes.push("negative-control cross-talk");
         notify(
           `Attached ${attached.matchedRows} rows` +
+            (attached.attributeKeys.length > 0 ? ` (added ${attached.attributeKeys.join(", ")})` : "") +
             (attached.conflicts > 0
               ? ` (${attached.conflicts} conflicting value${attached.conflicts === 1 ? "" : "s"} kept from existing metadata)`
               : "") +
             (notes.length > 0 ? ` — click Re-call to apply ${notes.join(" & ")}` : "")
         );
       } catch (err) {
+        usageAnalytics.recordError("plate-map-failed");
         notify(err instanceof Error ? err.message : "Failed to parse plate map");
       }
     },
@@ -1281,10 +1446,58 @@ export function App() {
       };
       await saveRun(updated);
       setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      usageAnalytics.recordAction("sample-role-edited");
       const roleLabel = role === "neg" ? "Negative Control" : role === "pos" ? "Positive Control" : "Clinical Sample";
       notify(`Set ${sample} as ${roleLabel}`);
     },
     [qcThresholds, notify]
+  );
+
+  const handleReannotateRun = useCallback(
+    async (run: RunRecord) => {
+      if (reannotatingRunId) return;
+      setReannotatingRunId(run.id);
+      const startedAt = Date.now();
+      try {
+        const panel = resolvePanelForRun(run);
+        const updated = await executeReannotateRun(run, panel);
+        usageAnalytics.recordCompletedRun(
+          updated,
+          "reannotate",
+          Math.max(0, (Date.now() - startedAt) / 1000),
+        );
+        setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        void refreshStorage();
+        notify(`Annotated "${updated.name}" with rich variants & drug-resistance calls`);
+      } catch (err) {
+        usageAnalytics.recordRunEvent({
+          runKind: "reannotate",
+          outcome: "failed",
+          source: classifyInputSources((run.inputSources ?? []).map((s) => s.provider)),
+          panel: classifyPanel(run.panel),
+          samples: run.sampleNames.length,
+          loci: run.panel.targetCount,
+          elapsedSec: Math.max(0, (Date.now() - startedAt) / 1000),
+          usedPrior: Boolean(run.prior),
+          contamination: run.options.contamination,
+          annotate: run.options.annotate,
+          keepEvidence: run.options.keepEvidence,
+        });
+        usageAnalytics.recordError("reannotate-failed");
+        notify(`Re-annotation failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setReannotatingRunId(null);
+      }
+    },
+    [reannotatingRunId, resolvePanelForRun, refreshStorage, notify]
+  );
+
+  const handleRunProjection = useCallback(
+    async (run: RunRecord, opts: ProjectRunOptions) => {
+      const panel = resolvePanelForRun(run);
+      return projectRunExport(run, panel, opts);
+    },
+    [resolvePanelForRun]
   );
 
   const handleRenameRun = useCallback(
@@ -1296,6 +1509,7 @@ export function App() {
       const updated: RunRecord = { ...target, name };
       await saveRun(updated);
       setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
+      usageAnalytics.recordAction("run-renamed");
       try {
         await controller.renameRecallsOf(runId, name);
         notify(`Renamed run to ${name}`);
@@ -1319,6 +1533,7 @@ export function App() {
     async (runId: string) => {
       await deleteRunRecord(runId);
       await deleteRunFiles(runId);
+      await invalidateQueryCache(runId);
       let recallsDropped = true;
       try {
         await controller.dropRecallsOf(runId);
@@ -1328,11 +1543,13 @@ export function App() {
       }
       void refreshCheckpoints();
       const nextRuns = runsRef.current.filter((r) => r.id !== runId);
+      setResistanceStore((prev) => pruneRunOverrides(prev, nextRuns.map((r) => r.id)));
       setRuns(nextRuns);
       if (route.kind === "run" && route.runId === runId) {
         navigateRoute(defaultRoute(nextRuns), "replace");
       }
       await refreshStorage(nextRuns);
+      usageAnalytics.recordAction("run-deleted");
       if (recallsDropped) notify("Run deleted from local storage");
     },
     [route, notify, refreshStorage, navigateRoute, controller, refreshCheckpoints]
@@ -1349,6 +1566,7 @@ export function App() {
       const nextRuns = runsRef.current.map((r) => (r.id === runId ? updated : r));
       setRuns(nextRuns);
       await refreshStorage(nextRuns);
+      usageAnalytics.recordAction("evidence-pruned");
       notify(`Pruned Pass-1 cache for ${target.name} (${(freed / (1024 * 1024)).toFixed(1)} MB freed)`);
     },
     [notify, refreshStorage]
@@ -1370,6 +1588,7 @@ export function App() {
     }
     setRuns(updatedRuns);
     await refreshStorage(updatedRuns);
+    usageAnalytics.recordAction("evidence-pruned");
     notify(`Cleared ${(freed / (1024 * 1024)).toFixed(1)} MB of Pass-1 caches (call tables kept)`);
   }, [runs, notify, refreshStorage]);
 
@@ -1474,6 +1693,8 @@ export function App() {
     await controller.clearQueue().catch(() => {});
     await clearAllTwainOpfs();
     await clearAllTwainDb();
+    usageAnalytics.clearOfflineQueue();
+    await invalidateQueryCache(null);
     setRuns([]);
     setPriors([]);
     setCustomPanels([]);
@@ -1493,11 +1714,13 @@ export function App() {
       }));
       const found = qcProfiles.find((p) => p.id === profileId);
       if (found) notify(`Switched QC profile to ${found.name}`);
+      usageAnalytics.recordAction("qc-profile-switched");
     },
     [qcProfiles, notify]
   );
 
   const handleChangeQcThresholds = useCallback((patch: Partial<QcThresholds>) => {
+    usageAnalytics.recordAction("qc-thresholds-edited");
     setQcProfileStore((prev) => {
       const active = getActiveProfile(prev);
       const current = getEffectiveThresholds(prev);
@@ -1530,6 +1753,7 @@ export function App() {
         customProfiles: [...prev.customProfiles, newProfile],
         workingThresholds: null,
       }));
+      usageAnalytics.recordAction("qc-profile-saved");
       notify(`Saved QC profile '${trimmed}'`);
     },
     [qcThresholds, notify]
@@ -1556,6 +1780,96 @@ export function App() {
     notify(`Reset '${activeQcProfile.name}' to defaults`);
   }, [activeQcProfile.name, notify]);
 
+  // Resistance calling profiles: pure store transitions + one notify per action (QC phrasing).
+  const resistanceActions = useMemo<ResistanceProfileActions>(() => {
+    const nameOf = (id: string) => getAllResistanceProfiles(resistanceStoreRef.current).find((p) => p.id === id)?.name ?? id;
+    return {
+      select: (ref, profileId) => {
+        setResistanceStore((prev) => selectResistanceProfile(prev, ref, profileId));
+        notify(ref.scope === "run" ? `Pinned resistance profile ${nameOf(profileId)} to this run` : `Switched resistance profile to ${nameOf(profileId)}`);
+      },
+      change: (ref, patch) => setResistanceStore((prev) => updateResistanceSettings(prev, ref, patch)),
+      save: (ref) => {
+        const cur = resolveRunResistance(resistanceStoreRef.current, ref.scope === "run" ? ref.runId : null);
+        setResistanceStore((prev) => saveResistanceProfile(prev, ref));
+        notify(`Saved resistance profile '${cur.profile.name}'`);
+      },
+      saveAsNew: (ref, name, settings) => {
+        setResistanceStore((prev) => saveResistanceProfileAsNew(prev, ref, name, settings ? { settings } : undefined));
+        notify(`Saved resistance profile '${name.trim()}'`);
+      },
+      rename: (profileId, name) => {
+        setResistanceStore((prev) => renameResistanceProfile(prev, profileId, name));
+        notify(`Renamed resistance profile to '${name.trim()}'`);
+      },
+      duplicate: (ref, profileId) => {
+        setResistanceStore((prev) => duplicateResistanceProfile(prev, ref, profileId));
+        notify(`Duplicated resistance profile '${nameOf(profileId)}'`);
+      },
+      setDefault: (profileId, runId) => {
+        setResistanceStore((prev) => setDefaultResistanceProfile(prev, profileId, runId));
+        notify(`Set '${nameOf(profileId)}' as the default resistance profile`);
+      },
+      remove: (profileId) => {
+        const name = nameOf(profileId);
+        setResistanceStore((prev) => deleteResistanceProfile(prev, profileId));
+        notify(`Deleted resistance profile '${name}'`);
+      },
+      reset: (ref) => {
+        const cur = resolveRunResistance(resistanceStoreRef.current, ref.scope === "run" ? ref.runId : null);
+        setResistanceStore((prev) => resetResistanceProfile(prev, ref));
+        notify(`Reset '${cur.profile.name}' to its saved settings`);
+      },
+      clearRunOverride: (runId) => {
+        setResistanceStore((prev) => clearRunOverride(prev, runId));
+        notify("This run now follows the default resistance profile");
+      },
+    };
+  }, [notify]);
+
+  const handleSelectExportProfile = useCallback((profileId: string) => {
+    setExportProfileStore((prev) => ({ ...prev, activeProfileId: profileId }));
+  }, []);
+
+  const handleSaveNewExportProfile = useCallback(
+    (name: string, settings: ExportProfileSettings, description?: string): ExportProfile => {
+      const created = createCustomExportProfile(name, settings, description);
+      setExportProfileStore((prev) => ({
+        activeProfileId: created.id,
+        customProfiles: [created, ...prev.customProfiles],
+      }));
+      usageAnalytics.recordAction("export-profile-saved");
+      return created;
+    },
+    []
+  );
+
+  const handleUpdateExportProfile = useCallback(
+    (id: string, patch: { name?: string; description?: string; settings?: ExportProfileSettings }) => {
+      setExportProfileStore((prev) => ({
+        ...prev,
+        customProfiles: prev.customProfiles.map((p) => {
+          if (p.id !== id) return p;
+          return {
+            ...p,
+            name: patch.name !== undefined ? patch.name.trim() || p.name : p.name,
+            description: patch.description !== undefined ? patch.description.trim() || undefined : p.description,
+            settings: patch.settings !== undefined ? normalizeExportSettings(patch.settings) : p.settings,
+          };
+        }),
+      }));
+    },
+    []
+  );
+
+  const handleDeleteExportProfile = useCallback((id: string) => {
+    setExportProfileStore((prev) => ({
+      activeProfileId:
+        prev.activeProfileId === id ? BUILTIN_EXPORT_PROFILES[0]!.id : prev.activeProfileId,
+      customProfiles: prev.customProfiles.filter((p) => p.id !== id),
+    }));
+  }, []);
+
   const selectedRun = route.kind === "run" ? runs.find((r) => r.id === route.runId) ?? null : null;
   // Queued checkpoints, and ones waiting to auto-resume, are listed with the queue, not as interrupted.
   const sidebarCheckpoints = useMemo(() => {
@@ -1564,6 +1878,11 @@ export function App() {
   }, [checkpoints, queue]);
   const selectedCheckpoint =
     route.kind === "checkpoint" ? checkpoints.find((c) => c.runId === route.runId) ?? null : null;
+  const selectedRunId = selectedRun?.id ?? null;
+  const selectedRunResistance = useMemo(
+    () => (selectedRunId ? resolveRunResistance(resistanceStore, selectedRunId) : null),
+    [resistanceStore, selectedRunId]
+  );
   const pageWidth =
     route.kind === "run" || route.kind === "running"
       ? "wide"
@@ -1610,6 +1929,7 @@ export function App() {
         onRemoveQueued={handleRemoveQueued}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onOpenPrivacy={() => setPrivacyModalOpen(true)}
       />
 
       <main
@@ -1775,12 +2095,25 @@ export function App() {
               onResetQcProfile={handleResetQcProfile}
               onBuildPriorFromRuns={handleBuildPriorFromRuns}
               onRecall={(priorId, opts) => handleEnqueueRecall(selectedRun, priorId, opts)}
+              reannotating={reannotatingRunId === selectedRun.id}
+              onReannotate={() => void handleReannotateRun(selectedRun)}
+              onRunProjection={(opts) => handleRunProjection(selectedRun, opts)}
+              resolvePanel={() => resolvePanelForRun(selectedRun)}
+              exportProfiles={exportProfiles}
+              activeExportProfileId={exportProfileStore.activeProfileId}
+              onSelectExportProfile={handleSelectExportProfile}
+              onSaveNewExportProfile={handleSaveNewExportProfile}
+              onUpdateExportProfile={handleUpdateExportProfile}
+              onDeleteExportProfile={handleDeleteExportProfile}
               onRenameRun={(id, name) => void handleRenameRun(id, name)}
               onRecordExport={(id, receipt) => void handleRecordExport(id, receipt)}
               onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}
               onUpdateSampleRole={(sample, role) => void handleUpdateSampleRole(selectedRun, sample, role)}
               onDeleteRun={(id) => void handleDeleteRun(id)}
               onNotify={notify}
+              resistance={selectedRunResistance ?? resolveRunResistance(resistanceStore, selectedRun.id)}
+              resistanceStore={resistanceStore}
+              resistanceActions={resistanceActions}
             />
           )}
 
@@ -1806,6 +2139,7 @@ export function App() {
               onRequestPersist={handleRequestPersist}
               onClearAllData={handleClearAllData}
               onImportFromDrive={isGoogleConfigured() ? () => setDriveImportOpen(true) : undefined}
+              onOpenPrivacy={() => setPrivacyModalOpen(true)}
             />
           )}
           {driveImportOpen && (
@@ -1819,6 +2153,9 @@ export function App() {
           </ViewErrorBoundary>
         </div>
       </main>
+
+      <UsageNoticeBar onOpenDetails={() => setPrivacyModalOpen(true)} />
+      <UsagePrivacyModal open={privacyModalOpen} onClose={() => setPrivacyModalOpen(false)} />
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
     </div>

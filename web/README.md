@@ -28,10 +28,10 @@ Deploy `web/dist/` to any static host (Cloudflare Pages, Netlify, S3 + CloudFron
 
 ## Privacy and Content Security Policy
 
-twain runs entirely in the browser. There is no twain backend that receives your data.
+twain runs entirely in the browser. No sequencing reads, alleles, sample names, or lab metadata ever leave your device unless you explicitly export them.
 
 - **Data flows in only from sources you choose:** local files you pick, or a remote source you sign in to or paste a link for (BaseSpace, S3-compatible presigned URLs, Google Drive, ENA).
-- **Data flows out only to destinations you pick:** a ZIP download, or an export destination you choose and authorise. Nothing is uploaded by default.
+- **Data flows out only to destinations you pick:** a ZIP download, or an export destination you choose and authorise. No lab data is uploaded by default. (Official builds on `twain.eppi.center` optionally send opt-out anonymous usage counts; see [Anonymous usage counts](#anonymous-usage-counts-optional) below.)
 
 ### BaseSpace access
 
@@ -125,6 +125,14 @@ pnpm build
 The GitHub Pages workflow reads the same names from repository variables (**Settings → Secrets and variables → Actions → Variables**). None of them is a secret: they ship in the page.
 
 twain requests only `openid email profile https://www.googleapis.com/auth/drive.file`, so it sees only files you pick or that twain creates. The access token and profile live in memory and `sessionStorage` for the current tab. They're never written to IndexedDB, OPFS, run records, exports or provenance. **Disconnect** revokes the token. Identity Services loads only when you open a Google feature.
+
+### Anonymous usage counts (optional)
+
+When built with `VITE_ANALYTICS_URL` pointing at [`usage-worker/`](usage-worker/) (a Cloudflare Worker + D1 receiver), `twain-web` automatically adds that receiver's origin to `connect-src` and sends anonymous, schema-allowlisted usage counts (panels, sample & read-pair totals, exports, views, and edge-derived country codes — never FASTQs, sequences, sample names, run names, filenames, cookies, or IPs).
+
+- **Opt-out & privacy controls:** Users see a subtle first-visit notice with one-click **Turn off**, and can inspect exact JSON payloads or toggle reporting anytime from the shield icon in the sidebar or **Panels & Priors**. Global Privacy Control and Do Not Track disable reporting automatically.
+- **Offline PWA support:** Sanitized records generated while offline are queued in `localStorage` (capped at 50) and flushed when back online, or cleared immediately if the user opts out.
+- **Off by default in custom builds:** Leave `VITE_ANALYTICS_URL` unset to keep all usage reporting disabled. See [`usage-worker/README.md`](usage-worker/README.md) for Cloudflare D1 setup and funder SQL queries.
 
 ### GitHub Pages caveat: worker fetches
 

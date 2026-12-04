@@ -29,6 +29,7 @@ import {
 } from "./charts/scales";
 import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
+import type { SampleResistanceSummary } from "../lib/resistance/matrix";
 import { SampleInspector } from "./SelectionInspector";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildIndexContext, flowcellOf } from "../lib/indexContext";
@@ -119,6 +120,9 @@ interface SamplesTableProps {
   filter: SampleFilterPreset;
   onFilterChange: (f: SampleFilterPreset) => void;
   brushedSamples: Set<string>;
+  /** Resistance card for the expanded sample (`undefined` hides it). */
+  sampleResistance?: SampleResistanceSummary | "loading";
+  onOpenResistance?: (sample: string) => void;
   onChangeBrush: (next: Set<string>) => void;
   onCommitBrush?: (final: Set<string>) => void;
   plotConfig?: PlotViewConfig;
@@ -172,6 +176,8 @@ export function SamplesTable({
   filter,
   onFilterChange,
   brushedSamples,
+  sampleResistance,
+  onOpenResistance,
   onChangeBrush,
   onCommitBrush,
   plotConfig,
@@ -1180,6 +1186,8 @@ export function SamplesTable({
               onJumpToLocus={onJumpToLocus}
               onInspectSample={(s) => onExpandedSampleChange(s)}
               onChangeRole={onChangeRole}
+              resistance={sampleResistance}
+              onOpenResistance={onOpenResistance}
             />
           </>
         )}

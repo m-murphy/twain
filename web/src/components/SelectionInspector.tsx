@@ -16,7 +16,10 @@ import { formatBytes } from "../lib/format";
 import { INPUT_PROVIDER_LABELS } from "../lib/inputSources";
 import type { SampleIndexInfo } from "../lib/indexContext";
 import type { InputSourceLink } from "../lib/remote/resolver";
-import type { InputSourceRecord, LocusQcRow, SampleQcRow, SampleRole } from "../types";
+import { readRunOutputText } from "../storage/opfs";
+import type { InputSourceRecord, LocusQcRow, RunRecord, SampleQcRow, SampleRole } from "../types";
+import type { SampleResistanceSummary, TargetCodon } from "../lib/resistance/matrix";
+import { ResistanceCodonsLine, SampleResistanceCard } from "./resistance/CellSampleInspectors";
 import { sampleStatusPill } from "./PlateQcCard";
 import { InspectSampleButton } from "./InspectSampleButton";
 import { SampleIndexNote } from "./SampleIndexNote";
@@ -66,6 +69,10 @@ interface SampleInspectorProps {
   indexInfo?: SampleIndexInfo;
   /** Where this sample's chemistry came from, e.g. "ENA instrument_model: Illumina NextSeq 500". */
   chemistrySource?: string;
+  /** Compact resistance card; omitted when the run has no resistance markers. */
+  resistance?: SampleResistanceSummary | "loading";
+  /** `Open in Resistance ›`: the matrix with this sample selected. */
+  onOpenResistance?: (sample: string) => void;
 }
 
 export function SampleInspector({
@@ -87,6 +94,8 @@ export function SampleInspector({
   onJumpToLocus,
   onInspectSample,
   onChangeRole,
+  resistance,
+  onOpenResistance,
 }: SampleInspectorProps) {
   const [callQuery, setCallQuery] = useState("");
   const [showMajors, setShowMajors] = useState(false);
@@ -441,6 +450,19 @@ export function SampleInspector({
           )}
         </div>
 
+        {resistance && (
+          <SampleResistanceCard
+            summary={resistance}
+            action={
+              onOpenResistance && (
+                <button type="button" className="link-btn" style={{ fontSize: 11.5 }} onClick={() => onOpenResistance(sample.sample)}>
+                  Open in Resistance ›
+                </button>
+              )
+            }
+          />
+        )}
+
         {/* Per-pool coverage strip */}
         {sample.poolCoverage && Object.keys(sample.poolCoverage).length > 1 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11.5, color: "var(--fg-2)" }}>
@@ -595,7 +617,134 @@ export function SampleInspector({
   );
 }
 
+interface LocusHaplotypeEntry {
+  hapId: string;
+  coreId: string;
+  alnStatus: string;
+  pseudocigar: string;
+  corePseudocigar: string;
+  variants: string;
+  coreVariants: string;
+  repeatVariants: string;
+  nSnp: number;
+  nIndelCore: number;
+  nHpIndel: number;
+  nStrIndel: number;
+  nComplex: number;
+  annotFlags: string;
+  totalReads: number;
+  sampleCount: number;
+}
+
+const MAX_HAP_CACHE_ENTRIES = 8;
+const locusHapsCache = new Map<string, Promise<Map<string, LocusHaplotypeEntry[]>>>();
+
+function loadRunLocusHaplotypes(run: RunRecord): Promise<Map<string, LocusHaplotypeEntry[]>> {
+  const hapsOut = run.outputs.find((o) => o.fileName === "haplotypes.tsv");
+  const allelesOut = run.outputs.find((o) => o.fileName === "alleles.tsv");
+  if (!hapsOut) return Promise.resolve(new Map());
+  // Include byte sizes so re-annotating into the same OPFS key invalidates the cache immediately.
+  const cacheKey = `${run.id}:${hapsOut.opfsKey}:${hapsOut.rawBytes}:${allelesOut?.rawBytes ?? 0}`;
+  const cached = locusHapsCache.get(cacheKey);
+  if (cached) return cached;
+
+  const promise = Promise.all([
+    readRunOutputText(run.id, hapsOut.opfsKey),
+    allelesOut ? readRunOutputText(run.id, allelesOut.opfsKey) : Promise.resolve(""),
+  ]).then(([hapsText, allelesText]) => {
+    const readsByKey = new Map<string, { reads: number; samples: Set<string> }>();
+    if (allelesText) {
+      const aLines = allelesText.trim().split(/\r?\n/);
+      if (aLines.length >= 2) {
+        const ah = aLines[0]!.split("\t");
+        const cS = ah.indexOf("sample");
+        const cL = ah.indexOf("locus");
+        const cR = ah.indexOf("reads");
+        const cH = ah.indexOf("hap_id");
+        if (cS >= 0 && cL >= 0 && cR >= 0 && cH >= 0) {
+          for (let i = 1; i < aLines.length; i++) {
+            const f = aLines[i]!.split("\t");
+            const k = `${f[cL]}|${f[cH]}`;
+            let cur = readsByKey.get(k);
+            if (!cur) {
+              cur = { reads: 0, samples: new Set() };
+              readsByKey.set(k, cur);
+            }
+            cur.reads += Number(f[cR] ?? 0);
+            cur.samples.add(f[cS] ?? "");
+          }
+        }
+      }
+    }
+
+    const byLocus = new Map<string, LocusHaplotypeEntry[]>();
+    const hLines = hapsText.trim().split(/\r?\n/);
+    if (hLines.length >= 2) {
+      const hh = hLines[0]!.split("\t");
+      const ci = (k: string) => hh.indexOf(k);
+      const cId = ci("hap_id");
+      const cLoc = ci("locus");
+      const cSt = ci("aln_status");
+      const cPc = ci("pseudocigar");
+      const cVar = ci("variants");
+      const cRep = ci("repeat_variants");
+      const cCid = ci("core_id");
+      const cCpc = ci("core_pseudocigar");
+      const cCvar = ci("core_variants");
+      const cSnp = ci("n_snp");
+      const cInd = ci("n_indel_core");
+      const cHp = ci("n_hp_indel");
+      const cStr = ci("n_str_indel");
+      const cCpx = ci("n_complex");
+      const cAf = ci("annot_flags");
+
+      for (let i = 1; i < hLines.length; i++) {
+        const f = hLines[i]!.split("\t");
+        const loc = f[cLoc] ?? "";
+        const hid = f[cId] ?? "";
+        if (!loc || !hid) continue;
+        const agg = readsByKey.get(`${loc}|${hid}`);
+        const entry: LocusHaplotypeEntry = {
+          hapId: hid,
+          coreId: f[cCid] ?? hid,
+          alnStatus: f[cSt] ?? "ok",
+          pseudocigar: f[cPc] ?? ".",
+          corePseudocigar: f[cCpc] ?? ".",
+          variants: f[cVar] ?? ".",
+          coreVariants: f[cCvar] ?? ".",
+          repeatVariants: f[cRep] ?? ".",
+          nSnp: Number(f[cSnp] ?? 0),
+          nIndelCore: Number(f[cInd] ?? 0),
+          nHpIndel: Number(f[cHp] ?? 0),
+          nStrIndel: Number(f[cStr] ?? 0),
+          nComplex: Number(f[cCpx] ?? 0),
+          annotFlags: f[cAf] ?? "",
+          totalReads: agg?.reads ?? 0,
+          sampleCount: agg?.samples.size ?? 0,
+        };
+        const list = byLocus.get(loc);
+        if (list) list.push(entry);
+        else byLocus.set(loc, [entry]);
+      }
+      for (const list of byLocus.values()) {
+        list.sort((a, b) => b.totalReads - a.totalReads || b.sampleCount - a.sampleCount);
+      }
+    }
+    return byLocus;
+  }).catch((err) => {
+    locusHapsCache.delete(cacheKey);
+    throw err;
+  });
+  if (locusHapsCache.size >= MAX_HAP_CACHE_ENTRIES) {
+    const oldest = locusHapsCache.keys().next().value;
+    if (oldest !== undefined) locusHapsCache.delete(oldest);
+  }
+  locusHapsCache.set(cacheKey, promise);
+  return promise;
+}
+
 interface LocusInspectorProps {
+  run?: RunRecord;
   locus: LocusQcRow;
   poolColor: string;
   displayMap?: SampleDisplayMap;
@@ -605,9 +754,13 @@ interface LocusInspectorProps {
   onClose: () => void;
   onInspectSample: (sample: string) => void;
   onViewDroppedInSamples?: (samples: string[]) => void;
+  /** Curated resistance codons this target covers (from the resistance bundle). */
+  resistanceCodons?: readonly TargetCodon[];
+  onOpenResistanceMarker?: (gene: string, aaPosition: number) => void;
 }
 
 export function LocusInspector({
+  run,
   locus,
   poolColor,
   displayMap,
@@ -617,14 +770,80 @@ export function LocusInspector({
   onClose,
   onInspectSample,
   onViewDroppedInSamples,
+  resistanceCodons,
+  onOpenResistanceMarker,
 }: LocusInspectorProps) {
   const [dropQuery, setDropQuery] = useState("");
   const [showAllDropped, setShowAllDropped] = useState(false);
+  const [hapMode, setHapMode] = useState<"core" | "exact">("core");
+  const [locusHaps, setLocusHaps] = useState<LocusHaplotypeEntry[] | null>(null);
+  const [showAllHaps, setShowAllHaps] = useState(false);
 
   useEffect(() => {
     setDropQuery("");
     setShowAllDropped(false);
+    setShowAllHaps(false);
   }, [locus.locus]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!run || !run.outputs.some((o) => o.fileName === "haplotypes.tsv")) {
+      setLocusHaps(null);
+      return;
+    }
+    loadRunLocusHaplotypes(run)
+      .then((map) => {
+        if (!cancelled) setLocusHaps(map.get(locus.locus) ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setLocusHaps(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [run, locus.locus]);
+
+  const coreGroups = useMemo(() => {
+    if (!locusHaps) return [];
+    const byCore = new Map<
+      string,
+      {
+        coreId: string;
+        corePseudocigar: string;
+        coreVariants: string;
+        totalReads: number;
+        sampleCountMax: number;
+        nExact: number;
+        nSnp: number;
+        nIndelCore: number;
+        nComplex: number;
+        collapsedRepeats: number;
+      }
+    >();
+    for (const h of locusHaps) {
+      const cur = byCore.get(h.coreId);
+      if (cur) {
+        cur.totalReads += h.totalReads;
+        cur.sampleCountMax = Math.max(cur.sampleCountMax, h.sampleCount);
+        cur.nExact += 1;
+        cur.collapsedRepeats += h.nHpIndel + h.nStrIndel;
+      } else {
+        byCore.set(h.coreId, {
+          coreId: h.coreId,
+          corePseudocigar: h.corePseudocigar,
+          coreVariants: h.coreVariants,
+          totalReads: h.totalReads,
+          sampleCountMax: h.sampleCount,
+          nExact: 1,
+          nSnp: h.nSnp,
+          nIndelCore: h.nIndelCore,
+          nComplex: h.nComplex,
+          collapsedRepeats: h.nHpIndel + h.nStrIndel,
+        });
+      }
+    }
+    return [...byCore.values()].sort((a, b) => b.totalReads - a.totalReads);
+  }, [locusHaps]);
 
   const covNum = locus.effectiveCovered ?? locus.samplesCovered;
   const covDen = locus.effectiveTotal ?? locus.totalSamples;
@@ -666,6 +885,7 @@ export function LocusInspector({
           <code className="inspector-title-id" style={{ display: "block", marginTop: 5 }} title={locus.locus}>
             {locus.locus}
           </code>
+          {resistanceCodons && onOpenResistanceMarker && <ResistanceCodonsLine codons={resistanceCodons} onOpenMarker={onOpenResistanceMarker} />}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
@@ -732,6 +952,125 @@ export function LocusInspector({
             <strong>{dropped.length}</strong>
           </div>
         </div>
+
+        {/* Typed Haplotypes (Core vs Exact) when rich annotation is available */}
+        {locusHaps && locusHaps.length > 0 && (
+          <>
+            <div className="inspector-section-head">
+              <span>
+                Haplotypes ({hapMode === "core" ? `${coreGroups.length} core` : `${locusHaps.length} exact`})
+              </span>
+              <div style={{ display: "inline-flex", gap: 3 }}>
+                <button
+                  type="button"
+                  className={`btn sm ${hapMode === "core" ? "primary" : "ghost"}`}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => setHapMode("core")}
+                >
+                  Core
+                </button>
+                <button
+                  type="button"
+                  className={`btn sm ${hapMode === "exact" ? "primary" : "ghost"}`}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => setHapMode("exact")}
+                >
+                  Exact
+                </button>
+              </div>
+            </div>
+            <div className="inspector-calls-wrap">
+              <table className="inspector-calls-table">
+                <thead>
+                  <tr>
+                    <th>{hapMode === "core" ? "Core Haplotype" : "Exact Haplotype"}</th>
+                    <th>Variant Types</th>
+                    <th className="num">Reads</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hapMode === "core"
+                    ? (showAllHaps ? coreGroups : coreGroups.slice(0, 12)).map((g) => (
+                        <tr key={g.coreId}>
+                          <td
+                            style={{ fontFamily: "var(--f-mono)", fontSize: 11.5, maxWidth: 165, overflow: "hidden", textOverflow: "ellipsis" }}
+                            title={g.coreVariants}
+                          >
+                            {g.corePseudocigar === "." ? "Ref (.)" : g.corePseudocigar}
+                            {g.nExact > 1 && (
+                              <span style={{ marginLeft: 5, fontSize: 10, color: "var(--fg-3)" }}>
+                                ({g.nExact} ASVs)
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", gap: 3, flexWrap: "wrap" }}>
+                              {g.nSnp > 0 && <span className="pill" style={{ fontSize: 10, padding: "1px 5px" }}>{g.nSnp} SNP</span>}
+                              {g.nIndelCore > 0 && <span className="pill warn" style={{ fontSize: 10, padding: "1px 5px" }}>{g.nIndelCore} INDEL</span>}
+                              {g.nComplex > 0 && <span className="pill warn" style={{ fontSize: 10, padding: "1px 5px" }}>{g.nComplex} CPX</span>}
+                              {g.nExact > 1 && g.collapsedRepeats > 0 && (
+                                <span className="pill ok" style={{ fontSize: 10, padding: "1px 5px" }}>STR/HP collapsed</span>
+                              )}
+                              {g.nSnp === 0 && g.nIndelCore === 0 && g.nComplex === 0 && g.nExact === 1 && (
+                                <span style={{ fontSize: 10.5, color: "var(--fg-3)" }}>Ref</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="num" style={{ fontFamily: "var(--f-mono)", fontSize: 11.5 }}>
+                            {g.totalReads.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))
+                    : (showAllHaps ? locusHaps : locusHaps.slice(0, 12)).map((h) => (
+                        <tr key={h.hapId}>
+                          <td
+                            style={{ fontFamily: "var(--f-mono)", fontSize: 11.5, maxWidth: 165, overflow: "hidden", textOverflow: "ellipsis" }}
+                            title={h.variants}
+                          >
+                            {h.pseudocigar === "." ? "Ref (.)" : h.pseudocigar}
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", gap: 3, flexWrap: "wrap" }}>
+                              {h.nSnp > 0 && <span className="pill" style={{ fontSize: 10, padding: "1px 5px" }}>{h.nSnp} SNP</span>}
+                              {h.nIndelCore > 0 && <span className="pill warn" style={{ fontSize: 10, padding: "1px 5px" }}>{h.nIndelCore} INDEL</span>}
+                              {h.nHpIndel > 0 && <span className="pill brand" style={{ fontSize: 10, padding: "1px 5px" }}>{h.nHpIndel} HP</span>}
+                              {h.nStrIndel > 0 && <span className="pill brand" style={{ fontSize: 10, padding: "1px 5px" }}>{h.nStrIndel} STR</span>}
+                              {h.nComplex > 0 && <span className="pill warn" style={{ fontSize: 10, padding: "1px 5px" }}>{h.nComplex} CPX</span>}
+                              {h.alnStatus !== "ok" && (
+                                <span
+                                  className={`pill ${h.alnStatus === "junction" ? "warn" : "err"}`}
+                                  style={{ fontSize: 10, padding: "1px 5px" }}
+                                >
+                                  {h.alnStatus}
+                                </span>
+                              )}
+                              {h.nSnp === 0 && h.nIndelCore === 0 && h.nHpIndel === 0 && h.nStrIndel === 0 && h.nComplex === 0 && h.alnStatus === "ok" && (
+                                <span style={{ fontSize: 10.5, color: "var(--fg-3)" }}>Ref</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="num" style={{ fontFamily: "var(--f-mono)", fontSize: 11.5 }}>
+                            {h.totalReads.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                </tbody>
+              </table>
+            </div>
+            {(hapMode === "core" ? coreGroups.length : locusHaps.length) > 12 && (
+              <button
+                type="button"
+                className="inline-link"
+                style={{ fontSize: 11.5, alignSelf: "flex-start" }}
+                onClick={() => setShowAllHaps((v) => !v)}
+              >
+                {showAllHaps
+                  ? "Show top 12"
+                  : `Show all ${hapMode === "core" ? coreGroups.length : locusHaps.length} haplotypes`}
+              </button>
+            )}
+          </>
+        )}
 
         <div className="inspector-section-head">
           <span>Zero-Coverage Clinical Samples ({dropped.length})</span>

@@ -261,6 +261,138 @@ enum Command {
         #[arg(long)]
         intermediates: Option<PathBuf>,
     },
+    /// Rich lossless annotation from `calls.tsv` (writes `haplotypes.tsv`, `alleles.tsv`, and
+    /// optionally `tracts.tsv` with native exact-period HP/STR variant typing and `core_asv`).
+    AnnotateRich {
+        /// Called alleles table from Pass 2 / contam (`calls.tsv`).
+        #[arg(long)]
+        calls: PathBuf,
+        /// Targeted reference FASTA (one record per target_name).
+        #[arg(long)]
+        reference: PathBuf,
+        /// Amplicon table with target_name (and optional pool / insert_start / insert_end columns).
+        #[arg(long)]
+        amplicon_info: PathBuf,
+        /// Minimum alignment score for `aln_status = ok` (lower-scoring rows are kept as `low_score`).
+        #[arg(long, default_value_t = 60.0)]
+        alignment_threshold: f64,
+        /// Minimum homopolymer run length (p = 1) in reference to define an HP tract.
+        #[arg(long, default_value_t = 5)]
+        hp_min_run: usize,
+        /// Minimum copy count for dinucleotide (p = 2) STR tracts.
+        #[arg(long, default_value_t = 4)]
+        str_min_copies_p2: usize,
+        /// Minimum copy count for p = 3..=str_max_period STR tracts.
+        #[arg(long, default_value_t = 3)]
+        str_min_copies: usize,
+        /// Maximum repeat period (inclusive) classified as STR.
+        #[arg(long, default_value_t = 6)]
+        str_max_period: usize,
+        /// Also write `tracts.tsv` listing all detected reference repeat tracts.
+        #[arg(long)]
+        emit_tracts: bool,
+        /// Optional drug-resistance marker table (e.g. `panel/principal_resistance_marker_info_table.tsv`)
+        /// to emit `aa_calls.tsv` and `aa_haplotypes.tsv`.
+        #[arg(long)]
+        markers: Option<PathBuf>,
+        /// Optional CDS exon coordinate table (e.g. `panel/cds.tsv`) to emit `aa_variants.tsv`
+        /// (novel nonsynonymous/stop/frameshift scanning) and exon-aware frameshift detection.
+        #[arg(long)]
+        cds: Option<PathBuf>,
+        /// Output directory for `haplotypes.tsv`, `alleles.tsv`, and optional AA tables.
+        #[arg(short = 'o', long)]
+        out_dir: PathBuf,
+    },
+    /// Filter and project canonical `annotate-rich` outputs (`haplotypes.tsv`, `alleles.tsv`,
+    /// `aa_calls.tsv`) into filtered allele or drug-resistance tables.
+    Export {
+        /// Directory containing `haplotypes.tsv`, `alleles.tsv` (and `aa_calls.tsv` for resistance).
+        #[arg(long)]
+        from: PathBuf,
+        /// Output table: `alleles` (default) or `resistance`.
+        #[arg(long, default_value = "alleles")]
+        table: String,
+        /// Allele repeat-handling mode: `core` (default, HP/STR-reverted), `exact` (full ASV),
+        /// or `masked` (MAD4HatTeR TRF + homopolymer N-masking; requires `--reference`).
+        /// For standalone legacy v1.0 annotation on DADA2 clusters, use `twain annotate`.
+        #[arg(long, default_value = "core")]
+        collapse: String,
+        /// Filter policy preset: `default`, `strict`, or `none`.
+        #[arg(long, default_value = "default")]
+        policy: String,
+        /// Optional comma-separated columns (`source` or `source:header`, e.g. `sample:sampleID,locus,allele_id:allele,reads`).
+        #[arg(long)]
+        columns: Option<String>,
+        /// Disable TRF tandem-repeat masking when `--collapse masked`.
+        #[arg(long)]
+        no_trf_mask: bool,
+        /// Homopolymer length threshold (`> N` bp masked) when `--collapse masked` (default 5; 0 disables).
+        #[arg(long)]
+        homopolymer_threshold: Option<i64>,
+        /// Keep `aln_status = junction` rows in addition to `ok`.
+        #[arg(long)]
+        keep_junction: bool,
+        /// Comma-separated additional flag tokens to drop (e.g. `damage,single_read_site`).
+        #[arg(long)]
+        drop_flags: Option<String>,
+        /// Comma-separated flag tokens to keep even if dropped by the preset (e.g. `stutter`).
+        #[arg(long)]
+        keep_flags: Option<String>,
+        /// Override post-collapse minimum reads per allele.
+        #[arg(long)]
+        min_reads: Option<i64>,
+        /// Override post-collapse minimum share per allele (0..1).
+        #[arg(long)]
+        min_share: Option<f64>,
+        /// Override post-collapse minimum total reads per `(sample, locus)`.
+        #[arg(long)]
+        min_locus_reads: Option<i64>,
+        /// Optional JSON filter policy (inline JSON string or path to a `.json` file).
+        #[arg(long)]
+        policy_json: Option<String>,
+        /// Resistance overlap strategy across covering targets: `sum_reads`, `equal_target_weight`, or `max_depth_target`.
+        #[arg(long)]
+        overlap_strategy: Option<String>,
+        /// Resistance upstream-frameshift handling: `artefact`, `no_call`, or `flag`.
+        #[arg(long)]
+        upstream_fs: Option<String>,
+        /// Resistance structural-variant handling: `artefact_status` or `no_call`.
+        #[arg(long)]
+        structural_variants: Option<String>,
+        /// Resistance discordant overlapping-target action: `flag` or `no_call`.
+        #[arg(long)]
+        discordance_action: Option<String>,
+        /// Max pairwise `|Δwsaf|` warning threshold (`0..1` or `none` to disable).
+        #[arg(long)]
+        wsaf_divergence_warn: Option<String>,
+        /// Minimum Fréchet/pigeonhole cis frequency for multi-locus confirmation (`0..1` or `none`).
+        #[arg(long)]
+        pigeonhole_min_cis: Option<String>,
+        /// Multi-locus profile denominator rule: `complete_only` or `all_resolved`.
+        #[arg(long)]
+        profile_denominator: Option<String>,
+        /// Comma-separated resistance marker categories to include (e.g. `drug_resistance`,
+        /// `vaccine_antigen`, `background`). Default: all categories.
+        #[arg(long)]
+        categories: Option<String>,
+        /// Resistance export format: `summary` (default), `allele_prev`, `haplotype_prev`,
+        /// `sample_profiles`, `matrix`, `wsaf_matrix`, `novel`, `resmarker`, `resmarker_mhap`,
+        /// `mad4hatter`, or `all`.
+        #[arg(long, default_value = "summary")]
+        format: String,
+        /// Optional metadata stratification `<metadata.tsv>:<column>` for resistance prevalence tables.
+        #[arg(long)]
+        stratify: Option<String>,
+        /// Optional TRF mask FASTA (used with `--collapse masked`; missing loci are auto-computed).
+        #[arg(long)]
+        trf_mask: Option<PathBuf>,
+        /// Reference FASTA (required with `--collapse masked`).
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// Output directory for projected tables and `export.json`.
+        #[arg(short = 'o', long)]
+        out_dir: PathBuf,
+    },
     /// Call alleles from the demultiplexed store or archived Level-1 Parquet (replaces DADA2).
     ///
     /// Pass 1 merges each read pair into one haplotype (with overlap spans and resolved
@@ -450,6 +582,58 @@ fn resolve_max_ee(from_level1: bool, max_ee: Option<f64>) -> Result<f64> {
         anyhow::bail!("--max-ee applies to Pass 1; --from-level1 reuses stored Pass-1 evidence");
     }
     call::validate_max_ee(max_ee.unwrap_or(call::DEFAULT_MAX_EE))
+}
+
+/// Parses `--stratify <metadata.tsv>:<column>` TSV content into a `CohortConfig`,
+/// populating `entry.plate` / `entry.project` alongside `entry.attributes` so
+/// `resolve_strata` matches the browser identically for all stratifiable fields.
+fn parse_stratify_cohort(
+    meta_text: &str,
+    col_name: &str,
+    meta_path: &str,
+) -> Result<annotate::resistance::CohortConfig> {
+    use annotate::resistance::{CohortConfig, SampleContextEntry};
+    let mut mlines = meta_text.lines();
+    let mh: Vec<&str> = mlines
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .split('\t')
+        .collect();
+    let c_samp = mh
+        .iter()
+        .position(|&x| matches!(x, "sample" | "sample_name" | "specimen_name"))
+        .ok_or_else(|| anyhow::anyhow!("metadata file '{meta_path}' missing sample column"))?;
+    let c_val = mh
+        .iter()
+        .position(|&x| x == col_name)
+        .ok_or_else(|| anyhow::anyhow!("metadata file '{meta_path}' missing column '{col_name}'"))?;
+    let mut cfg = CohortConfig {
+        stratify_by: Some(col_name.to_string()),
+        ..Default::default()
+    };
+    for line in mlines {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let r: Vec<&str> = line.split('\t').collect();
+        let s = r.get(c_samp).copied().unwrap_or("").trim();
+        if s.is_empty() {
+            continue;
+        }
+        let v = r.get(c_val).copied().unwrap_or("").trim();
+        let entry = cfg.samples.entry(s.to_string()).or_insert_with(SampleContextEntry::default);
+        if !v.is_empty() {
+            match col_name {
+                "plate" => entry.plate = Some(v.to_string()),
+                "project" => entry.project = Some(v.to_string()),
+                _ => {}
+            }
+            entry.attributes.insert(col_name.to_string(), v.to_string());
+        }
+    }
+    Ok(cfg)
 }
 
 fn main() -> Result<()> {
@@ -794,6 +978,465 @@ fn main() -> Result<()> {
                 intermediates,
             })
         }
+        Command::AnnotateRich {
+            calls,
+            reference,
+            amplicon_info,
+            alignment_threshold,
+            hp_min_run,
+            str_min_copies_p2,
+            str_min_copies,
+            str_max_period,
+            emit_tracts,
+            markers,
+            cds,
+            out_dir,
+        } => {
+            let (summary, aa_summary) = annotate::rich::run(&annotate::rich::CliRichOptions {
+                calls,
+                reference,
+                amplicon_info,
+                markers,
+                cds,
+                out_dir,
+                emit_tracts,
+                rich: annotate::rich::RichOptions {
+                    alignment_threshold,
+                    hp_min_run,
+                    str_min_copies_p2,
+                    str_min_copies,
+                    str_max_period,
+                },
+            })?;
+            eprintln!(
+                "annotated {} allele rows ({} unique haplotypes -> {} core haplotypes; unstable={}, repeat_complex={})",
+                summary.total_allele_rows,
+                summary.unique_haplotypes,
+                summary.unique_core_haplotypes,
+                summary.core_unstable_count,
+                summary.repeat_complex_count
+            );
+            if let Some(aa) = aa_summary {
+                eprintln!(
+                    "amino acids: {} marker calls across {} covered markers, {} phased haplotypes, {} CDS variants ({} novel nonsyn/stop/indel)",
+                    aa.aa_call_rows,
+                    aa.covered_markers,
+                    aa.aa_haplotype_rows,
+                    aa.aa_variant_rows,
+                    aa.novel_nonsyn_rows
+                );
+            }
+            Ok(())
+        }
+        Command::Export {
+            from,
+            table,
+            collapse,
+            policy,
+            columns,
+            no_trf_mask,
+            homopolymer_threshold,
+            keep_junction,
+            drop_flags,
+            keep_flags,
+            min_reads,
+            min_share,
+            min_locus_reads,
+            policy_json,
+            overlap_strategy,
+            upstream_fs,
+            structural_variants,
+            discordance_action,
+            wsaf_divergence_warn,
+            pigeonhole_min_cis,
+            profile_denominator,
+            categories,
+            format,
+            stratify,
+            trf_mask,
+            reference,
+            out_dir,
+        } => {
+            use annotate::project::{
+                project_alleles_with_mask, CollapseMode, ColumnSpec, DiscordanceAction,
+                FilterPolicy, OverlapStrategy, PolicyPreset, ProfileDenominator,
+                StructuralVariantHandling, UpstreamFsHandling,
+            };
+            use annotate::resistance::{
+                format_allele_prevalence_tsv, format_genotype_matrix_tsv,
+                format_haplotype_prevalence_tsv, format_mad4hatter_mhap_tsv,
+                format_mad4hatter_resmarker_tsv, format_novel_variants_tsv,
+                format_resistance_summary_tsv, format_sample_profiles_tsv,
+                project_resistance_bundle, CohortConfig, ResistanceProjectInput,
+            };
+            let table_lc = table.to_ascii_lowercase();
+            if table_lc != "alleles" && table_lc != "resistance" {
+                anyhow::bail!("unknown --table '{table}' (expected alleles or resistance)");
+            }
+
+            let preset = match policy.to_ascii_lowercase().as_str() {
+                "default" => PolicyPreset::Default,
+                "strict" => PolicyPreset::Strict,
+                "none" => PolicyPreset::None,
+                other => anyhow::bail!("unknown --policy '{other}' (expected default, strict, or none)"),
+            };
+            let collapse_mode = match collapse.to_ascii_lowercase().as_str() {
+                "core" => CollapseMode::Core,
+                "exact" => CollapseMode::Exact,
+                "masked" => CollapseMode::Masked,
+                "compat" => anyhow::bail!(
+                    "`--collapse compat` has been removed from `twain export`; use `--collapse masked` for composable MAD4HatTeR N-masking or `twain annotate` for standalone v1.0 DADA2 cluster postprocessing"
+                ),
+                other => anyhow::bail!("unknown --collapse '{other}' (expected core, exact, or masked)"),
+            };
+
+            let mut fp = if let Some(pj) = policy_json.as_deref() {
+                let raw = if pj.trim_start().starts_with('{') {
+                    pj.to_string()
+                } else {
+                    std::fs::read_to_string(pj)
+                        .map_err(|e| anyhow::anyhow!("reading --policy-json '{pj}': {e}"))?
+                };
+                FilterPolicy::from_json_with_preset_defaults(&raw)?
+            } else {
+                FilterPolicy::from_preset(preset, collapse_mode)
+            };
+            if keep_junction {
+                fp.set_keep_junction(true);
+            }
+            if no_trf_mask {
+                fp.mask_tandem_repeats = false;
+            }
+            if let Some(hp) = homopolymer_threshold {
+                fp.homopolymer_threshold = if hp <= 0 { None } else { Some(hp) };
+            }
+            if let Some(cols_arg) = columns {
+                fp.columns = cols_arg
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|spec| match spec.split_once(':') {
+                        Some((src, hdr)) if !hdr.trim().is_empty() => {
+                            ColumnSpec::aliased(src.trim(), hdr.trim())
+                        }
+                        _ => ColumnSpec::plain(spec),
+                    })
+                    .collect();
+            }
+            if let Some(df) = drop_flags {
+                for tok in df.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    fp.drop_flags.insert(tok.to_string());
+                }
+            }
+            if let Some(kf) = keep_flags {
+                for tok in kf.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if tok == "stutter" {
+                        fp.drop_uncollapsed_stutter = false;
+                    }
+                    fp.keep_flags.insert(tok.to_string());
+                }
+            }
+            if let Some(v) = min_reads {
+                fp.min_reads = v;
+            }
+            if let Some(v) = min_share {
+                fp.min_share = v;
+            }
+            if let Some(v) = min_locus_reads {
+                fp.min_locus_reads = v;
+            }
+            if let Some(v) = overlap_strategy {
+                fp.overlap_strategy = match v.to_ascii_lowercase().as_str() {
+                    "sum_reads" => OverlapStrategy::SumReads,
+                    "equal_target_weight" => OverlapStrategy::EqualTargetWeight,
+                    "max_depth_target" => OverlapStrategy::MaxDepthTarget,
+                    other => anyhow::bail!(
+                        "unknown --overlap-strategy '{other}' (expected sum_reads, equal_target_weight, or max_depth_target)"
+                    ),
+                };
+            }
+            if let Some(v) = upstream_fs {
+                fp.upstream_fs_handling = match v.to_ascii_lowercase().as_str() {
+                    "artefact" => UpstreamFsHandling::Artefact,
+                    "no_call" => UpstreamFsHandling::NoCall,
+                    "flag" | "ignore" => UpstreamFsHandling::Flag,
+                    other => anyhow::bail!(
+                        "unknown --upstream-fs '{other}' (expected artefact, no_call, or flag)"
+                    ),
+                };
+            }
+            if let Some(v) = structural_variants {
+                fp.structural_variant_handling = match v.to_ascii_lowercase().as_str() {
+                    "artefact_status" | "separate_status" => StructuralVariantHandling::ArtefactStatus,
+                    "no_call" => StructuralVariantHandling::NoCall,
+                    other => anyhow::bail!(
+                        "unknown --structural-variants '{other}' (expected artefact_status or no_call)"
+                    ),
+                };
+            }
+            if let Some(v) = discordance_action {
+                fp.discordance_action = match v.to_ascii_lowercase().as_str() {
+                    "flag" => DiscordanceAction::Flag,
+                    "no_call" => DiscordanceAction::NoCall,
+                    other => anyhow::bail!(
+                        "unknown --discordance-action '{other}' (expected flag or no_call)"
+                    ),
+                };
+            }
+            if let Some(v) = wsaf_divergence_warn {
+                if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("null") {
+                    fp.wsaf_divergence_warn = None;
+                } else {
+                    let x: f64 = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --wsaf-divergence-warn '{v}'"))?;
+                    fp.wsaf_divergence_warn = Some(x);
+                }
+            }
+            if let Some(v) = pigeonhole_min_cis {
+                if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("null") {
+                    fp.pigeonhole_min_cis = None;
+                } else {
+                    let x: f64 = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid --pigeonhole-min-cis '{v}'"))?;
+                    fp.pigeonhole_min_cis = Some(x);
+                }
+            }
+            if let Some(v) = profile_denominator {
+                fp.profile_denominator = match v.to_ascii_lowercase().as_str() {
+                    "complete_only" => ProfileDenominator::CompleteOnly,
+                    "all_resolved" => ProfileDenominator::AllResolved,
+                    other => anyhow::bail!(
+                        "unknown --profile-denominator '{other}' (expected complete_only or all_resolved)"
+                    ),
+                };
+            }
+            if let Some(cats) = categories {
+                let parsed: Vec<String> = cats
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !parsed.is_empty() {
+                    fp.categories = Some(parsed);
+                }
+            }
+
+            std::fs::create_dir_all(&out_dir)?;
+            let report = if table_lc == "resistance" {
+                let aa_calls_path = from.join("aa_calls.tsv");
+                let aa_calls = std::fs::read_to_string(&aa_calls_path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", aa_calls_path.display()))?;
+                let aa_variants = std::fs::read_to_string(from.join("aa_variants.tsv")).ok();
+                let aa_haps = std::fs::read_to_string(from.join("aa_haplotypes.tsv")).ok();
+                // Lazy quantitative metric join: load alleles.tsv + haplotypes.tsv ONLY when metric cutoffs are active.
+                let (alleles_opt, haps_opt) = if fp.has_metric_thresholds() {
+                    (
+                        std::fs::read_to_string(from.join("alleles.tsv")).ok(),
+                        std::fs::read_to_string(from.join("haplotypes.tsv")).ok(),
+                    )
+                } else {
+                    (None, None)
+                };
+                // Optional metadata stratification `<metadata.tsv>:<column>`
+                let cohort: Option<CohortConfig> = if let Some(spec) = stratify.as_deref() {
+                    let (meta_path, col_name) = spec.rsplit_once(':').ok_or_else(|| {
+                        anyhow::anyhow!("--stratify expects <metadata.tsv>:<column>, got '{spec}'")
+                    })?;
+                    let meta_text = std::fs::read_to_string(meta_path)
+                        .map_err(|e| anyhow::anyhow!("reading --stratify file '{meta_path}': {e}"))?;
+                    Some(parse_stratify_cohort(&meta_text, col_name, meta_path)?)
+                } else {
+                    None
+                };
+
+                let input = ResistanceProjectInput {
+                    aa_calls_tsv: &aa_calls,
+                    aa_variants_tsv: aa_variants.as_deref(),
+                    alleles_tsv: alleles_opt.as_deref(),
+                    haplotypes_tsv: haps_opt.as_deref(),
+                    catalog: None,
+                    universe: None,
+                    cohort: cohort.as_ref(),
+                };
+                let bundle = project_resistance_bundle(&input, &fp)?;
+                let fmt_lc = format.to_ascii_lowercase();
+                match fmt_lc.as_str() {
+                    "summary" => {
+                        let tsv = format_resistance_summary_tsv(&bundle, &fp.columns)?;
+                        std::fs::write(out_dir.join("resistance_summary.tsv"), tsv)?;
+                    }
+                    "allele_prev" | "prevalence" => {
+                        let tsv = format_allele_prevalence_tsv(&bundle)?;
+                        std::fs::write(out_dir.join("resistance_allele_prevalence.tsv"), tsv)?;
+                    }
+                    "haplotype_prev" | "haplotypes" => {
+                        let tsv = format_haplotype_prevalence_tsv(&bundle)?;
+                        std::fs::write(out_dir.join("resistance_haplotype_prevalence.tsv"), tsv)?;
+                    }
+                    "sample_profiles" => {
+                        let tsv = format_sample_profiles_tsv(&bundle)?;
+                        std::fs::write(out_dir.join("resistance_sample_profiles.tsv"), tsv)?;
+                    }
+                    "matrix" => {
+                        let tsv = format_genotype_matrix_tsv(&bundle, cohort.as_ref(), false)?;
+                        std::fs::write(out_dir.join("resistance_genotype_matrix.tsv"), tsv)?;
+                    }
+                    "wsaf_matrix" => {
+                        let tsv = format_genotype_matrix_tsv(&bundle, cohort.as_ref(), true)?;
+                        std::fs::write(out_dir.join("resistance_wsaf_matrix.tsv"), tsv)?;
+                    }
+                    "novel" => {
+                        let tsv = format_novel_variants_tsv(&bundle)?;
+                        std::fs::write(out_dir.join("resistance_novel_variants.tsv"), tsv)?;
+                    }
+                    "resmarker" => {
+                        let tsv = format_mad4hatter_resmarker_tsv(
+                            &aa_calls,
+                            alleles_opt.as_deref(),
+                            haps_opt.as_deref(),
+                            &fp,
+                        )?;
+                        std::fs::write(out_dir.join("resmarker_table.txt"), tsv)?;
+                    }
+                    "resmarker_mhap" => {
+                        let tsv = format_mad4hatter_mhap_tsv(
+                            &aa_calls,
+                            aa_haps.as_deref(),
+                            alleles_opt.as_deref(),
+                            haps_opt.as_deref(),
+                            &fp,
+                        )?;
+                        std::fs::write(out_dir.join("resmarker_microhaplotype_table.txt"), tsv)?;
+                    }
+                    "mad4hatter" => {
+                        let res = format_mad4hatter_resmarker_tsv(
+                            &aa_calls,
+                            alleles_opt.as_deref(),
+                            haps_opt.as_deref(),
+                            &fp,
+                        )?;
+                        let mhap = format_mad4hatter_mhap_tsv(
+                            &aa_calls,
+                            aa_haps.as_deref(),
+                            alleles_opt.as_deref(),
+                            haps_opt.as_deref(),
+                            &fp,
+                        )?;
+                        std::fs::write(out_dir.join("resmarker_table.txt"), res)?;
+                        std::fs::write(out_dir.join("resmarker_microhaplotype_table.txt"), mhap)?;
+                    }
+                    "all" => {
+                        std::fs::write(
+                            out_dir.join("resistance_summary.tsv"),
+                            format_resistance_summary_tsv(&bundle, &fp.columns)?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resistance_allele_prevalence.tsv"),
+                            format_allele_prevalence_tsv(&bundle)?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resistance_haplotype_prevalence.tsv"),
+                            format_haplotype_prevalence_tsv(&bundle)?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resistance_sample_profiles.tsv"),
+                            format_sample_profiles_tsv(&bundle)?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resistance_genotype_matrix.tsv"),
+                            format_genotype_matrix_tsv(&bundle, cohort.as_ref(), false)?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resistance_novel_variants.tsv"),
+                            format_novel_variants_tsv(&bundle)?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resmarker_table.txt"),
+                            format_mad4hatter_resmarker_tsv(
+                                &aa_calls,
+                                alleles_opt.as_deref(),
+                                haps_opt.as_deref(),
+                                &fp,
+                            )?,
+                        )?;
+                        std::fs::write(
+                            out_dir.join("resmarker_microhaplotype_table.txt"),
+                            format_mad4hatter_mhap_tsv(
+                                &aa_calls,
+                                aa_haps.as_deref(),
+                                alleles_opt.as_deref(),
+                                haps_opt.as_deref(),
+                                &fp,
+                            )?,
+                        )?;
+                    }
+                    other => anyhow::bail!(
+                        "unknown --format '{other}' (expected summary, allele_prev, haplotype_prev, sample_profiles, matrix, wsaf_matrix, novel, resmarker, resmarker_mhap, mad4hatter, or all)"
+                    ),
+                }
+                bundle.report
+            } else {
+                let alleles_path = from.join("alleles.tsv");
+                let haps_path = from.join("haplotypes.tsv");
+                let alleles = std::fs::read_to_string(&alleles_path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", alleles_path.display()))?;
+                let haps = std::fs::read_to_string(&haps_path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", haps_path.display()))?;
+                let ref_str = reference
+                    .as_ref()
+                    .map(|p| std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display())))
+                    .transpose()?;
+                let trf_str = trf_mask
+                    .as_ref()
+                    .map(|p| std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display())))
+                    .transpose()?;
+                let proj = project_alleles_with_mask(
+                    &alleles,
+                    &haps,
+                    ref_str.as_deref(),
+                    trf_str.as_deref(),
+                    &fp,
+                )?;
+                match collapse_mode {
+                    CollapseMode::Masked => {
+                        std::fs::write(out_dir.join("allele_data.txt"), proj.uncollapsed_tsv)?;
+                        std::fs::write(out_dir.join("allele_data_collapsed.txt"), proj.primary_tsv)?;
+                    }
+                    CollapseMode::Core => {
+                        std::fs::write(out_dir.join("alleles_core_uncollapsed.tsv"), proj.uncollapsed_tsv)?;
+                        std::fs::write(out_dir.join("alleles_core.tsv"), proj.primary_tsv)?;
+                    }
+                    CollapseMode::Exact => {
+                        std::fs::write(out_dir.join("alleles_exact.tsv"), proj.primary_tsv)?;
+                    }
+                }
+                proj.report
+            };
+            let export_meta = serde_json::json!({
+                "table": table_lc,
+                "policy": fp,
+                "report": report,
+            });
+            std::fs::write(
+                out_dir.join("export.json"),
+                serde_json::to_string_pretty(&export_meta)? + "\n",
+            )?;
+            eprintln!(
+                "exported {} ({:?}): {} -> {} rows (dropped: aln_status={}, flags={:?}, min_reads={}, min_share={}, min_locus_reads={})",
+                table_lc,
+                collapse_mode,
+                report.input_rows,
+                report.output_rows,
+                report.dropped_aln_status,
+                report.dropped_by_flag,
+                report.dropped_min_reads,
+                report.dropped_min_share,
+                report.dropped_min_locus_reads
+            );
+            Ok(())
+        }
     }
 }
 
@@ -863,5 +1506,73 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(demux_args(flag)).is_err(), "{flag:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn export_stratify_populates_plate_and_project_fields_for_resolve_strata() {
+        let meta = "sample\tplate\tproject\tsite\nS1\tPlateA\tStudy1\tKisumu\nS2\tPlateB\tStudy2\tMombasa\n";
+        let plate_cfg = parse_stratify_cohort(meta, "plate", "meta.tsv").unwrap();
+        assert_eq!(plate_cfg.stratify_by.as_deref(), Some("plate"));
+        assert_eq!(plate_cfg.samples["S1"].plate.as_deref(), Some("PlateA"));
+        assert_eq!(plate_cfg.samples["S1"].attributes.get("plate").map(String::as_str), Some("PlateA"));
+        assert_eq!(plate_cfg.samples["S2"].plate.as_deref(), Some("PlateB"));
+
+        let proj_cfg = parse_stratify_cohort(meta, "project", "meta.tsv").unwrap();
+        assert_eq!(proj_cfg.stratify_by.as_deref(), Some("project"));
+        assert_eq!(proj_cfg.samples["S1"].project.as_deref(), Some("Study1"));
+        assert_eq!(proj_cfg.samples["S1"].attributes.get("project").map(String::as_str), Some("Study1"));
+
+        // Verify end-to-end projection produces real plate & project strata (not "Unassigned")
+        let aa_calls = "\
+sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\tsensitive_effect\n\
+S1\tcrt\t0709000\t76\tT1\th1\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n\
+S2\tcrt\t0709000\t76\tT1\th1\tAAA\tAAA\tK\tK\tK\tref\tfalse\t80\t1.0\tok\t\twt\n";
+        let fp = annotate::project::FilterPolicy::resistance_standard();
+        let b_plate = annotate::resistance::project_resistance_bundle(
+            &annotate::resistance::ResistanceProjectInput {
+                cohort: Some(&plate_cfg),
+                ..annotate::resistance::ResistanceProjectInput::from_aa_calls(aa_calls)
+            },
+            &fp,
+        )
+        .unwrap();
+        let plate_strata: std::collections::BTreeSet<&str> =
+            b_plate.allele_prevalence.iter().map(|r| r.stratum_value.as_str()).collect();
+        assert!(plate_strata.contains("PlateA") && plate_strata.contains("PlateB"));
+        assert!(!plate_strata.contains("Unassigned"));
+
+        let b_proj = annotate::resistance::project_resistance_bundle(
+            &annotate::resistance::ResistanceProjectInput {
+                cohort: Some(&proj_cfg),
+                ..annotate::resistance::ResistanceProjectInput::from_aa_calls(aa_calls)
+            },
+            &fp,
+        )
+        .unwrap();
+        let proj_strata: std::collections::BTreeSet<&str> =
+            b_proj.allele_prevalence.iter().map(|r| r.stratum_value.as_str()).collect();
+        assert!(proj_strata.contains("Study1") && proj_strata.contains("Study2"));
+        assert!(!proj_strata.contains("Unassigned"));
+    }
+
+    #[test]
+    fn export_categories_flag_parses() {
+        let cli = Cli::try_parse_from([
+            "twain",
+            "export",
+            "--from",
+            "d",
+            "--table",
+            "resistance",
+            "--categories",
+            "drug_resistance,vaccine_antigen",
+            "-o",
+            "out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Export { categories: Some(ref c), .. } if c == "drug_resistance,vaccine_antigen"
+        ));
     }
 }

@@ -87,6 +87,11 @@ export interface SampleMeta {
   project?: string;
   /** The sheet's own sample ID before fuzzy matching to the FASTQ sample ID. */
   sheetSampleId?: string;
+  /**
+   * Extra study metadata columns from sample sheets (e.g. `site`, `district`, `arm`, `day`), keyed by
+   * the sheet header. Sanitized (see `sampleAttributes.ts`); absent when the sample has none.
+   */
+  attributes?: Record<string, string>;
 }
 
 /** JSON-serialisable value (provider-specific references stored on run records). */

@@ -147,6 +147,30 @@ describe("legacy IndexedDB RunRecord normalization", () => {
     expect(normalizeRunRecord(stored).sampleSheetSources).toEqual(run.sampleSheetSources);
   });
 
+  it("round-trips SampleMeta attributes and sanitizes malformed ones on load", () => {
+    const base = { id: "r", demuxSummaries: [], qc: { funnel: {} } };
+    const good = {
+      ...base,
+      sampleMeta: { S1: { sample: "S1", well: "A1", attributes: { site: "Kisumu", arm: "AL", day: "0" } } },
+    } as unknown as RunRecord;
+    expect(normalizeRunRecord(structuredClone(good)).sampleMeta).toEqual(good.sampleMeta);
+
+    const attrs = JSON.parse('{"site":"Kisumu","__proto__":"x","constructor":"y","api_key":"k","n":5,"empty":""}');
+    const bad = {
+      ...base,
+      sampleMeta: {
+        S1: { sample: "S1", attributes: attrs },
+        S2: { sample: "S2", attributes: { n: 1 } },
+        S3: { sample: "S3", attributes: ["site"] },
+      },
+    } as unknown as RunRecord;
+    const norm = normalizeRunRecord(bad).sampleMeta;
+    expect(norm.S1).toEqual({ sample: "S1", attributes: { site: "Kisumu" } });
+    expect(Object.getPrototypeOf(norm.S1!.attributes)).toBe(Object.prototype);
+    expect(norm.S2).toEqual({ sample: "S2" });
+    expect(norm.S3).toEqual({ sample: "S3" });
+  });
+
   it("drops malformed sampleSheetSources entries", () => {
     const run = {
       id: "r",

@@ -1,6 +1,15 @@
 /// <reference types="vite/client" />
 /// <reference types="vite-plugin-pwa/client" />
 
+interface ImportMetaEnv {
+  readonly VITE_ANALYTICS_URL?: string;
+  readonly VITE_EXTRA_CONNECT_ORIGINS?: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+
 interface TwainBuildInfo {
   appVersion: string;
   engineVersion: string;

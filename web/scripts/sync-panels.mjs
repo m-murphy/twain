@@ -30,19 +30,76 @@ const POOLS = [
   "ama1",
 ];
 
+function parseFasta(text) {
+  const entries = [];
+  let header = "";
+  let seq = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith(">")) {
+      if (header) {
+        entries.push({ id: header.slice(1).split(/\s+/)[0] ?? "", header, seq: seq.join("") });
+      }
+      header = line;
+      seq = [];
+    } else {
+      seq.push(line);
+    }
+  }
+  if (header) {
+    entries.push({ id: header.slice(1).split(/\s+/)[0] ?? "", header, seq: seq.join("") });
+  }
+  return entries;
+}
+
 const data = {};
+let totalTrfMaskedLoci = 0;
 for (const pool of POOLS) {
   const dir = path.join(panelRoot, pool);
   const ampPath = path.join(dir, `${pool}_amplicon_info.tsv`);
   const refPath = path.join(dir, `${pool}_reference.fasta`);
+  const trfPath = path.join(dir, `${pool}_trf.mask`);
   if (!fs.existsSync(ampPath) || !fs.existsSync(refPath)) {
     throw new Error(`Missing embedded panel files for ${pool} in ${dir}`);
   }
-  data[pool] = {
+  const referenceFasta = fs.readFileSync(refPath, "utf8");
+  const entry = {
     ampliconInfo: fs.readFileSync(ampPath, "utf8"),
-    referenceFasta: fs.readFileSync(refPath, "utf8"),
+    referenceFasta,
   };
+  if (fs.existsSync(trfPath)) {
+    const refLens = new Map(parseFasta(referenceFasta).map((r) => [r.id, r.seq.length]));
+    const maskedLines = [];
+    for (const rec of parseFasta(fs.readFileSync(trfPath, "utf8"))) {
+      const refLen = refLens.get(rec.id);
+      if (refLen === undefined) {
+        throw new Error(`TRF mask locus '${rec.id}' in ${trfPath} not found in ${refPath}`);
+      }
+      if (rec.seq.length !== refLen) {
+        throw new Error(
+          `TRF mask locus '${rec.id}' in ${trfPath} has length ${rec.seq.length}, expected ${refLen}`
+        );
+      }
+      // `twain annotate` only needs loci with masked ('N') bases; unmasked loci are no-ops.
+      if (/[Nn]/.test(rec.seq)) {
+        maskedLines.push(rec.header, rec.seq);
+        totalTrfMaskedLoci += 1;
+      }
+    }
+    if (maskedLines.length > 0) {
+      entry.trfMaskFasta = maskedLines.join("\n") + "\n";
+    }
+  }
+  data[pool] = entry;
 }
+
+const markersPath = path.join(panelRoot, "principal_resistance_marker_info_table.tsv");
+const cdsPath = path.join(panelRoot, "cds.tsv");
+const catalogPath = path.join(panelRoot, "resistance_catalog.json");
+const markersTsv = fs.existsSync(markersPath) ? fs.readFileSync(markersPath, "utf8") : "";
+const cdsTsv = fs.existsSync(cdsPath) ? fs.readFileSync(cdsPath, "utf8") : "";
+const resistanceCatalogJson = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : "";
 
 fs.mkdirSync(path.dirname(outPath), { recursive: true });
 const out =
@@ -50,10 +107,17 @@ const out =
   "export interface RawPoolFiles {\n" +
   "  ampliconInfo: string;\n" +
   "  referenceFasta: string;\n" +
+  "  /** Pre-computed TRF tandem-repeat mask FASTA (only loci with masked 'N' bases). */\n" +
+  "  trfMaskFasta?: string;\n" +
   "}\n\n" +
-  `export const EMBEDDED_POOLS: Record<string, RawPoolFiles> = ${JSON.stringify(data)};\n`;
+  `export const EMBEDDED_POOLS: Record<string, RawPoolFiles> = ${JSON.stringify(data)};\n` +
+  `export const EMBEDDED_MARKERS_TSV: string = ${JSON.stringify(markersTsv)};\n` +
+  `export const EMBEDDED_CDS_TSV: string = ${JSON.stringify(cdsTsv)};\n` +
+  `export const EMBEDDED_RESISTANCE_CATALOG_JSON: string = ${JSON.stringify(resistanceCatalogJson)};\n`;
 
 if (!fs.existsSync(outPath) || fs.readFileSync(outPath, "utf8") !== out) {
   fs.writeFileSync(outPath, out);
-  console.log(`Synced ${POOLS.length} embedded panels -> ${path.relative(webDir, outPath)} (${(out.length / 1024).toFixed(1)} KB)`);
+  console.log(
+    `Synced ${POOLS.length} embedded panels (${totalTrfMaskedLoci} TRF-masked loci) -> ${path.relative(webDir, outPath)} (${(out.length / 1024).toFixed(1)} KB)`
+  );
 }

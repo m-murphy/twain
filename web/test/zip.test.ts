@@ -20,4 +20,40 @@ describe("ZIP bundle builder", () => {
     expect(buf[eocd + 2]).toBe(0x05);
     expect(buf[eocd + 3]).toBe(0x06);
   });
+
+  it("writes Unix 0755 permissions for .sh entries and explicit executable entries", async () => {
+    const enc = new TextEncoder();
+    const blob = buildZipBlob([
+      { name: "bundle/run.sh", data: enc.encode("#!/usr/bin/env bash\n") },
+      { name: "bundle/tool", data: enc.encode("bin"), executable: true },
+      { name: "bundle/plain.sh", data: enc.encode("# not exec"), executable: false },
+      { name: "bundle/data.tsv", data: enc.encode("a\tb\n") },
+    ]);
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const dec = new TextDecoder();
+    const cdOffset = dv.getUint32(buf.byteLength - 6, true);
+    const cdCount = dv.getUint16(buf.byteLength - 12, true);
+    expect(cdCount).toBe(4);
+
+    const meta = new Map<string, { versionMadeBy: number; externalAttrs: number }>();
+    let off = cdOffset;
+    for (let i = 0; i < cdCount; i++) {
+      expect(dv.getUint32(off, true)).toBe(0x02014b50);
+      const versionMadeBy = dv.getUint16(off + 4, true);
+      const nameLen = dv.getUint16(off + 28, true);
+      const extraLen = dv.getUint16(off + 30, true);
+      const commentLen = dv.getUint16(off + 32, true);
+      const externalAttrs = dv.getUint32(off + 38, true);
+      const name = dec.decode(buf.subarray(off + 46, off + 46 + nameLen));
+      meta.set(name, { versionMadeBy, externalAttrs });
+      off += 46 + nameLen + extraLen + commentLen;
+    }
+
+    const expectedExec = (0o100755 << 16) >>> 0;
+    expect(meta.get("bundle/run.sh")).toEqual({ versionMadeBy: 0x0314, externalAttrs: expectedExec });
+    expect(meta.get("bundle/tool")).toEqual({ versionMadeBy: 0x0314, externalAttrs: expectedExec });
+    expect(meta.get("bundle/plain.sh")).toEqual({ versionMadeBy: 20, externalAttrs: 0 });
+    expect(meta.get("bundle/data.tsv")).toEqual({ versionMadeBy: 20, externalAttrs: 0 });
+  });
 });

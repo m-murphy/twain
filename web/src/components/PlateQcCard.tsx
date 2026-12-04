@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { Download, Upload } from "lucide-react";
+import { usageAnalytics } from "../analytics";
 import { triggerDownload } from "../lib/format";
 import { median, naturalCompare } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
@@ -240,6 +241,7 @@ export function PlateQcCard({
       new Blob([tsv], { type: "text/tab-separated-values" }),
       `${runName}_plate_map_template.tsv`
     );
+    usageAnalytics.recordExport("plate-map-template", "download");
   };
 
   return (

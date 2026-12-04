@@ -127,6 +127,117 @@ pub fn align(pattern: &[u8], subject: &[u8]) -> Result<(String, String, f64)> {
     Ok((ap, sp, score))
 }
 
+/// Semi-global prefix alignment: aligns all of `subject` against the best-scoring prefix
+/// `pattern[..consumed]` (trailing bases of `pattern` are free), using the same Gotoh scoring as
+/// [`align`]. Returns `(aligned_ref_prefix, aligned_subject, score, consumed)`.
+pub fn align_prefix(pattern: &[u8], subject: &[u8]) -> Result<(String, String, f64, usize)> {
+    let p = pattern.to_ascii_uppercase();
+    let s = subject.to_ascii_uppercase();
+    if p.is_empty() || s.is_empty() {
+        bail!("cannot align an empty sequence");
+    }
+    if let Some(c) = p.iter().chain(&s).find(|c| !b"ACGT".contains(c)) {
+        bail!("cannot align a sequence containing '{}' (only A, C, G, T)", *c as char);
+    }
+    let (n1, n2) = (p.len(), s.len());
+    // Forward Gotoh DP over pattern[0..n1] × subject[0..n2].
+    // State 0 = S (match/mismatch), 1 = D (gap in pattern / insertion in subject), 2 = I (gap in subject / deletion in pattern).
+    let mut prev = vec![[NEG; 3]; n1 + 1];
+    let mut curr = vec![[NEG; 3]; n1 + 1];
+    curr[0] = [0.0, -OPEN, -OPEN];
+    for (i, c) in curr.iter_mut().enumerate().skip(1) {
+        *c = [NEG, NEG, -OPEN - i as f64 * EXTEND];
+    }
+    let mut trace = vec![0u8; n1 * n2];
+    for j in 1..=n2 {
+        std::mem::swap(&mut prev, &mut curr);
+        curr[0] = [NEG, -OPEN - j as f64 * EXTEND, NEG];
+        for i in 1..=n1 {
+            let v = sub(p[i - 1], s[j - 1]);
+            let (ts, sv) = best3(prev[i - 1]);
+            // D: advance j (subject insertion, gap in pattern)
+            let l = prev[i];
+            let (td, dv) = if l[1] > l[0].max(l[2]) - OPEN {
+                (1, l[1] - EXTEND)
+            } else if l[0] >= l[2] {
+                (0, l[0] - OPEN - EXTEND)
+            } else {
+                (2, l[2] - OPEN - EXTEND)
+            };
+            // I: advance i (subject deletion, gap in subject)
+            let u = curr[i - 1];
+            let (ti, iv) = if u[2] > u[0].max(u[1]) - OPEN {
+                (2, u[2] - EXTEND)
+            } else if u[0] >= u[1] {
+                (0, u[0] - OPEN - EXTEND)
+            } else {
+                (1, u[1] - OPEN - EXTEND)
+            };
+            curr[i] = [sv + v, dv, iv];
+            trace[(i - 1) + n1 * (j - 1)] = ts | (td << 2) | (ti << 4);
+        }
+    }
+
+    // Best ending pattern index i ∈ 0..=n1 (free trailing pattern bases).
+    let mut best_i = 0usize;
+    let (mut state, mut best_score) = best3(curr[0]);
+    for i in 1..=n1 {
+        let (st, sc) = best3(curr[i]);
+        if sc > best_score || (sc == best_score && i.abs_diff(n2) < best_i.abs_diff(n2)) {
+            best_i = i;
+            state = st;
+            best_score = sc;
+        }
+    }
+
+    let mut i = best_i;
+    let mut j = n2;
+    let mut ap: Vec<u8> = Vec::with_capacity(best_i + n2);
+    let mut sp: Vec<u8> = Vec::with_capacity(best_i + n2);
+    while i > 0 && j > 0 {
+        let t = trace[(i - 1) + n1 * (j - 1)];
+        match state {
+            0 => {
+                ap.push(p[i - 1]);
+                sp.push(s[j - 1]);
+                state = t & 3;
+                i -= 1;
+                j -= 1;
+            }
+            1 => {
+                ap.push(b'-');
+                sp.push(s[j - 1]);
+                state = (t >> 2) & 3;
+                j -= 1;
+            }
+            _ => {
+                ap.push(p[i - 1]);
+                sp.push(b'-');
+                state = (t >> 4) & 3;
+                i -= 1;
+            }
+        }
+    }
+    while i > 0 {
+        ap.push(p[i - 1]);
+        sp.push(b'-');
+        i -= 1;
+    }
+    while j > 0 {
+        ap.push(b'-');
+        sp.push(s[j - 1]);
+        j -= 1;
+    }
+    ap.reverse();
+    sp.reverse();
+    Ok((
+        String::from_utf8(ap).expect("ascii"),
+        String::from_utf8(sp).expect("ascii"),
+        best_score,
+        best_i,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +285,20 @@ mod tests {
         assert!(align(b"ACNT", b"ACGT").is_err());
         assert!(align(b"ACGT", b"").is_err());
         assert_eq!(aln("acgt", "ACGT").0, "ACGT");
+    }
+
+    #[test]
+    fn align_prefix_handles_exact_and_indel_prefixes() {
+        let r = b"ACGTACGTACGTGGGGTTTTCCCC";
+        let (ap, sp, sc, k) = align_prefix(r, b"ACGTACGTACGT").unwrap();
+        assert_eq!((ap.as_str(), sp.as_str(), sc, k), ("ACGTACGTACGT", "ACGTACGTACGT", 24.0, 12));
+        // Prefix with an internal SNP
+        let (ap, sp, sc, k) = align_prefix(r, b"ACGTAGGTACGT").unwrap();
+        assert_eq!((ap.as_str(), sp.as_str(), sc, k), ("ACGTACGTACGT", "ACGTAGGTACGT", 21.0, 12));
+        // Prefix with a 1-bp deletion
+        let (ap, sp, _sc, k) = align_prefix(r, b"ACGTAGTACGT").unwrap();
+        assert_eq!(k, 12);
+        assert_eq!(ap.replace('-', ""), "ACGTACGTACGT");
+        assert_eq!(sp.replace('-', ""), "ACGTAGTACGT");
     }
 }

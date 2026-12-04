@@ -5,6 +5,7 @@ import type { FastqMatchResult } from "../lib/fastqMatch";
 import type { LocalFolderSelection } from "../lib/localFolder";
 import { matchStagePayload, type StagePayload } from "../sources/staging";
 import { fastqSourceTabs } from "../sources/sourceTabs";
+import { usageAnalytics } from "../analytics";
 import { formatBytes, triggerDownload } from "../lib/format";
 import { buildSampleSheetTemplate } from "../lib/sampleSheet";
 import {
@@ -235,6 +236,7 @@ export function NewRunView({
     if (!match) return;
     const tsv = buildSampleSheetTemplate(match.pairs, sheetMerge.metaBySample);
     triggerDownload(new Blob([tsv], { type: "text/tab-separated-values" }), `${runName || "run"}_sample_sheet.tsv`);
+    usageAnalytics.recordExport("sample-sheet-template", "download");
   };
 
   // Start is single-flight: a second click while the first is still queueing the runs is ignored.

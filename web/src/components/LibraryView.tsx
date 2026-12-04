@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { CloudDownload, Download, HardDrive, Info, Layers, RefreshCw, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { usageAnalytics, useUsageTransparency } from "../analytics";
 import { canRunBeUsedAsPrior } from "../engine/runner";
 import { formatBytes, formatRelativeTime, triggerDownload } from "../lib/format";
 import {
@@ -37,6 +38,7 @@ interface LibraryViewProps {
   onClearAllData: () => Promise<void>;
   /** Opens "Import run from Google Drive…"; absent when Google isn't configured for this build. */
   onImportFromDrive?: () => void;
+  onOpenPrivacy: () => void;
 }
 
 export function LibraryView({
@@ -60,6 +62,7 @@ export function LibraryView({
   onRequestPersist,
   onClearAllData,
   onImportFromDrive,
+  onOpenPrivacy,
 }: LibraryViewProps) {
   const priorRef = useRef<HTMLInputElement>(null);
   const [showAddPanel, setShowAddPanel] = useState(false);
@@ -72,6 +75,8 @@ export function LibraryView({
   const [showBuildPrior, setShowBuildPrior] = useState(false);
   const [buildRunIds, setBuildRunIds] = useState<string[]>([]);
   const [buildPriorName, setBuildPriorName] = useState("");
+  const { status: usageStatus, queuedCount: usageQueuedCount, setEnabled: setUsageEnabled } =
+    useUsageTransparency();
 
   const eligibleRuns = useMemo(() => runs.filter(canRunBeUsedAsPrior), [runs]);
 
@@ -101,6 +106,7 @@ export function LibraryView({
         new Blob([text], { type: "text/tab-separated-values" }),
         p.fileName || `${p.name}.db.tsv`
       );
+      usageAnalytics.recordAction("prior-downloaded");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to export prior snapshot");
     }
@@ -219,7 +225,7 @@ export function LibraryView({
           </div>
 
           <div className="version-item">
-            <div className="version-label">WASM Engine</div>
+            <div className="version-label">Engine</div>
             <div className="version-val">
               <code>twain v{BUILD_INFO.engineVersion}</code>
             </div>
@@ -269,6 +275,54 @@ export function LibraryView({
               {updateState.checkError ? ` (${updateState.checkError})` : ""}
             </span>
           )}
+        </div>
+      </div>
+
+      {/* Privacy & Anonymous Usage Counts */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="card-head" style={{ marginBottom: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <ShieldCheck size={15} style={{ color: "var(--fg-2)" }} />
+            <div className="card-title">Privacy &amp; Anonymous Usage Counts</div>
+            <span className={`pill ${usageStatus.state === "on" ? "ok" : ""}`}>
+              {usageStatus.state === "on"
+                ? "Active"
+                : usageStatus.reason === "opted-out"
+                  ? "Turned off"
+                  : usageStatus.reason === "global-privacy-control"
+                    ? "Off (GPC)"
+                    : usageStatus.reason === "do-not-track"
+                      ? "Off (DNT)"
+                      : "Off"}
+            </span>
+            {usageQueuedCount > 0 && (
+              <span className="pill warn">{usageQueuedCount} queued offline</span>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {(usageStatus.state === "on" || usageStatus.reason === "opted-out") && (
+              <button
+                type="button"
+                aria-pressed={usageStatus.state === "on"}
+                className="btn sm"
+                onClick={() => setUsageEnabled(usageStatus.state !== "on")}
+              >
+                {usageStatus.state === "on" ? "Turn off" : "Turn on"}
+              </button>
+            )}
+            <button type="button" className="btn sm" onClick={onOpenPrivacy}>
+              Inspect payloads…
+            </button>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--fg-2)" }}>
+          {usageStatus.state === "on"
+            ? `Sends aggregate usage counts (panels, sample & read totals, exports, and country — never FASTQs, sequences, sample names, or cookies) to ${usageStatus.destination}.`
+            : usageStatus.reason === "not-configured"
+              ? "This build has no usage receiver configured. Nothing leaves your browser."
+              : usageStatus.reason === "opted-out"
+                ? "Anonymous usage counts are turned off in this browser."
+                : "Anonymous usage counts are off due to your browser privacy signal or build configuration."}
         </div>
       </div>
 

@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "sync:panels": "node scripts/sync-panels.mjs",
+    "sync:analytics": "node scripts/sync-analytics-schema.mjs",
     "dev": "node scripts/sync-panels.mjs && vite",
     "build": "node scripts/sync-panels.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",

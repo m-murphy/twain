@@ -1,6 +1,15 @@
 import { isShareableUrl } from "../lib/secrets";
 import { normalizeInputSources } from "../lib/inputSources";
-import { EXPORT_PROVIDERS, type CustomPanelRecord, type ExportProvider, type ExportReceipt, type PriorDbRecord, type RunRecord } from "../types";
+import { sanitizeSampleAttributes } from "../lib/sampleAttributes";
+import {
+  EXPORT_PROVIDERS,
+  type CustomPanelRecord,
+  type ExportProvider,
+  type ExportReceipt,
+  type PriorDbRecord,
+  type RunRecord,
+  type SampleMeta,
+} from "../types";
 import {
   finiteNum,
   normalizeDemuxSummary,
@@ -41,6 +50,22 @@ export function normalizeExportReceipt(raw: unknown): ExportReceipt | null {
   return receipt;
 }
 
+/** Sanitizes each sample's stored `attributes` map, dropping it when nothing safe remains. */
+function normalizeSampleMeta(raw: unknown): Record<string, SampleMeta> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, SampleMeta> = {};
+  for (const [sample, meta] of Object.entries(raw as Record<string, SampleMeta>)) {
+    if (!meta || typeof meta !== "object" || !("attributes" in meta)) {
+      out[sample] = meta;
+      continue;
+    }
+    const { attributes, ...rest } = meta;
+    const clean = sanitizeSampleAttributes(attributes);
+    out[sample] = clean ? { ...rest, attributes: clean } : rest;
+  }
+  return out;
+}
+
 /** Migrates legacy IndexedDB `RunRecord` objects safely on read. */
 export function normalizeRunRecord(run: RunRecord): RunRecord {
   const demuxSummaries = Array.isArray(run.demuxSummaries)
@@ -52,7 +77,7 @@ export function normalizeRunRecord(run: RunRecord): RunRecord {
         funnel: normalizeFunnelTotals(run.qc.funnel),
       }
     : run.qc;
-  const sampleMeta = run.sampleMeta && typeof run.sampleMeta === "object" ? run.sampleMeta : {};
+  const sampleMeta = normalizeSampleMeta(run.sampleMeta);
   const sampleSheetSources = normalizeSampleSheetSources(run.sampleSheetSources);
   const { sampleSheetSources: _raw, ...rest } = run;
   const normalized: RunRecord = {

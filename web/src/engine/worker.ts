@@ -11,13 +11,17 @@
  *    that grew past its high-water threshold after an unusually deep sample.
  */
 import init, {
-  annotate_clusters,
+  annotate_rich_calls,
   build_plate_provenance_json,
   calls_header,
   clusters_header,
   compile_prior_from_bundles,
   demux_and_merge_stream,
   probe_fastq_meta,
+  project_alleles_tsv,
+  project_resistance_bundle_wasm,
+  project_resistance_export_wasm,
+  project_resistance_tsv,
   samples_header,
   WasmBundleBuilder,
   WasmCalibrationBuilder,
@@ -25,9 +29,12 @@ import init, {
   WasmContamBuilder,
 } from "@twain-wasm";
 import { abortError, isAbortError } from "../lib/abort";
+import { RunOutputCache } from "./queryCache";
+import { handleQueryMessage, isQueryPayload, type QueryEngine, type QueryWorkerPayload } from "./queryHandlers";
 import {
   readEvidenceBlob,
   readPriorSnapshotText,
+  readRunOutputText,
   tempFastqWriter,
   writeEvidenceBlob,
   writeRunOutputText,
@@ -48,6 +55,14 @@ let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
 let wasmMem: WebAssembly.Memory | null = null;
 let cachedCaller: WasmCaller | null = null;
 let cachedCallerKey: string | null = null;
+
+/** Warm query worker state: decoded run outputs (one run, LRU-capped) and the projection engine. */
+const queryCache = new RunOutputCache(readRunOutputText);
+const queryEngine: QueryEngine = {
+  project_resistance_bundle_wasm,
+  project_resistance_export_wasm,
+  project_alleles_tsv,
+};
 
 async function ensureInit(): Promise<void> {
   if (!wasmReady) {
@@ -166,6 +181,7 @@ function pipelineDeps(signal: AbortSignal, onBytes?: (delta: number) => void) {
 }
 
 export type PwaWorkerPayload =
+  | QueryWorkerPayload
   | {
       type: "probe_fastq";
       sample: string;
@@ -209,11 +225,26 @@ export type PwaWorkerPayload =
       optionsJson: string;
     }
   | {
-      type: "annotate";
-      clustersTsv: string;
+      type: "annotate_rich";
+      callsTsv: string;
       referenceFasta: string;
       ampliconInfo: string;
-      optionsJson: string;
+      markersTsv?: string | null;
+      cdsTsv?: string | null;
+      optionsJson?: string | null;
+    }
+  | {
+      type: "project_alleles";
+      allelesTsv: string;
+      haplotypesTsv: string;
+      policyJson?: string | null;
+      referenceFasta?: string | null;
+      trfMaskFasta?: string | null;
+    }
+  | {
+      type: "project_resistance";
+      aaCallsTsv: string;
+      policyJson?: string | null;
     }
   | {
       type: "save_output";
@@ -237,6 +268,7 @@ export type PwaWorkerPayload =
       runName: string;
       ampliconInfo: string;
       referenceFasta: string;
+      trfMaskFasta?: string | null;
       densitiesCanonical: string | null;
       calibrationTsv: string;
       calibrationPinned: boolean;
@@ -249,6 +281,8 @@ export type PwaWorkerPayload =
       annotateOptionsJson: string | null;
       /** Snake_case `input_sources` JSON array, or `null` to omit it. */
       inputSourcesJson?: string | null;
+      /** Optional rich annotation metadata JSON (`RichProvArgs`), or `null` for v1 runs. */
+      richAnnotateJson?: string | null;
     };
 
 export type PwaWorkerRequest = PwaWorkerPayload & { id: number };
@@ -274,6 +308,12 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
   try {
     await ensureInit();
     const t0 = performance.now();
+
+    if (isQueryPayload(msg)) {
+      const fields = await handleQueryMessage(msg, queryCache, queryEngine);
+      self.postMessage({ id, ok: true, ...fields, wasmMemoryBytes: wasmBytes(), ms: performance.now() - t0 });
+      return;
+    }
 
     if (msg.type === "probe_fastq") {
       const probeBlob = isFetchPlan(msg.r1)
@@ -496,22 +536,68 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
       return;
     }
 
-    if (msg.type === "annotate") {
-      const out = annotate_clusters(
-        msg.clustersTsv,
+    if (msg.type === "annotate_rich") {
+      const out = annotate_rich_calls(
+        msg.callsTsv,
         msg.referenceFasta,
         msg.ampliconInfo,
-        null,
-        msg.optionsJson
+        msg.markersTsv ?? null,
+        msg.cdsTsv ?? null,
+        msg.optionsJson ?? null
       );
       try {
         self.postMessage({
           id,
           ok: true,
-          alleleDataTsv: out.allele_data,
-          alleleDataCollapsedTsv: out.allele_data_collapsed,
-          alignmentsFilename: out.alignments_filename,
-          alignmentsTsv: out.alignments,
+          haplotypesTsv: out.haplotypes_tsv,
+          allelesTsv: out.alleles_tsv,
+          tractsTsv: out.tracts_tsv,
+          aaCallsTsv: out.aa_calls_tsv,
+          aaHaplotypesTsv: out.aa_haplotypes_tsv,
+          aaVariantsTsv: out.aa_variants_tsv,
+          summaryJson: out.summary_json,
+          wasmMemoryBytes: wasmBytes(),
+          ms: performance.now() - t0,
+        });
+      } finally {
+        out.free();
+      }
+      return;
+    }
+
+    if (msg.type === "project_alleles") {
+      const out = project_alleles_tsv(
+        msg.allelesTsv,
+        msg.haplotypesTsv,
+        msg.policyJson ?? null,
+        msg.referenceFasta ?? null,
+        msg.trfMaskFasta ?? null
+      );
+      try {
+        self.postMessage({
+          id,
+          ok: true,
+          primaryTsv: out.primary_tsv,
+          uncollapsedTsv: out.uncollapsed_tsv,
+          reportJson: out.report_json,
+          wasmMemoryBytes: wasmBytes(),
+          ms: performance.now() - t0,
+        });
+      } finally {
+        out.free();
+      }
+      return;
+    }
+
+    if (msg.type === "project_resistance") {
+      const out = project_resistance_tsv(msg.aaCallsTsv, msg.policyJson ?? null);
+      try {
+        self.postMessage({
+          id,
+          ok: true,
+          primaryTsv: out.primary_tsv,
+          uncollapsedTsv: out.uncollapsed_tsv,
+          reportJson: out.report_json,
           wasmMemoryBytes: wasmBytes(),
           ms: performance.now() - t0,
         });
@@ -574,7 +660,7 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
         msg.runName,
         msg.ampliconInfo,
         msg.referenceFasta,
-        null,
+        msg.trfMaskFasta ?? null,
         msg.densitiesCanonical,
         msg.calibrationTsv,
         msg.calibrationPinned,
@@ -585,7 +671,8 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
         msg.contamOptionsJson,
         msg.annotateEnabled,
         msg.annotateOptionsJson,
-        msg.inputSourcesJson ?? null
+        msg.inputSourcesJson ?? null,
+        msg.richAnnotateJson ?? null
       );
       self.postMessage({
         id,

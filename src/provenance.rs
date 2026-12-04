@@ -17,6 +17,9 @@ use std::path::Path;
 /// 2: native preprocessing (`pass1=5`): demux params lose the cutadapt/filterAndTrim fields and
 /// gain `chemistry`, `primer_errors`, `rm_phix`; Pass-1 `max_ee` moves to its own `pass1` block.
 pub const PROVENANCE_SCHEMA_VERSION: u32 = 2;
+/// 2: expanded marker table (`crt` PPQ, `arps10:128`, `coronin`, `ubp1`, `aat1`), curated clinical
+/// catalog, and baseline-normalized `sensitive_effect` / `sensitive_mhap` columns on AA tables.
+pub const MARKERS_SCHEMA_VERSION: u32 = 2;
 pub const PARQUET_PROVENANCE_KEY: &str = "twain.provenance";
 
 const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -342,6 +345,24 @@ pub struct AnnotateProvenance {
     pub params: AnnotateParamsProvenance,
 }
 
+/// Rich canonical annotation provenance recorded when `annotate_rich` (native exact-period
+/// HP/STR variant typing + optional AA/CDS calling + MAD4HatTeR-like projection) ran instead of
+/// legacy v1 TRF/homopolymer N-masking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RichAnnotateProvenance {
+    pub input: String,
+    pub alignment_threshold: f64,
+    pub hp_min_run: usize,
+    pub str_min_copies_p2: usize,
+    pub str_min_copies: usize,
+    pub str_max_period: usize,
+    pub markers: Option<FileDigest>,
+    pub cds: Option<FileDigest>,
+    pub default_projection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers_schema_version: Option<u32>,
+}
+
 /// Unified end-to-end provenance record for in-memory / WASM plate runs (`twain-ts`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlateProvenance {
@@ -353,6 +374,9 @@ pub struct PlateProvenance {
     pub pass1: Pass1ParamsProvenance,
     pub call: CallParamsProvenance,
     pub annotate: Option<AnnotateParamsProvenance>,
+    /// Present when rich canonical annotation ran (omitted on v1 runs so v1 provenance stays byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_annotate: Option<RichAnnotateProvenance>,
     /// Where each sample's FASTQs came from (set only by the web app via WASM; the native CLI never
     /// sets it, so native and parity output stay byte-identical).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -591,5 +615,32 @@ mod tests {
         assert!(parse_input_sources_json(&ok.replace("\"mate\":1,", "\"mate\":1,\"extra\":0,")).is_err());
         assert!(parse_input_sources_json(&ok.replace("local", "ftp")).is_err());
         assert!(parse_input_sources_json(&ok.replace("\"mate\":1", "\"mate\":3")).is_err());
+    }
+
+    #[test]
+    fn rich_annotate_provenance_records_markers_schema_version_2_and_accepts_legacy_omission() {
+        assert_eq!(MARKERS_SCHEMA_VERSION, 2);
+        let legacy = r#"{
+            "input": "calls.tsv",
+            "alignment_threshold": 60.0,
+            "hp_min_run": 5,
+            "str_min_copies_p2": 4,
+            "str_min_copies": 3,
+            "str_max_period": 6,
+            "markers": null,
+            "cds": null,
+            "default_projection": "on_demand"
+        }"#;
+        let parsed_legacy: RichAnnotateProvenance = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.markers_schema_version, None);
+
+        let v2 = RichAnnotateProvenance {
+            markers_schema_version: Some(MARKERS_SCHEMA_VERSION),
+            ..parsed_legacy
+        };
+        let json = to_pretty_json(&v2).unwrap();
+        assert!(json.contains("\"markers_schema_version\": 2"));
+        let roundtrip: RichAnnotateProvenance = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.markers_schema_version, Some(2));
     }
 }

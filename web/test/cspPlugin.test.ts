@@ -25,4 +25,19 @@ describe("twainCspPlugin", () => {
   it("fails on invalid VITE_EXTRA_CONNECT_ORIGINS", () => {
     expect(() => twainCspPlugin({ extraConnectOrigins: "http://minio.local" })).toThrow(/VITE_EXTRA_CONNECT_ORIGINS/);
   });
+
+  it("adds VITE_ANALYTICS_URL origin to connect-src and rejects invalid URLs", () => {
+    const hook = twainCspPlugin({
+      analyticsUrl: "https://twain-usage.example.workers.dev/ingest",
+    }).transformIndexHtml;
+    if (!hook || typeof hook === "function" || !("handler" in hook)) throw new Error("expected an object hook");
+    const out = String(
+      (hook.handler as (h: string, c: IndexHtmlTransformContext) => unknown)(
+        html,
+        { path: "/index.html", filename: "index.html" } as IndexHtmlTransformContext,
+      ),
+    );
+    expect(out).toContain("https://twain-usage.example.workers.dev");
+    expect(() => twainCspPlugin({ analyticsUrl: "http://example.com" })).toThrow(/VITE_ANALYTICS_URL/);
+  });
 });

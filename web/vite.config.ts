@@ -88,7 +88,9 @@ function twainVersionPlugin(info: BuildInfo): Plugin {
 
 const buildInfo = resolveBuildInfo();
 
-export default defineConfig(({ mode }) => ({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, __dirname, "VITE_");
+  return {
   define: {
     __TWAIN_BUILD__: JSON.stringify(buildInfo),
   },
@@ -96,7 +98,8 @@ export default defineConfig(({ mode }) => ({
     react(),
     twainVersionPlugin(buildInfo),
     twainCspPlugin({
-      extraConnectOrigins: loadEnv(mode, __dirname, "VITE_").VITE_EXTRA_CONNECT_ORIGINS,
+      extraConnectOrigins: env.VITE_EXTRA_CONNECT_ORIGINS,
+      analyticsUrl: env.VITE_ANALYTICS_URL,
     }),
     VitePWA({
       registerType: "prompt",
@@ -144,4 +147,5 @@ export default defineConfig(({ mode }) => ({
     target: "es2022",
     sourcemap: false,
   },
-}));
+  };
+});

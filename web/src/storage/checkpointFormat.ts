@@ -24,6 +24,7 @@ import {
   type SampleMeta,
   type SampleRole,
 } from "../types";
+import { sanitizeSampleAttributes } from "../lib/sampleAttributes";
 import { normalizeDemuxSummary, normalizeFailedSamples, normalizeSampleSheetSources } from "./recordFormat";
 
 /** Thrown when a stored run checkpoint isn't one of the known shapes; it is listed as unreadable. */
@@ -259,7 +260,14 @@ function normalizeSampleMeta(raw: unknown): SampleMeta | null {
     ...pickStr(r, "plate", "well", "strain", "i7", "i5", "i7Id", "i5Id", "project", "sheetSampleId"),
     ...(isSampleRole(r.role) ? { role: r.role } : {}),
     ...(typeof r.density === "number" && Number.isFinite(r.density) ? { density: r.density } : {}),
+    ...attributesOf(r.attributes),
   };
+}
+
+/** The sample sheet's extra study columns, sanitized like a saved run's; omitted when none survive. */
+function attributesOf(raw: unknown): Pick<SampleMeta, "attributes"> {
+  const clean = sanitizeSampleAttributes(raw);
+  return clean ? { attributes: clean } : {};
 }
 
 function normalizeSampleMetaMap(raw: unknown): Record<string, SampleMeta> {

@@ -1,0 +1,23 @@
+{
+  "name": "twain-usage-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare Worker + D1 receiver for twain-web anonymous usage counts and totals",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "migrate:remote": "wrangler d1 migrations apply twain-usage --remote",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "summary": "wrangler d1 execute twain-usage --remote --command \"SELECT metric, SUM(total) AS total, SUM(n) AS n, ROUND(1.0 * SUM(total) / SUM(n), 2) AS avg FROM totals GROUP BY metric ORDER BY metric\"",
+    "counts": "wrangler d1 execute twain-usage --remote --command \"SELECT metric, value, SUM(n) AS n FROM counts GROUP BY metric, value ORDER BY metric, n DESC\"",
+    "countries": "wrangler d1 execute twain-usage --remote --command \"SELECT metric, value AS country, SUM(n) AS n FROM counts WHERE metric IN ('geo.visit_country', 'geo.run_country') GROUP BY metric, value ORDER BY metric, n DESC\""
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3",
+    "wrangler": "^4.10.0"
+  }
+}
