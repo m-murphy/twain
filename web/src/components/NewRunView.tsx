@@ -18,6 +18,7 @@ import { SampleSheetPanel } from "./SampleSheetPanel";
 import { detectWorkerHardware } from "../lib/workers";
 import { groupPairsByRun, splitRunName } from "../lib/runGroups";
 import { createLatestOnly } from "../lib/latestOnly";
+import { createSingleFlight } from "../lib/singleFlight";
 import {
   buildCustomPanelPayload,
   normalizeCustomAmpliconInfo,
@@ -236,7 +237,20 @@ export function NewRunView({
     triggerDownload(new Blob([tsv], { type: "text/tab-separated-values" }), `${runName || "run"}_sample_sheet.tsv`);
   };
 
-  const handleSubmit = async () => {
+  // Start is single-flight: a second click while the first is still queueing the runs is ignored.
+  const submitFlightRef = useRef(createSingleFlight());
+  const [submitting, setSubmitting] = useState(false);
+  const handleSubmit = () =>
+    submitFlightRef.current.run(async () => {
+      setSubmitting(true);
+      try {
+        await submitRuns();
+      } finally {
+        setSubmitting(false);
+      }
+    });
+
+  const submitRuns = async () => {
     setError(null);
     if (!match || match.pairs.length === 0) {
       setError("Select paired FASTQ files first.");
@@ -797,7 +811,7 @@ export function NewRunView({
         <button
           type="button"
           className="btn primary"
-          disabled={!match || uploadingPrior || buildingPrior || probing}
+          disabled={!match || uploadingPrior || buildingPrior || probing || submitting}
           onClick={() => void handleSubmit()}
         >
           {buildingPrior
