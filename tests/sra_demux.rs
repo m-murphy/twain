@@ -115,8 +115,10 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+type ParquetContent = (Vec<arrow_array::RecordBatch>, Option<Vec<(String, Option<String>)>>);
+
 /// Rows and key-value metadata of a Parquet file, with the provenance source normalised.
-fn parquet_content(path: &Path) -> (Vec<arrow_array::RecordBatch>, Option<Vec<(String, Option<String>)>>) {
+fn parquet_content(path: &Path) -> ParquetContent {
     let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap()).unwrap();
     let kv = b.metadata().file_metadata().key_value_metadata().map(|kv| {
         kv.iter().map(|e| (e.key.clone(), e.value.as_ref().map(|v| v.replace("\"sra_fused\"", "\"fastq_fused\"")))).collect()

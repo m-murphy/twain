@@ -27,7 +27,7 @@ const FOUR_NA: &[u8; 16] = b"NACMGRSVTWYHKDBN";
 /// A spot-descriptor field being read row by row.
 enum FieldCursor<T> {
     Static(Vec<T>),
-    PerRow(ColumnCursor),
+    PerRow(Box<ColumnCursor>),
 }
 
 impl<T> FieldCursor<T> {
@@ -44,7 +44,7 @@ impl<T> FieldCursor<T> {
     {
         Ok(match f {
             SpotField::Static(v) => FieldCursor::Static(v.clone()),
-            SpotField::PerRow(c) => FieldCursor::PerRow(ColumnCursor::new(c)?),
+            SpotField::PerRow(c) => FieldCursor::PerRow(Box::new(ColumnCursor::new(c)?)),
         })
     }
 }

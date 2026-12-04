@@ -110,7 +110,7 @@ impl ColumnCursor {
                 None => return Err(SraError::corrupt(name, "blob without a page map in a variable-length column")),
             },
         };
-        if framed.big_endian && self.elem_bits > 8 && self.elem_bits % 8 == 0 {
+        if framed.big_endian && self.elem_bits > 8 {
             return Err(SraError::UnsupportedCodec { column: name.to_string(), codec: "big-endian blob data".into() });
         }
         let unsupported = |codec: String| SraError::UnsupportedCodec { column: name.to_string(), codec };
