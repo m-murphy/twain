@@ -435,8 +435,12 @@ export function ResistanceTab(props: ResistanceTabProps) {
         </span>
         {resistance.scope === "run" && <span style={{ fontSize: 11 }}>Pinned to this run</span>}
       </div>
-      <span className="res-trust-seg summary" title={summarizeResistanceSettings(settings)}>
-        {summarizeResistanceSettings(settings)} <span className="fp">#{resistance.fingerprint}</span>
+      <span
+        className="res-trust-seg summary"
+        title={`${summarizeResistanceSettings(settings)} · #${resistance.fingerprint}`}
+      >
+        <span className="res-trust-summary-text">{summarizeResistanceSettings(settings)}</span>
+        <span className="fp">#{resistance.fingerprint}</span>
       </span>
       <span className="res-pop-anchor">
         <button

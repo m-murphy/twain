@@ -116,8 +116,9 @@ import {
 import {
   buildCustomPanelPayload,
   buildEmbeddedPanel,
-  normalizeCustomAmpliconInfo,
   resolvePresetPanel,
+  validateCustomAmpliconInfo,
+  validateCustomReferenceFasta,
   type MergedPanelPayload,
 } from "./panels/catalog";
 import {
@@ -391,6 +392,8 @@ export function App() {
   const [pausing, setPausing] = useState(false);
   /** The checkpointed job executing here (Cancel asks the controller how many samples finished). */
   const currentJobRef = useRef<{ runId: string; runName: string; kind: QueuedRun["kind"] } | null>(null);
+  /** Job claimed by `controller.next()` before its checkpoint transitions to `"active"`; filtered from `queue`. */
+  const claimedRunIdRef = useRef<string | null>(null);
   /**
    * Startup found startable queued runs: the route it landed on (as JSON), so the Running view opens
    * only once this tab actually takes a job (another tab may own the queue) and the user hasn't moved.
@@ -496,6 +499,18 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Close the mobile slide-over drawer when resizing back to desktop so desktop Collapse stays active.
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 761px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setSidebarOpen(false);
+    };
+    if (mq.matches) setSidebarOpen(false);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
   const refreshStorage = useCallback(
     async (explicitRuns?: RunRecord[], explicitPriors?: PriorDbRecord[]) => {
       const rList = explicitRuns ?? runsRef.current;
@@ -515,7 +530,8 @@ export function App() {
     try {
       const [listed, queued] = await Promise.all([controller.list(), controller.queue()]);
       setCheckpoints(listed);
-      setQueue(queued);
+      const claimed = claimedRunIdRef.current;
+      setQueue(claimed ? queued.filter((e) => e.runId !== claimed) : queued);
       setQueueHeld(controller.queueHeld());
     } catch {
       // IndexedDB unavailable; nothing to show
@@ -796,6 +812,13 @@ export function App() {
     navigateRoute(defaultRoute(runs), "replace");
   }, [checkpointsReady, checkpoints, route, runs, navigateRoute]);
 
+  // The open run went away (deleted or in-session hash edit/back into a missing run ID).
+  useEffect(() => {
+    if (!initialRouteResolved || route.kind !== "run") return;
+    if (runs.some((r) => r.id === route.runId)) return;
+    navigateRoute(defaultRoute(runs), "replace");
+  }, [initialRouteResolved, route, runs, navigateRoute]);
+
   // A run held by another tab: recheck on focus, on visibility and every 15 s, so it's offered for
   // recovery soon after that tab closes. Never auto-resumed.
   useRecheckWhile(
@@ -829,7 +852,10 @@ export function App() {
 
   /** Runs one job the controller took from the queue, wired to the progress view and notices. */
   const runQueuedJob = useCallback(async (job: QueuedRun) => {
-    void refreshCheckpoints();
+    // Drop the claimed job from the visible queue immediately (and keep it filtered across any
+    // concurrent `refreshCheckpoints`) until `job.run()` transitions its checkpoint to `"active"`.
+    claimedRunIdRef.current = job.runId;
+    setQueue((prev) => prev.filter((e) => e.runId !== job.runId));
     const ac = new AbortController();
     abortRef.current = ac;
     const stop = new AbortController();
@@ -905,11 +931,16 @@ export function App() {
       setRuns(nextRuns);
       await refreshStorage(nextRuns);
       notify(message);
-      if (routeRef.current.kind === "running" && queueLenRef.current === 0) {
-        commitNav(
-          { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
-          "replace"
-        );
+      if (routeRef.current.kind === "running") {
+        const remainingStartable = controller.queueHeld()
+          ? 0
+          : (await controller.queue().catch(() => [])).filter((e) => !e.needsInput && e.runId !== job.runId).length;
+        if (remainingStartable === 0) {
+          commitNav(
+            { route: { kind: "run", runId: record.id }, runView: { ...DEFAULT_RUN_VIEW, tab: "processing" } },
+            "replace"
+          );
+        }
       }
     };
     const completeMessage = (record: RunRecord) => {
@@ -923,6 +954,10 @@ export function App() {
       const outcome = await job.run({
         signal: ac.signal,
         stopSignal: stop.signal,
+        onStart: () => {
+          if (claimedRunIdRef.current === job.runId) claimedRunIdRef.current = null;
+          void refreshCheckpoints();
+        },
         onProgress: (p) => setActiveRun(p),
         onPause,
         onWaiting: (w) => setWaitingRun(w ? { runName: job.runName } : null),
@@ -1003,8 +1038,24 @@ export function App() {
         }
       } else {
         notify(err instanceof Error ? `${job.runName}: ${err.message}` : `${job.runName} failed`);
+        if (checkpointed && routeRef.current.kind === "running") {
+          const [listed, queued] = await Promise.all([
+            controller.list().catch(() => checkpointsRef.current),
+            controller.queue().catch(() => []),
+          ]);
+          setCheckpoints(listed);
+          setQueue(queued);
+          setQueueHeld(controller.queueHeld());
+          const remainingStartable = controller.queueHeld()
+            ? 0
+            : queued.filter((e) => !e.needsInput && e.runId !== job.runId).length;
+          if (remainingStartable === 0 && listed.some((c) => c.runId === job.runId)) {
+            navigateRoute({ kind: "checkpoint", runId: job.runId }, "replace");
+          }
+        }
       }
     } finally {
+      if (claimedRunIdRef.current === job.runId) claimedRunIdRef.current = null;
       if (checkpointed) cancelChoicesRef.current.delete(job.runId);
       currentJobRef.current = null;
       setCancelPrompt(null);
@@ -1087,10 +1138,10 @@ export function App() {
   const heldCount = queueHeld ? queue.filter((e) => !e.needsInput).length : 0;
   // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
   useEffect(() => {
-    if (route.kind === "running" && !activeRun && startableCount === 0 && !runningRef.current) {
+    if (route.kind === "running" && !activeRun && !waitingRun && !drainBusy && startableCount === 0 && !runningRef.current) {
       navigateRoute(defaultRoute(runs), "replace");
     }
-  }, [route.kind, activeRun, startableCount, runs, navigateRoute]);
+  }, [route.kind, activeRun, waitingRun, drainBusy, startableCount, runs, navigateRoute]);
 
   const queuedSummaries: QueuedRunSummary[] = useMemo(
     () =>
@@ -1239,7 +1290,8 @@ export function App() {
   const handleSaveCustomPanel = useCallback(
     async (name: string, ampliconInfo: string, referenceFasta: string): Promise<CustomPanelRecord> => {
       try {
-        const norm = normalizeCustomAmpliconInfo(ampliconInfo, name);
+        const norm = validateCustomAmpliconInfo(ampliconInfo, name);
+        validateCustomReferenceFasta(referenceFasta, Object.keys(norm.locusToPool));
         const record: CustomPanelRecord = {
           id: `custom:${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           name,

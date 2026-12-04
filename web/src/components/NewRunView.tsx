@@ -16,15 +16,17 @@ import {
 } from "../lib/sampleSheetMerge";
 import { listSampleSheetProducers } from "../sampleSheet/registry";
 import { SampleSheetPanel } from "./SampleSheetPanel";
+import { NumericInput } from "./NumericInput";
 import { detectWorkerHardware } from "../lib/workers";
 import { groupPairsByRun, needsHeaderProbe, splitRunName } from "../lib/runGroups";
 import { createLatestOnly } from "../lib/latestOnly";
 import { createSingleFlight } from "../lib/singleFlight";
 import {
   buildCustomPanelPayload,
-  normalizeCustomAmpliconInfo,
   PANEL_PRESETS,
   resolvePresetPanel,
+  validateCustomAmpliconInfo,
+  validateCustomReferenceFasta,
   type MergedPanelPayload,
 } from "../panels/catalog";
 import {
@@ -288,7 +290,8 @@ export function NewRunView({
           return;
         }
         const [ampText, fastaText] = await Promise.all([customAmpFile.text(), customFastaFile.text()]);
-        normalizeCustomAmpliconInfo(ampText, customPanelName.trim() || "Custom Panel");
+        const norm = validateCustomAmpliconInfo(ampText, customPanelName.trim() || "Custom Panel");
+        validateCustomReferenceFasta(fastaText, Object.keys(norm.locusToPool));
         const saved = await onSaveCustomPanel(customPanelName.trim() || "Custom Panel", ampText, fastaText);
         panelPayload = buildCustomPanelPayload(saved);
       } else if (panelChoice.startsWith("custom:")) {
@@ -727,47 +730,48 @@ export function NewRunView({
             <div className="form-grid-2">
               <div className="field">
                 <label>log10p threshold</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
                   step="0.5"
                   value={options.log10p}
-                  onChange={(e) => setOptions({ ...options, log10p: Number(e.target.value) || 5.0 })}
+                  emptyFallback={DEFAULT_RUN_OPTIONS.log10p}
+                  onChange={(log10p) => setOptions((prev) => ({ ...prev, log10p }))}
                 />
               </div>
               <div className="field">
                 <label>Prior weight (db_weight)</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
                   step="0.1"
                   value={options.dbWeight}
-                  onChange={(e) => setOptions({ ...options, dbWeight: Number(e.target.value) || 1.0 })}
+                  emptyFallback={DEFAULT_RUN_OPTIONS.dbWeight}
+                  onChange={(dbWeight) => setOptions((prev) => ({ ...prev, dbWeight }))}
                 />
               </div>
               <div className="field">
                 <label>
                   Web Workers <span className="hint">{hwHint}</span>
                 </label>
-                <input
-                  type="number"
+                <NumericInput
                   min={1}
                   max={hwInfo.maxAllowed}
+                  integer
                   value={effectiveWorkers}
-                  onChange={(e) => {
+                  emptyFallback={effectiveWorkers}
+                  onChange={(workers) => {
                     setWorkersManual(true);
-                    setOptions({
-                      ...options,
-                      workers: Math.max(1, Math.min(hwInfo.maxAllowed, Number(e.target.value) || 1)),
-                    });
+                    setOptions((prev) => ({ ...prev, workers }));
                   }}
                 />
               </div>
               <div className="field">
                 <label>Jackpot kappa</label>
-                <input
-                  type="number"
+                <NumericInput
+                  min={0}
                   step="0.01"
                   value={options.kappa}
-                  onChange={(e) => setOptions({ ...options, kappa: Number(e.target.value) || 0.03 })}
+                  emptyFallback={DEFAULT_RUN_OPTIONS.kappa}
+                  onChange={(kappa) => setOptions((prev) => ({ ...prev, kappa }))}
                 />
               </div>
             </div>

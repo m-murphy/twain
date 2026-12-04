@@ -33,7 +33,7 @@ import type { ResistanceViewProps } from "./types";
 export const MATRIX_ROW_HEIGHT = 24;
 const CELL_WIDTH = 26;
 const SAMPLE_COL = 148;
-const QC_COL = 64;
+const QC_COL = 76;
 const GROUP_COL = 96;
 const ROW_VIRTUALIZE_AT = 200;
 const COL_VIRTUALIZE_AT = 60;
@@ -436,7 +436,7 @@ export function MatrixView(props: ResistanceViewProps) {
             <div className="res-matrix-line res-matrix-codons">
               <span className="res-matrix-corner" style={{ width: leftWidth }}>
                 <span style={{ width: SAMPLE_COL }}>Sample</span>
-                <span style={{ width: QC_COL }}>QC</span>
+                <span style={{ width: QC_COL, padding: "0 5px 4px" }}>QC</span>
                 {groupBy && <span style={{ width: GROUP_COL }}>{groupFieldLabel(groupBy)}</span>}
               </span>
               {padLeft > 0 && <span style={{ width: padLeft, flexShrink: 0 }} />}

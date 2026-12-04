@@ -829,7 +829,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
                 demuxDone,
                 pairs.length,
                 snap.percent,
-                `Streaming & merging (${demuxDone} / ${pairs.length} done · ${demuxWorkers} workers)`,
+                `Streaming & merging (${demuxDone} / ${pairs.length} done · ${demuxWorkers} ${demuxWorkers === 1 ? "worker" : "workers"})`,
                 snap.etaSeconds,
                 snap.demuxRateMBps
               );
@@ -863,7 +863,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
             demuxDone,
             pairs.length,
             snap.percent,
-            `Streaming & merging (${demuxDone} / ${pairs.length} done · ${demuxWorkers} workers)`,
+            `Streaming & merging (${demuxDone} / ${pairs.length} done · ${demuxWorkers} ${demuxWorkers === 1 ? "worker" : "workers"})`,
             snap.etaSeconds,
             snap.demuxRateMBps,
             demuxDone === pairs.length

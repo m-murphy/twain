@@ -1584,4 +1584,29 @@ describe("the persisted queue, when a job fails before it starts", () => {
     expect((await tab.controller.list()).map((c) => c.state)).toEqual(["paused"]);
     expect(await stored(store, "run_bad")).toMatchObject({ lastError: "panel catalog unavailable" });
   });
+
+  it("fires onStart after marking a queued job active, so queue() drops it immediately", async () => {
+    const store = createMemoryCheckpointStore();
+    const registry = memoryLockRegistry();
+    const tab = tabOver(store, registry.tab());
+    await tab.controller.submit([job("run_active_q")]);
+    expect((await tab.controller.queue()).map((e) => e.runId)).toEqual(["run_active_q"]);
+
+    const next = await tab.controller.next();
+    let queueCheck: Promise<string[]> | null = null;
+    let done!: ReturnType<NonNullable<typeof next>["run"]>;
+    const started = new Promise<void>((resolve) => {
+      done = next!.run({
+        onProgress: () => {},
+        onStart: () => {
+          queueCheck = tab.controller.queue().then((entries) => entries.map((e) => e.runId));
+          resolve();
+        },
+      });
+    });
+    await started;
+    expect(await queueCheck!).toEqual([]);
+    await tab.runner.calls[0]!.finish();
+    await done;
+  });
 });

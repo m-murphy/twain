@@ -291,7 +291,7 @@ code {
     width: 260px;
     align-items: stretch;
   }
-  .sidebar-collapse-btn {
+  .sidebar .sidebar-collapse-btn {
     display: none;
   }
   .sidebar.open {
@@ -301,7 +301,8 @@ code {
     overflow-y: auto;
     display: block;
   }
-  .main-inner[data-fill="true"] {
+  .main-inner[data-fill="true"],
+  .run-workspace.fill {
     height: auto;
   }
   .main-inner {
@@ -2332,6 +2333,8 @@ tr:focus-within .row-copy-btn,
 /* Source Switcher & BaseSpace Importer */
 .source-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-self: flex-start;
   background: var(--bg-sub);
   border: 1px solid var(--bd);
@@ -2351,7 +2354,11 @@ tr:focus-within .row-copy-btn,
   padding: 5px 12px;
   border-radius: calc(var(--r-md) - 3px);
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
+}
+.source-tab svg {
+  flex-shrink: 0;
 }
 .source-tab:hover {
   color: var(--fg);
@@ -4200,11 +4207,18 @@ button.res-trust-seg:hover {
 .res-trust-seg.summary {
   font-family: var(--f-mono);
   font-size: 11px;
+  max-width: 340px;
+  min-width: 0;
+}
+.res-trust-summary-text {
+  display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 340px;
+  white-space: nowrap;
 }
 .res-trust-seg .fp {
+  flex-shrink: 0;
   font-family: var(--f-mono);
   font-size: 10.5px;
   color: var(--fg-3);
@@ -4756,11 +4770,13 @@ button.geno-cell {
   user-select: none;
 }
 .res-matrix-qc .pill {
+  display: block;
   font-size: 10px;
   padding: 0 6px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .res-matrix-group {
   padding: 0 6px;
@@ -4773,6 +4789,7 @@ button.geno-cell {
   box-shadow: inset -1px 0 0 var(--bd);
 }
 .res-matrix-qc {
+  padding: 0 5px;
   box-shadow: inset -1px 0 0 var(--bd);
 }
 .res-matrix-row:hover .res-matrix-sample,
@@ -5132,6 +5149,16 @@ button.geno-cell {
 @media (max-width: 900px) {
   .res-trust-seg.summary {
     max-width: 100%;
+  }
+}
+@media (max-width: 760px) {
+  .res-matrix-wrap {
+    flex: none;
+    min-height: 260px;
+  }
+  .res-matrix {
+    min-height: 220px;
+    max-height: 70dvh;
   }
 }
 .th-btn {

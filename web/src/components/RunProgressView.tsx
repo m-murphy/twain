@@ -138,6 +138,18 @@ function tileGlyph(
   return { text: "", lightText: false };
 }
 
+export function selectVisibleWorkerLanes<T extends { phase: string }>(
+  workers: readonly T[],
+  activeWorkers: number
+): T[] {
+  if (activeWorkers <= 0 || activeWorkers >= workers.length) return [...workers];
+  const busy = workers.filter((w) => w.phase !== "idle");
+  const idle = workers.filter((w) => w.phase === "idle");
+  const chosen = new Set([...busy, ...idle].slice(0, Math.max(activeWorkers, busy.length)));
+  // Preserve original worker lane order so rows never jump around as lanes go idle/busy.
+  return workers.filter((w) => chosen.has(w));
+}
+
 export function RunProgressView({
   progress,
   queuedRuns,
@@ -638,16 +650,29 @@ export function RunProgressView({
           })}
         </div>
       </div>
-    ) : (
+    ) : (() => {
+      const pooledCount = telemetry.workers.length;
+      const cappedWorkers = progress.activeWorkers > 0 && progress.activeWorkers < pooledCount;
+      const visibleWorkers = selectVisibleWorkerLanes(telemetry.workers, progress.activeWorkers);
+      return (
       <div className="card">
         <div className="card-head">
           <span className="card-title">Active Worker Lanes</span>
-          <span className="mono" style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
+          <span
+            className="mono"
+            style={{ fontSize: 11.5, color: "var(--fg-2)" }}
+            title={
+              cappedWorkers
+                ? `Download concurrency is capped to ${progress.activeWorkers} during streaming; all ${pooledCount} pooled threads run during calling.`
+                : undefined
+            }
+          >
             {progress.activeWorkers} {progress.activeWorkers === 1 ? "thread" : "threads"}
+            {cappedWorkers ? ` (${pooledCount} pooled)` : ""}
           </span>
         </div>
         <div className="live-worker-list">
-          {telemetry.workers.map((w) => {
+          {visibleWorkers.map((w) => {
             const pct = Math.round(w.progress * 100);
             const fullLabel = w.sample
               ? w.well
@@ -681,7 +706,8 @@ export function RunProgressView({
           })}
         </div>
       </div>
-    );
+      );
+    })();
 
   const yieldCard = (
     <div className="card">

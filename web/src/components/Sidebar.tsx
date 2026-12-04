@@ -59,12 +59,14 @@ export function Sidebar({
   onToggleCollapse,
   onOpenPrivacy,
 }: SidebarProps) {
+  // Never render the desktop icon-only rail inside an open mobile slide-over drawer.
+  const rail = collapsed && !open;
   return (
-    <aside className={`sidebar ${open ? "open" : ""} ${collapsed ? "collapsed" : ""}`}>
+    <aside className={`sidebar ${open ? "open" : ""} ${rail ? "collapsed" : ""}`}>
       <div className="brand">
         <div className="brand-left">
           <img src="/favicon.svg" alt="twain" width={24} height={24} />
-          {!collapsed && (
+          {!rail && (
             <div>
               <div className="brand-name">twain</div>
               <div className="brand-host">twain.eppi.center</div>
@@ -76,10 +78,10 @@ export function Sidebar({
           className="btn ghost sm sidebar-collapse-btn"
           style={{ padding: 4 }}
           onClick={onToggleCollapse}
-          title={collapsed ? "Expand sidebar (⌘\\)" : "Collapse sidebar (⌘\\)"}
-          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          title={rail ? "Expand sidebar (⌘\\)" : "Collapse sidebar (⌘\\)"}
+          aria-label={rail ? "Expand sidebar" : "Collapse sidebar"}
         >
-          {collapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
+          {rail ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
         </button>
       </div>
 
@@ -89,7 +91,7 @@ export function Sidebar({
         onClick={() => onNavigate({ kind: "new-run" })}
       >
         <Plus size={15} />
-        {!collapsed && <span>New Run</span>}
+        {!rail && <span>New Run</span>}
       </button>
 
       {(() => {
@@ -97,7 +99,7 @@ export function Sidebar({
         if (shown.length === 0) return null;
         return (
           <div className="nav-section">
-            {!collapsed && (
+            {!rail && (
               <div className="nav-section-title">
                 <span>Paused &amp; interrupted</span>
                 <span>{shown.length}</span>
@@ -117,9 +119,9 @@ export function Sidebar({
                 >
                   <span className="nav-item-main">
                     <span className={`status-dot ${dot}`} />
-                    {!collapsed && <span className="nav-title">{name}</span>}
+                    {!rail && <span className="nav-title">{name}</span>}
                   </span>
-                  {!collapsed && (
+                  {!rail && (
                     <span className="nav-meta">
                       {chip}
                       {progress ? ` · ${progress}` : ""}
@@ -133,7 +135,7 @@ export function Sidebar({
       })()}
 
       <div className="nav-section">
-        {!collapsed && (
+        {!rail && (
           <div className="nav-section-title">
             <span>Runs</span>
             {runs.length > 0 && <span>{runs.length}</span>}
@@ -148,13 +150,13 @@ export function Sidebar({
           >
             <span className="nav-item-main">
               <span className="status-dot running" />
-              {!collapsed && <span className="nav-title">{activeRun.runName}</span>}
+              {!rail && <span className="nav-title">{activeRun.runName}</span>}
             </span>
-            {!collapsed && <span className="nav-meta">{activeRun.percent}%</span>}
+            {!rail && <span className="nav-meta">{activeRun.percent}%</span>}
           </button>
         )}
 
-        {!collapsed &&
+        {!rail &&
           queuedRuns.map((q) => (
             <div
               key={q.queueId}
@@ -189,7 +191,7 @@ export function Sidebar({
             </div>
           ))}
 
-        {!collapsed && runs.length === 0 && !activeRun && queuedRuns.length === 0 && (
+        {!rail && runs.length === 0 && !activeRun && queuedRuns.length === 0 && (
           <div style={{ padding: "8px 9px", fontSize: 12, color: "var(--fg-3)" }}>
             No saved runs yet
           </div>
@@ -210,7 +212,7 @@ export function Sidebar({
             >
               <span className="nav-item-main">
                 <span className={`status-dot ${r.qc.verdict}`} />
-                {!collapsed && (
+                {!rail && (
                   <span className="nav-title">
                     {r.name}
                     {timeTag && (
@@ -221,7 +223,7 @@ export function Sidebar({
                   </span>
                 )}
               </span>
-              {!collapsed && <span className="nav-meta">{r.sampleNames.length}</span>}
+              {!rail && <span className="nav-meta">{r.sampleNames.length}</span>}
             </button>
           );
         })}
@@ -239,13 +241,13 @@ export function Sidebar({
         >
           <span className="nav-item-main">
             <Database size={14} />
-            {!collapsed && <span className="nav-title">Panels &amp; Priors</span>}
+            {!rail && <span className="nav-title">Panels &amp; Priors</span>}
           </span>
-          {!collapsed && updateAvailable && <span className="status-dot running" title="Update available" />}
+          {!rail && updateAvailable && <span className="status-dot running" title="Update available" />}
         </button>
 
         <div className="sidebar-meta-row">
-          {!collapsed && (
+          {!rail && (
             <button
               type="button"
               className="btn ghost sm"

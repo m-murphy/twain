@@ -98,6 +98,8 @@ export interface SubmittedRecall {
 export type RunHooks = Pick<ExecuteNewRunArgs, "signal" | "stopSignal" | "onProgress" | "onPause" | "resolvers"> & {
   /** A resume is waiting for something outside the app (`"network"`), or no longer (`null`). */
   onWaiting?: (waiting: "network" | null) => void;
+  /** Fires right after the run's checkpoint transitions to `"active"` under its lease. */
+  onStart?: () => void;
 };
 
 /**
@@ -551,7 +553,8 @@ export function createRunController(deps: RunControllerDeps): RunController {
   const runLeased = async (job: NewRunJob, hooks: RunHooks): Promise<NewRunOutcome> => {
     const entry = await store.get(job.runId);
     if (entry?.ok && entry.checkpoint.status !== "active") await store.setStatus(job.runId, "active");
-    const { onWaiting: _onWaiting, ...runHooks } = hooks;
+    const { onWaiting: _onWaiting, onStart, ...runHooks } = hooks;
+    onStart?.();
     const outcome = await runWithCheckpoint(job.runId, {
       ...runHooks,
       runId: job.runId,
@@ -569,7 +572,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
 
   const resumeRun = async (
     runId: string,
-    { onWaiting, ...hooks }: RunHooks,
+    { onWaiting, onStart, ...hooks }: RunHooks,
     bindings: ResumeBindings = {}
   ): Promise<ResumeOutcome> => {
     const { state, cp: leased, lease } = await leaseStopped(runId);
@@ -614,6 +617,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       // A queued run that never started has no progress to carry (and no "Resumed" chip).
       const fresh = isFresh(leased);
       if (cp.status !== "active") await store.setStatus(runId, "active");
+      onStart?.();
       const pairs: ResumablePair[] = cp.pairs.map((p) => {
         const live = bindings.inputs?.get(p.sample);
         return live && plan.remaining.includes(p.sample) ? { ...p, r1: live.r1, r2: live.r2 } : p;
@@ -639,7 +643,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
 
   const callCompletedRun = async (
     runId: string,
-    hooks: Omit<RunHooks, "stopSignal" | "onWaiting">
+    { onStart, ...hooks }: Omit<RunHooks, "stopSignal" | "onWaiting">
   ): Promise<CallCompletedOutcome> => {
     const { cp, lease } = await leaseStopped(runId);
     try {
@@ -650,6 +654,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       const { panel, prior } = await deps.resolveRun(cp);
       await cleanTempFastqs(await classify(), runId);
       if (cp.status !== "active") await store.setStatus(runId, "active");
+      onStart?.();
       const outcome = await runWithCheckpoint(runId, {
         ...hooks,
         runId,
@@ -679,6 +684,7 @@ export function createRunController(deps: RunControllerDeps): RunController {
       if (!entry?.ok || entry.checkpoint.job !== "recall") return { status: "skipped", reason: "gone" };
       if (!deps.runRecall) throw new Error("Re-calls can't run here.");
       await store.setStatus(runId, "active");
+      hooks.onStart?.();
       try {
         const record = await deps.runRecall(entry.checkpoint, { signal: hooks.signal, onProgress: hooks.onProgress });
         return { status: "completed", record };

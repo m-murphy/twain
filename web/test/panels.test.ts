@@ -11,7 +11,14 @@ import {
   project_resistance_bundle_wasm,
   project_resistance_tsv,
 } from "../../ts/wasm/twain_wasm.js";
-import { buildEmbeddedPanel, normalizeCustomAmpliconInfo, resolvePresetPanel } from "../src/panels/catalog";
+import {
+  buildCustomPanelPayload,
+  buildEmbeddedPanel,
+  normalizeCustomAmpliconInfo,
+  resolvePresetPanel,
+  validateCustomAmpliconInfo,
+  validateCustomReferenceFasta,
+} from "../src/panels/catalog";
 
 function parseFastaIds(fasta: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -428,5 +435,71 @@ describe("embedded panel catalog", () => {
     expect(norm.targetCount).toBe(2);
     expect(norm.locusToPool).toEqual({ LOC1: "my_pool", LOC2: "my_pool" });
     expect(norm.tsv).toContain("LOC1\tACGT\tTGCA\tmy_pool");
+  });
+
+  it("rejects malformed custom amplicon_info.tsv and non-FASTA reference files at save time", () => {
+    expect(() => validateCustomAmpliconInfo("foo\tbar\nbaz\tqux\n", "bad")).toThrow(/target_name/);
+    expect(() => validateCustomAmpliconInfo("target_name\trev_primer\nLOC1\tTGCA\n", "bad")).toThrow(/fwd_primer/);
+    expect(() => validateCustomAmpliconInfo("target_name\tfwd_primer\nLOC1\tACGT\n", "bad")).toThrow(/rev_primer/);
+    expect(() => validateCustomAmpliconInfo("target_name\tfwd_primer\trev_primer\nLOC1\t1234!\tTGCA\n", "bad")).toThrow(
+      /invalid characters/
+    );
+    expect(() => validateCustomAmpliconInfo("target_name\tfwd_primer\trev_primer\nLOC1\tNNNN\tTGCA\n", "bad")).toThrow(
+      /all N/
+    );
+    // Inosine normalizes to N in Rust (panel.rs:361), so `nNi` is all-N and must be rejected.
+    expect(() => validateCustomAmpliconInfo("target_name\tfwd_primer\trev_primer\nLOC1\tnNi\tTGCA\n", "bad")).toThrow(
+      /all N/
+    );
+    expect(() =>
+      validateCustomAmpliconInfo("target_name\tfwd_primer\trev_primer\tinsert_start\nLOC1\tACGT\tTGCA\t10\n", "bad")
+    ).toThrow(/insert_end/);
+    // Discordant coordinates across rows for the same target.
+    expect(() =>
+      validateCustomAmpliconInfo(
+        "target_name\tfwd_primer\trev_primer\tinsert_start\tinsert_end\nLOC1\tACGT\tTGCA\t10\t200\nLOC1\tACGA\tTGCA\t12\t200\n",
+        "bad"
+      )
+    ).toThrow(/disagree on insert coordinates/);
+    // Same primer pair listed for two different targets.
+    expect(() =>
+      validateCustomAmpliconInfo(
+        "target_name\tfwd_primer\trev_primer\nLOC1\tACGT\tTGCA\nLOC2\tACGT\tTGCA\n",
+        "bad"
+      )
+    ).toThrow(/listed for both/);
+
+    expect(() => validateCustomReferenceFasta("NOT A FASTA FILE\n12345!!!", ["LOC1"])).toThrow(/FASTA format/);
+    expect(() => validateCustomReferenceFasta(">LOC1\n12345!!!\n", ["LOC1"])).toThrow(/invalid characters/);
+    expect(() => validateCustomReferenceFasta(">LOC1\n\n", ["LOC1"])).toThrow(/empty sequence/);
+    expect(() => validateCustomReferenceFasta(">OTHER\nACGTACGT\n", ["LOC1"])).toThrow(/no sequences matching/);
+    // Lowercase / soft-masked FASTA is accepted.
+    expect(() => validateCustomReferenceFasta(">LOC1\nacgtACGTnn\n", ["LOC1"])).not.toThrow();
+  });
+
+  it("accepts space-delimited custom panels, preserves multi-primer variant rows, and keeps legacy panels loadable", () => {
+    const spaceDelim =
+      "target_name  fwd_primer  rev_primer  \n" +
+      "LOC1  ACGT  TGCA\n" +
+      "LOC1  ACGA  TGCA\n" +
+      "LOC2  AAAA  TTTT\n";
+    const validated = validateCustomAmpliconInfo(spaceDelim, "my_pool");
+    expect(validated.targetCount).toBe(2);
+    const dataRows = validated.tsv.trim().split("\n").slice(1);
+    expect(dataRows).toHaveLength(3);
+    expect(dataRows[0]).toContain("ACGT");
+    expect(dataRows[1]).toContain("ACGA");
+
+    // Legacy custom panels stored before strict save validation (e.g. `amplicon` column) still load.
+    const legacy = buildCustomPanelPayload({
+      id: "custom:legacy_1",
+      name: "Legacy Panel",
+      targetCount: 1,
+      ampliconInfo: "amplicon\tfwd_primer\trev_primer\nLOC1\tACGT\tTGCA\n",
+      referenceFasta: ">LOC1\nACGTACGT\n",
+      createdAt: 0,
+    });
+    expect(legacy.targetCount).toBe(1);
+    expect(legacy.locusToPool).toEqual({ LOC1: "Legacy Panel" });
   });
 });

@@ -7,6 +7,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Save, Star, Trash2 } from "lucide-react";
+import { NullableNumericInput, NumericInput } from "./NumericInput";
 import { KNOWN_CALLER_FLAGS } from "../lib/exportProfiles";
 import {
   BUILTIN_RESISTANCE_PROFILES,
@@ -126,7 +127,49 @@ const HELP: Record<HelpKey, string> = {
   categories: "Marker categories shown and exported. csp epitopes are vaccine antigens; mdr2 scan codons and unvalidated k13 filler are background.",
 };
 
+export function pinnedProfileDeleteNote(pinnedCount: number): string {
+  return pinnedCount > 0 ? ` ${pinnedCount} pinned run${pinnedCount === 1 ? " keeps" : "s keep"} a snapshot.` : "";
+}
+
 function NumField({
+  label,
+  value,
+  unit,
+  min,
+  max,
+  step = 1,
+  help,
+  onHover,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  unit?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  help: HelpKey;
+  onHover: (k: HelpKey | null) => void;
+  onChange: (n: number) => void;
+}) {
+  return (
+    <label className="qc-num-field" onMouseEnter={() => onHover(help)} onFocus={() => onHover(help)}>
+      <span className="qc-num-label">{label}</span>
+      <div className="qc-num-input-wrap">
+        <NumericInput
+          value={value}
+          min={min}
+          max={max}
+          step={step}
+          onChange={onChange}
+        />
+        {unit && <span className="qc-unit">{unit}</span>}
+      </div>
+    </label>
+  );
+}
+
+function OptionalNumField({
   label,
   value,
   unit,
@@ -151,17 +194,12 @@ function NumField({
     <label className="qc-num-field" onMouseEnter={() => onHover(help)} onFocus={() => onHover(help)}>
       <span className="qc-num-label">{label}</span>
       <div className="qc-num-input-wrap">
-        <input
-          type="number"
-          value={value ?? ""}
+        <NullableNumericInput
+          value={value}
           min={min}
           max={max}
           step={step}
-          onChange={(e) => {
-            if (e.target.value === "") return onChange(null);
-            const v = Number(e.target.value);
-            if (Number.isFinite(v)) onChange(v);
-          }}
+          onChange={onChange}
         />
         {unit && <span className="qc-unit">{unit}</span>}
       </div>
@@ -228,7 +266,7 @@ export function ResistanceProfilePopover({
   const handleDelete = () => {
     setMenuOpen(false);
     const pinned = runsPinnedToProfile(store, profile.id).length;
-    const note = pinned > 0 ? ` ${pinned} pinned run${pinned === 1 ? "" : "s"} keep a snapshot.` : "";
+    const note = pinnedProfileDeleteNote(pinned);
     if (window.confirm(`Delete resistance profile "${profile.name}"?${note}`)) actions.remove(profile.id);
   };
 
@@ -410,7 +448,7 @@ export function ResistanceProfilePopover({
         <div className="qc-thresh-group">
           <div className="qc-thresh-group-title">Read support</div>
           <div className="qc-thresh-grid">
-            <NumField label="Min AA reads ≥" value={s.minReads} min={0} help="minReads" onHover={setHovered} onChange={(n) => change({ minReads: n ?? 0 })} />
+            <NumField label="Min AA reads ≥" value={s.minReads} min={0} help="minReads" onHover={setHovered} onChange={(minReads) => change({ minReads })} />
             <NumField
               label="Min share ≥"
               value={s.minSharePct}
@@ -420,7 +458,7 @@ export function ResistanceProfilePopover({
               step={0.1}
               help="minSharePct"
               onHover={setHovered}
-              onChange={(n) => change({ minSharePct: n ?? 0 })}
+              onChange={(minSharePct) => change({ minSharePct })}
             />
             <NumField
               label="Codon reads ≥"
@@ -428,7 +466,7 @@ export function ResistanceProfilePopover({
               min={0}
               help="minLocusReads"
               onHover={setHovered}
-              onChange={(n) => change({ minLocusReads: n ?? 0 })}
+              onChange={(minLocusReads) => change({ minLocusReads })}
             />
           </div>
         </div>
@@ -481,7 +519,7 @@ export function ResistanceProfilePopover({
                 <option value="no_call">No call</option>
               </select>
             </label>
-            <NumField
+            <OptionalNumField
               label="WSAF divergence >"
               value={s.wsafDivergenceWarn}
               min={0}
@@ -497,7 +535,7 @@ export function ResistanceProfilePopover({
         <div className="qc-thresh-group" onMouseEnter={() => setHovered("pigeonholeMinCis")}>
           <div className="qc-thresh-group-title">Multi-locus phasing</div>
           <div className="qc-thresh-grid">
-            <NumField
+            <OptionalNumField
               label="Pigeonhole cis ≥"
               value={s.pigeonholeMinCis}
               min={0}

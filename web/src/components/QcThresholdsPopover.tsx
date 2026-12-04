@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
+import { NumericInput } from "./NumericInput";
 import {
   thresholdsEqual,
   type QcProfile,
@@ -139,16 +140,13 @@ function NumField({
     >
       <span className="qc-num-label">{label}</span>
       <div className="qc-num-input-wrap">
-        <input
-          type="number"
+        <NumericInput
           value={value}
           min={min}
           max={max}
           step={step}
-          onChange={(e) => {
-            const v = Number(e.target.value);
-            if (Number.isFinite(v)) onChange(v);
-          }}
+          commitOn="blur"
+          onChange={onChange}
         />
         {unit && <span className="qc-unit">{unit}</span>}
       </div>

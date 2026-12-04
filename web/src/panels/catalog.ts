@@ -141,9 +141,30 @@ function parseFastaEntries(fasta: string): Array<{ id: string; header: string; s
   return entries;
 }
 
+const IUPAC_PRIMER_RE = /^[ACGTRYSWKMBDHVNUI]+$/i;
+const IUPAC_DNA_RE = /^[ACGTRYSWKMBDHVNU]+$/i;
+
+function normalizePrimerForValidation(raw: string, colName: string, target: string, lineNum: number): string {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    throw new Error(`amplicon_info.tsv line ${lineNum}: empty ${colName} for '${target}'`);
+  }
+  if (!IUPAC_PRIMER_RE.test(cleaned)) {
+    throw new Error(
+      `amplicon_info.tsv line ${lineNum}: ${colName} for '${target}' contains invalid characters (use IUPAC DNA codes ACGTRYSWKMBDHVN; U and I are accepted)`
+    );
+  }
+  const normalized = cleaned.toUpperCase().replace(/U/g, "T").replace(/I/g, "N");
+  if (/^N+$/.test(normalized)) {
+    throw new Error(`amplicon_info.tsv line ${lineNum}: ${colName} for '${target}' cannot be all N`);
+  }
+  return normalized;
+}
+
 /**
- * Ensures an `amplicon_info.tsv` has a `pool` column (required by `twain`), and returns
- * the parsed locus->pool mapping and target count.
+ * Lenient normalizer for already-saved custom panels (`buildCustomPanelPayload`): ensures a `pool`
+ * column exists and returns target counts and locus->pool mapping while keeping all primer-variant
+ * rows intact and preserving backwards compatibility with legacy stored panels.
  */
 export function normalizeCustomAmpliconInfo(
   ampliconInfo: string,
@@ -153,29 +174,178 @@ export function normalizeCustomAmpliconInfo(
   if (lines.length < 2) {
     throw new Error("amplicon_info.tsv must have a header row and at least one amplicon row");
   }
-  const headerCols = lines[0]!.split("\t").map((c) => c.trim());
+  const headerCols = lines[0]!.trim().split(/\s+/);
   const targetIdx = headerCols.findIndex((c) => c === "target_name" || c === "amplicon" || c === "locus");
-  const poolIdx = headerCols.findIndex((c) => c === "pool");
+  const poolIdx = headerCols.indexOf("pool");
   const hasPool = poolIdx >= 0;
 
-  const outLines: string[] = [hasPool ? lines[0]! : `${lines[0]!}\tpool`];
+  const outLines: string[] = [hasPool ? lines[0]!.trim() : `${lines[0]!.trim()}\tpool`];
   const locusToPool: Record<string, string> = {};
   const seen = new Set<string>();
 
   for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i]!.split("\t");
+    const rawLine = lines[i]!.trim();
+    const cols = rawLine.split(/\s+/);
     const locus = (cols[targetIdx >= 0 ? targetIdx : 0] ?? "").trim();
-    if (!locus || seen.has(locus)) continue;
-    seen.add(locus);
-    const pool = hasPool ? (cols[poolIdx] ?? defaultPool).trim() || defaultPool : defaultPool;
-    locusToPool[locus] = pool;
-    outLines.push(hasPool ? lines[i]! : `${lines[i]!}\t${defaultPool}`);
+    if (!locus) continue;
+    if (!seen.has(locus)) {
+      seen.add(locus);
+      const pool = hasPool ? (cols[poolIdx] ?? defaultPool).trim() || defaultPool : defaultPool;
+      locusToPool[locus] = pool;
+    }
+    outLines.push(hasPool ? rawLine : `${rawLine}\t${defaultPool}`);
   }
   return {
     tsv: outLines.join("\n") + "\n",
     targetCount: seen.size,
     locusToPool,
   };
+}
+
+/**
+ * Strict save-time validator & normalizer for uploaded custom `amplicon_info.tsv` files, matching
+ * Rust `Panel::from_tsv_str` (`src/panel.rs`): whitespace-delimited columns, required `target_name`,
+ * `fwd_primer`, and `rev_primer`, valid IUPAC primers (with U→T / I→N normalization), consistent
+ * per-target coordinates, unique primer pairs across targets, and preserved multi-primer rows.
+ */
+export function validateCustomAmpliconInfo(
+  ampliconInfo: string,
+  defaultPool = "custom"
+): { tsv: string; targetCount: number; locusToPool: Record<string, string> } {
+  const lines = ampliconInfo.trim().split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length < 2) {
+    throw new Error("amplicon_info.tsv must have a header row and at least one amplicon row");
+  }
+  const headerCols = lines[0]!.trim().split(/\s+/);
+  const targetIdx = headerCols.indexOf("target_name");
+  if (targetIdx < 0) {
+    throw new Error("amplicon_info.tsv is missing required column 'target_name'");
+  }
+  const fwdIdx = headerCols.indexOf("fwd_primer");
+  if (fwdIdx < 0) {
+    throw new Error("amplicon_info.tsv is missing required column 'fwd_primer'");
+  }
+  const revIdx = headerCols.indexOf("rev_primer");
+  if (revIdx < 0) {
+    throw new Error("amplicon_info.tsv is missing required column 'rev_primer'");
+  }
+  const chromIdx = headerCols.indexOf("chrom");
+  const startIdx = headerCols.indexOf("insert_start");
+  const endIdx = headerCols.indexOf("insert_end");
+  if ((startIdx >= 0) !== (endIdx >= 0)) {
+    throw new Error("amplicon_info.tsv must include both 'insert_start' and 'insert_end' columns, or neither");
+  }
+  const poolIdx = headerCols.indexOf("pool");
+  const hasPool = poolIdx >= 0;
+
+  const outLines: string[] = [hasPool ? lines[0]!.trim() : `${lines[0]!.trim()}\tpool`];
+  const locusToPool: Record<string, string> = {};
+  const targetMeta = new Map<string, { chrom: string | null; insert: string | null }>();
+  const pairToTarget = new Map<string, string>();
+
+  for (let i = 1; i < lines.length; i++) {
+    const lineNum = i + 1;
+    const rawLine = lines[i]!.trim();
+    const cols = rawLine.split(/\s+/);
+    if (cols.length < headerCols.length) {
+      throw new Error(
+        `amplicon_info.tsv line ${lineNum}: expected ${headerCols.length} columns, found ${cols.length}`
+      );
+    }
+    const locus = cols[targetIdx] ?? "";
+    if (!locus) {
+      throw new Error(`amplicon_info.tsv line ${lineNum}: empty target_name`);
+    }
+    const fwd = normalizePrimerForValidation(cols[fwdIdx] ?? "", "fwd_primer", locus, lineNum);
+    const rev = normalizePrimerForValidation(cols[revIdx] ?? "", "rev_primer", locus, lineNum);
+    let insertKey: string | null = null;
+    if (startIdx >= 0 && endIdx >= 0) {
+      const sRaw = cols[startIdx] ?? "";
+      const eRaw = cols[endIdx] ?? "";
+      if (!/^\d+$/.test(sRaw) || !/^\d+$/.test(eRaw) || Number(eRaw) <= Number(sRaw)) {
+        throw new Error(
+          `amplicon_info.tsv line ${lineNum}: '${locus}' has invalid insert_start/insert_end (${sRaw}..${eRaw})`
+        );
+      }
+      insertKey = `${sRaw}:${eRaw}`;
+    }
+    const chrom = chromIdx >= 0 ? (cols[chromIdx] ?? null) : null;
+    const prevMeta = targetMeta.get(locus);
+    if (prevMeta) {
+      if (prevMeta.insert !== insertKey || prevMeta.chrom !== chrom) {
+        throw new Error(
+          `amplicon_info.tsv line ${lineNum}: '${locus}' rows disagree on insert coordinates`
+        );
+      }
+    } else {
+      targetMeta.set(locus, { chrom, insert: insertKey });
+      const pool = hasPool ? (cols[poolIdx] ?? defaultPool).trim() || defaultPool : defaultPool;
+      locusToPool[locus] = pool;
+    }
+
+    const pairKey = `${fwd}\t${rev}`;
+    const existingTarget = pairToTarget.get(pairKey);
+    if (existingTarget && existingTarget !== locus) {
+      throw new Error(
+        `amplicon_info.tsv line ${lineNum}: primer pair ${fwd}/${rev} is listed for both '${existingTarget}' and '${locus}'`
+      );
+    }
+    pairToTarget.set(pairKey, locus);
+    outLines.push(hasPool ? rawLine : `${rawLine}\t${defaultPool}`);
+  }
+  if (targetMeta.size === 0) {
+    throw new Error("amplicon_info.tsv must contain at least one valid amplicon row");
+  }
+  return {
+    tsv: outLines.join("\n") + "\n",
+    targetCount: targetMeta.size,
+    locusToPool,
+  };
+}
+
+/**
+ * Validates that `reference.fasta` contains valid FASTA nucleotide entries and matches targets in
+ * `amplicon_info.tsv` (when provided).
+ */
+export function validateCustomReferenceFasta(
+  referenceFasta: string,
+  targetNames?: Iterable<string>
+): void {
+  const nonEmptyLines = referenceFasta
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (nonEmptyLines.length === 0) {
+    throw new Error("reference.fasta is empty");
+  }
+  if (!nonEmptyLines[0]!.startsWith(">")) {
+    throw new Error("reference.fasta must be in FASTA format (starting with '>target_name')");
+  }
+  const entries = parseFastaEntries(referenceFasta);
+  if (entries.length === 0) {
+    throw new Error("reference.fasta contains no FASTA entries");
+  }
+  const fastaIds = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.id) {
+      throw new Error("reference.fasta contains a '>' header with no target name");
+    }
+    if (!entry.seq) {
+      throw new Error(`reference.fasta entry '${entry.id}' has an empty sequence`);
+    }
+    if (!IUPAC_DNA_RE.test(entry.seq)) {
+      throw new Error(
+        `reference.fasta entry '${entry.id}' contains invalid characters (expected IUPAC DNA bases without gaps or '*' stops)`
+      );
+    }
+    fastaIds.add(entry.id);
+  }
+  if (targetNames) {
+    const targets = [...targetNames];
+    if (targets.length > 0 && !targets.some((t) => fastaIds.has(t))) {
+      throw new Error("reference.fasta has no sequences matching any target_name in amplicon_info.tsv");
+    }
+  }
 }
 
 /**

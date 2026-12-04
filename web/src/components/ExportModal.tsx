@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { NullableNumericInput, NumericInput } from "./NumericInput";
 import {
   AlertTriangle,
   ArrowDown,
@@ -1470,14 +1471,14 @@ export function ExportModal({
                     <label className="export-num-field">
                       <span>{isResistance ? "Min AA reads" : "Min allele reads"}</span>
                       <div className="export-num-input">
-                        <input
-                          type="number"
+                        <NumericInput
                           min={0}
                           max={1000000}
                           step={1}
+                          integer
                           disabled={isLinked}
                           value={effectiveSettings.minReads}
-                          onChange={(e) => updateDraft({ minReads: Math.max(0, Number(e.target.value) || 0) })}
+                          onChange={(minReads) => updateDraft({ minReads })}
                         />
                         <span className="export-unit">reads</span>
                       </div>
@@ -1487,18 +1488,13 @@ export function ExportModal({
                     <label className="export-num-field">
                       <span>{isResistance ? "Min AA share" : "Min allele share"}</span>
                       <div className="export-num-input">
-                        <input
-                          type="number"
+                        <NumericInput
                           min={0}
                           max={isResistance ? 50 : 100}
                           step={0.1}
                           disabled={isLinked}
                           value={effectiveSettings.minSharePct}
-                          onChange={(e) =>
-                            updateDraft({
-                              minSharePct: Math.max(0, Math.min(isResistance ? 50 : 100, Number(e.target.value) || 0)),
-                            })
-                          }
+                          onChange={(minSharePct) => updateDraft({ minSharePct })}
                         />
                         <span className="export-unit">%</span>
                       </div>
@@ -1512,14 +1508,14 @@ export function ExportModal({
                     <label className="export-num-field">
                       <span>{isResistance ? "Min codon depth" : "Min locus depth"}</span>
                       <div className="export-num-input">
-                        <input
-                          type="number"
+                        <NumericInput
                           min={0}
                           max={1000000}
                           step={10}
+                          integer
                           disabled={isLinked}
                           value={effectiveSettings.minLocusReads}
-                          onChange={(e) => updateDraft({ minLocusReads: Math.max(0, Number(e.target.value) || 0) })}
+                          onChange={(minLocusReads) => updateDraft({ minLocusReads })}
                         />
                         <span className="export-unit">reads</span>
                       </div>
@@ -1594,19 +1590,14 @@ export function ExportModal({
                       <label className="export-num-field">
                         <span>Pigeonhole min cis</span>
                         <div className="export-num-input">
-                          <input
-                            type="number"
+                          <NullableNumericInput
                             min={0}
                             max={1}
                             step={0.05}
                             placeholder="off"
                             disabled={isLinked}
-                            value={effectiveSettings.pigeonholeMinCis ?? ""}
-                            onChange={(e) =>
-                              updateDraft({
-                                pigeonholeMinCis: e.target.value === "" ? null : Number(e.target.value),
-                              })
-                            }
+                            value={effectiveSettings.pigeonholeMinCis}
+                            onChange={(pigeonholeMinCis) => updateDraft({ pigeonholeMinCis })}
                           />
                         </div>
                       </label>
@@ -1778,19 +1769,14 @@ export function ExportModal({
                         <label className="export-num-field">
                           <span>Min alignment identity</span>
                           <div className="export-num-input">
-                            <input
-                              type="number"
+                            <NullableNumericInput
                               disabled={isLinked}
                               min={0}
                               max={100}
                               step={1}
                               placeholder="off"
-                              value={effectiveSettings.minAlnIdentityPct ?? ""}
-                              onChange={(e) =>
-                                updateDraft({
-                                  minAlnIdentityPct: e.target.value === "" ? null : Number(e.target.value),
-                                })
-                              }
+                              value={effectiveSettings.minAlnIdentityPct}
+                              onChange={(minAlnIdentityPct) => updateDraft({ minAlnIdentityPct })}
                             />
                             <span className="export-unit">%</span>
                           </div>
@@ -1800,19 +1786,14 @@ export function ExportModal({
                         <label className="export-num-field">
                           <span>Min alignment score</span>
                           <div className="export-num-input">
-                            <input
-                              type="number"
+                            <NullableNumericInput
                               disabled={isLinked}
                               min={-1000}
                               max={10000}
                               step={5}
                               placeholder="off (60)"
-                              value={effectiveSettings.minAlnScore ?? ""}
-                              onChange={(e) =>
-                                updateDraft({
-                                  minAlnScore: e.target.value === "" ? null : Number(e.target.value),
-                                })
-                              }
+                              value={effectiveSettings.minAlnScore}
+                              onChange={(minAlnScore) => updateDraft({ minAlnScore })}
                             />
                             <span className="export-unit">pts</span>
                           </div>
@@ -1822,19 +1803,14 @@ export function ExportModal({
                         <label className="export-num-field">
                           <span>Max log10 tail</span>
                           <div className="export-num-input">
-                            <input
-                              type="number"
+                            <NullableNumericInput
                               disabled={isLinked}
                               min={-1000}
                               max={0}
                               step={1}
                               placeholder="off"
-                              value={effectiveSettings.maxLog10Tail ?? ""}
-                              onChange={(e) =>
-                                updateDraft({
-                                  maxLog10Tail: e.target.value === "" ? null : Number(e.target.value),
-                                })
-                              }
+                              value={effectiveSettings.maxLog10Tail}
+                              onChange={(maxLog10Tail) => updateDraft({ maxLog10Tail })}
                             />
                             <span className="export-unit">log10</span>
                           </div>
