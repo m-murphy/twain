@@ -777,3 +777,163 @@ fn page_map_that_disagrees_with_the_data_is_corrupt() {
     let err = read_pairs(ar.build(), "SRR1").unwrap_err();
     assert!(matches!(&err, SraError::Corrupt { column, .. } if column == "READ"), "{err:?}");
 }
+
+// ---- blob vectors cut from SRR33216516 --------------------------------------------------------
+
+/// Spots `VECTOR_ROWS` of `SRR33216516` as a tiny archive: `READ` and `ORIGINAL_QUALITY` rows cut
+/// from the real blob 0 (real 2na bits and phred bytes, re-framed as the loader frames them:
+/// version-1 page maps with data runs, an odd record count in one READ blob so it ends on a
+/// half byte, `0x84`), and the real `ALTREAD` blob 0 byte for byte (rows 1..8192, whose N overlay
+/// covers spots 6353..6364). Expected reads: ENA's FASTQ records for the same spots.
+const VECTOR_ROWS: std::ops::RangeInclusive<i64> = 6340..=6370;
+const VECTOR_NAME: &str = "SRR33216516_rows6340-6370";
+
+#[cfg(feature = "native")]
+fn vector_path(ext: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sra").join(format!("{VECTOR_NAME}{ext}"))
+}
+
+/// Regenerates the committed vector files from the real fixture:
+/// `TWAIN_REGEN_SRA_VECTORS=1 TWAIN_SRA_FIXTURE_DIR=... cargo test --lib cut_blob_vectors -- --ignored`.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR and TWAIN_REGEN_SRA_VECTORS"]
+fn cut_blob_vectors() {
+    use crate::fastq::{Reader, Record};
+    use std::io::{Read as _, Write as _};
+    let Some(path) = fixture("SRR33216516") else { return };
+    if std::env::var_os("TWAIN_REGEN_SRA_VECTORS").is_none() {
+        return;
+    }
+    let run = open(SraFile::open(&path).unwrap()).unwrap();
+    let (first, last) = (*VECTOR_ROWS.start(), *VECTOR_ROWS.end());
+    let blob0 = |col: &column::Column| {
+        assert!(col.blobs[0].end_id() > last);
+        let mut buf = Vec::new();
+        col.read_blob(&run.reader, 0, &mut buf).unwrap();
+        buf
+    };
+    // Per-row (element offset, length) of a blob, from its page map.
+    let rows_of = |pm: &blob::PageMap, rows: u64| {
+        let (mut out, mut off) = (Vec::new(), 0u64);
+        pm.for_each_record(rows, "", |len, run| {
+            out.extend((0..run).map(|_| (off, len)));
+            off += len;
+        })
+        .unwrap();
+        out
+    };
+
+    // READ: real 2na elements of each stored record, re-packed into two blobs.
+    let read = &run.table.read;
+    let raw = blob0(read);
+    let framed = blob::parse(&raw, read.blobs[0].rows, "READ").unwrap();
+    let rows = rows_of(framed.page_map.as_ref().unwrap(), read.blobs[0].rows);
+    let base = |e: u64| b"ACGT"[((framed.data[(e >> 2) as usize] >> (6 - 2 * (e & 3))) & 3) as usize];
+    let read_blob = |from: i64, to: i64| {
+        let mut lens = Vec::new();
+        let mut runs: Vec<u64> = Vec::new();
+        let mut bases = Vec::new();
+        let mut prev = None;
+        for r in from..=to {
+            let (off, len) = rows[(r - 1) as usize];
+            lens.push(len);
+            if prev == Some(off) {
+                *runs.last_mut().unwrap() += 1;
+            } else {
+                runs.push(1);
+                bases.extend((off..off + len).map(base));
+            }
+            prev = Some(off);
+        }
+        let map = page_map_v(&lens, Some(&runs), 1);
+        ((to - from + 1) as u64, frame_blob(&map, &pack_2na(&bases), bases.len() as u64 * 2, Encoding::Raw))
+    };
+    let mut read_col = ColumnSpec::new("INSDC:2na:packed", Encoding::Raw);
+    read_col.blobs = vec![read_blob(first, 6352), read_blob(6353, last)];
+    assert_eq!(read_col.blobs.iter().filter(|b| b.1[0] == 0x84).count(), 1, "one blob should end mid-byte");
+
+    // ORIGINAL_QUALITY: real phred rows, zipped again.
+    let qcol = &run.table.quality;
+    let raw = blob0(qcol);
+    let framed = blob::parse(&raw, qcol.blobs[0].rows, &qcol.name).unwrap();
+    let mut quals = Vec::new();
+    flate2::read::DeflateDecoder::new(framed.data).read_to_end(&mut quals).unwrap();
+    let qrows: Vec<Vec<u8>> = rows_of(framed.page_map.as_ref().unwrap(), qcol.blobs[0].rows)[(first - 1) as usize..last as usize]
+        .iter()
+        .map(|&(off, len)| quals[off as usize..(off + len) as usize].to_vec())
+        .collect();
+    let mut qual_col = ColumnSpec::new("INSDC:quality:phred", Encoding::Zip);
+    qual_col.blobs = vec![(qrows.len() as u64, encode_rows(&qrows, false, 1, Encoding::Zip, BlobStyle { dedup: false, page_map_version: 1 }))];
+
+    // ALTREAD: the real blob, untouched.
+    let alt = run.table.altread.as_ref().unwrap();
+    let mut alt_col = ColumnSpec::new("INSDC:4na:bin", Encoding::Zip);
+    alt_col.blobs = vec![(alt.blobs[0].rows, blob0(alt))];
+    alt_col.first_row = alt.blobs[0].start_id;
+
+    // Static spot descriptor and table metadata for rows 1..8192 from the builder.
+    let mut ar = RunSpec::paired(8192, 1).archive();
+    for (name, mut col, first_row) in [("READ", read_col, first), ("ALTREAD", alt_col, 1), ("ORIGINAL_QUALITY", qual_col, first)] {
+        col.checksum = column::Checksum::None;
+        col.first_row = first_row;
+        ar.files.retain(|p, _| !p.starts_with(&format!("tbl/SEQUENCE/col/{name}/")));
+        for (f, b) in col.files(false) {
+            ar.file(&format!("tbl/SEQUENCE/col/{name}/{f}"), b);
+        }
+    }
+    let md = MetaNode::new("/")
+        .child(MetaNode::new("schema").attr("name", "NCBI:SRA:Illumina:tbl:phred:v2#2").value("version 2;"))
+        .child(
+            MetaNode::new("col")
+                .child(static_column("READ_LEN", "INSDC:coord:len", [151u32, 151].iter().flat_map(|x| x.to_le_bytes()).collect(), 1, 8192, false))
+                .child(static_column("READ_START", "INSDC:coord:zero", [0u32, 151].iter().flat_map(|x| x.to_le_bytes()).collect(), 1, 8192, false))
+                .child(static_column("READ_TYPE", "INSDC:SRA:xread_type", vec![1, 1], 1, 8192, false))
+                .child(static_column("RD_FILTER", "INSDC:SRA:read_filter", vec![0, 0], 1, 8192, false)),
+        )
+        .to_file(false);
+    ar.file("tbl/SEQUENCE/md5", md5_file(&[("md/cur", &md)]));
+    ar.file("tbl/SEQUENCE/md/cur", md);
+    std::fs::write(vector_path(".sra"), ar.build()).unwrap();
+
+    // Expected: ENA's records for the same spots.
+    let dir = path.parent().unwrap();
+    for mate in [1, 2] {
+        let mut rd = Reader::open(&dir.join(format!("SRR33216516_{mate}.fastq.gz"))).unwrap();
+        let mut rec = Record::default();
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        for spot in 1..=last {
+            assert!(rd.next_into(&mut rec).unwrap());
+            if spot >= first {
+                out.write_all(&[b"@", &rec.head[..], b"\n", &rec.seq, b"\n+\n", &rec.qual, b"\n"].concat()).unwrap();
+            }
+        }
+        std::fs::write(vector_path(&format!("_{mate}.fastq.gz")), out.finish().unwrap()).unwrap();
+    }
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn real_blob_vectors_decode_to_ena_reads() {
+    use crate::fastq::{Reader, Record};
+    let bytes = std::fs::read(vector_path(".sra")).unwrap();
+    let run = open(bytes).unwrap();
+    assert_eq!((run.meta().first_row_id, run.meta().spot_count), (*VECTOR_ROWS.start(), 31));
+    let mut src = run.pairs("SRR33216516").unwrap();
+    let mut ena: Vec<Reader> = (1..=2).map(|m| Reader::open(&vector_path(&format!("_{m}.fastq.gz"))).unwrap()).collect();
+    let (mut a, mut b, mut e) = (Record::default(), Record::default(), Record::default());
+    let mut ns = 0;
+    for spot in VECTOR_ROWS {
+        assert!(src.next_spot(&mut a, &mut b).unwrap(), "spot {spot}");
+        for (rec, rd) in [&a, &b].into_iter().zip(&mut ena) {
+            assert!(rd.next_into(&mut e).unwrap());
+            assert!(e.head.starts_with(format!("SRR33216516.{spot} ").as_bytes()));
+            assert_eq!(String::from_utf8_lossy(&rec.seq), String::from_utf8_lossy(&e.seq), "spot {spot}");
+            assert_eq!(rec.qual, e.qual, "spot {spot}");
+            ns += rec.seq.iter().filter(|&&c| c == b'N').count();
+        }
+    }
+    assert!(!src.next_spot(&mut a, &mut b).unwrap());
+    // Spots 6353..6364 carry ALTREAD Ns (notes/ncbi-vdb-format.md §10).
+    assert!(ns >= 12, "{ns} Ns");
+}
