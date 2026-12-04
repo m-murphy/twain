@@ -4,10 +4,11 @@
 //! Decode chains follow `ncbi-vdb` `interfaces/vdb/vdb.vschema` (`physical` encodings):
 //! raw (no `expr`), `zip_encoding` (`libs/vxf/unzip.c`: `unzip_func_v1`, `unzip_func_v2`) and
 //! `delta_average_zip_encoding` (`unzip`, then `libs/vdb/delta_average.c`: `undelta_average`).
-//! `izip_encoding` (`libs/vxf/irzip.c`, `iunzip.c`) isn't decoded yet.
+//! `izip_encoding` (`libs/vxf/irzip.c`, `iunzip.c`) is in [`super::izip`].
 
 use super::blob::{self, Frame, PageMap};
 use super::column::{Codec, Column};
+use super::izip;
 use super::{ReadAt, SraError};
 use flate2::Decompress;
 
@@ -136,7 +137,15 @@ impl ColumnCursor {
                 }
                 bits
             }
-            Codec::Izip => return Err(unsupported("izip_encoding".into())),
+            Codec::Izip => {
+                self.raw_data = None;
+                let frame = next_frame()?;
+                let elem_bytes = (self.elem_bits / 8) as usize;
+                if !self.elem_bits.is_multiple_of(8) {
+                    return Err(unsupported(format!("izip_encoding on {}-bit elements", self.elem_bits)));
+                }
+                izip::iunzip(&mut self.z, frame, framed.data, framed.data_bits, elem_bytes, &mut self.decoded, &mut self.scratch, name)?
+            }
         };
 
         self.rows.clear();

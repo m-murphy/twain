@@ -72,7 +72,9 @@ cap, default 3.0) and `--keep-phix`. At least one of `--level1-dir` and `--derep
 `twain demux --sra SRR33216516.sra` reads an unaligned paired-end `.sra` (from `prefetch` or AWS
 Open Data) directly, in place of `-1`/`-2`, without `fasterq-dump`. The sample name defaults to the
 file name without `.sra` (`--sample` overrides it), and the outputs are byte-identical to `-1`/`-2`
-on the run's ENA FASTQs except for the provenance `source` (`sra_fused`/`sra_derep`). Filtered reads
+on the run's ENA FASTQs except for the provenance `source` (`sra_fused`/`sra_derep`). Both current
+(2025, fixed read lengths, `ORIGINAL_QUALITY`) and older (2020, per-spot read lengths, `QUALITY`,
+CRC-checked blobs) Illumina loads are read. Filtered reads
 (`RD_FILTER`) are kept, as in ENA's FASTQs; this default awaits confirmation on a run that filters.
 `twain sra-info FILE` checks a file first. Aligned (cSRA), SRA Lite and single-end runs, and
 encodings twain doesn't decode, fail with a message naming `fasterq-dump` or ENA FASTQ instead.

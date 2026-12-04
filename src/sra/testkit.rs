@@ -365,7 +365,11 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 
 /// Frame bytes for `BlobHeaders` (`serialize1`): flags, version, fmt, osize, ops, args.
 fn header_frame(out: &mut Vec<u8>, version: u8, osize: usize, ops: &[u8], args: &[i64]) {
-    out.extend([0, version]);
+    header_frame_flags(out, 0, version, osize, ops, args);
+}
+
+fn header_frame_flags(out: &mut Vec<u8>, flags: u8, version: u8, osize: usize, ops: &[u8], args: &[i64]) {
+    out.extend([flags, version]);
     for v in [0, osize as i64, ops.len() as i64, args.len() as i64] {
         svl(v, out);
     }
@@ -382,6 +386,145 @@ pub(crate) enum Encoding {
     /// `delta_average_zip_encoding`: per-position `avg[k] - byte` over each stored record, then
     /// zip. Needs the page map, so build these blobs with [`encode_rows`].
     DeltaAverageZip,
+    /// `izip_encoding` in one of its stored forms, for integer columns.
+    Izip(Izip),
+}
+
+/// How an `izip_encoding` blob stores its integers (`libs/vxf/irzip.c`, `iunzip.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Izip {
+    /// irzip v2, `min = 0, slope = 0`: the byte planes are the values.
+    Plain,
+    /// irzip v2, `slope = 0`: values minus the smallest one.
+    Offset,
+    /// irzip v2 delta modes (wrapping differences from the previous value).
+    DeltaPos,
+    DeltaNeg,
+    DeltaBoth,
+    /// irzip v2, `Y[i] = v[i] - (min + i * slope)`.
+    Linear,
+    /// irzip v3: even rows in the main series, odd rows in the secondary one, both `DELTA_BOTH`.
+    TwoSeries,
+    /// izip v0, `flags & 3 == 1`: DEFLATEd array of the element width.
+    V0Zipped,
+    /// izip v0, `flags & 3 == 2`: `i64 min` + a plain array of the narrowest width.
+    V0Packed,
+    /// izip v0, `flags & 3 == 3`: `i64 min` + a DEFLATEd array of the narrowest width.
+    V0PackedZipped,
+    /// izip v0, `flags & 3 == 0`: the line-segment model (not decoded; the body is a stub).
+    V0LineSegments,
+}
+
+pub(crate) const DELTA_POS: i64 = 0x7fff_ffff_ffff_fff0;
+pub(crate) const DELTA_NEG: i64 = 0x7fff_ffff_ffff_fff1;
+pub(crate) const DELTA_BOTH: i64 = 0x7fff_ffff_ffff_fff2;
+
+/// `BlobHeaders` and data of an `izip_encoding` blob holding `values` (`width` bytes each,
+/// wrapping). Like NCBI's encoder, irzip skips blobs of fewer than 10 elements: the frame is
+/// flagged "skipped" and the data is the plain little-endian array.
+pub(crate) fn izip_blob(values: &[u64], width: usize, mode: Izip) -> (Vec<u8>, Vec<u8>) {
+    let mask = if width == 8 { u64::MAX } else { (1u64 << (8 * width)) - 1 };
+    let n = values.len();
+    let osize = n * width;
+    let le = |vals: &[u64], w: usize| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()[..w].to_vec()).collect() };
+    let mut h = vec![0u8];
+    let v0 = matches!(mode, Izip::V0Zipped | Izip::V0Packed | Izip::V0PackedZipped | Izip::V0LineSegments);
+    if v0 {
+        header_frame(&mut h, 0, osize, &[], &[]);
+        let size_type = width.trailing_zeros() as u8;
+        let mut body = Vec::new();
+        let min = values.iter().copied().min().unwrap_or(0);
+        let span = values.iter().map(|v| v - min).max().unwrap_or(0);
+        let narrow = [1usize, 2, 4, 8].into_iter().find(|&w| w == 8 || span < 1 << (8 * w)).unwrap();
+        let shifted: Vec<u64> = values.iter().map(|v| v - min).collect();
+        let form = match mode {
+            Izip::V0LineSegments => 0,
+            Izip::V0Zipped => 1,
+            Izip::V0Packed => 2,
+            _ => 3,
+        };
+        body.push(size_type << 2 | form);
+        body.extend((n as u32).to_le_bytes());
+        match form {
+            1 => body.extend(deflate(&le(values, width))),
+            2 => {
+                body.extend((min as i64).to_le_bytes());
+                body.extend(le(&shifted, narrow));
+            }
+            3 => {
+                body.extend((min as i64).to_le_bytes());
+                body.extend(deflate(&le(&shifted, narrow)));
+            }
+            _ => body.extend([0u8; 40]),
+        }
+        return (h, body);
+    }
+    if n < 10 {
+        header_frame_flags(&mut h, 1, 2, osize, &[], &[]);
+        return (h, le(values, width));
+    }
+    let sub = |a: u64, b: u64| a.wrapping_sub(b) & mask;
+    // Sign-magnitude difference for DELTA_BOTH: `d << 1`, low bit set when negative.
+    let both = |cur: u64, prev: u64| {
+        let up = sub(cur, prev);
+        let down = sub(prev, cur);
+        if up <= down { up << 1 } else { down << 1 | 1 }
+    };
+    let (args, y): (Vec<i64>, Vec<u64>) = match mode {
+        Izip::Plain => (vec![0, 0], values.to_vec()),
+        Izip::Offset => {
+            let min = values.iter().copied().min().unwrap();
+            (vec![min as i64, 0], values.iter().map(|&v| sub(v, min)).collect())
+        }
+        Izip::DeltaPos | Izip::DeltaNeg | Izip::DeltaBoth => {
+            let slope = match mode {
+                Izip::DeltaPos => DELTA_POS,
+                Izip::DeltaNeg => DELTA_NEG,
+                _ => DELTA_BOTH,
+            };
+            let y = (0..n)
+                .map(|i| match (i, mode) {
+                    (0, _) => 0,
+                    (_, Izip::DeltaPos) => sub(values[i], values[i - 1]),
+                    (_, Izip::DeltaNeg) => sub(values[i - 1], values[i]),
+                    _ => both(values[i], values[i - 1]),
+                })
+                .collect();
+            (vec![values[0] as i64, slope], y)
+        }
+        Izip::Linear => {
+            let slope = 3i64;
+            let y = (0..n).map(|i| sub(values[i], values[0].wrapping_add(i as u64 * 3))).collect();
+            (vec![values[0] as i64, slope], y)
+        }
+        Izip::TwoSeries => {
+            let (min0, min1) = (values[0], values[1]);
+            let mut last: [Option<u64>; 2] = [None, None];
+            let y = (0..n)
+                .map(|i| {
+                    let s = i % 2;
+                    let base = last[s].unwrap_or(if s == 0 { min0 } else { min1 });
+                    last[s] = Some(values[i]);
+                    // `val = Y >> 1`; then `base ± (val >> 1)` by `val & 1`.
+                    (both(values[i], base) << 1 | s as u64) & mask
+                })
+                .collect();
+            (vec![min0 as i64, DELTA_BOTH, min1 as i64, DELTA_BOTH], y)
+        }
+        _ => unreachable!(),
+    };
+    let mut planes = 0u8;
+    let mut body = Vec::new();
+    for k in 0..width {
+        let plane: Vec<u8> = y.iter().map(|v| (v >> (8 * k)) as u8).collect();
+        if plane.iter().any(|&b| b != 0) {
+            planes |= 1 << k;
+            body.extend(deflate(&plane));
+        }
+    }
+    let version = if args.len() == 4 { 3 } else { 2 };
+    header_frame(&mut h, version, osize, &[planes], &args);
+    (h, body)
 }
 
 impl Encoding {
@@ -390,6 +533,7 @@ impl Encoding {
             Encoding::Raw => None,
             Encoding::Zip => Some(format!("<{ty}>zip_encoding#1")),
             Encoding::DeltaAverageZip => Some(format!("<{ty}>delta_average_zip_encoding#1")),
+            Encoding::Izip(_) => Some(format!("<{ty}>izip_encoding#1")),
         }
     }
 }
@@ -407,9 +551,14 @@ pub(crate) fn frame_blob(map: &[u8], data: &[u8], data_bits: u64, enc: Encoding)
             header_frame(&mut h, 1, data.len(), &[], &[]);
             (h, deflate(data))
         }
-        Encoding::DeltaAverageZip => panic!("use encode_rows for delta_average_zip_encoding"),
+        Encoding::DeltaAverageZip | Encoding::Izip(_) => panic!("use encode_rows for {enc:?}"),
     };
     let trailing = if enc == Encoding::Raw { (data_bits % 8) as u8 } else { 0 };
+    frame_parts(map, headers, body, trailing)
+}
+
+/// v2 framing (smallest header variant that fits) around `BlobHeaders`, page map and body.
+fn frame_parts(map: &[u8], headers: Vec<u8>, body: Vec<u8>, trailing: u8) -> Vec<u8> {
     let (hs, ms) = (headers.len(), map.len());
     let mut out = Vec::new();
     if hs < 256 && ms < 256 {
@@ -481,6 +630,18 @@ pub(crate) fn encode_rows(rows: &[Vec<u8>], two_na: bool, elem_bytes: usize, enc
     let data: Vec<u8> = records.iter().flat_map(|r| r.iter().copied()).collect();
     if two_na {
         return frame_blob(&map, &pack_2na(&data), data.len() as u64 * 2, enc);
+    }
+    if let Encoding::Izip(mode) = enc {
+        let values: Vec<u64> = data
+            .chunks_exact(elem_bytes)
+            .map(|c| {
+                let mut a = [0u8; 8];
+                a[..elem_bytes].copy_from_slice(c);
+                u64::from_le_bytes(a)
+            })
+            .collect();
+        let (headers, body) = izip_blob(&values, elem_bytes, mode);
+        return frame_parts(&map, headers, body, 0);
     }
     if enc != Encoding::DeltaAverageZip {
         return frame_blob(&map, &data, data.len() as u64 * 8, enc);
@@ -712,8 +873,14 @@ pub(crate) struct RunSpec {
     pub(crate) database: bool,
     pub(crate) schema: String,
     pub(crate) quality_column: Option<String>,
-    /// Store READ_LEN/READ_START (raw u32/i32) per row instead of static.
+    /// Store READ_LEN/READ_START (u32/i32) per row instead of static.
     pub(crate) per_row_lengths: bool,
+    /// Encoding of per-row READ_LEN/READ_START (raw by default; real loads use `izip_encoding`).
+    pub(crate) spot_descriptor_encoding: Encoding,
+    /// Store READ_TYPE per row (zipped u8) instead of static.
+    pub(crate) per_row_read_type: bool,
+    /// Store RD_FILTER per row (zipped u8, these values per spot) instead of static/absent.
+    pub(crate) per_row_read_filter: Option<Vec<Vec<u8>>>,
     pub(crate) checksum: Checksum,
     /// Extra tables in the database (e.g. `PRIMARY_ALIGNMENT`).
     pub(crate) extra_tables: Vec<String>,
@@ -756,12 +923,12 @@ impl RunSpec {
         let dir = if self.database { "tbl/SEQUENCE/" } else { "" };
         let n = self.spots.len() as u64;
         let first = &self.spots[0];
-        let mut cols: Vec<(String, ColumnSpec, Vec<Vec<u8>>)> = Vec::new();
+        let mut cols: Vec<(String, ColumnSpec, Encoding, Vec<Vec<u8>>)> = Vec::new();
         let mut column = |name: &str, ty: &str, enc: Encoding, row_len: Option<u64>, rows: Vec<Vec<u8>>| {
             let mut spec = ColumnSpec::new(ty, enc);
             spec.row_len = row_len;
             spec.checksum = self.checksum;
-            cols.push((name.to_string(), spec, rows));
+            cols.push((name.to_string(), spec, enc, rows));
         };
 
         let spot_bases: Vec<Vec<u8>> =
@@ -789,18 +956,26 @@ impl RunSpec {
         let le32 = |v: Vec<u32>| v.iter().flat_map(|x| int_bytes(*x as u64, 4, false)).collect::<Vec<u8>>();
         let mut statics = Vec::new();
         let types: Vec<u8> = first.iter().map(|g| g.read_type).collect();
-        statics.push(static_column("READ_TYPE", "INSDC:SRA:xread_type", types.clone(), 1, n, swap));
-        if self.static_read_filter {
+        let seg = Some(first.len() as u64);
+        if self.per_row_read_type {
+            let rows = self.spots.iter().map(|s| s.iter().map(|g| g.read_type).collect()).collect();
+            column("READ_TYPE", "INSDC:SRA:xread_type", Encoding::Zip, seg, rows);
+        } else {
+            statics.push(static_column("READ_TYPE", "INSDC:SRA:xread_type", types.clone(), 1, n, swap));
+        }
+        if let Some(filters) = &self.per_row_read_filter {
+            column("RD_FILTER", "INSDC:SRA:read_filter", Encoding::Zip, seg, filters.clone());
+        } else if self.static_read_filter {
             statics.push(static_column("RD_FILTER", "INSDC:SRA:read_filter", vec![0; types.len()], 1, n, swap));
         }
         let mstatic = |v: Vec<u32>| v.iter().flat_map(|x| int_bytes(*x as u64, 4, swap)).collect::<Vec<u8>>();
         if self.per_row_lengths {
-            let seg = Some(first.len() as u64);
-            column("READ_LEN", "INSDC:coord:len", Encoding::Raw, seg, self.spots.iter().map(|s| le32(lens(s))).collect());
+            let enc = self.spot_descriptor_encoding;
+            column("READ_LEN", "INSDC:coord:len", enc, seg, self.spots.iter().map(|s| le32(lens(s))).collect());
             column(
                 "READ_START",
                 "INSDC:coord:zero",
-                Encoding::Raw,
+                enc,
                 seg,
                 self.spots.iter().map(|s| le32(starts(s))).collect(),
             );
@@ -810,18 +985,13 @@ impl RunSpec {
         }
 
         let mut ar = Archive { swap, ..Archive::default() };
-        for (name, mut spec, rows) in cols {
+        for (name, mut spec, enc, rows) in cols {
             if self.omit_columns.contains(&name) {
                 continue;
             }
             let per = *self.blob_rows_by_column.get(&name).unwrap_or(&self.rows_per_blob);
             for chunk in rows.chunks(per.max(1)) {
                 let elem_bytes = if name == "READ_LEN" || name == "READ_START" { 4 } else { 1 };
-                let enc = match &spec.expr {
-                    None => Encoding::Raw,
-                    Some(e) if e.contains("delta_average") => Encoding::DeltaAverageZip,
-                    Some(_) => Encoding::Zip,
-                };
                 let payload = encode_rows(chunk, name == "READ", elem_bytes, enc, self.style);
                 spec.blobs.push((chunk.len() as u64, payload));
             }
@@ -864,6 +1034,9 @@ impl Default for RunSpec {
             schema: "NCBI:SRA:Illumina:tbl:phred:v2#2".to_string(),
             quality_column: Some("ORIGINAL_QUALITY".to_string()),
             per_row_lengths: false,
+            spot_descriptor_encoding: Encoding::Raw,
+            per_row_read_type: false,
+            per_row_read_filter: None,
             checksum: Checksum::Crc32,
             extra_tables: Vec::new(),
             omit_columns: Vec::new(),
