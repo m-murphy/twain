@@ -403,8 +403,36 @@ pub struct InputSource {
     pub sample: String,
     pub provider: InputProvider,
     pub mates: Vec<InputSourceMate>,
+    /// A single file holding both mates (an AWS ODP `.sra`), set instead of `mates`. Omitted when
+    /// absent, so records without it (and native output) stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<InputSourceContainer>,
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
+}
+
+/// Format of an input container file.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerFormat {
+    Sra,
+}
+
+/// A container file's verification. `md5_verified` is false when the source publishes no MD5 (AWS
+/// ODP); `crc_verified` is true only when every blob carried a checksum and all of them matched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputSourceContainer {
+    pub name: String,
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    pub bytes_verified: bool,
+    pub md5_verified: bool,
+    pub crc_verified: bool,
+    pub format: ContainerFormat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -594,6 +622,65 @@ mod tests {
         assert!(parse_input_sources_json(&ok.replace("\"mate\":1,", "\"mate\":1,\"extra\":0,")).is_err());
         assert!(parse_input_sources_json(&ok.replace("local", "ftp")).is_err());
         assert!(parse_input_sources_json(&ok.replace("\"mate\":1", "\"mate\":3")).is_err());
+    }
+
+    /// An ODP `.sra` sample: no mates, one container file.
+    const SRA_SOURCE: &str = r#"[{"sample":"S1","provider":"ena","mates":[],
+        "container":{"name":"SRR33216516.sra","bytes":26608227,
+                     "uri":"https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216516/SRR33216516",
+                     "md5":"0123456789abcdef0123456789abcdef","bytes_verified":true,
+                     "md5_verified":false,"crc_verified":false,"format":"sra"},
+        "attributes":{"transport":"aws-odp-sra","run_accession":"SRR33216516"}}]"#;
+
+    #[test]
+    fn input_source_container_round_trips() {
+        let sources = parse_input_sources_json(SRA_SOURCE).unwrap();
+        let c = sources[0].container.as_ref().expect("container parsed");
+        assert_eq!(c.name, "SRR33216516.sra");
+        assert_eq!(c.bytes, Some(26608227));
+        assert!(c.bytes_verified && !c.md5_verified && !c.crc_verified);
+        assert_eq!(c.format, ContainerFormat::Sra);
+        assert!(sources[0].mates.is_empty());
+
+        let mut prov: PlateProvenance = serde_json::from_str(PLATE_GOLDEN).unwrap();
+        prov.input_sources = Some(sources.clone());
+        let json = to_pretty_json(&prov).unwrap();
+        assert!(json.contains(
+            r#"      "mates": [],
+      "container": {
+        "name": "SRR33216516.sra",
+        "bytes": 26608227,
+        "uri": "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216516/SRR33216516",
+        "md5": "0123456789abcdef0123456789abcdef",
+        "bytes_verified": true,
+        "md5_verified": false,
+        "crc_verified": false,
+        "format": "sra"
+      },
+      "attributes": {"#
+        ));
+        let back: PlateProvenance = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.input_sources, Some(sources));
+    }
+
+    #[test]
+    fn input_source_without_container_parses_and_serialises_unchanged() {
+        let old = r#"[{"sample":"S","provider":"ena","mates":[{"mate":1,"name":"a","bytes":1,"bytes_verified":false,"md5_verified":false}],"attributes":{}}]"#;
+        let sources = parse_input_sources_json(old).unwrap();
+        assert_eq!(sources[0].container, None);
+        let mut prov: PlateProvenance = serde_json::from_str(PLATE_GOLDEN).unwrap();
+        prov.input_sources = Some(sources);
+        assert!(!to_pretty_json(&prov).unwrap().contains("container"));
+    }
+
+    #[test]
+    fn input_source_container_rejects_unknown_keys_and_formats() {
+        let bad_format = SRA_SOURCE.replace(r#""format":"sra""#, r#""format":"bam""#);
+        assert!(parse_input_sources_json(&bad_format).is_err());
+        let extra_key = SRA_SOURCE.replace(r#""crc_verified":false,"#, r#""crc_verified":false,"token":"x","#);
+        assert!(parse_input_sources_json(&extra_key).is_err());
+        let missing = SRA_SOURCE.replace(r#""crc_verified":false,"#, "");
+        assert!(parse_input_sources_json(&missing).is_err());
     }
 
     #[test]
