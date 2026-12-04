@@ -28,15 +28,18 @@
 //! of 2025-era loads have no blob checksum, so the metadata and index files read at open are also
 //! checked against the archive's per-directory `md5` files when listed there.
 
+mod blob;
 mod bytes;
 mod column;
 mod crc32;
+mod cursor;
 mod error;
 mod io;
 mod kar;
 mod md5;
 mod meta;
 mod pbstree;
+mod spots;
 #[cfg(test)]
 pub(crate) mod testkit;
 #[cfg(test)]
@@ -47,6 +50,7 @@ pub use error::SraError;
 #[cfg(feature = "native")]
 pub use io::SraFile;
 pub use io::ReadAt;
+pub use spots::SraPairSource;
 
 use column::{Checksum, Column, Md5Sums};
 use kar::Kar;
@@ -163,10 +167,7 @@ impl SequenceTable {
 
 /// An opened, classified `.sra` run.
 pub struct SraRun<R: ReadAt> {
-    // Read by the blob-at-a-time row cursor.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) reader: R,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) table: SequenceTable,
     meta: SraMeta,
 }
@@ -316,12 +317,14 @@ fn locate_table(kar: &Kar) -> Result<(ArchiveLayout, String), SraError> {
     Err(SraError::layout("the archive holds neither a database nor a table"))
 }
 
-/// Element width of a static or per-row spot-descriptor type, in bits.
+/// Element width in bits of the column and static types the reader knows.
 fn elem_bits(ty: &str) -> Option<usize> {
     Some(match ty {
         "INSDC:coord:len" | "INSDC:coord:zero" | "INSDC:coord:one" | "INSDC:coord:val" | "U32" | "I32" => 32,
         "INSDC:SRA:xread_type" | "INSDC:SRA:read_type" | "INSDC:SRA:read_filter" | "U8" | "I8" => 8,
         "U16" | "I16" => 16,
+        "INSDC:2na:packed" => 2,
+        "INSDC:4na:bin" | "INSDC:quality:phred" | "ascii" => 8,
         _ => return None,
     })
 }

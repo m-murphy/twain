@@ -552,3 +552,42 @@ fn committed_synthetic_archives() {
         assert_eq!(open(committed).map(|r| r.meta().clone()), open(bytes).map(|r| r.meta().clone()), "{name}");
     }
 }
+
+// ---- golden: reader record stream == ENA FASTQ ------------------------------------------------
+
+/// Compares every spot's R1/R2 sequence and quality with the run's ENA FASTQs, in order, and
+/// the spot count. Header lines differ by design (ENA carries Illumina names for 2025 runs), so
+/// only the `{ACC}.{spot}` token is compared.
+#[cfg(feature = "native")]
+fn golden_stream(acc: &str) {
+    use crate::fastq::{Reader, Record};
+    let Some(path) = fixture(acc) else { return };
+    let dir = path.parent().unwrap();
+    let mut fq1 = Reader::open(&dir.join(format!("{acc}_1.fastq.gz"))).unwrap();
+    let mut fq2 = Reader::open(&dir.join(format!("{acc}_2.fastq.gz"))).unwrap();
+    let mut src = open(SraFile::open(&path).unwrap()).unwrap().pairs(acc).unwrap();
+    let (mut a, mut b, mut e1, mut e2) = (Record::default(), Record::default(), Record::default(), Record::default());
+    let mut spots = 0u64;
+    let mut max_retained = 0;
+    while src.next_spot(&mut a, &mut b).unwrap() {
+        spots += 1;
+        assert!(fq1.next_into(&mut e1).unwrap() && fq2.next_into(&mut e2).unwrap(), "ENA ends before spot {spots}");
+        let token = |h: &[u8]| h.split(|&c| c == b' ').next().unwrap().to_vec();
+        assert_eq!(token(&a.head), token(&e1.head), "spot {spots} R1 name");
+        assert_eq!(token(&b.head), token(&e2.head), "spot {spots} R2 name");
+        assert_eq!(a.head, format!("{acc}.{spots} {spots}/1").into_bytes());
+        assert!(a.seq == e1.seq && a.qual == e1.qual, "spot {spots} R1 differs");
+        assert!(b.seq == e2.seq && b.qual == e2.qual, "spot {spots} R2 differs");
+        max_retained = max_retained.max(src.retained_bytes());
+    }
+    assert!(!fq1.next_into(&mut e1).unwrap() && !fq2.next_into(&mut e2).unwrap(), "ENA has more reads");
+    eprintln!("{acc}: {spots} spots equal ENA; reader buffers peaked at {max_retained} bytes");
+    assert!(max_retained < 10 << 20, "{max_retained}");
+}
+
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn fixture_2025_stream_equals_ena_fastq() {
+    golden_stream("SRR33216516");
+}
