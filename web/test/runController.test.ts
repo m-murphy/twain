@@ -442,6 +442,8 @@ describe("auto-resuming interrupted Pass 2 runs", () => {
       },
       failedSamples: [],
       demuxElapsedMs: 1234,
+      // The record keeps when the run was first started.
+      createdAt: expect.any(Number),
     });
     expect(args.options.keepEvidence).toBe(false);
     expect(registry.heldNames()).toEqual(["twain-run:run_p2"]);

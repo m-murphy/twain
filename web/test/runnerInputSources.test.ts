@@ -646,6 +646,14 @@ describe("resuming a checkpoint in Pass 2", () => {
     expect(resumed.timingsMs.demux).toBeLessThan(5000 + 1000);
   });
 
+  it("keeps the checkpoint's createdAt on the record and counts earlier sessions in the total time", async () => {
+    const cp = await crashAtCalibrate();
+    // newRunCheckpoint above was created at t=1; an earlier session spent 5 s demuxing.
+    const record = await resumeFrom({ ...cp, demuxElapsedMs: 5000 }, { resume: resumeOf({ ...cp, demuxElapsedMs: 5000 }) });
+    expect(record.createdAt).toBe(1);
+    expect(record.timingsMs.total).toBeGreaterThanOrEqual(5000);
+  });
+
   it("reports the resume on progress and records the summed demux time when entering Pass 2", async () => {
     const cp = await crashAtCalibrate();
     const store = createMemoryCheckpointStore();

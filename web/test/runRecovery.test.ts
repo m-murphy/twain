@@ -522,3 +522,12 @@ describe("presignedRebindSummary", () => {
     });
   });
 });
+
+describe("the checkpoint card's Discard", () => {
+  it("is hidden while the run executes in any tab, this one included", async () => {
+    const { canDiscardCheckpoint } = await import("../src/lib/runRecovery");
+    expect(canDiscardCheckpoint("running-here")).toBe(false);
+    expect(canDiscardCheckpoint("running-elsewhere")).toBe(false);
+    for (const s of ["paused", "interrupted", "queued"] as const) expect(canDiscardCheckpoint(s)).toBe(true);
+  });
+});

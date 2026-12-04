@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { CancelChoice as Choice } from "../lib/runCancel";
 
 interface CancelChoiceProps {
@@ -12,6 +13,18 @@ interface CancelChoiceProps {
 
 /** Cancel on a run with finished samples: call them now, discard everything, or keep the run. */
 export function CancelChoice({ completed, keepLabel, busy = false, onChoose, onKeep }: CancelChoiceProps) {
+  // Escape is "keep": it closes the question without cancelling anything.
+  const keepRef = useRef(onKeep);
+  keepRef.current = onKeep;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busyRef.current) keepRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   return (
     <div className="alert-banner warn" role="alertdialog" aria-label="Cancel run" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
       <div>

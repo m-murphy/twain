@@ -961,7 +961,8 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
     const record: RunRecord = {
       id: runId,
       name: runName,
-      createdAt: startedAt,
+      // A resumed run keeps when it was first started, and its total counts earlier sessions too.
+      createdAt: resume?.createdAt ?? startedAt,
       updatedAt: Date.now(),
       status: "completed",
       panel: panel.selection,
@@ -992,7 +993,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
         call: Math.round(pass2.tCall),
         contam: Math.round(pass2.tContam),
         annotate: Math.round(pass2.tAnnot),
-        total: Math.round(performance.now() - tStart),
+        total: Math.round(performance.now() - tStart + (resume?.demuxElapsedMs ?? 0)),
       },
       peakWasmMemoryBytes: pool.peakWasmBytes,
       recallCount: 0,

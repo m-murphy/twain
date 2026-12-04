@@ -76,6 +76,14 @@ const CHIPS: Record<CheckpointState, string> = {
 };
 
 /** The sidebar status chip and "N/M done" for a classified checkpoint. */
+/**
+ * Whether the card offers Discard (and its resume steps): never for a run executing in a tab
+ * (Discard would fail; Cancel stops a run running here).
+ */
+export function canDiscardCheckpoint(state: ClassifiedCheckpoint["state"]): boolean {
+  return state !== "running-elsewhere" && state !== "running-here";
+}
+
 export function checkpointStatusLabel(c: ClassifiedCheckpoint): { chip: string; progress: string | null } {
   if (!c.checkpoint || c.checkpoint.job !== "new-run") return { chip: CHIPS[c.state], progress: null };
   const { completed, total } = checkpointProgress(c.checkpoint);

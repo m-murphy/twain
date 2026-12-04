@@ -95,6 +95,8 @@ export interface RunResume {
   failedSamples: FailedSample[];
   /** Demux time already spent in earlier sessions. */
   demuxElapsedMs: number;
+  /** When the run was first submitted (the checkpoint's `createdAt`), kept as the record's `createdAt`. */
+  createdAt?: number;
 }
 
 interface CheckpointBase {
@@ -308,7 +310,7 @@ export function withEvidenceMissing(cp: RunCheckpoint, samples: readonly string[
 
 /** The runner's `resume` option for a checkpoint. */
 export function resumeOf(cp: NewRunCheckpoint): RunResume {
-  return { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs };
+  return { completed: cp.completed, failedSamples: cp.failedSamples, demuxElapsedMs: cp.demuxElapsedMs, createdAt: cp.createdAt };
 }
 
 /** Moves to `status`; running again (`active`) clears an earlier failure. */

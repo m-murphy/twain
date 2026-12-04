@@ -4,6 +4,7 @@ import { actionLabel, contribute, emptyResumeCard, unmetSteps, type ResumeCardSt
 import type { ResumeBindings } from "../lib/runController";
 import { checkpointProgress } from "../lib/runCheckpoint";
 import {
+  canDiscardCheckpoint,
   blockedMessage,
   checkpointStatusLabel,
   providerLabel,
@@ -77,7 +78,7 @@ export function CheckpointView({
   const { chip } = checkpointStatusLabel(c);
   const cp = c.checkpoint;
   const progress = cp ? checkpointProgress(cp) : null;
-  const canDiscard = c.state !== "running-elsewhere";
+  const canDiscard = canDiscardCheckpoint(c.state);
   // A queued run's card shows what it needs before it can start (after a reload its local files are
   // gone, credentials died with the tab); it keeps its place in the queue meanwhile.
   const queued = c.state === "queued";
