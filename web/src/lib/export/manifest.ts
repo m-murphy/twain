@@ -1,6 +1,5 @@
 import type { QcProfile } from "../qcThresholds";
 import type { BuildInfo } from "../version";
-import { normalizeRunRecord } from "../../storage/db";
 import { finiteNum } from "../../storage/recordFormat";
 import { safeFileKey } from "../../storage/opfs";
 import { scrubUrls } from "../remote/fetchPlan";
@@ -312,8 +311,9 @@ const NOT_OUTPUTS = new Set(["qc_summary.tsv"]);
 /**
  * Rebuilds a local run record from a validated manifest: a fresh local ID, `importedFrom`, and an
  * output index the importer fills by writing each listed output to OPFS under its `opfsKey`.
- * Only the declared portable fields are copied (never `id`, `exports` or `telemetry`), and the
- * result goes through the same normaliser as stored records. Throws on a malformed `run`.
+ * Only the declared portable fields are copied (never `id`, `exports` or `telemetry`); the importer
+ * then passes the record through `normalizeRunRecord` like any stored record (this module stays
+ * importable from the worker, so it doesn't import storage). Throws on a malformed `run`.
  */
 export function reconstructRunFromManifest(
   manifest: RunManifest,
@@ -333,7 +333,7 @@ export function reconstructRunFromManifest(
       outputs.push({ fileName: f.path, opfsKey: `${safeFileKey(f.path)}.gz`, rawBytes: f.bytes, compressedBytes: 0 });
     }
   }
-  return normalizeRunRecord({
+  return {
     ...pickManifestRun(manifest.run),
     id: (options.newRunId ?? defaultRunId)(),
     updatedAt: (options.now ?? Date.now)(),
@@ -347,5 +347,5 @@ export function reconstructRunFromManifest(
       sourceAppVersion: manifest.app.appVersion,
       sourceRunId: manifest.sourceRunId,
     },
-  });
+  };
 }

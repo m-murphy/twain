@@ -13,6 +13,7 @@ import {
   type ManifestFileEvidence,
   type RunManifest,
 } from "../export/manifest";
+import { normalizeRunRecord } from "../../storage/db";
 import type { ExportProvider, RunRecord } from "../../types";
 
 /** An export's files, addressed by their path inside the export (`calls.tsv`, `evidence/S1.tpe1`). */
@@ -224,10 +225,13 @@ export async function importRun(source: RunImportSource, opts: ImportRunOptions)
     copy = true;
   }
 
-  const run = reconstructRunFromManifest(
-    manifest,
-    { provider: source.provider, locator: source.locator },
-    { newRunId: opts.newRunId, now: opts.now }
+  // Normalised like a stored record, so the saved run is one the app can always render.
+  const run = normalizeRunRecord(
+    reconstructRunFromManifest(
+      manifest,
+      { provider: source.provider, locator: source.locator },
+      { newRunId: opts.newRunId, now: opts.now }
+    )
   );
   if (copy) run.name = `${run.name} (copy)`;
 
