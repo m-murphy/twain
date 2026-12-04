@@ -19,6 +19,7 @@ import {
 } from "../analytics";
 import {
   buildCompletedProgressFromRun,
+  buildResistanceExportCohort,
   canRunBeUsedAsPrior,
   type ProjectRunOptions,
   type ProjectRunResult,
@@ -27,9 +28,13 @@ import {
   BUILTIN_EXPORT_PROFILES,
   buildExportProfileFilename,
   exportSettingsToProjectOptions,
+  normalizeExportSettings,
+  resolveLinkedExportSettings,
   summarizeExportSettings,
   type ExportProfile,
   type ExportProfileSettings,
+  type ResistanceExportOutputFormat,
+  type ResistanceExportSeed,
 } from "../lib/exportProfiles";
 import { formatBytes, formatDuration, formatRelativeTime, triggerDownload } from "../lib/format";
 import {
@@ -78,7 +83,12 @@ import { QcThresholdsPopover } from "./QcThresholdsPopover";
 import { ResistanceTab, type ResistanceExportKind } from "./ResistanceTab";
 import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
 import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
-import type { ResistanceProfileStore, ResolvedResistance } from "../lib/resistanceProfiles";
+import {
+  getAllResistanceProfiles,
+  resistanceSettingsToExportSettings,
+  type ResistanceProfileStore,
+  type ResolvedResistance,
+} from "../lib/resistanceProfiles";
 import { RunProgressView } from "./RunProgressView";
 import { SamplesTable } from "./SamplesTable";
 
@@ -221,6 +231,7 @@ export function RunDetailView({
   const [recallDbWeight, setRecallDbWeight] = useState<number>(run.options.dbWeight);
   const [exporting, setExporting] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportModalSeed, setExportModalSeed] = useState<ResistanceExportSeed | null>(null);
   const hasRichOutputs = useMemo(
     () => run.outputs.some((o) => o.fileName === "haplotypes.tsv" && run.outputs.some((a) => a.fileName === "alleles.tsv")),
     [run.outputs]
@@ -229,6 +240,11 @@ export function RunDetailView({
     () => run.outputs.some((o) => o.fileName === "aa_calls.tsv"),
     [run.outputs]
   );
+  const canOpenExportStudio = Boolean(onRunProjection) && (hasRichOutputs || hasAaCalls);
+  const allResistanceProfiles = useMemo(
+    () => getAllResistanceProfiles(resistanceStore),
+    [resistanceStore]
+  );
   const customExportProfiles = useMemo(
     () => exportProfiles.filter((p) => !p.builtIn),
     [exportProfiles]
@@ -236,6 +252,10 @@ export function RunDetailView({
 
   async function handleQuickExportProfile(profile: ExportProfile) {
     if (!onRunProjection) return;
+    if (profile.settings.dataset === "alleles" && !hasRichOutputs) {
+      onNotify(`"${profile.name}" requires canonical allele tables, which are not present on this run.`);
+      return;
+    }
     if (profile.settings.dataset === "resistance" && !hasAaCalls) {
       onNotify(`"${profile.name}" requires resistance marker calls, which are not covered by this panel.`);
       return;
@@ -243,12 +263,28 @@ export function RunDetailView({
     setExporting(true);
     setOpenPop(null);
     try {
-      const res = await onRunProjection(exportSettingsToProjectOptions(profile.settings));
+      const resolved = resolveLinkedExportSettings(profile.settings, allResistanceProfiles);
+      const settings = resolved.settings;
+      const baseOpts = exportSettingsToProjectOptions(settings);
+      const opts: ProjectRunOptions =
+        settings.dataset === "resistance"
+          ? {
+              ...baseOpts,
+              ...buildResistanceExportCohort({
+                samples: qc.samples,
+                sampleMeta: run.sampleMeta,
+                cohortScope: settings.cohortScope,
+                brushedSamples,
+                groupBy: viewState.resGroupBy,
+              }),
+            }
+          : baseOpts;
+      const res = await onRunProjection(opts);
       const text =
-        profile.settings.dataset === "alleles" && profile.settings.granularity === "uncollapsed"
+        settings.dataset === "alleles" && settings.granularity === "uncollapsed"
           ? res.uncollapsedTsv
           : res.primaryTsv;
-      const fileName = buildExportProfileFilename(run.name, profile.name, profile.settings, true);
+      const fileName = buildExportProfileFilename(run.name, profile.name, settings, !profile.builtIn);
       const blob = new Blob([text], { type: "text/tab-separated-values;charset=utf-8" });
       triggerDownload(blob, fileName);
       usageAnalytics.recordExport(classifyExportProfile(profile.id, profile.builtIn), "download");
@@ -737,10 +773,72 @@ export function RunDetailView({
   const majorContamNegs = contamNegs.filter((s) => s.lociCalled >= 10 || s.mergedPairs >= 500).length;
   const traceContamNegs = contamNegs.length - majorContamNegs;
 
-  // Resistance toolbar `Export ▾`: Export Studio for now; Ticket 09 adds synced quick exports.
-  const resistanceExportKinds: ResistanceExportKind[] = onRunProjection && hasRichOutputs ? ["studio"] : [];
+  // Resistance toolbar `Export ▾`: synced 1:1 quick exports + Linked Export Studio handoff.
+  const resistanceExportKinds: ResistanceExportKind[] =
+    onRunProjection && hasAaCalls
+      ? ["summary", "prevalence", "haplotypes", "matrix", "resmarker", "resmarker_mhap", "studio"]
+      : [];
+
   const handleResistanceExport = (kind: ResistanceExportKind) => {
-    if (kind === "studio") setExportModalOpen(true);
+    if (!onRunProjection || !hasAaCalls) return;
+    if (kind === "studio") {
+      setExportModalSeed({
+        source: "resistance-tab",
+        settings: resistance.settings,
+        profileId: resistance.profile.id,
+        profileName: resistance.profile.name,
+        modified: resistance.modified,
+        scope: resistance.scope,
+        fingerprint: resistance.fingerprint,
+        groupBy: viewState.resGroupBy,
+      });
+      setExportModalOpen(true);
+      return;
+    }
+    const formatByKind: Record<Exclude<ResistanceExportKind, "studio">, ResistanceExportOutputFormat> = {
+      summary: "summary",
+      prevalence: "allele_prev",
+      haplotypes: "haplotype_prev",
+      matrix: "matrix",
+      resmarker: "resmarker",
+      resmarker_mhap: "resmarker_mhap",
+    };
+    const resistanceFormat = formatByKind[kind];
+    const exportSettings = normalizeExportSettings({
+      ...resistanceSettingsToExportSettings(resistance.settings),
+      resistanceFormat,
+      resistanceLink: { profileId: resistance.profile.id, profileName: resistance.profile.name },
+    });
+    const { universe, cohort } = buildResistanceExportCohort({
+      samples: qc.samples,
+      sampleMeta: run.sampleMeta,
+      cohortScope: resistance.settings.cohortScope,
+      brushedSamples,
+      groupBy: viewState.resGroupBy,
+    });
+    const fileName = buildExportProfileFilename(
+      run.name,
+      resistance.profile.name,
+      exportSettings,
+      resistance.modified || !resistance.profile.builtIn,
+      resistance.modified ? resistance.fingerprint : null
+    );
+    setExporting(true);
+    void onRunProjection({
+      ...exportSettingsToProjectOptions(exportSettings),
+      universe,
+      cohort,
+    })
+      .then((res) => {
+        const blob = new Blob([res.primaryTsv], { type: "text/tab-separated-values;charset=utf-8" });
+        triggerDownload(blob, fileName);
+        const rows = Math.max(0, res.primaryTsv.split(/\r?\n/).filter(Boolean).length - 1);
+        onNotify(`Downloaded ${fileName} (${rows.toLocaleString()} rows)`);
+      })
+      .catch((err) => {
+        onNotify(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => setExporting(false));
   };
 
   const switchTab = (nextTab: RunSubTab) => {
@@ -1077,17 +1175,20 @@ export function RunDetailView({
                   </button>
                 ))}
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
-                {onRunProjection && hasRichOutputs ? (
+                {canOpenExportStudio ? (
                   <>
                     {[
                       ...customExportProfiles,
                       ...exportProfiles.filter(
                         (p) =>
                           p.id === "builtin:mad4hatter-core" ||
-                          p.id === "builtin:mad4hatter-legacy-trf"
+                          p.id === "builtin:mad4hatter-legacy-trf" ||
+                          (hasAaCalls && p.id === "builtin:resistance-summary")
                       ),
                     ].map((p) => {
-                      const disabled = p.settings.dataset === "resistance" && !hasAaCalls;
+                      const disabled =
+                        (p.settings.dataset === "resistance" && !hasAaCalls) ||
+                        (p.settings.dataset === "alleles" && !hasRichOutputs);
                       return (
                         <button
                           key={p.id}
@@ -1117,6 +1218,7 @@ export function RunDetailView({
                       onFocus={() => setHoveredExport("__custom__")}
                       onClick={() => {
                         setOpenPop(null);
+                        setExportModalSeed(null);
                         setExportModalOpen(true);
                       }}
                     >
@@ -1171,7 +1273,7 @@ export function RunDetailView({
                       ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
                       : hoveredExport.startsWith("__profile__:")
                         ? (() => {
-                            const p = customExportProfiles.find((x) => `__profile__:${x.id}` === hoveredExport);
+                            const p = exportProfiles.find((x) => `__profile__:${x.id}` === hoveredExport);
                             if (!p) return "";
                             return [p.description, summarizeExportSettings(p.settings)].filter(Boolean).join(" — ");
                           })()
@@ -1698,12 +1800,18 @@ export function RunDetailView({
         />
       )}
 
-      {exportModalOpen && onRunProjection && hasRichOutputs && (
+      {exportModalOpen && canOpenExportStudio && onRunProjection && (
         <ExportModal
           run={run}
+          hasRichOutputs={hasRichOutputs}
           hasAaCalls={hasAaCalls}
           profiles={exportProfiles}
           initialProfileId={activeExportProfileId}
+          seed={exportModalSeed}
+          resistanceProfiles={allResistanceProfiles}
+          qcSamples={qc.samples}
+          brushedSamples={brushedSamples}
+          groupBy={viewState.resGroupBy}
           onSelectProfile={onSelectExportProfile ?? (() => {})}
           onSaveNewProfile={
             onSaveNewExportProfile ??
@@ -1716,8 +1824,18 @@ export function RunDetailView({
           }
           onUpdateProfile={onUpdateExportProfile ?? (() => {})}
           onDeleteProfile={onDeleteExportProfile ?? (() => {})}
+          onSaveResistanceProfile={(name, settings) =>
+            resistanceActions.saveAsNew(
+              resistance.scope === "run" ? { scope: "run", runId: run.id } : { scope: "default" },
+              name,
+              settings
+            )
+          }
           onRunProjection={onRunProjection}
-          onClose={() => setExportModalOpen(false)}
+          onClose={() => {
+            setExportModalOpen(false);
+            setExportModalSeed(null);
+          }}
           onNotify={onNotify}
         />
       )}

@@ -48,8 +48,22 @@ import { NovelControlsView } from "./resistance/NovelControlsView";
 import { OverviewView } from "./resistance/OverviewView";
 import type { ResistanceViewProps } from "./resistance/types";
 
-/** Toolbar `Export ▾` items. Ticket 09 wires the quick exports. */
-export type ResistanceExportKind = "summary" | "prevalence" | "matrix" | "studio";
+/** Toolbar `Export ▾` items synced 1:1 with the active Resistance profile & Export Studio. */
+export type ResistanceExportKind =
+  | "summary"
+  | "prevalence"
+  | "haplotypes"
+  | "matrix"
+  | "resmarker"
+  | "resmarker_mhap"
+  | "studio";
+
+export interface ExtraResistanceExportItem {
+  id: string;
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+}
 
 export interface ResistanceTabProps {
   run: RunRecord;
@@ -72,6 +86,8 @@ export interface ResistanceTabProps {
   /** Export menu handler; items without a handler are disabled. */
   onExport?: (kind: ResistanceExportKind) => void;
   exportKinds?: readonly ResistanceExportKind[];
+  /** Optional extra export actions (e.g. `nf-core/plasmodiumdrugres` ZIP bundle). */
+  extraExportItems?: readonly ExtraResistanceExportItem[];
 }
 
 const VIEWS: Array<[ResistanceView, string]> = [
@@ -93,11 +109,16 @@ const COHORT_SCOPE_LABEL: Record<CohortScope, string> = {
   all_clinical: "All clinical",
 };
 
-const EXPORT_ITEMS: Array<[ResistanceExportKind, string]> = [
+const EXPORT_SURVEILLANCE_ITEMS: Array<[ResistanceExportKind, string]> = [
   ["summary", "Per-sample summary (TSV)"],
-  ["prevalence", "Prevalence table (TSV)"],
+  ["prevalence", "Allele prevalence (TSV)"],
+  ["haplotypes", "Haplotypes & profiles (TSV)"],
   ["matrix", "Sample × marker matrix (TSV)"],
-  ["studio", "Open in Export Studio…"],
+];
+
+const EXPORT_MAD4HATTER_ITEMS: Array<[ResistanceExportKind, string]> = [
+  ["resmarker", "MAD4HatTeR resmarker_table.txt"],
+  ["resmarker_mhap", "MAD4HatTeR resmarker_microhaplotype_table.txt"],
 ];
 
 const EMPTY_PREFS_VIEW: Record<ResistanceView, Array<[keyof ResistanceViewPrefs["overview"] | keyof ResistanceViewPrefs["matrix"], string]>> = {
@@ -621,7 +642,30 @@ export function ResistanceTab(props: ResistanceTabProps) {
           </button>
           {menu === "export" && (
             <div className="res-menu" role="menu">
-              {EXPORT_ITEMS.map(([kind, label]) => {
+              {EXPORT_SURVEILLANCE_ITEMS.map(([kind, baseLabel]) => {
+                const enabled = Boolean(props.onExport) && (props.exportKinds ?? []).includes(kind);
+                const groupLabel = groupBy ? (groupBy.startsWith("attributes.") ? groupBy.slice("attributes.".length) : groupBy) : null;
+                const label =
+                  groupLabel && (kind === "prevalence" || kind === "haplotypes")
+                    ? `${baseLabel.replace(" (TSV)", "")} by ${groupLabel} (TSV)`
+                    : baseLabel;
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    role="menuitem"
+                    disabled={!enabled}
+                    onClick={() => {
+                      setMenu(null);
+                      props.onExport?.(kind);
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+              <div className="res-menu-sep" />
+              {EXPORT_MAD4HATTER_ITEMS.map(([kind, label]) => {
                 const enabled = Boolean(props.onExport) && (props.exportKinds ?? []).includes(kind);
                 return (
                   <button
@@ -638,6 +682,37 @@ export function ResistanceTab(props: ResistanceTabProps) {
                   </button>
                 );
               })}
+              {props.extraExportItems && props.extraExportItems.length > 0 && (
+                <>
+                  <div className="res-menu-sep" />
+                  {props.extraExportItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      disabled={item.disabled}
+                      onClick={() => {
+                        setMenu(null);
+                        item.onClick();
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </>
+              )}
+              <div className="res-menu-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!props.onExport || !(props.exportKinds ?? []).includes("studio")}
+                onClick={() => {
+                  setMenu(null);
+                  props.onExport?.("studio");
+                }}
+              >
+                Open in Export Studio…
+              </button>
             </div>
           )}
         </span>

@@ -28,7 +28,7 @@ export interface ResistanceProfileActions {
   select(ref: ResistanceScopeRef, profileId: string): void;
   change(ref: ResistanceScopeRef, patch: Partial<ResistanceFilterSettings>): void;
   save(ref: ResistanceScopeRef): void;
-  saveAsNew(ref: ResistanceScopeRef, name: string): void;
+  saveAsNew(ref: ResistanceScopeRef, name: string, settings?: ResistanceFilterSettings): void;
   rename(profileId: string, name: string): void;
   duplicate(ref: ResistanceScopeRef, profileId: string): void;
   /** Makes a profile the default; with `runId`, also removes that run's pin. */

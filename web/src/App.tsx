@@ -1364,8 +1364,8 @@ export function App() {
         setResistanceStore((prev) => saveResistanceProfile(prev, ref));
         notify(`Saved resistance profile '${cur.profile.name}'`);
       },
-      saveAsNew: (ref, name) => {
-        setResistanceStore((prev) => saveResistanceProfileAsNew(prev, ref, name));
+      saveAsNew: (ref, name, settings) => {
+        setResistanceStore((prev) => saveResistanceProfileAsNew(prev, ref, name, settings ? { settings } : undefined));
         notify(`Saved resistance profile '${name.trim()}'`);
       },
       rename: (profileId, name) => {

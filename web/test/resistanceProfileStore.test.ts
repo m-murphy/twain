@@ -171,6 +171,17 @@ describe("custom profile CRUD", () => {
     const s = saveResistanceProfileAsNew(emptyResistanceProfileStore(), DEFAULT, "X");
     expect(s.customProfiles[0]!.id).toMatch(/^res_[0-9a-z]+_[0-9a-z]{4}$/);
   });
+
+  it("allows saving explicit settings from Export Studio as a new resistance profile", () => {
+    const customSettings = { ...DEFAULT_RESISTANCE_SETTINGS, minReads: 14, overlapResolution: "max_depth_target" as const };
+    const s = saveResistanceProfileAsNew(emptyResistanceProfileStore(), DEFAULT, "From Export Studio", {
+      id: "res_from_export",
+      settings: customSettings,
+    });
+    expect(s.defaultProfileId).toBe("res_from_export");
+    expect(s.customProfiles[0]!.name).toBe("From Export Studio");
+    expect(s.customProfiles[0]!.settings).toEqual(customSettings);
+  });
 });
 
 describe("per-run pinned overrides", () => {

@@ -653,6 +653,8 @@ export function updateResistanceSettings(
 interface NewProfileOptions {
   id?: string;
   now?: number;
+  /** Optional explicit settings (e.g. pushed back from Export Studio); defaults to current effective settings. */
+  settings?: ResistanceFilterSettings;
 }
 
 function newProfileId(): string {
@@ -682,8 +684,8 @@ export function saveResistanceProfileAsNew(
   name: string,
   opts: NewProfileOptions = {}
 ): ResistanceProfileStore {
-  const cur = effective(store, ref);
-  return addAndSelect(store, ref, name.trim() || "Custom profile", cur.settings, opts);
+  const settings = opts.settings ?? effective(store, ref).settings;
+  return addAndSelect(store, ref, name.trim() || "Custom profile", settings, opts);
 }
 
 function addAndSelect(

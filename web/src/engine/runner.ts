@@ -32,12 +32,30 @@ import type {
   RunOutputIndex,
   RunRecord,
   SampleMeta,
+  SampleQcRow,
   SampleSheetSourceRef,
 } from "../types";
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
 import { CredentialError } from "../lib/remote/fetchPlan";
-import { DEFAULT_RESISTANCE_SETTINGS, resistanceSettingsToFilterPolicyJson } from "../lib/resistanceProfiles";
+import { isSampleMetaColumn, spliceSampleMetaColumns } from "../lib/exportProfiles";
+import type {
+  ResistanceCohortConfig,
+  ResistanceExportFormat,
+  ResistanceSampleContext,
+  ResistanceUniverse,
+} from "../lib/resistanceBundle";
+import {
+  DEFAULT_RESISTANCE_SETTINGS,
+  resistanceSettingsToFilterPolicyJson,
+  type CohortScope,
+  type DiscordanceAction,
+  type MarkerCategory,
+  type OverlapResolution,
+  type ProfileDenominator,
+  type StructuralVariantHandling,
+  type UpstreamFsHandling,
+} from "../lib/resistanceProfiles";
 import { invalidateQueryCache, queryProjectAlleles, queryProjectResistance } from "./queryWorker";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
 import type {
@@ -1372,8 +1390,26 @@ export interface ProjectRunOptions {
   /** Optional N-masking parameters (used when `collapse === "masked"`). */
   maskTandemRepeats?: boolean;
   homopolymerThreshold?: number | null;
-  /** Optional custom ordered columns (with optional header aliases). */
+  /** Optional custom ordered columns (with optional header aliases). May include `meta:<key>`. */
   columns?: ExportColumnSpec[];
+  /** Resistance output format (default `"summary"`). */
+  resistanceFormat?: ResistanceExportFormat;
+  /** Resistance calling policy fields (forwarded when `dataset === "resistance"`). */
+  overlapResolution?: OverlapResolution;
+  upstreamFsHandling?: UpstreamFsHandling;
+  structuralVariantHandling?: StructuralVariantHandling;
+  discordanceAction?: DiscordanceAction;
+  wsafDivergenceWarn?: number | null;
+  pigeonholeMinCis?: number | null;
+  profileDenominator?: ProfileDenominator;
+  /** Optional marker category filter applied to resistance `summary` and `allele_prev` outputs. */
+  categories?: MarkerCategory[];
+  /** Optional universe & cohort metadata forwarded to `queryProjectResistance`. */
+  universe?: ResistanceUniverse | null;
+  cohort?: ResistanceCohortConfig | null;
+  /** Optional warm-worker request cancellation / latest-wins channel. */
+  signal?: AbortSignal;
+  channel?: string;
 }
 
 export interface ProjectRunResult {
@@ -1382,7 +1418,9 @@ export interface ProjectRunResult {
   report: ExportReportJson | null;
 }
 
-function buildFilterPolicyJson(opts: ProjectRunOptions): string {
+const ALL_RESISTANCE_CATEGORIES_COUNT = 3;
+
+function buildFilterPolicyJson(opts: ProjectRunOptions, rustColumns?: ExportColumnSpec[]): string {
   // Send explicit filter fields whenever provided; omitted fields fall back to Rust's
   // `FilterPolicy::from_json_with_preset_defaults`.
   const payload: Record<string, unknown> = {
@@ -1427,13 +1465,112 @@ function buildFilterPolicyJson(opts: ProjectRunOptions): string {
         ? Math.floor(opts.homopolymerThreshold)
         : null;
   }
-  if (opts.columns && opts.columns.length > 0) {
-    payload.columns = opts.columns.map((c) => ({
+  if (opts.dataset === "resistance") {
+    if (opts.overlapResolution !== undefined) payload.overlap_strategy = opts.overlapResolution;
+    if (opts.upstreamFsHandling !== undefined) payload.upstream_fs_handling = opts.upstreamFsHandling;
+    if (opts.structuralVariantHandling !== undefined) {
+      payload.structural_variant_handling = opts.structuralVariantHandling;
+    }
+    if (opts.discordanceAction !== undefined) payload.discordance_action = opts.discordanceAction;
+    if (opts.wsafDivergenceWarn !== undefined) payload.wsaf_divergence_warn = opts.wsafDivergenceWarn;
+    if (opts.pigeonholeMinCis !== undefined) payload.pigeonhole_min_cis = opts.pigeonholeMinCis;
+    if (opts.profileDenominator !== undefined) payload.profile_denominator = opts.profileDenominator;
+  }
+  const cols = rustColumns ?? opts.columns;
+  if (cols && cols.length > 0) {
+    payload.columns = cols.map((c) => ({
       source: c.source,
       header: c.header?.trim() ? c.header.trim() : null,
     }));
   }
   return JSON.stringify(payload);
+}
+
+const EXPORT_ROLE_MAP: Record<SampleQcRow["role"], ResistanceSampleContext["role"]> = {
+  sample: "clinical",
+  pos: "positive",
+  neg: "negative",
+};
+
+/**
+ * Builds the `ResistanceUniverse` and `ResistanceCohortConfig` for resistance exports,
+ * honoring `cohortScope`, active `brushedSamples`, and `Group by` stratification.
+ */
+export function buildResistanceExportCohort(params: {
+  samples: readonly Pick<SampleQcRow, "sample" | "role" | "status">[];
+  sampleMeta: Readonly<Record<string, SampleMeta | undefined>>;
+  cohortScope: CohortScope;
+  brushedSamples?: ReadonlySet<string> | null;
+  groupBy?: string | null;
+}): { universe: ResistanceUniverse; cohort: ResistanceCohortConfig } {
+  const hasBrush = Boolean(params.brushedSamples && params.brushedSamples.size > 0);
+  const ctx: Record<string, ResistanceSampleContext> = {};
+  for (const s of params.samples) {
+    const meta = params.sampleMeta[s.sample];
+    const qcPass =
+      params.cohortScope === "pass_warn_clinical"
+        ? s.status === "pass" || s.status === "warn"
+        : s.status === "pass";
+    const entry: ResistanceSampleContext = {
+      role: EXPORT_ROLE_MAP[s.role],
+      qc_pass: qcPass,
+    };
+    if (hasBrush) entry.brushed = params.brushedSamples!.has(s.sample);
+    const strain = meta?.strain;
+    if (strain) entry.strain = strain;
+    if (meta?.plate) entry.plate = meta.plate;
+    if (meta?.well) entry.well = meta.well;
+    if (meta?.project) entry.project = meta.project;
+    if (meta?.attributes && Object.keys(meta.attributes).length > 0) {
+      entry.attributes = { ...meta.attributes };
+    }
+    ctx[s.sample] = entry;
+  }
+  const stratifyBy = params.groupBy
+    ? params.groupBy.startsWith("attributes.")
+      ? params.groupBy.slice("attributes.".length)
+      : params.groupBy
+    : null;
+  return {
+    universe: { samples: params.samples.map((s) => s.sample), markers: [] },
+    cohort: {
+      samples: ctx,
+      stratify_by: stratifyBy,
+      exclude_qc_fail: params.cohortScope !== "all_clinical",
+      controls: "separate",
+      scope: hasBrush ? "brushed" : "all",
+    },
+  };
+}
+
+function filterTsvByCategories(
+  tsv: string,
+  categories: readonly MarkerCategory[],
+  catColIdxOverride?: number,
+  dropCatCol = false
+): { tsv: string; rowCount: number } {
+  const hasTrailingNewline = tsv.endsWith("\n");
+  const lines = tsv.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length === 0) return { tsv, rowCount: 0 };
+  const headers = lines[0]!.split("\t");
+  const catIdx = catColIdxOverride !== undefined ? catColIdxOverride : headers.indexOf("category");
+  if (catIdx < 0) return { tsv, rowCount: Math.max(0, lines.length - 1) };
+
+  const allowed = new Set<string>(categories);
+  const keepHeader = dropCatCol ? headers.filter((_, i) => i !== catIdx).join("\t") : lines[0]!;
+  const out: string[] = [keepHeader];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line) continue;
+    const cells = line.split("\t");
+    if (!allowed.has(cells[catIdx] ?? "")) continue;
+    out.push(dropCatCol ? cells.filter((_, idx) => idx !== catIdx).join("\t") : line);
+  }
+  return {
+    tsv: out.join("\n") + (hasTrailingNewline ? "\n" : ""),
+    rowCount: out.length - 1,
+  };
 }
 
 /**
@@ -1568,12 +1705,81 @@ export async function projectRunExport(
   if (opts.dataset === "alleles" && opts.collapse === "masked" && !panel) {
     throw new Error("Panel reference FASTA is required for Masked allele export.");
   }
-  const policyJson = buildFilterPolicyJson(opts);
-  if (opts.dataset === "resistance") {
-    return queryProjectResistance(run, { policyJson }, "summary");
+
+  const format: ResistanceExportFormat = opts.resistanceFormat ?? "summary";
+  const supportsCustomCols = opts.dataset === "alleles" || format === "summary";
+  const requestedCols = supportsCustomCols ? opts.columns : undefined;
+  const hasMetaCols = Boolean(requestedCols?.some((c) => isSampleMetaColumn(c.source)));
+  const needsCategoryFilter =
+    opts.dataset === "resistance" &&
+    (format === "summary" || format === "allele_prev") &&
+    Array.isArray(opts.categories) &&
+    opts.categories.length > 0 &&
+    opts.categories.length < ALL_RESISTANCE_CATEGORIES_COUNT;
+
+  let rustCols: ExportColumnSpec[] | undefined = requestedCols;
+  let injectedSample = false;
+  let injectedCategory = false;
+  let rustCatIdx: number | undefined;
+
+  if (supportsCustomCols && requestedCols && requestedCols.length > 0) {
+    const nonMeta = requestedCols.filter((c) => !isSampleMetaColumn(c.source));
+    if (hasMetaCols || (needsCategoryFilter && !nonMeta.some((c) => c.source === "category"))) {
+      rustCols = [...nonMeta];
+      if (hasMetaCols && !rustCols.some((c) => c.source === "sample")) {
+        rustCols.unshift({ source: "sample" });
+        injectedSample = true;
+      }
+      if (needsCategoryFilter) {
+        rustCatIdx = rustCols.findIndex((c) => c.source === "category");
+        if (rustCatIdx < 0) {
+          rustCatIdx = rustCols.length;
+          rustCols.push({ source: "category" });
+          injectedCategory = true;
+        }
+      }
+    } else if (needsCategoryFilter) {
+      rustCatIdx = nonMeta.findIndex((c) => c.source === "category");
+    }
   }
-  return queryProjectAlleles(
-    run,
-    { policyJson, referenceFasta: panel?.referenceFasta ?? null, trfMaskFasta: panel?.trfMaskFasta ?? null }
-  );
+
+  const policyJson = buildFilterPolicyJson(opts, supportsCustomCols ? rustCols : []);
+  const reqOpts = { signal: opts.signal, channel: opts.channel };
+
+  let res: ProjectRunResult;
+  if (opts.dataset === "resistance") {
+    res = await queryProjectResistance(run, { policyJson }, format, {
+      ...reqOpts,
+      universe: opts.universe,
+      cohort: opts.cohort,
+    });
+  } else {
+    res = await queryProjectAlleles(
+      run,
+      { policyJson, referenceFasta: panel?.referenceFasta ?? null, trfMaskFasta: panel?.trfMaskFasta ?? null },
+      reqOpts
+    );
+  }
+
+  let primaryTsv = res.primaryTsv;
+  let uncollapsedTsv = res.uncollapsedTsv;
+  let report = res.report;
+
+  if (needsCategoryFilter && opts.categories) {
+    const filtered = filterTsvByCategories(primaryTsv, opts.categories, rustCatIdx, injectedCategory);
+    primaryTsv = filtered.tsv;
+    if (report) {
+      report = { ...report, output_rows: filtered.rowCount };
+    }
+  }
+
+  if (hasMetaCols && requestedCols) {
+    const injectedIdx = injectedSample ? 0 : undefined;
+    primaryTsv = spliceSampleMetaColumns(primaryTsv, requestedCols, run.sampleMeta ?? {}, injectedIdx);
+    if (uncollapsedTsv) {
+      uncollapsedTsv = spliceSampleMetaColumns(uncollapsedTsv, requestedCols, run.sampleMeta ?? {}, injectedIdx);
+    }
+  }
+
+  return { primaryTsv, uncollapsedTsv, report };
 }
