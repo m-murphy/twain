@@ -543,6 +543,13 @@ enum Command {
         #[arg(short = 't', long, default_value_t = 1)]
         threads: usize,
     },
+    /// Check a `.sra` before a long run: print its SRA metadata (schema, spot count, read lengths,
+    /// quality column, spot descriptor source) as JSON, or exit non-zero saying why twain can't
+    /// read it.
+    SraInfo {
+        /// The `.sra` file (unaligned, paired-end).
+        file: PathBuf,
+    },
     /// Fit a run-level error calibration from level 1 (or a demux store) and write a pinned file.
     /// Pass it to `call --model --calibration` so each sample is called independently (R7).
     CalibrateRun {
@@ -874,6 +881,12 @@ fn main() -> Result<()> {
                     db: db_map,
                 }),
             })
+        }
+        Command::SraInfo { file } => {
+            let run = twain::sra::open(twain::sra::SraFile::open(&file)?)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            println!("{}", serde_json::to_string_pretty(run.meta())?);
+            Ok(())
         }
         Command::CalibrateRun {
             derep_dir,
