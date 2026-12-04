@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Bookmark,
   Check,
   ChevronDown,
   Download,
@@ -11,7 +12,20 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { buildCompletedProgressFromRun, canRunBeUsedAsPrior } from "../engine/runner";
+import {
+  buildCompletedProgressFromRun,
+  canRunBeUsedAsPrior,
+  type ProjectRunOptions,
+  type ProjectRunResult,
+} from "../engine/runner";
+import {
+  BUILTIN_EXPORT_PROFILES,
+  buildExportProfileFilename,
+  exportSettingsToProjectOptions,
+  summarizeExportSettings,
+  type ExportProfile,
+  type ExportProfileSettings,
+} from "../lib/exportProfiles";
 import { formatBytes, formatDuration, formatRelativeTime, triggerDownload } from "../lib/format";
 import {
   buildCleanCallsTsv,
@@ -48,12 +62,14 @@ import type {
   SampleQcRow,
   SampleRole,
 } from "../types";
+import { ExportModal } from "./ExportModal";
 import { FunnelCard } from "./FunnelCard";
 import { SourcesCard } from "./SourcesCard";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
+import { ResistanceTab } from "./ResistanceTab";
 import { RunProgressView } from "./RunProgressView";
 import { SamplesTable } from "./SamplesTable";
 
@@ -76,6 +92,18 @@ interface RunDetailViewProps {
   onResetQcProfile: () => void;
   onBuildPriorFromRuns: (runIds: string[], customName?: string) => Promise<PriorDbRecord>;
   onRecall: (priorId: string | null, opts: RunOptions) => void;
+  reannotating?: boolean;
+  onReannotate?: () => void;
+  onRunProjection?: (opts: ProjectRunOptions) => Promise<ProjectRunResult>;
+  exportProfiles?: ExportProfile[];
+  activeExportProfileId?: string;
+  onSelectExportProfile?: (id: string) => void;
+  onSaveNewExportProfile?: (name: string, settings: ExportProfileSettings, description?: string) => ExportProfile;
+  onUpdateExportProfile?: (
+    id: string,
+    patch: { name?: string; description?: string; settings?: ExportProfileSettings }
+  ) => void;
+  onDeleteExportProfile?: (id: string) => void;
   onRenameRun: (runId: string, name: string) => void;
   onAttachPlateMap: (file: File) => void;
   onUpdateSampleRole?: (sample: string, role: SampleRole) => void;
@@ -90,12 +118,26 @@ function describeOutputFile(fileName: string): string {
       return "Cherry-pick TSV of non-passing clinical samples grouped with recommended action (re-prep, re-pool, pool repeat) and plate/well.";
     case "__clean__":
       return "Analysis-ready calls.tsv filtered to passing clinical samples only, with controls and artifact-flagged calls removed.";
+    case "__custom__":
+      return "Open Export Studio to select columns, rename headers, tune depth/artifact thresholds, preview rows, and save reusable named exports.";
     case "calls.tsv":
       return "Final per-sample, per-locus haplotype calls with read counts, shares, log10_tail evidence, prior odds, and flags.";
+    case "haplotypes.tsv":
+      return "Lossless per-haplotype alignment & typed variant table (SNP, INDEL, HP, STR, COMPLEX) plus deterministic core_asv / core_id.";
+    case "alleles.tsv":
+      return "Lossless calls.tsv joined with deduplicated pool tags, hap_id, core_id, and alignment status (no rows dropped).";
+    case "aa_calls.tsv":
+      return "Reference-anchored per-haplotype codon & amino-acid calls from exact unmasked alignments (with ref_aa, sensitive_aa, and exon-aware upstream_fs).";
+    case "aa_haplotypes.tsv":
+      return "Within-ASV physically phased multi-codon haplotypes (e.g. crt 72–76 CVMNK/CVIET), carrying Pass-2 chimera flags.";
+    case "aa_variants.tsv":
+      return "Full-CDS nonsynonymous, synonymous, stop, and indel variants across all covered resistance exons (tagging known vs novel mutations).";
+    case "resistance_summary.tsv":
+      return "Per-(sample, gene, codon) drug-resistance summary rolled up across overlapping amplicons with WT/MUT/MIXED status, mutant WSAF, and concordance.";
     case "allele_data.txt":
-      return "MAD4HatTeR-compatible annotated haplotype table with CIGARs, pseudo-CIGARs, masked alleles, and read counts.";
+      return "Legacy MAD4HatTeR-format uncollapsed haplotype table from an earlier run (re-annotate or use Export Studio for fresh Core / Masked exports).";
     case "allele_data_collapsed.txt":
-      return "Annotated haplotype table collapsed across identical masked sequences (homopolymer/repeat-masked) for pop-gen analysis.";
+      return "Legacy MAD4HatTeR-format collapsed haplotype table from an earlier run (re-annotate or use Export Studio for fresh Core / Masked exports).";
     case "dada2.clusters.txt":
       return "DADA2-style sequence cluster table of all called haplotypes and read counts per sample and locus.";
     case "samples.tsv":
@@ -135,6 +177,15 @@ export function RunDetailView({
   onResetQcProfile,
   onBuildPriorFromRuns,
   onRecall,
+  reannotating = false,
+  onReannotate,
+  onRunProjection,
+  exportProfiles = BUILTIN_EXPORT_PROFILES,
+  activeExportProfileId = BUILTIN_EXPORT_PROFILES[0]!.id,
+  onSelectExportProfile,
+  onSaveNewExportProfile,
+  onUpdateExportProfile,
+  onDeleteExportProfile,
   onRenameRun,
   onAttachPlateMap,
   onUpdateSampleRole,
@@ -153,6 +204,48 @@ export function RunDetailView({
   const [recallLog10p, setRecallLog10p] = useState<number>(run.options.log10p);
   const [recallDbWeight, setRecallDbWeight] = useState<number>(run.options.dbWeight);
   const [exporting, setExporting] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const hasRichOutputs = useMemo(
+    () => run.outputs.some((o) => o.fileName === "haplotypes.tsv" && run.outputs.some((a) => a.fileName === "alleles.tsv")),
+    [run.outputs]
+  );
+  const hasAaCalls = useMemo(
+    () => run.outputs.some((o) => o.fileName === "aa_calls.tsv"),
+    [run.outputs]
+  );
+  const customExportProfiles = useMemo(
+    () => exportProfiles.filter((p) => !p.builtIn),
+    [exportProfiles]
+  );
+
+  async function handleQuickExportProfile(profile: ExportProfile) {
+    if (!onRunProjection) return;
+    if (profile.settings.dataset === "resistance" && !hasAaCalls) {
+      onNotify(`"${profile.name}" requires resistance marker calls, which are not covered by this panel.`);
+      return;
+    }
+    setExporting(true);
+    setOpenPop(null);
+    try {
+      const res = await onRunProjection(exportSettingsToProjectOptions(profile.settings));
+      const text =
+        profile.settings.dataset === "alleles" && profile.settings.granularity === "uncollapsed"
+          ? res.uncollapsedTsv
+          : res.primaryTsv;
+      const fileName = buildExportProfileFilename(run.name, profile.name, profile.settings, true);
+      const blob = new Blob([text], { type: "text/tab-separated-values;charset=utf-8" });
+      triggerDownload(blob, fileName);
+      onNotify(
+        res.report
+          ? `Downloaded ${fileName} (${res.report.output_rows.toLocaleString()} rows)`
+          : `Downloaded ${fileName}`
+      );
+    } catch (err) {
+      onNotify(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  }
   const exportDestinations = useMemo(
     () => listExportDestinations().filter((d) => d.available(run)),
     [run]
@@ -947,6 +1040,70 @@ export function RunDetailView({
                   </button>
                 ))}
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
+                {onRunProjection && hasRichOutputs ? (
+                  <>
+                    {[
+                      ...customExportProfiles,
+                      ...exportProfiles.filter(
+                        (p) =>
+                          p.id === "builtin:mad4hatter-core" ||
+                          p.id === "builtin:mad4hatter-legacy-trf"
+                      ),
+                    ].map((p) => {
+                      const disabled = p.settings.dataset === "resistance" && !hasAaCalls;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="pop-item"
+                          disabled={disabled || exporting}
+                          onMouseEnter={() => setHoveredExport(`__profile__:${p.id}`)}
+                          onFocus={() => setHoveredExport(`__profile__:${p.id}`)}
+                          onClick={() => void handleQuickExportProfile(p)}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            {!p.builtIn && (
+                              <Bookmark size={12} style={{ color: "var(--brand)", flexShrink: 0 }} />
+                            )}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {p.name}
+                            </span>
+                          </span>
+                          <small>{p.settings.columns.length} cols</small>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="pop-item"
+                      onMouseEnter={() => setHoveredExport("__custom__")}
+                      onFocus={() => setHoveredExport("__custom__")}
+                      onClick={() => {
+                        setOpenPop(null);
+                        setExportModalOpen(true);
+                      }}
+                    >
+                      <strong style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--brand)" }}>
+                        <SlidersHorizontal size={13} /> Export Studio…
+                      </strong>
+                      <small>{exportProfiles.length} presets</small>
+                    </button>
+                  </>
+                ) : onReannotate ? (
+                  <button
+                    type="button"
+                    className="pop-item"
+                    disabled={busy || reannotating}
+                    onClick={() => {
+                      setOpenPop(null);
+                      onReannotate();
+                    }}
+                  >
+                    <strong>{reannotating ? "Annotating…" : "Generate Rich & AA Outputs"}</strong>
+                    <small>~2s</small>
+                  </button>
+                ) : null}
+                <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
                 {run.outputs.map((o) => (
                   <button
                     key={o.fileName}
@@ -975,7 +1132,13 @@ export function RunDetailView({
                   {hoveredExport
                     ? hoveredExport.startsWith("__dest__:")
                       ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
-                      : describeOutputFile(hoveredExport)
+                      : hoveredExport.startsWith("__profile__:")
+                        ? (() => {
+                            const p = customExportProfiles.find((x) => `__profile__:${x.id}` === hoveredExport);
+                            if (!p) return "";
+                            return [p.description, summarizeExportSettings(p.settings)].filter(Boolean).join(" — ");
+                          })()
+                        : describeOutputFile(hoveredExport)
                     : "Hover any export to see what it contains."}
                 </div>
               </div>
@@ -1093,6 +1256,15 @@ export function RunDetailView({
               {brushedLoci.size}
             </span>
           )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sub === "resistance"}
+          className={`subtab ${sub === "resistance" ? "active" : ""}`}
+          onClick={() => switchTab("resistance")}
+        >
+          Resistance
         </button>
         <button
           type="button"
@@ -1398,6 +1570,18 @@ export function RunDetailView({
         </div>
       )}
 
+      {sub === "resistance" && (
+        <ResistanceTab
+          run={run}
+          qc={qc}
+          displayMap={sampleDisplayMap}
+          busy={busy}
+          reannotating={reannotating}
+          onReannotate={() => onReannotate?.()}
+          onInspectSample={jumpToSample}
+        />
+      )}
+
       {sub === "processing" && (
         <RunProgressView
           progress={completedProgress}
@@ -1437,6 +1621,7 @@ export function RunDetailView({
 
       {sub === "loci" && (
         <LociTable
+          run={run}
           loci={qc.loci}
           pools={qc.pools}
           displayMap={sampleDisplayMap}
@@ -1457,6 +1642,30 @@ export function RunDetailView({
           onInspectSample={jumpToSample}
           onViewDroppedInSamples={(samples) => jumpToBrushedSamples(new Set(samples))}
           onExportLoci={exportLociTsv}
+        />
+      )}
+
+      {exportModalOpen && onRunProjection && hasRichOutputs && (
+        <ExportModal
+          run={run}
+          hasAaCalls={hasAaCalls}
+          profiles={exportProfiles}
+          initialProfileId={activeExportProfileId}
+          onSelectProfile={onSelectExportProfile ?? (() => {})}
+          onSaveNewProfile={
+            onSaveNewExportProfile ??
+            ((name, settings, description) => ({
+              id: `temp:${Date.now()}`,
+              name,
+              description,
+              settings,
+            }))
+          }
+          onUpdateProfile={onUpdateExportProfile ?? (() => {})}
+          onDeleteProfile={onDeleteExportProfile ?? (() => {})}
+          onRunProjection={onRunProjection}
+          onClose={() => setExportModalOpen(false)}
+          onNotify={onNotify}
         />
       )}
     </div>

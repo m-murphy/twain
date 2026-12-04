@@ -4,7 +4,7 @@ import { median, naturalCompare } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import type { SampleDisplayMap } from "../lib/sampleNames";
 import type { LocusStatusFilter, PlotViewConfig } from "../lib/urlState";
-import type { LocusQcRow, PoolQcRow } from "../types";
+import type { LocusQcRow, PoolQcRow, RunRecord } from "../types";
 import {
   LOCUS_PRESETS,
   POOL_COLOR_VARS,
@@ -40,6 +40,7 @@ function loadPlotHeight(): number {
 }
 
 interface LociTableProps {
+  run?: RunRecord;
   loci: LocusQcRow[];
   pools?: PoolQcRow[];
   displayMap?: SampleDisplayMap;
@@ -88,6 +89,7 @@ function locusBadge(l: LocusQcRow): { label: string; cls: string } {
 }
 
 export function LociTable({
+  run,
   loci,
   pools,
   displayMap,
@@ -655,6 +657,7 @@ export function LociTable({
               aria-hidden="true"
             />
             <LocusInspector
+              run={run}
               locus={selectedLocusObj}
               poolColor={poolColorMap.get(selectedLocusObj.pool) ?? "var(--viz-teal)"}
               displayMap={displayMap}

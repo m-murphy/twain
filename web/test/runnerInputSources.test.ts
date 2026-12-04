@@ -20,7 +20,7 @@ vi.mock("../src/storage/opfs", () => ({
 }));
 vi.mock("../src/storage/db", async (orig) => ({ ...(await orig<object>()), saveRun: vi.fn(async () => {}) }));
 
-const { executeNewRun, executeRecallRun } = await import("../src/engine/runner");
+const { executeNewRun, executeRecallRun, projectRunExport } = await import("../src/engine/runner");
 
 const SUMMARY = {
   input_pairs: 10, dropped_no_fwd_primer: 0, dropped_no_rev_primer: 0, dropped_mismatched_primers: 0,
@@ -68,11 +68,13 @@ function reply(msg: Msg): Record<string, unknown> {
       provenanceMessages.push(msg);
       return {
         provenanceJson: build_plate_provenance_json(
-          msg.runName as string, msg.ampliconInfo as string, msg.referenceFasta as string, null,
+          msg.runName as string, msg.ampliconInfo as string, msg.referenceFasta as string,
+          (msg.trfMaskFasta as string | null | undefined) ?? null,
           msg.densitiesCanonical as string | null, msg.calibrationTsv as string, msg.calibrationPinned as boolean,
           null, msg.demuxOptionsJson as string, msg.callOptionsJson as string, msg.contamEnabled as boolean,
           msg.contamOptionsJson as string | null, msg.annotateEnabled as boolean,
-          msg.annotateOptionsJson as string | null, msg.inputSourcesJson as string | null | undefined
+          msg.annotateOptionsJson as string | null, msg.inputSourcesJson as string | null | undefined,
+          (msg.richAnnotateJson as string | null | undefined) ?? null
         ),
       };
     case "save_output": {
@@ -227,5 +229,13 @@ describe("input-source provenance through the runner", () => {
     const entry = recalled.outputs.find((o) => o.fileName === "provenance.json")!;
     const prov = JSON.parse(outputs.get(entry.opfsKey)!) as { input_sources: Array<{ sample: string }> };
     expect(prov.input_sources.map((s) => s.sample)).toEqual(["S1"]);
+  });
+
+  it("projectRunExport requires panel reference FASTA for masked allele export", async () => {
+    const f = (name: string, n: number) => new File([new Uint8Array(n)], name);
+    const { record } = await run([pair("S1", f("S1_R1.fastq.gz", 3), f("S1_R2.fastq.gz", 4))]);
+    await expect(
+      projectRunExport(record, null, { dataset: "alleles", preset: "default", collapse: "masked", keepJunction: false })
+    ).rejects.toThrow(/reference FASTA is required/i);
   });
 });

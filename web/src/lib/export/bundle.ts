@@ -87,6 +87,10 @@ export const CALIBRATION_FILE = "calibration.tsv";
 /** Files every destination exports by default, in this order. */
 export const COMPACT_FILES = [
   "calls.tsv",
+  "haplotypes.tsv",
+  "alleles.tsv",
+  "aa_calls.tsv",
+  "resistance_summary.tsv",
   "allele_data.txt",
   "allele_data_collapsed.txt",
   QC_SUMMARY_FILE,

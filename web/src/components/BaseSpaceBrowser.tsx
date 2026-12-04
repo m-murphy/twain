@@ -392,7 +392,7 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
 
         <div style={{ fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.5 }}>
           Sign in with your BaseSpace Sequence Hub account to browse projects and stream paired{" "}
-          <code>.fastq.gz</code> files directly from Illumina S3 into local WebAssembly.
+          <code>.fastq.gz</code> files directly from Illumina S3 in your browser.
         </div>
 
         <div className="bs-connect-row">
@@ -698,7 +698,7 @@ export function BaseSpaceBrowser({ onStageFiles, stagedCount }: BaseSpaceBrowser
                       <CheckCircle2 size={13} /> {stagedCount} paired samples staged below
                     </span>
                   ) : (
-                    "FASTQs stream directly from S3 into local WASM when you start the run."
+                    "FASTQs stream directly from S3 when you start the run."
                   )}
                 </div>
                 <button

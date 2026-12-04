@@ -545,6 +545,212 @@ pub fn annotate_clusters(
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct RichAnnotateOptsJson {
+    alignment_threshold: Option<f64>,
+    hp_min_run: Option<usize>,
+    str_min_copies_p2: Option<usize>,
+    str_min_copies: Option<usize>,
+    str_max_period: Option<usize>,
+}
+
+#[wasm_bindgen]
+pub struct RichAnnotateWasmOutput {
+    haplotypes_tsv: String,
+    alleles_tsv: String,
+    tracts_tsv: String,
+    aa_calls_tsv: String,
+    aa_haplotypes_tsv: String,
+    aa_variants_tsv: String,
+    summary_json: String,
+}
+
+#[wasm_bindgen]
+impl RichAnnotateWasmOutput {
+    #[wasm_bindgen(getter)]
+    pub fn haplotypes_tsv(&self) -> String {
+        self.haplotypes_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn alleles_tsv(&self) -> String {
+        self.alleles_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn tracts_tsv(&self) -> String {
+        self.tracts_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn aa_calls_tsv(&self) -> String {
+        self.aa_calls_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn aa_haplotypes_tsv(&self) -> String {
+        self.aa_haplotypes_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn aa_variants_tsv(&self) -> String {
+        self.aa_variants_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn summary_json(&self) -> String {
+        self.summary_json.clone()
+    }
+}
+
+/// Lossless canonical annotation from `calls.tsv` plus optional amino-acid / resistance marker
+/// calling (`markers_tsv`, `cds_tsv`), completely in memory.
+#[wasm_bindgen]
+pub fn annotate_rich_calls(
+    calls_tsv: &str,
+    reference_fasta: &str,
+    amplicon_info_tsv: &str,
+    markers_tsv: Option<String>,
+    cds_tsv: Option<String>,
+    options_json: Option<String>,
+) -> Result<RichAnnotateWasmOutput, JsValue> {
+    let o: RichAnnotateOptsJson = match options_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
+        _ => RichAnnotateOptsJson::default(),
+    };
+    let def = annotate::rich::RichOptions::default();
+    let rich_opts = annotate::rich::RichOptions {
+        alignment_threshold: o.alignment_threshold.unwrap_or(def.alignment_threshold),
+        hp_min_run: o.hp_min_run.unwrap_or(def.hp_min_run),
+        str_min_copies_p2: o.str_min_copies_p2.unwrap_or(def.str_min_copies_p2),
+        str_min_copies: o.str_min_copies.unwrap_or(def.str_min_copies),
+        str_max_period: o.str_max_period.unwrap_or(def.str_max_period),
+    };
+    let rich = annotate::rich::annotate_rich_in_memory(
+        calls_tsv,
+        reference_fasta,
+        amplicon_info_tsv,
+        &rich_opts,
+    )
+    .map_err(js_err)?;
+
+    let (aa_calls_tsv, aa_haplotypes_tsv, aa_variants_tsv, aa_summary) =
+        if markers_tsv.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || cds_tsv.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+            let aa = annotate::aa::annotate_aa_in_memory(
+                &rich.haplotypes_tsv,
+                &rich.alleles_tsv,
+                reference_fasta,
+                amplicon_info_tsv,
+                markers_tsv.as_deref(),
+                cds_tsv.as_deref(),
+            )
+            .map_err(js_err)?;
+            (aa.aa_calls_tsv, aa.aa_haplotypes_tsv, aa.aa_variants_tsv, Some(aa.summary))
+        } else {
+            (String::new(), String::new(), String::new(), None)
+        };
+
+    let summary_json = serde_json::json!({
+        "total_allele_rows": rich.summary.total_allele_rows,
+        "unique_haplotypes": rich.summary.unique_haplotypes,
+        "unique_core_haplotypes": rich.summary.unique_core_haplotypes,
+        "status_counts": rich.summary.status_counts,
+        "core_unstable_count": rich.summary.core_unstable_count,
+        "repeat_complex_count": rich.summary.repeat_complex_count,
+        "aa": aa_summary.map(|s| serde_json::json!({
+            "aa_call_rows": s.aa_call_rows,
+            "aa_haplotype_rows": s.aa_haplotype_rows,
+            "aa_variant_rows": s.aa_variant_rows,
+            "novel_nonsyn_rows": s.novel_nonsyn_rows,
+            "covered_markers": s.covered_markers,
+        })),
+    })
+    .to_string();
+
+    Ok(RichAnnotateWasmOutput {
+        haplotypes_tsv: rich.haplotypes_tsv,
+        alleles_tsv: rich.alleles_tsv,
+        tracts_tsv: rich.tracts_tsv,
+        aa_calls_tsv,
+        aa_haplotypes_tsv,
+        aa_variants_tsv,
+        summary_json,
+    })
+}
+
+#[wasm_bindgen]
+pub struct ProjectWasmOutput {
+    primary_tsv: String,
+    uncollapsed_tsv: String,
+    report_json: String,
+}
+
+#[wasm_bindgen]
+impl ProjectWasmOutput {
+    #[wasm_bindgen(getter)]
+    pub fn primary_tsv(&self) -> String {
+        self.primary_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn uncollapsed_tsv(&self) -> String {
+        self.uncollapsed_tsv.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn report_json(&self) -> String {
+        self.report_json.clone()
+    }
+}
+
+fn parse_policy_json(policy_json: Option<&str>) -> Result<annotate::project::FilterPolicy, JsValue> {
+    match policy_json {
+        Some(s) if !s.trim().is_empty() => {
+            annotate::project::FilterPolicy::from_json_with_preset_defaults(s).map_err(js_err)
+        }
+        _ => Ok(annotate::project::FilterPolicy::default()),
+    }
+}
+
+/// Pure, stateless projection of `alleles.tsv` + `haplotypes.tsv` into collapsed and uncollapsed
+/// allele tables according to `policy_json`.
+#[wasm_bindgen]
+pub fn project_alleles_tsv(
+    alleles_tsv: &str,
+    haplotypes_tsv: &str,
+    policy_json: Option<String>,
+    reference_fasta: Option<String>,
+    trf_mask_fasta: Option<String>,
+) -> Result<ProjectWasmOutput, JsValue> {
+    let policy = parse_policy_json(policy_json.as_deref())?;
+    let proj = annotate::project::project_alleles_with_mask(
+        alleles_tsv,
+        haplotypes_tsv,
+        reference_fasta.as_deref(),
+        trf_mask_fasta.as_deref(),
+        &policy,
+    )
+    .map_err(js_err)?;
+    let report_json = serde_json::to_string(&proj.report).map_err(js_err)?;
+    Ok(ProjectWasmOutput {
+        primary_tsv: proj.primary_tsv,
+        uncollapsed_tsv: proj.uncollapsed_tsv,
+        report_json,
+    })
+}
+
+/// Pure, stateless rollup of `aa_calls.tsv` into `resistance_summary.tsv`.
+#[wasm_bindgen]
+pub fn project_resistance_tsv(
+    aa_calls_tsv: &str,
+    policy_json: Option<String>,
+) -> Result<ProjectWasmOutput, JsValue> {
+    let policy = parse_policy_json(policy_json.as_deref())?;
+    let (primary_tsv, report) = annotate::project::project_resistance_summary(aa_calls_tsv, &policy)
+        .map_err(js_err)?;
+    let report_json = serde_json::to_string(&report).map_err(js_err)?;
+    Ok(ProjectWasmOutput {
+        primary_tsv,
+        uncollapsed_tsv: String::new(),
+        report_json,
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct ContamOptsJson {
     negative_patterns: Option<Vec<String>>,
     default_rate: Option<f64>,
@@ -675,12 +881,53 @@ pub fn build_plate_provenance_json(
     annotate_enabled: bool,
     annotate_options_json: Option<String>,
     input_sources_json: Option<String>,
+    rich_annotate_json: Option<String>,
 ) -> Result<String, JsValue> {
     let input_sources = input_sources_json
         .as_deref()
         .map(provenance::parse_input_sources_json)
         .transpose()
         .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RichProvArgs {
+        alignment_threshold: Option<f64>,
+        hp_min_run: Option<usize>,
+        str_min_copies_p2: Option<usize>,
+        str_min_copies: Option<usize>,
+        str_max_period: Option<usize>,
+        markers_tsv: Option<String>,
+        cds_tsv: Option<String>,
+        default_projection: Option<String>,
+    }
+    let rich_annotate = match rich_annotate_json.as_deref() {
+        Some(s) if !s.trim().is_empty() => {
+            let r: RichProvArgs = serde_json::from_str(s).map_err(js_err)?;
+            let def = annotate::rich::RichOptions::default();
+            Some(provenance::RichAnnotateProvenance {
+                input: "calls.tsv".to_string(),
+                alignment_threshold: r.alignment_threshold.unwrap_or(def.alignment_threshold),
+                hp_min_run: r.hp_min_run.unwrap_or(def.hp_min_run),
+                str_min_copies_p2: r.str_min_copies_p2.unwrap_or(def.str_min_copies_p2),
+                str_min_copies: r.str_min_copies.unwrap_or(def.str_min_copies),
+                str_max_period: r.str_max_period.unwrap_or(def.str_max_period),
+                markers: r
+                    .markers_tsv
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| provenance::FileDigest::from_bytes("markers.tsv", t.as_bytes())),
+                cds: r
+                    .cds_tsv
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| provenance::FileDigest::from_bytes("cds.tsv", t.as_bytes())),
+                default_projection: r
+                    .default_projection
+                    .unwrap_or_else(|| "on_demand".to_string()),
+            })
+        }
+        _ => None,
+    };
     let demux_opts = resolve_demux_opts(demux_options_json.as_deref())?;
     let (call_params, _site_rates, leave_one_out) =
         resolve_call_opts(call_options_json.as_deref(), HashMap::new())?;
@@ -742,9 +989,17 @@ pub fn build_plate_provenance_json(
             masking: a.masking,
             homopolymer_threshold: if a.masking { a.homopolymer_threshold } else { None },
         }),
+        rich_annotate,
         input_sources,
     };
     provenance::to_pretty_json(&prov).map_err(js_err)
+}
+
+/// Computes a MAD4HatTeR-compatible TRF tandem-repeat mask FASTA (`2 7 7 80 10 25 3`) in pure
+/// Rust for custom panels that do not ship a pre-computed `*_trf.mask` file.
+#[wasm_bindgen]
+pub fn compute_trf_mask_fasta(reference_fasta: &str) -> String {
+    annotate::trf::compute_trf_mask_fasta(reference_fasta)
 }
 
 /// Streaming single-run allele evidence bundle builder directly from Pass-1 `.tpe1` blobs.

@@ -1179,34 +1179,67 @@ async function runPass2Stages(args: {
   }
   outputFiles.push({ fileName: "calls.tsv", text: finalCallsTsv });
 
-  // Annotate
+  // Rich canonical annotation + amino-acid / resistance marker calls + MAD4HatTeR-like projection
   let tAnnot = 0;
   if (options.annotate) {
     const snap = eta.updatePass2({ phase: "annotate" });
-    telemetry.setSingleWorkerPhase("annotate", "Reference align", 0.5, 0);
-    emit("annotate", 0, 1, snap.percent, "Annotating haplotypes against panel reference…", snap.etaSeconds);
+    telemetry.setSingleWorkerPhase("annotate", "Reference align & variants", 0.5, 0);
+    emit("annotate", 0, 1, snap.percent, "Annotating haplotypes & resistance markers…", snap.etaSeconds);
     const t0 = performance.now();
-    const reply = await pool.runOn(0, {
-      type: "annotate",
-      clustersTsv,
+    const richReply = await pool.runOn(0, {
+      type: "annotate_rich",
+      callsTsv: finalCallsTsv,
       referenceFasta: panel.referenceFasta,
       ampliconInfo: panel.ampliconInfo,
+      markersTsv: panel.markersTsv ?? null,
+      cdsTsv: panel.cdsTsv ?? null,
       optionsJson: "{}",
     });
-    tAnnot = performance.now() - t0;
+    const haplotypesTsv = String(richReply.haplotypesTsv);
+    const allelesTsv = String(richReply.allelesTsv);
+    const aaCallsTsv = String(richReply.aaCallsTsv ?? "");
+    const aaHaplotypesTsv = String(richReply.aaHaplotypesTsv ?? "");
+    const aaVariantsTsv = String(richReply.aaVariantsTsv ?? "");
+
     outputFiles.push(
-      { fileName: "allele_data.txt", text: String(reply.alleleDataTsv) },
-      { fileName: "allele_data_collapsed.txt", text: String(reply.alleleDataCollapsedTsv) },
-      { fileName: String(reply.alignmentsFilename), text: String(reply.alignmentsTsv) }
+      { fileName: "haplotypes.tsv", text: haplotypesTsv },
+      { fileName: "alleles.tsv", text: allelesTsv }
     );
+
+    if (aaCallsTsv.trim().length > 0) {
+      outputFiles.push({ fileName: "aa_calls.tsv", text: aaCallsTsv });
+      if (aaHaplotypesTsv.trim().length > 0) {
+        outputFiles.push({ fileName: "aa_haplotypes.tsv", text: aaHaplotypesTsv });
+      }
+      if (aaVariantsTsv.trim().length > 0) {
+        outputFiles.push({ fileName: "aa_variants.tsv", text: aaVariantsTsv });
+      }
+      const resReply = await pool.runOn(0, {
+        type: "project_resistance",
+        aaCallsTsv,
+        policyJson: null,
+      });
+      outputFiles.push({ fileName: "resistance_summary.tsv", text: String(resReply.primaryTsv) });
+    }
+    tAnnot = performance.now() - t0;
   }
 
-  // Provenance JSON (canonical deterministic record shared with native twain)
+  // Provenance JSON (canonical deterministic record shared with native twain).
+  // When `options.annotate` ran, rich canonical annotation (not v1 TRF/homopolymer N-masking)
+  // produced the outputs, so record `richAnnotateJson` and omit v1 `annotate` / `trf_mask`.
+  const richAnnotateJson = options.annotate
+    ? JSON.stringify({
+        markers_tsv: panel.markersTsv ?? null,
+        cds_tsv: panel.cdsTsv ?? null,
+        default_projection: "on_demand",
+      })
+    : null;
   const provReply = await pool.runOn(0, {
     type: "provenance",
     runName,
     ampliconInfo: panel.ampliconInfo,
     referenceFasta: panel.referenceFasta,
+    trfMaskFasta: null,
     densitiesCanonical: canonicalDensities(sampleMeta),
     calibrationTsv,
     calibrationPinned,
@@ -1215,9 +1248,10 @@ async function runPass2Stages(args: {
     callOptionsJson: callOptsJson,
     contamEnabled: options.contamination,
     contamOptionsJson: options.contamination ? contamOptsJson : null,
-    annotateEnabled: options.annotate,
-    annotateOptionsJson: options.annotate ? "{}" : null,
+    annotateEnabled: false,
+    annotateOptionsJson: null,
     inputSourcesJson: inputSourcesProvenanceJson(args.inputSources),
+    richAnnotateJson,
   });
   outputFiles.push({ fileName: "provenance.json", text: String(provReply.provenanceJson) });
 
@@ -1281,4 +1315,292 @@ async function persistRunOutputs(
   });
 
   return results;
+}
+
+export interface ExportReportJson {
+  input_rows: number;
+  dropped_aln_status: number;
+  dropped_by_flag: Record<string, number>;
+  dropped_by_metric?: Record<string, number>;
+  surviving_pre_collapse_rows: number;
+  collapsed_rows: number;
+  dropped_min_reads: number;
+  dropped_min_share: number;
+  dropped_min_locus_reads: number;
+  output_rows: number;
+  unknown_flags: Record<string, number>;
+}
+
+export interface ExportColumnSpec {
+  source: string;
+  header?: string;
+}
+
+export interface ProjectRunOptions {
+  dataset: "alleles" | "resistance";
+  collapse: "core" | "exact" | "masked";
+  preset?: "default" | "strict" | "none";
+  allowedAlnStatus?: string[];
+  keepJunction?: boolean;
+  /** Explicit caller flag tokens to drop (overrides preset default when provided). */
+  dropFlags?: string[];
+  /** In Core / Masked mode, drop `stutter`-flagged rows that don't merge into any non-stutter allele. */
+  dropUncollapsedStutter?: boolean;
+  /** Minimum post-collapse reads per allele (overrides preset default when provided). */
+  minReads?: number;
+  /** Minimum post-collapse within-sample locus share 0..1 (overrides preset default when provided). */
+  minShare?: number;
+  /** Minimum total surviving reads per sample×locus (overrides preset default when provided). */
+  minLocusReads?: number;
+  /** Optional quantitative pre-collapse thresholds (allele tables). */
+  minAlnIdentity?: number | null;
+  minAlnScore?: number | null;
+  maxLog10Tail?: number | null;
+  maxChimeraScore?: number | null;
+  maxCrosstalkP?: number | null;
+  maxPlateMatchFrac?: number | null;
+  maxDamageDelta?: number | null;
+  maxSingleReadRatio?: number | null;
+  maxStutterRate?: number | null;
+  /** Optional N-masking parameters (used when `collapse === "masked"`). */
+  maskTandemRepeats?: boolean;
+  homopolymerThreshold?: number | null;
+  /** Optional custom ordered columns (with optional header aliases). */
+  columns?: ExportColumnSpec[];
+}
+
+export interface ProjectRunResult {
+  primaryTsv: string;
+  uncollapsedTsv: string;
+  report: ExportReportJson | null;
+}
+
+function buildFilterPolicyJson(opts: ProjectRunOptions): string {
+  // Send explicit filter fields whenever provided; omitted fields fall back to Rust's
+  // `FilterPolicy::from_json_with_preset_defaults`.
+  const payload: Record<string, unknown> = {
+    collapse: opts.collapse === "exact" ? "exact" : opts.collapse === "masked" ? "masked" : "core",
+  };
+  if (opts.preset !== undefined) {
+    payload.preset = opts.preset;
+  }
+  if (opts.allowedAlnStatus !== undefined) {
+    payload.allowed_aln_status = opts.allowedAlnStatus;
+  } else if (opts.keepJunction !== undefined) {
+    payload.keep_junction = Boolean(opts.keepJunction);
+  }
+  if (opts.dropFlags !== undefined) {
+    payload.drop_flags = opts.dropFlags;
+  }
+  if (opts.dropUncollapsedStutter !== undefined) {
+    payload.drop_uncollapsed_stutter = opts.dropUncollapsedStutter;
+  }
+  if (opts.minReads !== undefined) {
+    payload.min_reads = Math.max(0, Math.floor(opts.minReads));
+  }
+  if (opts.minShare !== undefined) {
+    payload.min_share = Math.max(0, Math.min(1, opts.minShare));
+  }
+  if (opts.minLocusReads !== undefined) {
+    payload.min_locus_reads = Math.max(0, Math.floor(opts.minLocusReads));
+  }
+  if (opts.minAlnIdentity != null) payload.min_aln_identity = opts.minAlnIdentity;
+  if (opts.minAlnScore != null) payload.min_aln_score = opts.minAlnScore;
+  if (opts.maxLog10Tail != null) payload.max_log10_tail = opts.maxLog10Tail;
+  if (opts.maxChimeraScore != null) payload.max_chimera_score = opts.maxChimeraScore;
+  if (opts.maxCrosstalkP != null) payload.max_crosstalk_p = opts.maxCrosstalkP;
+  if (opts.maxPlateMatchFrac != null) payload.max_plate_match_frac = opts.maxPlateMatchFrac;
+  if (opts.maxDamageDelta != null) payload.max_damage_delta = opts.maxDamageDelta;
+  if (opts.maxSingleReadRatio != null) payload.max_single_read_ratio = opts.maxSingleReadRatio;
+  if (opts.maxStutterRate != null) payload.max_stutter_rate = opts.maxStutterRate;
+  if (opts.maskTandemRepeats !== undefined) payload.mask_tandem_repeats = opts.maskTandemRepeats;
+  if (opts.homopolymerThreshold !== undefined) {
+    payload.homopolymer_threshold =
+      opts.homopolymerThreshold != null && opts.homopolymerThreshold > 0
+        ? Math.floor(opts.homopolymerThreshold)
+        : null;
+  }
+  if (opts.columns && opts.columns.length > 0) {
+    payload.columns = opts.columns.map((c) => ({
+      source: c.source,
+      header: c.header?.trim() ? c.header.trim() : null,
+    }));
+  }
+  return JSON.stringify(payload);
+}
+
+/**
+ * Re-annotates an already completed run directly from its saved `calls.tsv` in OPFS (~1–2s),
+ * producing canonical `haplotypes.tsv`, `alleles.tsv`, `aa_calls.tsv`, `aa_haplotypes.tsv`,
+ * `aa_variants.tsv`, and `resistance_summary.tsv` without re-running Pass 1 or Pass 2.
+ */
+export async function executeReannotateRun(
+  run: RunRecord,
+  panel: MergedPanelPayload
+): Promise<RunRecord> {
+  const callsEntry = run.outputs.find((o) => o.fileName === "calls.tsv");
+  if (!callsEntry) {
+    throw new Error("calls.tsv not found in local run outputs.");
+  }
+  const callsTsv = await readRunOutputText(run.id, callsEntry.opfsKey);
+  const pool = new Pool(1);
+  try {
+    const t0 = performance.now();
+    const richReply = await pool.runOn(0, {
+      type: "annotate_rich",
+      callsTsv,
+      referenceFasta: panel.referenceFasta,
+      ampliconInfo: panel.ampliconInfo,
+      markersTsv: panel.markersTsv ?? null,
+      cdsTsv: panel.cdsTsv ?? null,
+      optionsJson: "{}",
+    });
+    const haplotypesTsv = String(richReply.haplotypesTsv);
+    const allelesTsv = String(richReply.allelesTsv);
+    const aaCallsTsv = String(richReply.aaCallsTsv ?? "");
+    const aaHaplotypesTsv = String(richReply.aaHaplotypesTsv ?? "");
+    const aaVariantsTsv = String(richReply.aaVariantsTsv ?? "");
+
+    const filesToSave: Array<{ fileName: string; text: string }> = [
+      { fileName: "haplotypes.tsv", text: haplotypesTsv },
+      { fileName: "alleles.tsv", text: allelesTsv },
+    ];
+
+    if (aaCallsTsv.trim().length > 0) {
+      filesToSave.push({ fileName: "aa_calls.tsv", text: aaCallsTsv });
+      if (aaHaplotypesTsv.trim().length > 0) {
+        filesToSave.push({ fileName: "aa_haplotypes.tsv", text: aaHaplotypesTsv });
+      }
+      if (aaVariantsTsv.trim().length > 0) {
+        filesToSave.push({ fileName: "aa_variants.tsv", text: aaVariantsTsv });
+      }
+      const resReply = await pool.runOn(0, {
+        type: "project_resistance",
+        aaCallsTsv,
+        policyJson: null,
+      });
+      filesToSave.push({ fileName: "resistance_summary.tsv", text: String(resReply.primaryTsv) });
+    }
+
+    // Update provenance.json if present so it truthfully reflects rich annotation (not v1 masking).
+    const provEntry = run.outputs.find((o) => o.fileName === "provenance.json");
+    if (provEntry) {
+      try {
+        const rawProv = JSON.parse(await readRunOutputText(run.id, provEntry.opfsKey)) as Record<string, unknown>;
+        if (rawProv && typeof rawProv === "object") {
+          rawProv.annotate = null;
+          if (rawProv.inputs && typeof rawProv.inputs === "object") {
+            (rawProv.inputs as Record<string, unknown>).trf_mask = null;
+          }
+          rawProv.rich_annotate = {
+            input: "calls.tsv",
+            default_projection: "on_demand",
+            has_markers: Boolean(panel.markersTsv),
+            has_cds: Boolean(panel.cdsTsv),
+          };
+          filesToSave.push({ fileName: "provenance.json", text: JSON.stringify(rawProv, null, 2) + "\n" });
+        }
+      } catch {
+        // Keep existing provenance if unparseable
+      }
+    }
+
+    const saved = await persistRunOutputs(pool, run.id, filesToSave, undefined, () => {});
+    const savedByName = new Map(saved.map((s) => [s.fileName, s]));
+    // Drop stale v1/pre-projected allele_data files and stale AA outputs when panel has no markers.
+    const dropStale = new Set<string>([
+      "masked.alignments.txt",
+      "filtered.alignments.txt",
+      "allele_data.txt",
+      "allele_data_collapsed.txt",
+    ]);
+    if (aaCallsTsv.trim().length === 0) {
+      for (const f of ["aa_calls.tsv", "aa_haplotypes.tsv", "aa_variants.tsv", "resistance_summary.tsv"]) {
+        dropStale.add(f);
+      }
+    }
+    // Preserve original file ordering for replaced entries; append newly added files at the end.
+    const mergedOutputs: RunOutputIndex[] = [];
+    const seen = new Set<string>();
+    for (const o of run.outputs) {
+      if (dropStale.has(o.fileName) && !savedByName.has(o.fileName)) continue;
+      const replacement = savedByName.get(o.fileName);
+      mergedOutputs.push(replacement ?? o);
+      seen.add(o.fileName);
+    }
+    for (const s of saved) {
+      if (!seen.has(s.fileName)) mergedOutputs.push(s);
+    }
+    const updated: RunRecord = {
+      ...run,
+      outputs: mergedOutputs,
+      timingsMs: {
+        ...run.timingsMs,
+        annotate: Math.round(performance.now() - t0),
+      },
+    };
+    await saveRun(updated);
+    return updated;
+  } finally {
+    pool.terminate();
+  }
+}
+
+/**
+ * Pure, on-demand projection of saved canonical outputs (`alleles.tsv`, `haplotypes.tsv`,
+ * `aa_calls.tsv`) into filtered allele tables (Core, Exact, or MAD4HatTeR Masked) or
+ * drug-resistance summaries.
+ */
+export async function projectRunExport(
+  run: RunRecord,
+  panel: MergedPanelPayload | null,
+  opts: ProjectRunOptions
+): Promise<ProjectRunResult> {
+  if (opts.dataset === "alleles" && opts.collapse === "masked" && !panel) {
+    throw new Error("Panel reference FASTA is required for Masked allele export.");
+  }
+  const pool = new Pool(1);
+  try {
+    const policyJson = buildFilterPolicyJson(opts);
+    if (opts.dataset === "resistance") {
+      const aaEntry = run.outputs.find((o) => o.fileName === "aa_calls.tsv");
+      if (!aaEntry) throw new Error("aa_calls.tsv not found — run Re-annotate first.");
+      const aaCallsTsv = await readRunOutputText(run.id, aaEntry.opfsKey);
+      const reply = await pool.runOn(0, {
+        type: "project_resistance",
+        aaCallsTsv,
+        policyJson,
+      });
+      return {
+        primaryTsv: String(reply.primaryTsv),
+        uncollapsedTsv: "",
+        report: JSON.parse(String(reply.reportJson)) as ExportReportJson,
+      };
+    }
+
+    const allelesEntry = run.outputs.find((o) => o.fileName === "alleles.tsv");
+    const hapsEntry = run.outputs.find((o) => o.fileName === "haplotypes.tsv");
+    if (!allelesEntry || !hapsEntry) {
+      throw new Error("Canonical outputs (alleles.tsv / haplotypes.tsv) not found — run Re-annotate first.");
+    }
+    const [allelesTsv, haplotypesTsv] = await Promise.all([
+      readRunOutputText(run.id, allelesEntry.opfsKey),
+      readRunOutputText(run.id, hapsEntry.opfsKey),
+    ]);
+    const reply = await pool.runOn(0, {
+      type: "project_alleles",
+      allelesTsv,
+      haplotypesTsv,
+      policyJson,
+      referenceFasta: panel?.referenceFasta ?? null,
+      trfMaskFasta: panel?.trfMaskFasta ?? null,
+    });
+    return {
+      primaryTsv: String(reply.primaryTsv),
+      uncollapsedTsv: String(reply.uncollapsedTsv),
+      report: JSON.parse(String(reply.reportJson)) as ExportReportJson,
+    };
+  } finally {
+    pool.terminate();
+  }
 }

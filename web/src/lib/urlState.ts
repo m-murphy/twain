@@ -1,7 +1,7 @@
 import type { AppRoute } from "../components/Sidebar";
 import type { SampleFilterPreset } from "../types";
 
-export type RunSubTab = "qc" | "samples" | "loci" | "processing";
+export type RunSubTab = "qc" | "samples" | "loci" | "resistance" | "processing";
 export type LocusStatusFilter = "all" | "warn" | "low" | "species";
 export type PlotDomainMode = "fit" | "full";
 
@@ -45,7 +45,7 @@ export const DEFAULT_RUN_VIEW: RunViewState = {
   brushedLoci: [],
 };
 
-const VALID_TABS = new Set<RunSubTab>(["qc", "samples", "loci", "processing"]);
+const VALID_TABS = new Set<RunSubTab>(["qc", "samples", "loci", "resistance", "processing"]);
 
 function parseTabParam(raw: string | null): RunSubTab {
   if (!raw) return "qc";

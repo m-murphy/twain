@@ -711,7 +711,7 @@ export function RunProgressView({
                 </>
               )}
               <span>·</span>
-              <span>{progress.activeWorkers} WASM {progress.activeWorkers === 1 ? "worker" : "workers"}</span>
+              <span>{progress.activeWorkers} {progress.activeWorkers === 1 ? "worker" : "workers"}</span>
             </div>
           </div>
 
@@ -760,7 +760,7 @@ export function RunProgressView({
               <span>{progress.message}</span>
               {progress.peakWasmBytes > 0 && (
                 <span className="mono" style={{ color: "var(--fg-3)", fontSize: 11.5 }}>
-                  Peak {formatBytes(progress.peakWasmBytes)} WASM
+                  Peak {formatBytes(progress.peakWasmBytes)} memory
                 </span>
               )}
             </div>
@@ -808,13 +808,13 @@ export function RunProgressView({
                   : `${totalSamples} ${totalSamples === 1 ? "sample" : "samples"}`}
               </div>
               <div className="kpi-sub">
-                {progress.activeWorkers} WASM {progress.activeWorkers === 1 ? "worker" : "workers"}
+                {progress.activeWorkers} {progress.activeWorkers === 1 ? "worker" : "workers"}
                 {telemetry.detectedChemistry ? ` · ${telemetry.detectedChemistry}` : ""}
               </div>
             </div>
 
             <div className="kpi">
-              <div className="kpi-label">Peak WASM Memory</div>
+              <div className="kpi-label">Peak Memory</div>
               <div className="kpi-val">
                 {progress.peakWasmBytes > 0 ? formatBytes(progress.peakWasmBytes) : "—"}
               </div>
@@ -841,7 +841,7 @@ export function RunProgressView({
               </div>
               <div className="kpi-sub">
                 {phaseBadgeText(progress.phase, telemetry.isRecall)}
-                {progress.peakWasmBytes > 0 ? ` · ${formatBytes(progress.peakWasmBytes)} WASM` : ""}
+                {progress.peakWasmBytes > 0 ? ` · ${formatBytes(progress.peakWasmBytes)} mem` : ""}
               </div>
             </div>
 

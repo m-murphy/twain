@@ -66,24 +66,21 @@ struct Aligned {
 // ---------------------------------------------------------------------------------------------
 // I/O helpers
 
-fn read_tsv_str(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
-    let mut lines = text.lines();
+pub(super) fn read_tsv_str(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let header: Vec<String> = lines.next().unwrap_or_default().split('\t').map(str::to_string).collect();
     let rows = lines.filter(|l| !l.is_empty()).map(|l| l.split('\t').map(str::to_string).collect()).collect();
     (header, rows)
 }
 
+#[cfg(test)]
 fn read_tsv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(read_tsv_str(&text))
 }
 
-fn column_named(header: &[String], name: &str, label: &str) -> Result<usize> {
+pub(super) fn column_named(header: &[String], name: &str, label: &str) -> Result<usize> {
     header.iter().position(|h| h == name).with_context(|| format!("{label} has no '{name}' column"))
-}
-
-fn column(header: &[String], name: &str, path: &Path) -> Result<usize> {
-    column_named(header, name, &path.display().to_string())
 }
 
 /// FASTA records from text in file order: (full header line after '>', uppercase sequence).
@@ -210,7 +207,7 @@ fn collapse(rows: Vec<Cluster>) -> Result<Vec<Cluster>> {
 // §3.5 MASK_REFERENCE_HOMOPOLYMERS
 
 /// `mask_homopolymers.R`'s run-length logic, quirks included (Q7).
-fn homopolymer_mask(seq: &str, threshold: i64) -> String {
+pub(super) fn homopolymer_mask(seq: &str, threshold: i64) -> String {
     let mut v: Vec<u8> = Vec::new();
     let mut l: Vec<i64> = Vec::new();
     for b in seq.bytes() {
@@ -265,14 +262,14 @@ fn homopolymer_mask(seq: &str, threshold: i64) -> String {
 }
 
 /// 1-based positions of N/n in a mask sequence.
-fn n_positions(seq: &str) -> Vec<usize> {
+pub(super) fn n_positions(seq: &str) -> Vec<usize> {
     seq.bytes().enumerate().filter(|(_, b)| matches!(b, b'N' | b'n')).map(|(i, _)| i + 1).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
 // §3.6 MASK_SEQUENCES
 
-fn mask_refseq(refseq: &str, mask: &HashSet<usize>) -> String {
+pub(super) fn mask_refseq(refseq: &str, mask: &HashSet<usize>) -> String {
     let mut j = 0;
     refseq
         .bytes()
@@ -291,7 +288,7 @@ fn mask_refseq(refseq: &str, mask: &HashSet<usize>) -> String {
         .collect()
 }
 
-fn mask_hapseq(refseq: &str, hapseq: &str, mask: &HashSet<usize>) -> String {
+pub(super) fn mask_hapseq(refseq: &str, hapseq: &str, mask: &HashSet<usize>) -> String {
     if mask.is_empty() {
         return hapseq.to_string();
     }
@@ -323,7 +320,7 @@ fn mask_hapseq(refseq: &str, hapseq: &str, mask: &HashSet<usize>) -> String {
 // ---------------------------------------------------------------------------------------------
 // §3.7 BUILD_PSEUDOCIGAR
 
-fn pseudocigar(reference: &str, query: &str) -> Result<String> {
+pub(super) fn pseudocigar(reference: &str, query: &str) -> Result<String> {
     let (r, q) = (reference.as_bytes(), query.as_bytes());
     if r.len() != q.len() {
         bail!("pseudo-CIGAR: reference and query alignments differ in length");
@@ -478,16 +475,16 @@ const MAX_OVERHANG: usize = 4;
 
 /// Result of aligning one ASV to its reference, after optional end clipping.
 #[derive(Debug, Clone, PartialEq)]
-struct AsvAlignment {
-    aligned_ref: String,
-    aligned_hap: String,
-    score: f64,
+pub(super) struct AsvAlignment {
+    pub(super) aligned_ref: String,
+    pub(super) aligned_hap: String,
+    pub(super) score: f64,
     /// Bases removed from the N-stripped ASV before alignment (left, right). (0, 0) when d = 0.
-    clip: (usize, usize),
+    pub(super) clip: (usize, usize),
 }
 
 impl AsvAlignment {
-    fn indels(&self) -> usize {
+    pub(super) fn indels(&self) -> usize {
         self.aligned_ref.matches('-').count() + self.aligned_hap.matches('-').count()
     }
 }
@@ -497,7 +494,7 @@ impl AsvAlignment {
 /// is globally aligned with the unchanged Biostrings-exact aligner, and the best is kept (ties:
 /// smallest `|l - r|`, then smallest `l`). Pre-trimmed references then score full-insert ASVs
 /// without end gaps, and positions stay relative to the reference record.
-fn align_asv(refseq: &[u8], hap: &[u8], d: usize) -> Result<AsvAlignment> {
+pub(super) fn align_asv(refseq: &[u8], hap: &[u8], d: usize) -> Result<AsvAlignment> {
     if d == 0 || hap.len() <= d {
         let (aligned_ref, aligned_hap, score) = pwalign::align(refseq, hap)?;
         return Ok(AsvAlignment { aligned_ref, aligned_hap, score, clip: (0, 0) });
@@ -522,7 +519,7 @@ fn align_asv(refseq: &[u8], hap: &[u8], d: usize) -> Result<AsvAlignment> {
 /// records. `d = insert_len - fasta_len` when that is in `1..=MAX_OVERHANG`, else 0 (no
 /// coordinates, a full-insert reference, or an inconsistent panel). Loci without a reference
 /// record are absent; callers treat absent as 0.
-fn overhangs(amplicon_info_text: &str, label: &str, refs: &HashMap<&str, &str>) -> Result<HashMap<String, usize>> {
+pub(super) fn overhangs(amplicon_info_text: &str, label: &str, refs: &HashMap<&str, &str>) -> Result<HashMap<String, usize>> {
     let coords = panel::read_insert_coords(amplicon_info_text, label)?;
     Ok(coords
         .into_iter()
@@ -691,7 +688,7 @@ pub fn run(opts: &Options) -> Result<()> {
         }
     }
 
-    write_allele_tables(opts, &clusters, &filtered)?;
+    write_allele_tables(opts, &clusters, &filtered, &amplicon_info)?;
     let prov = AnnotateProvenance {
         schema_version: PROVENANCE_SCHEMA_VERSION,
         command: "annotate".to_string(),
@@ -716,8 +713,13 @@ pub fn run(opts: &Options) -> Result<()> {
     provenance::write_json(&opts.out_dir.join("annotate.provenance.json"), &prov)
 }
 
-/// §3.8 BUILD_ALLELETABLE.
-fn write_allele_tables(opts: &Options, clusters: &[Cluster], filtered: &[Aligned]) -> Result<()> {
+/// §3.8 BUILD_ALLELETABLE — shared in-memory builder for both CLI (`run`) and WASM (`annotate_in_memory`).
+fn build_allele_tables(
+    clusters: &[Cluster],
+    filtered: &[Aligned],
+    amplicon_info_tsv: &str,
+    amplicon_label: &str,
+) -> Result<(String, String)> {
     // Inner joins on (sampleID, locus, asv): each clusters row × matching filtered rows, three
     // times over (unmasked pc, masked pc, aligned table), in the joined tables' order.
     let mut by_key: HashMap<(&str, &str, &str), Vec<&Aligned>> = HashMap::new();
@@ -749,24 +751,23 @@ fn write_allele_tables(opts: &Options, clusters: &[Cluster], filtered: &[Aligned
     rows.retain(|r| seen.insert(r.clone())); // distinct()
 
     // left join pool by target_name
-    let (h, info) = read_tsv(&opts.amplicon_info)?;
-    let (t, p) = (column(&h, "target_name", &opts.amplicon_info)?, column(&h, "pool", &opts.amplicon_info)?);
+    let (h, info) = read_tsv_str(amplicon_info_tsv);
+    let (t, p) = (column_named(&h, "target_name", amplicon_label)?, column_named(&h, "pool", amplicon_label)?);
     let mut pools: HashMap<&str, Vec<&str>> = HashMap::new();
     for f in &info {
         pools.entry(f[t].as_str()).or_default().push(f[p].as_str());
     }
     let na = vec!["NA"];
-    let mut table = String::from(
+    let mut allele_data = String::from(
         "sample_name\ttarget_name\tasv\tpseudocigar_unmasked\tasv_masked\tpseudocigar_masked\treads\tpool\n",
     );
     let mut with_pool: Vec<(&Row, &str)> = Vec::new();
     for r in &rows {
         for pool in pools.get(r.1.as_str()).unwrap_or(&na) {
             with_pool.push((r, pool));
-            writeln!(table, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.0, r.1, r.2, r.4, r.6, r.5, r.3, pool)?;
+            writeln!(allele_data, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.0, r.1, r.2, r.4, r.6, r.5, r.3, pool)?;
         }
     }
-    fs::write(opts.out_dir.join("allele_data.txt"), table)?;
 
     // allele_data_collapsed: reads summed per (sample, target, asv_masked, pc_masked), then distinct.
     let key = |(r, _): &(&Row, &str)| (r.0.clone(), r.1.clone(), r.6.clone(), r.5.clone());
@@ -774,16 +775,24 @@ fn write_allele_tables(opts: &Options, clusters: &[Cluster], filtered: &[Aligned
     for x in &with_pool {
         *sums.entry(key(x)).or_default() += x.0 .3;
     }
-    let mut collapsed = String::from("sample_name\ttarget_name\tasv_masked\tpseudocigar_masked\treads\tpool\n");
+    let mut allele_data_collapsed =
+        String::from("sample_name\ttarget_name\tasv_masked\tpseudocigar_masked\treads\tpool\n");
     let mut seen = HashSet::new();
     for x in &with_pool {
         let k = key(x);
         let line = format!("{}\t{}\t{}\t{}\t{}\t{}", k.0, k.1, k.2, k.3, sums[&k], x.1);
         if seen.insert(line.clone()) {
-            collapsed.push_str(&line);
-            collapsed.push('\n');
+            allele_data_collapsed.push_str(&line);
+            allele_data_collapsed.push('\n');
         }
     }
+    Ok((allele_data, allele_data_collapsed))
+}
+
+fn write_allele_tables(opts: &Options, clusters: &[Cluster], filtered: &[Aligned], amplicon_info: &str) -> Result<()> {
+    let label = opts.amplicon_info.display().to_string();
+    let (table, collapsed) = build_allele_tables(clusters, filtered, amplicon_info, &label)?;
+    fs::write(opts.out_dir.join("allele_data.txt"), table)?;
     fs::write(opts.out_dir.join("allele_data_collapsed.txt"), collapsed)?;
     Ok(())
 }
@@ -864,67 +873,8 @@ pub fn annotate_in_memory(
         ("filtered.alignments.txt".to_string(), s)
     };
 
-    let mut by_key: HashMap<(&str, &str, &str), Vec<&Aligned>> = HashMap::new();
-    for a in &filtered {
-        by_key.entry((a.sample.as_str(), a.refid.as_str(), a.asv.as_str())).or_default().push(a);
-    }
-    type Row = (String, String, String, i64, String, String, String);
-    let mut rows: Vec<Row> = Vec::new();
-    for c in &clusters {
-        let Some(m) = by_key.get(&(c.sample.as_str(), c.locus.as_str(), c.asv.as_str())) else { continue };
-        for u in m {
-            for k in m {
-                for a in m {
-                    rows.push((
-                        c.sample.clone(),
-                        c.locus.clone(),
-                        c.asv.clone(),
-                        c.reads,
-                        u.pc_unmasked.clone(),
-                        k.pc_masked.clone(),
-                        a.masked_hapseq.clone(),
-                    ));
-                }
-            }
-        }
-    }
-    rows.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
-    let mut seen = HashSet::new();
-    rows.retain(|r| seen.insert(r.clone()));
-
-    let (h, info) = read_tsv_str(amplicon_info_tsv);
-    let (t, p) = (column_named(&h, "target_name", "amplicon_info")?, column_named(&h, "pool", "amplicon_info")?);
-    let mut pools: HashMap<&str, Vec<&str>> = HashMap::new();
-    for f in &info {
-        pools.entry(f[t].as_str()).or_default().push(f[p].as_str());
-    }
-    let na = vec!["NA"];
-    let mut allele_data = String::from(
-        "sample_name\ttarget_name\tasv\tpseudocigar_unmasked\tasv_masked\tpseudocigar_masked\treads\tpool\n",
-    );
-    let mut with_pool: Vec<(&Row, &str)> = Vec::new();
-    for r in &rows {
-        for pool in pools.get(r.1.as_str()).unwrap_or(&na) {
-            with_pool.push((r, pool));
-            writeln!(allele_data, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.0, r.1, r.2, r.4, r.6, r.5, r.3, pool)?;
-        }
-    }
-    let key = |(r, _): &(&Row, &str)| (r.0.clone(), r.1.clone(), r.6.clone(), r.5.clone());
-    let mut sums: HashMap<(String, String, String, String), i64> = HashMap::new();
-    for x in &with_pool {
-        *sums.entry(key(x)).or_default() += x.0 .3;
-    }
-    let mut allele_data_collapsed =
-        String::from("sample_name\ttarget_name\tasv_masked\tpseudocigar_masked\treads\tpool\n");
-    let mut seen = HashSet::new();
-    for x in &with_pool {
-        let k = key(x);
-        let line = format!("{}\t{}\t{}\t{}\t{}\t{}", k.0, k.1, k.2, k.3, sums[&k], x.1);
-        if seen.insert(line.clone()) {
-            allele_data_collapsed.push_str(&line);
-            allele_data_collapsed.push('\n');
-        }
-    }
+    let (allele_data, allele_data_collapsed) =
+        build_allele_tables(&clusters, &filtered, amplicon_info_tsv, "amplicon_info")?;
     Ok(AnnotateOutput { allele_data, allele_data_collapsed, alignments_filename, alignments })
 }
 
