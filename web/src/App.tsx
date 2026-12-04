@@ -1043,6 +1043,7 @@ export function App() {
         if (negsChanged && run.hasEvidenceCache) notes.push("negative-control cross-talk");
         notify(
           `Attached ${attached.matchedRows} rows` +
+            (attached.attributeKeys.length > 0 ? ` (added ${attached.attributeKeys.join(", ")})` : "") +
             (attached.conflicts > 0
               ? ` (${attached.conflicts} conflicting value${attached.conflicts === 1 ? "" : "s"} kept from existing metadata)`
               : "") +

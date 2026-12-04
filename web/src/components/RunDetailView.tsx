@@ -48,6 +48,7 @@ import { buildSampleDisplayMap } from "../lib/sampleNames";
 import { INDEX_EXPORT_COLUMNS, buildIndexContext, indexExportCells } from "../lib/indexContext";
 import { runIndexNote } from "../lib/qcIndexContext";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
+import { tabSwitchPatch } from "../lib/urlState";
 import {
   latestReceiptsByProvider,
   listExportDestinations,
@@ -720,14 +721,7 @@ export function RunDetailView({
   const traceContamNegs = contamNegs.length - majorContamNegs;
 
   const switchTab = (nextTab: RunSubTab) => {
-    patchView(
-      {
-        tab: nextTab,
-        expandedSample: nextTab === "samples" ? viewState.expandedSample : null,
-        expandedLocus: nextTab === "loci" ? viewState.expandedLocus : null,
-      },
-      "push"
-    );
+    patchView(tabSwitchPatch(viewState, nextTab), "push");
   };
 
   return (

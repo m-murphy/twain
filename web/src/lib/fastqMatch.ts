@@ -9,14 +9,41 @@ import {
 } from "../types";
 
 const FASTQ_EXT = /\.(fastq|fq)(\.gz)?$/i;
-const POSITIVE_PATTERNS: Array<{ re: RegExp; strain: string }> = [
-  { re: /(^|[^a-z0-9])3d7([^a-z0-9]|$)/i, strain: "3D7" },
-  { re: /(^|[^a-z0-9])dd2([^a-z0-9]|$)/i, strain: "Dd2" },
-  { re: /(^|[^a-z0-9])hb3([^a-z0-9]|$)/i, strain: "HB3" },
-  { re: /(^|[^a-z0-9])nf54([^a-z0-9]|$)/i, strain: "NF54" },
-  { re: /(^|[^a-z0-9])w2([^a-z0-9]|$)/i, strain: "W2" },
-  { re: /(^|[^a-z0-9])(?:\d+[km]?)?pos(?:ctrl|_?control)?([^a-z0-9]|$)/i, strain: "Positive" },
+const token = (body: string) => new RegExp(`(^|[^a-z0-9])(?:${body})([^a-z0-9]|$)`, "i");
+
+/** Reference strains used as positive controls, matched as whole tokens; the first hit wins. */
+const STRAIN_PATTERNS: Array<{ re: RegExp; strain: string }> = [
+  { re: token("w2[_-]?mef"), strain: "W2mef" },
+  { re: token("3d7"), strain: "3D7" },
+  { re: token("dd2"), strain: "Dd2" },
+  { re: token("hb3"), strain: "HB3" },
+  { re: token("nf54"), strain: "NF54" },
+  { re: token("w2"), strain: "W2" },
+  { re: token("7g8"), strain: "7G8" },
+  { re: token("v1[/_-]?s"), strain: "V1/S" },
+  { re: token("gb4"), strain: "GB4" },
+  { re: token("fcr3"), strain: "FCR3" },
 ];
+
+/**
+ * `K1` is also a 384-well coordinate and a common site prefix (`K1_001`), so in free text it only
+ * counts when it is the whole name or tagged as a control/strain/density (`pos_K1`, `K1-ctrl`, `K1_10k`).
+ */
+const K1_EXACT = /^k1$/i;
+const K1_TAGGED = token("(?:pos|ctrl|control|strain|ref|pf)[_-]?k1|k1[_-]?(?:pos|ctrl|control|strain|ref|\\d+[km])");
+const K1_BARE = token("k1");
+
+/**
+ * Canonical positive-control strain named in `text`, if any. `explicit` marks text from a dedicated
+ * role/strain column, where a bare `K1` token is unambiguous.
+ */
+export function matchControlStrain(text: string, opts: { explicit?: boolean } = {}): string | undefined {
+  for (const p of STRAIN_PATTERNS) if (p.re.test(text)) return p.strain;
+  if (K1_EXACT.test(text.trim()) || K1_TAGGED.test(text) || (opts.explicit && K1_BARE.test(text))) return "K1";
+  return undefined;
+}
+
+const GENERIC_POSITIVE = token("(?:\\d+[km]?)?pos(?:ctrl|_?control)?");
 
 const NEG_TYPO_RE = /ne[ag]{2,3}tiv/i;
 
@@ -31,11 +58,9 @@ export function detectRoleFromName(
   ) {
     return { role: "neg" };
   }
-  for (const p of POSITIVE_PATTERNS) {
-    if (p.re.test(sample)) {
-      return { role: "pos", strain: p.strain };
-    }
-  }
+  const strain = matchControlStrain(sample);
+  if (strain) return { role: "pos", strain };
+  if (GENERIC_POSITIVE.test(sample)) return { role: "pos", strain: "Positive" };
   return { role: "sample" };
 }
 

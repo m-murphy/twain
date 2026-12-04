@@ -43,3 +43,36 @@ describe("FASTQ pairing and control detection", () => {
     });
   });
 });
+
+describe("positive-control strain recognition from names", () => {
+  it.each([
+    ["7G8_ctrl", "7G8"],
+    ["Pos-7g8-1000p", "7G8"],
+    ["V1S_control", "V1/S"],
+    ["ctrl_V1-S", "V1/S"],
+    ["V1_S_A", "V1/S"],
+    ["GB4_100k", "GB4"],
+    ["FCR3", "FCR3"],
+    ["W2mef_ctrl", "W2mef"],
+    ["W2_ctrl", "W2"],
+  ])("detects %s as positive control %s", (name, strain) => {
+    expect(detectRoleFromName(name)).toEqual({ role: "pos", strain });
+  });
+
+  it.each([
+    ["K1", "K1"],
+    ["k1_pos", "K1"],
+    ["ctrl-K1", "K1"],
+    ["K1_10k", "K1"],
+    ["Pf_K1", "K1"],
+  ])("detects control-tagged %s as %s", (name, strain) => {
+    expect(detectRoleFromName(name)).toEqual({ role: "pos", strain });
+  });
+
+  it.each(["K1_001", "Plate2_K1", "ZNZ_K1_S12", "Run3_K1_1A", "K12_045", "SK1_003"])(
+    "does not treat bare K1 in %s as a control",
+    (name) => {
+      expect(detectRoleFromName(name)).toEqual({ role: "sample" });
+    }
+  );
+});

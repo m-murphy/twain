@@ -128,11 +128,24 @@ export interface SampleSheetConflict {
   winner: { layerId: string; value: FieldValue };
 }
 
+/** Two or more layers disagree on one study-metadata attribute of one sample. */
+export interface SampleSheetAttributeConflict {
+  sample: string;
+  key: string;
+  /** Every distinct layer value, winner first. */
+  values: Array<{ layerId: string; value: string }>;
+  winner: { layerId: string; value: string };
+}
+
 export interface SampleSheetMergeResult {
   metaBySample: Record<string, SampleMeta>;
   /** Per sample, per field: the ID of the layer that supplied the merged value. */
   provenance: Record<string, Partial<Record<SampleSheetField, string>>>;
   conflicts: SampleSheetConflict[];
+  /** Per sample, per attribute key: the ID of the layer that supplied the merged value (samples with attributes only). */
+  attributeProvenance: Record<string, Record<string, string>>;
+  /** Attribute disagreements, resolved by placement precedence like well/plate/role. */
+  attributeConflicts: SampleSheetAttributeConflict[];
   /** Per layer: sheet sample IDs that matched no staged sample (only layers with any). */
   unmatchedRows: Record<string, string[]>;
   /** Staged samples no layer row describes (excluding `Undetermined*`). */
@@ -216,6 +229,8 @@ export function mergeLayers(
   const matchCounts: Record<string, { matched: number; total: number }> = {};
   const rowTargets: Record<string, string[][]> = {};
 
+  const attrContributions = new Map<string, Map<string, Contribution[]>>();
+
   const push = (sample: string, field: SampleSheetField, c: Contribution) => {
     let byField = contributions.get(sample);
     if (!byField) {
@@ -257,6 +272,12 @@ export function mergeLayers(
           const value = row[field];
           if (value !== undefined && value !== "") push(sample, field, { ...base, value });
         }
+        for (const [key, value] of Object.entries(row.attributes ?? {})) {
+          if (typeof value !== "string" || value === "") continue;
+          let byKey = attrContributions.get(sample);
+          if (!byKey) attrContributions.set(sample, (byKey = new Map()));
+          byKey.set(key, [...(byKey.get(key) ?? []), { ...base, value }]);
+        }
       }
     });
     matchCounts[layer.id] = { matched, total };
@@ -266,6 +287,8 @@ export function mergeLayers(
   const metaBySample: Record<string, SampleMeta> = {};
   const provenance: SampleSheetMergeResult["provenance"] = {};
   const conflicts: SampleSheetConflict[] = [];
+  const attributeProvenance: SampleSheetMergeResult["attributeProvenance"] = {};
+  const attributeConflicts: SampleSheetAttributeConflict[] = [];
   const order = (group: keyof PrecedenceRow) => (a: Contribution, b: Contribution) =>
     a.rank[group] - b.rank[group] || a.layerIdx - b.layerIdx;
 
@@ -300,6 +323,28 @@ export function mergeLayers(
       meta.plate = DEFAULT_PLATE;
       prov.plate = prov.well;
     }
+    const byKey = attrContributions.get(sample);
+    if (byKey && byKey.size > 0) {
+      const attributes: Record<string, string> = {};
+      const attrProv: Record<string, string> = {};
+      for (const [key, list] of byKey) {
+        const sorted = [...list].sort(order("placement"));
+        const winner = sorted[0]!;
+        attributes[key] = String(winner.value);
+        attrProv[key] = winner.layerId;
+        const distinct: SampleSheetAttributeConflict["values"] = [];
+        for (const c of sorted) {
+          if (!distinct.some((d) => d.value === c.value && d.layerId === c.layerId)) {
+            distinct.push({ layerId: c.layerId, value: String(c.value) });
+          }
+        }
+        if (new Set(distinct.map((d) => d.value)).size > 1) {
+          attributeConflicts.push({ sample, key, values: distinct, winner: distinct[0]! });
+        }
+      }
+      meta.attributes = attributes;
+      attributeProvenance[sample] = attrProv;
+    }
     metaBySample[sample] = meta;
     provenance[sample] = prov;
   }
@@ -312,6 +357,8 @@ export function mergeLayers(
     metaBySample,
     provenance,
     conflicts,
+    attributeProvenance,
+    attributeConflicts,
     unmatchedRows,
     unmatchedSamples: stagedSampleIds.filter((s) => !contributions.has(s) && !isUndetermined(s)),
     matchCounts,

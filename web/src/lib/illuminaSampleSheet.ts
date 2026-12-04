@@ -163,7 +163,7 @@ const positiveInt = (v: string | undefined) => {
  * positives. Plain samples get no role, so twain's name-based detection still applies downstream.
  */
 function roleHint(row: CollapsingRow): { role?: SampleRole; strain?: string } {
-  const explicit = parseRole(row.roleValue);
+  const explicit = parseRole(row.roleValue, { explicit: true });
   if (explicit.role) return explicit;
   const hints = [row.sampleId, row.sampleName, row.description]
     .filter((v): v is string => Boolean(v))

@@ -46,3 +46,28 @@ describe("Run Detail: attach plate map", () => {
     expect(res.sampleMeta).toEqual(run.sampleMeta);
   });
 });
+
+describe("Run Detail: attach study metadata", () => {
+  const withSite = {
+    ...run,
+    sampleMeta: {
+      ...run.sampleMeta,
+      ZNZ_101_S1_L001: { ...run.sampleMeta.ZNZ_101_S1_L001!, attributes: { site: "Pemba" } },
+    },
+  } as unknown as RunRecord;
+
+  it("adds custom columns as attributes behind existing values and reports new keys", () => {
+    const tsv = "sample\tsite\tarm\tday\tapi_token\nZNZ_101\tUnguja\tAL\t0\tsecret\nZNZ_102\tUnguja\tDP\t28\tsecret\n";
+    const res = attachSampleSheetToRun(withSite, tsv, "metadata.tsv");
+    expect(res.sampleMeta["ZNZ_101_S1_L001"]?.attributes).toEqual({ site: "Pemba", arm: "AL", day: "0" });
+    expect(res.sampleMeta["ZNZ_102_S2_L001"]?.attributes).toEqual({ site: "Unguja", arm: "DP", day: "28" });
+    expect(res.attributeKeys).toEqual(["arm", "day"]);
+    expect(res.conflicts).toBe(1);
+  });
+
+  it("reports no attribute keys for a plain plate map", () => {
+    const res = attachSampleSheetToRun(run, "sample\twell\nZNZ_102\tA2\n", "plate.tsv");
+    expect(res.attributeKeys).toEqual([]);
+    expect(res.sampleMeta["ZNZ_102_S2_L001"]).not.toHaveProperty("attributes");
+  });
+});
