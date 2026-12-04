@@ -114,7 +114,9 @@ describe("importing a run export", () => {
       sourceRunId: SOURCE_RUN_ID,
     });
     expect(run.hasEvidenceCache).toBe(true);
-    expect(run.qc).toEqual(JSON.parse(JSON.stringify(fixtureQc())));
+    // The imported record is normalised like a stored one (funnel totals, empty loci list).
+    expect(run.qc).toMatchObject(JSON.parse(JSON.stringify(fixtureQc())));
+    expect(run.qc.loci).toEqual([]);
     expect(run.outputs.map((o) => o.fileName).sort()).toEqual(
       ["allele_data.txt", "allele_data_collapsed.txt", "calibration.tsv", "calls.tsv", "db_bundle.tsv", "provenance.json"].sort()
     );

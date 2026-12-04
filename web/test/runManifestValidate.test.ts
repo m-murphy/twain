@@ -6,6 +6,7 @@ import {
   type RunManifest,
 } from "../src/lib/export/manifest";
 import type { QcProfile } from "../src/lib/qcThresholds";
+import { reapplyRunsQc } from "../src/lib/qc";
 import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
 
 const profile = { id: "default", name: "Default", thresholds: {} } as unknown as QcProfile;
@@ -124,5 +125,88 @@ describe("manifest → run record reconstruction", () => {
     expect(a.id).not.toBe("run_1700000000000_abcde");
     expect(a.hasEvidenceCache).toBe(false);
     expect(a.evidenceBytes).toBe(0);
+  });
+});
+
+describe("malformed manifest.run (H-new)", () => {
+  it("rejects an empty run object", async () => {
+    const { manifest, files } = await exported();
+    const res = await validateRunManifest({ ...manifest, run: {} }, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(
+      expect.arrayContaining([
+        "twain_run.json: run.name is missing or malformed.",
+        "twain_run.json: run.options is missing or malformed.",
+        "twain_run.json: run.sampleNames is missing or malformed.",
+        "twain_run.json: run.qc is missing or malformed.",
+        "twain_run.json: run.panel is missing or malformed.",
+        "twain_run.json: run.timingsMs is missing or malformed.",
+      ])
+    );
+  });
+
+  it("rejects a run without options.negativePatterns", async () => {
+    const { manifest, files } = await exported();
+    const { negativePatterns: _n, ...options } = manifest.run.options;
+    const res = await validateRunManifest({ ...manifest, run: { ...manifest.run, options } }, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(["twain_run.json: run.options.negativePatterns is missing or malformed."]);
+  });
+
+  it("rejects a run whose qc.samples isn't a list of sample rows", async () => {
+    const { manifest, files } = await exported();
+    const res = await validateRunManifest({ ...manifest, run: { ...manifest.run, qc: { samples: [null] } } }, files);
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(["twain_run.json: run.qc.samples is missing or malformed."]);
+  });
+
+  it("refuses to reconstruct a malformed run", async () => {
+    const { manifest } = await exported();
+    expect(() =>
+      reconstructRunFromManifest({ ...manifest, run: {} as RunManifest["run"] }, { provider: "zip", locator: "x.zip" })
+    ).toThrow(/run\.name/);
+  });
+
+  it("drops smuggled id, exports, telemetry and unknown fields", async () => {
+    const { manifest } = await exported();
+    const crafted = {
+      ...manifest,
+      run: {
+        ...manifest.run,
+        id: "run_victim",
+        exports: [
+          { provider: "gdrive", destinationId: "d", exportedAt: "2026", webUrl: "javascript:alert(1)", files: [] },
+        ],
+        telemetry: { evil: true },
+        outputs: [{ fileName: "../../etc", opfsKey: "x", rawBytes: 1, compressedBytes: 1 }],
+        hasEvidenceCache: true,
+        evidenceBytes: 999,
+        extra: "junk",
+      } as unknown as RunManifest["run"],
+    };
+    const run = reconstructRunFromManifest(crafted, { provider: "zip", locator: "x.zip" }, { newRunId: () => "run_new" });
+    expect(run.id).toBe("run_new");
+    expect(run.exports).toBeUndefined();
+    expect(run.telemetry).toBeUndefined();
+    expect("extra" in run).toBe(false);
+    expect(run.outputs.some((o) => o.fileName === "../../etc")).toBe(false);
+    expect(run.evidenceBytes).not.toBe(999);
+  });
+
+  it("produces a record the app can re-evaluate even without qc.loci", async () => {
+    const { manifest } = await exported();
+    const run = reconstructRunFromManifest(manifest, { provider: "zip", locator: "x.zip" });
+    expect(run.qc.loci).toEqual([]);
+    expect(() => reapplyRunsQc([run], null)).not.toThrow();
+  });
+});
+
+describe("reapplyRunsQc", () => {
+  it("falls back to the stored record for a corrupt run instead of throwing", () => {
+    const good = fixtureRun({ qc: { ...fixtureQc(), loci: [] } });
+    const corrupt = { ...fixtureRun({ id: "bad" }), options: {} } as unknown as typeof good;
+    const out = reapplyRunsQc([corrupt, good], null);
+    expect(out[0]).toBe(corrupt);
+    expect(out[1]!.qc.verdict).toBeDefined();
   });
 });

@@ -36,7 +36,7 @@ import { useRecheckWhile } from "./components/useRecheck";
 import { installLeaveGuard } from "./lib/runPause";
 import { blockedMessage, requirementMessage, type ClassifiedCheckpoint } from "./lib/runRecovery";
 import { idbCheckpointStore } from "./storage/idbCheckpointStore";
-import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
+import { computeRunQc, reapplyQcThresholds, reapplyRunsQc } from "./lib/qc";
 import {
   BUILTIN_QC_PROFILES,
   getActiveProfile,
@@ -207,14 +207,8 @@ export function App() {
   const qcThresholds = useMemo(() => getEffectiveThresholds(qcProfileStore), [qcProfileStore]);
 
   // Runs with verdicts dynamically evaluated against the active global QC profile (keeps Sidebar dots in sync!)
-  const evaluatedRuns = useMemo(
-    () =>
-      runs.map((r) => ({
-        ...r,
-        qc: reapplyQcThresholds(r.qc, qcThresholds, r.sampleMeta, r.options.negativePatterns),
-      })),
-    [runs, qcThresholds]
-  );
+  // A corrupt stored record keeps its stored QC instead of crashing the app shell.
+  const evaluatedRuns = useMemo(() => reapplyRunsQc(runs, qcThresholds), [runs, qcThresholds]);
 
   useEffect(() => {
     saveQcProfileStore(qcProfileStore);
