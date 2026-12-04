@@ -15,6 +15,7 @@ import { reconnectAndResume } from "../src/lib/remote/reconnect";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createBaseSpaceReconnect, createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
 import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
+import { demuxSraDownload, OdpTransportError } from "../src/engine/sraDemux";
 import { createGDriveReconnect, createGDriveResolver } from "../src/lib/remote/resolvers/gdrive";
 import { createPresignedResolver } from "../src/lib/remote/resolvers/presigned";
 import { createS3Resolver } from "../src/lib/remote/resolvers/s3";
@@ -638,6 +639,141 @@ describe("ENA runs via AWS Open Data (.sra)", () => {
     expect(record.sampleNames).toEqual([accs[0], accs[2], accs[3]]);
     expect(record.failedSamples).toEqual([{ sample: accs[1], error: expect.stringContaining("fastq.gz: HTTP 500") }]);
     expect(workerMessages.filter((m) => m.sample === accs[1]).map((m) => m.type)).toEqual(["demux-sra", "demux"]);
+  });
+
+  describe("fast-path breaker", () => {
+    const many = Array.from({ length: 8 }, (_, i) => `SRR3321652${i}`);
+    const typesBySample = () => {
+      const out = new Map<string, string[]>();
+      for (const m of workerMessages.filter((x) => x.type.startsWith("demux"))) {
+        out.set(String(m.sample), [...(out.get(String(m.sample)) ?? []), m.type]);
+      }
+      return out;
+    };
+
+    it("opens after three consecutive proxy-unavailable fallbacks: later samples never attempt ODP", async () => {
+      demuxOverride = async (msg) =>
+        msg.type === "demux-sra" ? odpFailure(String(msg.sample), "proxy-unavailable", "HTTP 502 after retries") : { ok: true, ...reply(msg) };
+      const record = await odpRun({ pairs: many.map(enaPair), options: { ...options, workers: 1 } });
+      expect(record.sampleNames).toEqual(many);
+      const types = typesBySample();
+      expect(many.slice(0, 3).map((s) => types.get(s))).toEqual(Array(3).fill(["demux-sra", "demux"]));
+      expect(many.slice(3).map((s) => types.get(s))).toEqual(Array(5).fill(["demux"]));
+      const attrs = record.inputSources!.map((s) => s.attributes);
+      expect(attrs.map((a) => a.transport)).toEqual(Array(8).fill("ena-fastq"));
+      // Only samples that tried ODP have a fallback reason.
+      expect(attrs.map((a) => a.fallback_reason)).toEqual([...Array(3).fill("proxy-unavailable"), ...Array(5).fill(undefined)]);
+    });
+
+    it("a not-in-odp streak doesn't open it, and an ODP success resets the proxy-failure count", async () => {
+      const reasons: Record<string, string> = {
+        [many[0]!]: "proxy-unavailable",
+        [many[1]!]: "proxy-unavailable",
+        [many[3]!]: "proxy-unavailable",
+        [many[4]!]: "not-in-odp",
+        [many[5]!]: "not-in-odp",
+        [many[6]!]: "not-in-odp",
+      };
+      demuxOverride = async (msg) => {
+        const reason = msg.type === "demux-sra" ? reasons[String(msg.sample)] : undefined;
+        return reason ? odpFailure(String(msg.sample), reason) : { ok: true, ...reply(msg) };
+      };
+      const record = await odpRun({ pairs: many.map(enaPair), options: { ...options, workers: 1 } });
+      const types = typesBySample();
+      // Every sample tried ODP: many[2] succeeded between the proxy failures, and not-in-odp never counts.
+      expect(many.map((s) => types.get(s)![0])).toEqual(Array(8).fill("demux-sra"));
+      expect(record.inputSources!.map((s) => s.attributes.transport)).toEqual([
+        "ena-fastq", "ena-fastq", "aws-odp-sra", "ena-fastq", "ena-fastq", "ena-fastq", "ena-fastq", "aws-odp-sra",
+      ]);
+    });
+
+    it("isn't persisted: a resumed run tries ODP again for its remaining samples", async () => {
+      const store = createMemoryCheckpointStore();
+      const pairs = many.map(enaPair);
+      await store.put(
+        newRunCheckpoint({
+          runId: "run_odp", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+          panel: panel.selection, prior: null, options, sampleMeta: {},
+        })
+      );
+      const stop = new AbortController();
+      let enaDone = 0;
+      demuxOverride = async (msg) => {
+        if (msg.type === "demux-sra") return odpFailure(String(msg.sample), "proxy-unavailable");
+        // Pause once the breaker is open and four samples are done over ENA.
+        if (++enaDone === 4) stop.abort();
+        return { ok: true, ...reply(msg) };
+      };
+      const outcome = await executeNewRun({
+        runId: "run_odp", runName: "R", pairs, panel, prior: null, sampleMeta: {},
+        options: { ...options, workers: 1 }, onProgress: () => {}, resolvers: enaRegistry, sraProxyBaseUrl: PROXY,
+        checkpoint: checkpointSink(store, "run_odp"), stopSignal: stop.signal,
+      });
+      expect(outcome).toEqual({ status: "paused" });
+      expect(workerMessages.filter((m) => m.type === "demux-sra")).toHaveLength(3);
+
+      const e = await store.get("run_odp");
+      if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+      workerMessages = [];
+      demuxOverride = null;
+      const resumed = await odpRun({ pairs: e.checkpoint.pairs, resume: resumeOf(e.checkpoint), options: { ...options, workers: 1 } });
+      expect(workerMessages.filter((m) => m.type === "demux-sra").map((m) => m.sample)).toEqual(many.slice(4));
+      expect(workerMessages.filter((m) => m.type === "demux")).toEqual([]);
+      expect(resumed.inputSources!.map((s) => s.attributes.transport)).toEqual([
+        ...Array(4).fill("ena-fastq"),
+        ...Array(4).fill("aws-odp-sra"),
+      ]);
+    });
+
+    it("with the proxy on a dead host, every sample fails over through the real download path and the run completes via ENA", async () => {
+      // The fake worker runs the real `demux-sra` download against a fetch that can't connect.
+      let fetches = 0;
+      const deadFetch = (async () => {
+        fetches += 1;
+        throw new TypeError("Failed to fetch");
+      }) as typeof fetch;
+      const deadHost = "https://sra-proxy.invalid";
+      demuxOverride = async (msg) => {
+        if (msg.type !== "demux-sra") return { ok: true, ...reply(msg) };
+        const plan = msg.plan as { url: string; displayName: string };
+        expect(plan.url.startsWith(deadHost)).toBe(true);
+        try {
+          await demuxSraDownload({
+            plan,
+            sample: String(msg.sample),
+            accession: String(msg.accession),
+            writer: { open: async () => ({ write: async () => {}, close: async () => new Blob() }), delete: async () => {} },
+            pipeline: { fetch: deadFetch, requestFreshPlan: async () => plan, sleep: async () => {} },
+            demux: () => {
+              throw new Error("never reached");
+            },
+            writeEvidence: async () => 0,
+          });
+          throw new Error("downloaded from a dead host");
+        } catch (err) {
+          if (!(err instanceof OdpTransportError)) throw err;
+          return { ok: false, error: err.message, errorInfo: { message: err.message, errorName: err.name, fallbackReason: err.reason } };
+        }
+      };
+      const progress: ActiveRunProgress[] = [];
+      const record = await odpRun({
+        pairs: many.map(enaPair),
+        sraProxyBaseUrl: deadHost,
+        onProgress: (p) => progress.push(p),
+      });
+      expect(record.sampleNames).toEqual(many);
+      expect(record.failedSamples ?? []).toEqual([]);
+      const odpAttempts = workerMessages.filter((m) => m.type === "demux-sra");
+      // Four workers start four ODP attempts at once; the breaker opens on the third failure.
+      expect(odpAttempts.length).toBeGreaterThanOrEqual(3);
+      expect(odpAttempts.length).toBeLessThanOrEqual(4);
+      expect(fetches).toBeGreaterThan(odpAttempts.length); // each attempt retried before giving up
+      expect(workerMessages.filter((m) => m.type === "demux")).toHaveLength(8);
+      const attrs = record.inputSources!.map((s) => s.attributes);
+      expect(attrs.every((a) => a.transport === "ena-fastq")).toBe(true);
+      expect(attrs.filter((a) => a.fallback_reason === "proxy-unavailable")).toHaveLength(odpAttempts.length);
+      expect(JSON.stringify(provenanceOf(record))).not.toContain(deadHost);
+    });
   });
 
   it("checkpoints a fallback sample's reason, and a resume keeps it in provenance", async () => {
