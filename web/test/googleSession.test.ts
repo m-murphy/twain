@@ -127,6 +127,18 @@ describe("Google session: connect", () => {
 });
 
 describe("Google session: getAccessToken", () => {
+  it("never hands out a token Google refused: invalidating it forces a new one", async () => {
+    const t = setup([token("tok-1", 3600), token("tok-2", 3600)]);
+    await t.session.connect();
+    t.session.invalidateAccessToken("tok-1");
+    await expect(t.session.getAccessToken({ minValiditySeconds: 600 })).resolves.toBe("tok-2");
+    expect(t.requests[1]).toMatchObject({ interactive: false });
+    // A stale invalidation (the token was already replaced) leaves the new one alone.
+    t.session.invalidateAccessToken("tok-1");
+    await expect(t.session.getAccessToken({ minValiditySeconds: 600 })).resolves.toBe("tok-2");
+    expect(t.requests).toHaveLength(2);
+  });
+
   it("returns the cached token while it is valid for at least minValiditySeconds", async () => {
     const t = setup([token("tok-1", 3600)]);
     await t.session.connect();

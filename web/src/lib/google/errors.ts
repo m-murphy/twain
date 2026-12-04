@@ -134,11 +134,15 @@ export function googleNetworkError(what: string): GoogleApiError {
 }
 
 /**
- * For callers that sit behind the remote-FASTQ seam: 401 becomes `CredentialError expired`,
- * 403 becomes `rejected`; anything else is returned unchanged.
+ * For callers that sit behind the remote-FASTQ seam: 401 (token expired or revoked) becomes
+ * `needs-user-gesture`, which pauses the run until Google is reconnected; 403 becomes `rejected`
+ * (under `drive.file` that is one file twain wasn't given, which a reconnect can't fix), failing
+ * only that sample. Anything else is returned unchanged.
  */
 export function toCredentialError(err: GoogleApiError): CredentialError | GoogleApiError {
-  if (err.kind === "unauthorized") return new CredentialError("gdrive", "expired", err.message);
+  if (err.kind === "unauthorized") {
+    return new CredentialError("gdrive", "needs-user-gesture", `${err.message.replace(/ Reconnect Google and try again\.$/, "")} Reconnect Google, then resume.`);
+  }
   if (err.kind === "forbidden") return new CredentialError("gdrive", "rejected", err.message);
   return err;
 }

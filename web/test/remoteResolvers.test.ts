@@ -3,7 +3,7 @@ import { CredentialError } from "../src/lib/remote/fetchPlan";
 import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { buildResolverRegistry, resolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
-import type { BaseSpaceSession } from "../src/lib/basespace";
+import { withoutRejectedBaseSpaceToken, type BaseSpaceSession } from "../src/lib/basespace";
 import type { BaseSpaceRemoteFastq } from "../src/types";
 
 const desc: BaseSpaceRemoteFastq = {
@@ -82,14 +82,31 @@ describe("BaseSpace resolver", () => {
     await expect(ok.refreshBeforeDispatch!([desc], {})).resolves.toBeUndefined();
   });
 
-  it("maps 401 to expired and 403 to rejected", async () => {
-    for (const [status, reason] of [
-      [401, "expired"],
-      [403, "rejected"],
-    ] as const) {
-      const r = createBaseSpaceResolver({ getSession: () => session({ P1: "t" }), fetch: metaFetch(status).fn });
-      await expect(r.resolve(desc, { purpose: "download" })).rejects.toMatchObject({ kind: "basespace", reason });
+  it("pauses on a refused token (401, or 403 on a project grant) after forgetting it", async () => {
+    for (const status of [401, 403] as const) {
+      const forgotten: unknown[] = [];
+      const r = createBaseSpaceResolver({
+        getSession: () => session({ P1: "t" }),
+        forgetToken: (token, rejection) => forgotten.push([token, rejection]),
+        fetch: metaFetch(status).fn,
+      });
+      await expect(r.resolve(desc, { purpose: "download" })).rejects.toMatchObject({ kind: "basespace", reason: "needs-user-gesture" });
+      expect(forgotten).toEqual([["t", { status, projectId: "P1" }]]);
     }
+  });
+
+  it("fails only the sample on a 403 for a file read with the browse token", async () => {
+    const forgotten: unknown[] = [];
+    const r = createBaseSpaceResolver({
+      getSession: () => session({}),
+      forgetToken: (token) => forgotten.push(token),
+      fetch: metaFetch(403).fn,
+    });
+    await expect(r.resolve({ ...desc, projectId: undefined }, { purpose: "download" })).rejects.toMatchObject({
+      kind: "basespace",
+      reason: "rejected",
+    });
+    expect(forgotten).toEqual([]);
   });
 
   it("refuses to send a token to a non-BaseSpace API host", async () => {
@@ -133,5 +150,33 @@ describe("BaseSpace resolver", () => {
     const err = await r.resolve(desc, { purpose: "download" }).catch((e: unknown) => e);
     expect(err).toMatchObject({ name: "RemoteFetchError", retryable: false });
     expect((err as Error).message).toMatch(/download URL/);
+  });
+});
+
+describe("withoutRejectedBaseSpaceToken", () => {
+  const base = { ...session({ P1: "proj", P2: "proj", P3: "other" }), runTokens: { R1: "proj", R2: "browse" } };
+
+  it("a 401 on the browse token ends the whole sign-in", () => {
+    expect(withoutRejectedBaseSpaceToken(base, "browse", { status: 401 })).toBeNull();
+  });
+
+  it("a 401 on a project token drops every grant held under it", () => {
+    expect(withoutRejectedBaseSpaceToken(base, "proj", { status: 401, projectId: "P1" })).toEqual({
+      ...base,
+      projectTokens: { P3: "other" },
+      runTokens: { R2: "browse" },
+    });
+  });
+
+  it("a 403 drops only that project's grant", () => {
+    expect(withoutRejectedBaseSpaceToken(base, "proj", { status: 403, projectId: "P1" })).toEqual({
+      ...base,
+      projectTokens: { P2: "proj", P3: "other" },
+    });
+  });
+
+  it("leaves a token a reconnect already replaced", () => {
+    const replaced = { ...base, projectTokens: { P1: "new" } };
+    expect(withoutRejectedBaseSpaceToken(replaced, "proj", { status: 403, projectId: "P1" })).toBe(replaced);
   });
 });

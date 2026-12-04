@@ -1378,6 +1378,8 @@ describe("credentials that expire mid-run", () => {
   it("a credential failure is recorded as retryable, so a resume treats the sample as remaining and retries it", async () => {
     const { planResume } = await import("../src/lib/runRecovery");
     const { checkpointProgress } = await import("../src/lib/runCheckpoint");
+    // A 403 on a file read with the browse token (no project grant to re-request) fails only that
+    // sample; token-level refusals pause the run instead (see the BaseSpace 401 test below).
     let revoked = new Set(["bs_S2_1"]);
     const registry = buildResolverRegistry([
       createBaseSpaceResolver({
@@ -1388,11 +1390,12 @@ describe("credentials that expire mid-run", () => {
         }),
         fetch: (async (url: string) =>
           [...revoked].some((id) => String(url).includes(`/files/${id}/`))
-            ? new Response("", { status: 401 })
+            ? new Response("", { status: 403 })
             : new Response(JSON.stringify({ HrefContent: "https://s3.example/k?X-Amz-Signature=SIG" }))) as typeof fetch,
       }),
     ]);
-    const pairs = ["S1", "S2", "S3"].map((s) => pair(s, bs(`bs_${s}_1`, `${s}_R1.fastq.gz`), bs(`bs_${s}_2`, `${s}_R2.fastq.gz`)));
+    const browse = (fileId: string, name: string) => ({ ...bs(fileId, name), projectId: undefined });
+    const pairs = ["S1", "S2", "S3"].map((s) => pair(s, browse(`bs_${s}_1`, `${s}_R1.fastq.gz`), browse(`bs_${s}_2`, `${s}_R2.fastq.gz`)));
     const store = await freshStore("run_bs", pairs);
     const stop = new AbortController();
     let n = 0;
@@ -1407,7 +1410,7 @@ describe("credentials that expire mid-run", () => {
     });
     expect(outcome).toEqual({ status: "paused" });
     const cp = await checkpointOf(store, "run_bs");
-    expect(cp.failedSamples).toEqual([{ sample: "S2", error: expect.stringMatching(/expired/), retryable: true }]);
+    expect(cp.failedSamples).toEqual([{ sample: "S2", error: expect.stringMatching(/denied/), retryable: true }]);
     expect(checkpointProgress(cp)).toMatchObject({ completed: 2, failed: 0 });
     const plan = planResume({ runId: cp.runId, state: "paused", checkpoint: cp }, { online: true, directoryHandles: false, reconnectable: new Set(["basespace"]) });
     expect(plan.remaining).toEqual(["S2"]);
@@ -1423,5 +1426,141 @@ describe("credentials that expire mid-run", () => {
     expect(workerMessages.filter((m) => m.type === "demux").map((m) => m.sample)).toEqual(["S2"]);
     expect(record.sampleNames).toEqual(["S1", "S2", "S3"]);
     expect(record.failedSamples).toBeUndefined();
+  });
+
+  it("a BaseSpace 401 mid-run pauses instead of failing the rest; Reconnect replaces the refused token and the run completes", async () => {
+    const { createBaseSpaceReconnect } = await import("../src/lib/remote/resolvers/basespace");
+    const { withoutRejectedBaseSpaceToken } = await import("../src/lib/basespace");
+    const { reconnectAndResume } = await import("../src/lib/remote/reconnect");
+    type Session = NonNullable<Parameters<typeof withoutRejectedBaseSpaceToken>[0]>;
+    let session: Session | null = {
+      regionId: "us", webBase: "https://basespace.illumina.com", apiBase: "https://api.basespace.illumina.com",
+      browseToken: "browse", user: { id: "u", name: "U", email: "", isWorkgroup: false },
+      projectTokens: { P1: "old-project-token" }, runTokens: {},
+    };
+    const refused = new Set<string>();
+    const sent: string[] = [];
+    const registry = buildResolverRegistry([
+      createBaseSpaceResolver({
+        getSession: () => session,
+        forgetToken: (token, rejection) => {
+          session = session && withoutRejectedBaseSpaceToken(session, token, rejection);
+        },
+        fetch: (async (_url: string, init: RequestInit) => {
+          const token = (init.headers as Record<string, string>)["x-access-token"]!;
+          sent.push(token);
+          return refused.has(token)
+            ? new Response("", { status: 401 })
+            : new Response(JSON.stringify({ HrefContent: "https://s3.example/k?X-Amz-Signature=SIG" }));
+        }) as typeof fetch,
+      }),
+    ]);
+    const authorized: string[] = [];
+    const reconnect = createBaseSpaceReconnect({
+      loadSession: () => session,
+      saveSession: (next) => (session = next),
+      authorize: async ({ scope }) => {
+        authorized.push(scope);
+        return { accessToken: "new-project-token", apiBase: "https://api.basespace.illumina.com" } as Awaited<
+          ReturnType<Parameters<typeof createBaseSpaceReconnect>[0]["authorize"]>
+        >;
+      },
+      fetchUser: async () => ({ id: "u", name: "U", email: "", isWorkgroup: false }),
+    });
+    const pairs = ["S1", "S2", "S3", "S4"].map((s) => pair(s, bs(`bs_${s}_1`, `${s}_R1.fastq.gz`), bs(`bs_${s}_2`, `${s}_R2.fastq.gz`)));
+    const store = await freshStore("run_bs401", pairs);
+    let n = 0;
+    demuxOverride = async () => {
+      // The project token is revoked while S1 is being demuxed.
+      if (++n === 1) refused.add("old-project-token");
+      return okDemux();
+    };
+    const pauses: Array<string | null> = [];
+    const record = await runToRecord({
+      runId: "run_bs401", runName: "R", pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: registry, checkpoint: checkpointSink(store, "run_bs401"),
+      onPause: (state) => {
+        pauses.push(state ? state.providerKind : null);
+        if (!state) return;
+        void checkpointOf(store, "run_bs401").then(async (cp) => {
+          // Nothing failed while paused, and the refused token is gone from the session.
+          expect(cp.failedSamples).toEqual([]);
+          expect(session?.projectTokens.P1).toBeUndefined();
+          await reconnectAndResume(state, () => reconnect);
+        });
+      },
+    });
+    expect(pauses).toEqual(["basespace", null]);
+    // One consent popup re-granted the project; it wasn't skipped as "already connected".
+    expect(authorized).toEqual(["read project P1"]);
+    expect(session?.projectTokens.P1).toBe("new-project-token");
+    expect(record.sampleNames).toEqual(["S1", "S2", "S3", "S4"]);
+    expect(record.failedSamples).toBeUndefined();
+    expect(sent.filter((t) => t === "old-project-token")).toHaveLength(3); // S1's two mates, then S2's refused R1
+  });
+
+  it("a Google Drive 401 mid-run pauses instead of failing the rest; Reconnect replaces the refused token and the run completes", async () => {
+    const { createGoogleSession } = await import("../src/lib/google/session");
+    const { createGDriveReconnect, createGDriveResolver } = await import("../src/lib/remote/resolvers/gdrive");
+    const { reconnectAndResume } = await import("../src/lib/remote/reconnect");
+    const { memoryStorage } = await import("./fixtures/memoryStorage");
+    const SCOPE = "openid email profile https://www.googleapis.com/auth/drive.file";
+    const grants = ["tok-1", "tok-2"];
+    const interactive: boolean[] = [];
+    const session = createGoogleSession({
+      gateway: {
+        async prepare() {},
+        async requestToken(req) {
+          interactive.push(req.interactive);
+          // A revoked grant can't be refreshed silently: only a click gets a new token.
+          if (!req.interactive) throw new Error("interaction_required");
+          return { access_token: grants.shift()!, expires_in: 3600, scope: SCOPE };
+        },
+        async revoke() {},
+      },
+      storage: () => memoryStorage(),
+      fetch: (async () => new Response(JSON.stringify({ sub: "42", name: "Ada", email: "ada@example.org" }))) as typeof fetch,
+      silentTimeoutMs: 50,
+    });
+    await session.connect();
+    const refused = new Set<string>();
+    const sent: string[] = [];
+    const driveFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("Authorization") ?? "";
+      sent.push(auth);
+      return refused.has(auth)
+        ? new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 })
+        : new Response(JSON.stringify({ id: "x", name: "x", mimeType: "application/gzip", size: "500" }));
+    }) as typeof fetch;
+    const registry = buildResolverRegistry([createGDriveResolver({ session, fetch: driveFetch, retry: { sleep: async () => {} } })]);
+    const gd = (name: string) => ({ kind: "gdrive" as const, fileId: name, name, size: 500 });
+    const pairs = ["S1", "S2", "S3", "S4"].map((s) => pair(s, gd(`${s}_R1.fastq.gz`), gd(`${s}_R2.fastq.gz`)));
+    const store = await freshStore("run_gd401", pairs);
+    let n = 0;
+    demuxOverride = async () => {
+      if (++n === 1) refused.add("Bearer tok-1"); // the grant is revoked while S1 is demuxed
+      return okDemux();
+    };
+    const pauses: Array<string | null> = [];
+    const record = await runToRecord({
+      runId: "run_gd401", runName: "R", pairs, panel, prior: null, sampleMeta: {}, options,
+      onProgress: () => {}, resolvers: registry, checkpoint: checkpointSink(store, "run_gd401"),
+      onPause: (state) => {
+        pauses.push(state ? state.providerKind : null);
+        if (!state) return;
+        void checkpointOf(store, "run_gd401").then(async (cp) => {
+          expect(cp.failedSamples).toEqual([]);
+          // The refused token is no longer handed out: asking for one now needs a click.
+          await expect(session.getAccessToken({ minValiditySeconds: 600 })).rejects.toMatchObject({ reason: "needs-user-gesture" });
+          await reconnectAndResume(state, () => createGDriveReconnect(session));
+        });
+      },
+    });
+    expect(pauses).toEqual(["gdrive", null]);
+    expect(record.sampleNames).toEqual(["S1", "S2", "S3", "S4"]);
+    expect(record.failedSamples).toBeUndefined();
+    // After the reconnect every request carried the new token.
+    expect(sent.slice(sent.lastIndexOf("Bearer tok-1") + 1).every((a) => a === "Bearer tok-2")).toBe(true);
+    expect(sent.filter((a) => a === "Bearer tok-2").length).toBeGreaterThanOrEqual(6);
   });
 });

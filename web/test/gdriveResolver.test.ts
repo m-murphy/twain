@@ -107,7 +107,7 @@ describe("gdrive resolver", () => {
   });
 
   it.each([
-    [401, "expired"],
+    [401, "needs-user-gesture"],
     [403, "rejected"],
   ] as const)("maps metadata HTTP %i to a %s CredentialError", async (status, reason) => {
     const r = createGDriveResolver({ session: fakeSession().session, fetch: metaFetch(status, {}).fn, retry: noSleep });
@@ -115,6 +115,20 @@ describe("gdrive resolver", () => {
     expect(err).toBeInstanceOf(CredentialError);
     expect(err).toMatchObject({ kind: "gdrive", reason });
     expect(String((err as Error).message)).toContain(desc.name);
+  });
+
+  it("invalidates the refused token on a 401 (not on a 403), so a reconnect replaces it", async () => {
+    for (const [status, expected] of [
+      [401, ["tok-1"]],
+      [403, []],
+    ] as const) {
+      const invalidated: string[] = [];
+      const s = fakeSession("tok-1");
+      const session = { ...s.session, invalidateAccessToken: (t: string) => void invalidated.push(t) };
+      const r = createGDriveResolver({ session, fetch: metaFetch(status, {}).fn, retry: noSleep });
+      await r.resolve(desc, { purpose: "download" }).catch(() => {});
+      expect(invalidated).toEqual(expected);
+    }
   });
 
   it("fails a removed file with a non-retryable error naming the file and status", async () => {

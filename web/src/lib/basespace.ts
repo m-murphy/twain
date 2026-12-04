@@ -206,6 +206,56 @@ export function removeBaseSpaceRunToken(runId: string): void {
   }
 }
 
+/** BaseSpace refused a token: 401 (expired or revoked) or 403 (no access to `projectId`). */
+export interface BaseSpaceTokenRejection {
+  status: 401 | 403;
+  projectId?: string;
+}
+
+/**
+ * The session without a token BaseSpace just refused, so the next dispatch asks for a reconnect
+ * instead of sending it again. A 401 drops every grant held under that token, and the whole sign-in
+ * (`null`) when it is the browse token; a 403 drops only that project's grant. A token already
+ * replaced (by a reconnect) is left alone.
+ */
+export function withoutRejectedBaseSpaceToken(
+  session: BaseSpaceSession,
+  token: string,
+  rejection: BaseSpaceTokenRejection
+): BaseSpaceSession | null {
+  if (rejection.status === 401) {
+    if (session.browseToken === token) return null;
+    const keep = (tokens: Record<string, string>) => Object.fromEntries(Object.entries(tokens).filter(([, t]) => t !== token));
+    return { ...session, projectTokens: keep(session.projectTokens), runTokens: keep(session.runTokens) };
+  }
+  const { projectId } = rejection;
+  if (projectId === undefined || session.projectTokens[projectId] !== token) return session;
+  const { [projectId]: _dropped, ...projectTokens } = session.projectTokens;
+  return { ...session, projectTokens };
+}
+
+/** Forgets a token BaseSpace refused (see `withoutRejectedBaseSpaceToken`) in the stored session. */
+export function forgetBaseSpaceToken(token: string, rejection: BaseSpaceTokenRejection): void {
+  try {
+    const stored = readStoredSession();
+    if (!stored) return;
+    const next = withoutRejectedBaseSpaceToken(stored.session, token, rejection);
+    if (next === null) {
+      clearBaseSpaceSession();
+      return;
+    }
+    if (next === stored.session) return;
+    // Dropped run grants stay dropped even if a stale copy of the session is saved later.
+    const removed = { ...stored.removedRunTokens };
+    for (const [runId, t] of Object.entries(stored.session.runTokens)) {
+      if (next.runTokens[runId] === undefined) removed[runId] = t;
+    }
+    writeSession(next, removed);
+  } catch {
+    // ignore
+  }
+}
+
 export function clearBaseSpaceSession(): void {
   try {
     sessionStorage.removeItem(SESSION_KEY);

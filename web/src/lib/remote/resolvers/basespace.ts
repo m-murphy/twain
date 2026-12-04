@@ -7,12 +7,14 @@ import {
   authorizeBaseSpace,
   BASESPACE_REGIONS,
   fetchCurrentUser,
+  forgetBaseSpaceToken,
   isBaseSpaceApiBase,
   loadBaseSpaceSession,
   resolveCustomBaseSpaceDomain,
   saveBaseSpaceSession,
   type BaseSpaceOAuthResult,
   type BaseSpaceSession,
+  type BaseSpaceTokenRejection,
   type BaseSpaceUser,
 } from "../../basespace";
 import type { BaseSpaceRemoteFastq } from "../../../types";
@@ -24,6 +26,11 @@ import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
 export interface BaseSpaceResolverDeps {
   getSession: () => BaseSpaceSession | null;
+  /**
+   * Forgets a token BaseSpace refused, so the paused run's Reconnect asks for a new one instead of
+   * resuming with the same token. Defaults to the stored session's `forgetBaseSpaceToken`.
+   */
+  forgetToken?: (token: string, rejection: BaseSpaceTokenRejection) => void;
   fetch?: typeof fetch;
 }
 
@@ -79,11 +86,27 @@ export function createBaseSpaceResolver(deps: BaseSpaceResolverDeps): RemoteFetc
         if (ctx.signal?.aborted || isAbortError(err)) throw abortError();
         throw new RemoteFetchError({ plan: apiPlan, failure: "network", detail: "BaseSpace API network error", retryable: true });
       }
+      // A refused token pauses the run (rather than failing every remaining sample with it): it is
+      // forgotten first, so Reconnect asks BaseSpace for a new one and Resume doesn't reuse it.
+      const forget = deps.forgetToken ?? forgetBaseSpaceToken;
       if (res.status === 401) {
-        throw new CredentialError("basespace", "expired", `BaseSpace session expired while resolving ${d.name}. Reconnect and re-run this sample.`);
+        forget(token, { status: 401, ...(d.projectId ? { projectId: d.projectId } : {}) });
+        throw new CredentialError(
+          "basespace",
+          "needs-user-gesture",
+          `BaseSpace session expired while resolving ${d.name}. Reconnect BaseSpace, then resume.`
+        );
       }
       if (res.status === 403) {
-        throw new CredentialError("basespace", "rejected", `BaseSpace denied access to ${d.name}. Re-authorize the project and re-run this sample.`);
+        if (!d.projectId) {
+          throw new CredentialError("basespace", "rejected", `BaseSpace denied access to ${d.name}. Re-authorize the project and re-run this sample.`);
+        }
+        forget(token, { status: 403, projectId: d.projectId });
+        throw new CredentialError(
+          "basespace",
+          "needs-user-gesture",
+          `BaseSpace denied access to ${d.name}. Re-authorize project ${d.projectId} in BaseSpace, then resume.`
+        );
       }
       if (!res.ok) {
         // 429 and 5xx are retried by the dispatch loop; 404 and the rest fail only this sample.

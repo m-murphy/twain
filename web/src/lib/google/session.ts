@@ -62,6 +62,12 @@ export interface GoogleSession {
    * or a rejection with `CredentialError("gdrive", "needs-user-gesture")`.
    */
   getAccessToken(opts: { minValiditySeconds: number }): Promise<string>;
+  /**
+   * Marks `token` unusable after Google refused it (401), so the next `getAccessToken` gets a new
+   * one (silently, or by asking for a click) instead of returning it again. A no-op once the
+   * session holds a different token.
+   */
+  invalidateAccessToken(token: string): void;
   /** The connected account, or null. Returns the same object until the session changes. */
   profile(): GoogleProfile | null;
   /** Preloads Identity Services (call when a Google feature opens). Never throws. */
@@ -249,6 +255,11 @@ export function createGoogleSession(deps: GoogleSessionDeps): GoogleSession {
     return silent;
   }
 
+  function invalidateAccessToken(token: string): void {
+    const session = read();
+    if (session?.accessToken === token && session.expiresAt !== 0) write({ ...session, expiresAt: 0 });
+  }
+
   async function disconnect(): Promise<void> {
     const session = read();
     write(null);
@@ -258,6 +269,7 @@ export function createGoogleSession(deps: GoogleSessionDeps): GoogleSession {
   return {
     connect,
     getAccessToken,
+    invalidateAccessToken,
     profile: () => read()?.profile ?? null,
     prepare: () => deps.gateway.prepare().catch(() => {}),
     disconnect,

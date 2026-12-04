@@ -18,7 +18,8 @@ import { defineResolver, type RemoteFetchResolver } from "../resolver";
 export const GDRIVE_MIN_TOKEN_VALIDITY_SECONDS = 600;
 
 export interface GDriveResolverDeps {
-  session: Pick<GoogleSession, "getAccessToken">;
+  /** `invalidateAccessToken` drops a token Drive refused (401), so a reconnect replaces it. */
+  session: Pick<GoogleSession, "getAccessToken"> & Partial<Pick<GoogleSession, "invalidateAccessToken">>;
   fetch?: typeof fetch;
   retry?: GoogleRestDeps["retry"];
 }
@@ -69,7 +70,8 @@ export function createGDriveResolver(deps: GDriveResolverDeps): RemoteFetchResol
 
     async resolve(d, ctx): Promise<FetchPlan> {
       const ref = { fileId: d.fileId, ...(d.resourceKey ? { resourceKey: d.resourceKey } : {}) };
-      const media = driveMediaRequest({ ...ref, token: await getToken() });
+      const token = await getToken();
+      const media = driveMediaRequest({ ...ref, token });
       const plan: FetchPlan = { url: media.url, headers: media.headers, displayName: d.name };
 
       let bytes = typeof d.size === "number" && d.size > 0 ? d.size : undefined;
@@ -81,6 +83,8 @@ export function createGDriveResolver(deps: GDriveResolverDeps): RemoteFetchResol
           if (file.size !== undefined) bytes = Number(file.size);
           if (file.md5Checksum) md5 = file.md5Checksum.toLowerCase();
         } catch (err) {
+          // A refused token is dropped, so Resume after Reconnect doesn't send it again.
+          if (err instanceof GoogleApiError && err.kind === "unauthorized") deps.session.invalidateAccessToken?.(token);
           throw toResolveError(err, d, media.url);
         }
       }
