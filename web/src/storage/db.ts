@@ -89,10 +89,34 @@ export const DIR_HANDLES_STORE = "localDirHandles";
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
-/** The app database (shared with the checkpoint adapter in `idbCheckpointStore.ts`). */
+/** Shown while a database upgrade waits for other twain tabs (on an older version) to close. */
+export const DB_BLOCKED_MESSAGE =
+  "twain is updating its local database. Close other twain tabs (or reload them) to continue.";
+
+const blockedListeners = new Set<(message: string) => void>();
+
+/** Called when opening the database is blocked by another tab; returns an unsubscribe function. */
+export function onDbBlocked(listener: (message: string) => void): () => void {
+  blockedListeners.add(listener);
+  return () => blockedListeners.delete(listener);
+}
+
+/** Closes this tab's connection; the next `openDb()` opens a fresh one. */
+export function closeDb(): void {
+  const open = dbPromise;
+  dbPromise = null;
+  void open?.then((db) => db.close(), () => undefined);
+}
+
+/**
+ * The app database (shared with the checkpoint adapter in `idbCheckpointStore.ts`). The connection
+ * closes itself when another tab needs a newer version, so this tab never blocks an upgrade; a
+ * failed open isn't cached, so the next call tries again; and an open blocked by an older tab tells
+ * `onDbBlocked` listeners (it completes on its own once that tab closes).
+ */
 export function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
+  const opening: Promise<IDBDatabase> = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -114,16 +138,41 @@ export function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(DIR_HANDLES_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Failed to open IndexedDB"));
+    req.onblocked = () => {
+      for (const listener of blockedListeners) listener(DB_BLOCKED_MESSAGE);
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        if (dbPromise === opening) dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (dbPromise === opening) dbPromise = null;
+      reject(req.error ?? new Error("Failed to open IndexedDB"));
+    };
   });
-  return dbPromise;
+  dbPromise = opening;
+  return opening;
 }
 
+/**
+ * Resolves with the request's result once its transaction has committed (not merely once the
+ * request succeeded), so a write is durable before the caller moves on. Several requests of one
+ * transaction can each be awaited.
+ */
 export function txDone<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+    const tx = req.transaction;
+    req.addEventListener("success", () => {
+      if (!tx) resolve(req.result);
+    });
+    req.addEventListener("error", () => reject(req.error ?? new Error("IndexedDB request failed")));
+    if (!tx) return;
+    tx.addEventListener("complete", () => resolve(req.result));
+    tx.addEventListener("abort", () => reject(tx.error ?? req.error ?? new Error("IndexedDB transaction aborted")));
   });
 }
 
@@ -142,9 +191,13 @@ export async function listRunIds(): Promise<string[]> {
   return keys.map(String);
 }
 
+/**
+ * Saves a run record and resolves only once it's on disk (`durability: "strict"` where the browser
+ * supports it): the runner removes the checkpoint and drops evidence right after.
+ */
 export async function saveRun(run: RunRecord): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction("runs", "readwrite");
+  const tx = db.transaction("runs", "readwrite", { durability: "strict" });
   await txDone(tx.objectStore("runs").put(run));
 }
 

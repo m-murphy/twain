@@ -81,6 +81,7 @@ import {
   listCustomPanels,
   listPriors,
   listRunIds,
+  onDbBlocked,
   listRuns,
   saveCustomPanelRecord,
   savePriorRecord,
@@ -556,6 +557,9 @@ export function App() {
     }
     window.location.reload();
   }, [notify]);
+
+  // A database upgrade waits for older twain tabs to close: say so instead of loading forever.
+  useEffect(() => onDbBlocked((message) => notify(message)), [notify]);
 
   useEffect(() => {
     void (async () => {
