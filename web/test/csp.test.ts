@@ -89,7 +89,7 @@ describe("CSP generation from the remote origin registry", () => {
     expect(lines[0]).toBe("/*");
     expect(lines).toContain(`  Content-Security-Policy: ${renderPolicy(policy, "header")}`);
     expect(lines).toContain("  X-Content-Type-Options: nosniff");
-    expect(lines).toContain("  Referrer-Policy: no-referrer");
+    expect(lines).toContain("  Referrer-Policy: strict-origin-when-cross-origin");
     expect(lines).toContain("  Permissions-Policy: camera=(), microphone=(), geolocation=()");
   });
 });

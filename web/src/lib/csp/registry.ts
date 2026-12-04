@@ -158,6 +158,8 @@ export const HEADER_ONLY_DIRECTIVES: ReadonlySet<string> = new Set(["frame-ances
 /** Non-CSP response headers shipped in `_headers`. */
 export const OTHER_HEADERS: ReadonlyArray<readonly [string, string]> = [
   ["X-Content-Type-Options", "nosniff"],
-  ["Referrer-Policy", "no-referrer"],
+  // Send only the origin on cross-origin requests so Google Identity Services and HTTP-referrer-restricted
+  // Picker API keys can verify twain's origin; FASTQ downloads and analytics still pass `no-referrer` per request.
+  ["Referrer-Policy", "strict-origin-when-cross-origin"],
   ["Permissions-Policy", "camera=(), microphone=(), geolocation=()"],
 ];
