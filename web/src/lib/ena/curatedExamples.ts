@@ -38,8 +38,7 @@ export interface CuratedExample {
  * mixture control at four parasite densities (10, 100, 1k, 10k). No run in the study is named as
  * a negative control. The panel hint comes from matching the first 38k reads of SRR33216419
  * against embedded primers: D1.1 (166 of 170 forward primers seen), R1.2 (44 of 47) and R2.1
- * (31 of 31), so the full pooled MAD4HatTeR preset. A maintainer should confirm the subset and
- * the preset with a test run before a workshop.
+ * (31 of 31), so the full pooled MAD4HatTeR preset.
  */
 const PRJNA1252738_WORKSHOP: readonly CuratedRun[] = [
   { run: "SRR33216516", sampleAlias: "AG-07-001", role: "sample" },

@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import { buildInputSources, inputSourcesProvenanceJson } from "../src/lib/inputSources";
 import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
 import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
-import { buildResolverRegistry, resolverRegistry } from "../src/lib/remote/resolverRegistry";
-import { createS3Resolver } from "../src/lib/remote/resolvers/s3";
+import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
+import { createS3Reconnect, createS3Resolver } from "../src/lib/remote/resolvers/s3";
+import type { S3ConnectionProfile } from "../src/lib/s3/connectionProfiles";
 import { createS3CredentialSession } from "../src/lib/s3/credentialSession";
 import type { S3Connection } from "../src/lib/s3/providers";
 import { buildS3StagePairs, planS3Selection, s3Descriptor } from "../src/lib/s3/selection";
 import { matchStagePayload } from "../src/sources/staging";
+import type { S3RemoteFastq } from "../src/types";
+import { errorXml, fakeS3Fetch, listXml, type S3Reply } from "./fixtures/fakeS3";
 import { memoryStorage } from "./fixtures/memoryStorage";
 
 const MINIO: S3Connection = { provider: "minio", bucket: "seq-runs", endpoint: "https://minio.lab.example:9000" };
@@ -15,21 +18,9 @@ const CREDS = { accessKeyId: "AKIDEXAMPLE0001", secretAccessKey: "s3cr3tSECRETva
 const T0 = Date.UTC(2026, 11, 3, 10, 0, 0);
 const KEY = "deliveries/plate-a/S1_R1.fastq.gz";
 
-const listing = (key: string | null) =>
-  `<ListBucketResult><IsTruncated>false</IsTruncated>${key ? `<Contents><Key>${key}</Key><Size>1234</Size></Contents>` : ""}</ListBucketResult>`;
-const errorDoc = (code: string) => `<Error><Code>${code}</Code><Message>m</Message></Error>`;
-
-type Reply = { status: number; body?: string } | "network";
-
-function setup(replies: Reply[] = [], opts: { expiresAt?: number; connect?: boolean } = {}) {
+function setup(replies: S3Reply[] = [], opts: { expiresAt?: number; connect?: boolean } = {}) {
   let now = T0;
-  const requests: URL[] = [];
-  const fetch = (async (input: RequestInfo | URL) => {
-    requests.push(new URL(String(input)));
-    const reply = replies.shift() ?? { status: 200, body: listing(KEY) };
-    if (reply === "network") throw new TypeError("Failed to fetch");
-    return new Response(reply.body ?? null, { status: reply.status });
-  }) as typeof globalThis.fetch;
+  const { fetch, requests } = fakeS3Fetch(replies, { status: 200, body: listXml([{ key: KEY, size: 1234 }]) });
   const session = createS3CredentialSession({
     sessionStorage: () => memoryStorage(),
     fetch: () => fetch,
@@ -55,10 +46,6 @@ async function failure(p: Promise<unknown>): Promise<unknown> {
 }
 
 describe("s3 resolver", () => {
-  it("is discovered from the plug-in directory", () => {
-    expect(resolverRegistry.kinds()).toContain("s3");
-  });
-
   it("checks the object, then hands the worker a 15-minute presigned GET and nothing secret besides it", async () => {
     const { resolver, d, requests } = setup();
     const plan = await resolver.resolve(d, { purpose: "download" });
@@ -75,7 +62,7 @@ describe("s3 resolver", () => {
 
     // One exact-key list before presigning (verifies the keys and that the object still exists).
     expect(requests).toHaveLength(1);
-    expect(requests[0]!.searchParams.get("prefix")).toBe(KEY);
+    expect(requests[0]!.url.searchParams.get("prefix")).toBe(KEY);
   });
 
   it("presigns afresh on every call, so a retry or late dispatch never reuses an old signature", async () => {
@@ -106,7 +93,7 @@ describe("s3 resolver", () => {
   });
 
   it("turns an ExpiredToken reply mid-run into a pause that asks the user to reconnect", async () => {
-    const { resolver, session, d, connectionId } = setup([{ status: 400, body: errorDoc("ExpiredToken") }]);
+    const { resolver, session, d, connectionId } = setup([{ status: 400, body: errorXml("ExpiredToken") }]);
     const err = await failure(resolver.resolve(d, { purpose: "download" }));
     expect(err).toMatchObject({ name: "CredentialError", kind: "s3", reason: "needs-user-gesture" });
     expect((err as Error).message).toContain("S1_R1.fastq.gz");
@@ -117,13 +104,13 @@ describe("s3 resolver", () => {
   });
 
   it.each(["InvalidAccessKeyId", "SignatureDoesNotMatch"])("treats %s as rejected keys", async (code) => {
-    const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorDoc(code) }]);
+    const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorXml(code) }]);
     await expect(resolver.resolve(d, { purpose: "download" })).rejects.toMatchObject({ kind: "s3", reason: "needs-user-gesture" });
     expect(session.status(connectionId)).toEqual({ state: "needs-reconnect", reason: "rejected" });
   });
 
   it("treats AccessDenied on the existence check as keys revoked since staging, and asks the user to reconnect", async () => {
-    const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorDoc("AccessDenied") }]);
+    const { resolver, session, d, connectionId } = setup([{ status: 403, body: errorXml("AccessDenied") }]);
     const err = await failure(resolver.resolve(d, { purpose: "download" }));
     expect(err).toBeInstanceOf(CredentialError);
     expect(err).toMatchObject({ kind: "s3", reason: "needs-user-gesture" });
@@ -152,7 +139,7 @@ describe("s3 resolver", () => {
   });
 
   it("reports network and 5xx failures as retryable fetch errors", async () => {
-    for (const reply of ["network", { status: 503 }] as Reply[]) {
+    for (const reply of ["network", { status: 503 }] as S3Reply[]) {
       const { resolver, d } = setup([reply]);
       const err = await failure(resolver.resolve(d, { purpose: "download" }));
       expect(err).toBeInstanceOf(RemoteFetchError);
@@ -162,7 +149,7 @@ describe("s3 resolver", () => {
   });
 
   it("reports a deleted object as a non-retryable fetch error and leaves the session connected", async () => {
-    const { resolver, session, d, connectionId } = setup([{ status: 200, body: listing(null) }]);
+    const { resolver, session, d, connectionId } = setup([{ status: 200, body: listXml() }]);
     const err = await failure(resolver.resolve(d, { purpose: "download" }));
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err).toMatchObject({ retryable: false, status: 404 });
@@ -177,7 +164,7 @@ describe("s3 resolver", () => {
     });
   });
 
-  it("produces input-source records and provenance that pass the foundation redaction guard", () => {
+  it("produces input-source records and provenance that pass the redaction guard", () => {
     const { resolver, connectionId } = setup();
     const ctx = { connectionId, connection: MINIO, prefix: "deliveries/plate-a/" };
     const plan = planS3Selection([
@@ -200,5 +187,66 @@ describe("s3 resolver", () => {
     const json = inputSourcesProvenanceJson(records)!;
     expect(json).toContain("s3://seq-runs/");
     expect(json).not.toMatch(/AKID|SESSION|s3cr3t|X-Amz/);
+  });
+});
+
+const s3File = (connectionId: string, key: string): S3RemoteFastq => ({
+  kind: "s3",
+  name: key,
+  size: 10,
+  connectionId,
+  endpointHost: "s3.us-west-2.amazonaws.com",
+  bucket: "lab-bucket",
+  key,
+  region: "us-west-2",
+  addressing: "virtual",
+});
+
+const profileFor = (id: string): S3ConnectionProfile => ({
+  id,
+  connection: { provider: "aws", bucket: "lab-bucket", region: "us-west-2" },
+  addressing: "virtual",
+  lastPrefix: "runs/",
+  updatedAt: 1,
+});
+
+function fakeS3(connected: Set<string>, answer: (opened: { profile?: S3ConnectionProfile; notice: string }) => string | null) {
+  const opened: Array<{ profile?: S3ConnectionProfile; notice: string }> = [];
+  const provider = createS3Reconnect({
+    session: { status: (id) => (connected.has(id) ? { state: "connected" } : { state: "disconnected" }) },
+    profiles: { get: (id) => (id === "s3c_lab" ? profileFor(id) : undefined), lastUsed: () => profileFor("s3c_lab") },
+    openConnectDialog: async (o) => {
+      opened.push(o);
+      const id = answer(o);
+      if (id) connected.add(id);
+      return id;
+    },
+  });
+  return { provider, opened };
+}
+
+describe("S3 reconnect", () => {
+  it("opens the credentials dialog on the descriptors' saved connection profile", async () => {
+    const s3 = fakeS3(new Set(), () => "s3c_lab");
+    await s3.provider.reconnect({ descriptors: [s3File("s3c_lab", "a.fq.gz"), s3File("s3c_lab", "b.fq.gz")] });
+    expect(s3.opened).toHaveLength(1);
+    expect(s3.opened[0]!.profile?.id).toBe("s3c_lab");
+    expect(s3.opened[0]!.notice).toMatch(/lab-bucket/);
+  });
+
+  it("skips the dialog when this tab still holds keys for that connection", async () => {
+    const s3 = fakeS3(new Set(["s3c_lab"]), () => null);
+    await s3.provider.reconnect({ descriptors: [s3File("s3c_lab", "a.fq.gz")] });
+    expect(s3.opened).toEqual([]);
+  });
+
+  it("rejects when the dialog is dismissed", async () => {
+    const s3 = fakeS3(new Set(), () => null);
+    await expect(s3.provider.reconnect({ descriptors: [s3File("s3c_lab", "a.fq.gz")] })).rejects.toThrow(/cancelled/i);
+  });
+
+  it("rejects when the user connects a different bucket", async () => {
+    const s3 = fakeS3(new Set(), () => "s3c_other");
+    await expect(s3.provider.reconnect({ descriptors: [s3File("s3c_lab", "a.fq.gz")] })).rejects.toThrow(/lab-bucket/);
   });
 });

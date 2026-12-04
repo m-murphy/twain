@@ -30,6 +30,31 @@ const POOLS = [
   "ama1",
 ];
 
+const markersPath = path.join(panelRoot, "principal_resistance_marker_info_table.tsv");
+const cdsPath = path.join(panelRoot, "cds.tsv");
+const catalogPath = path.join(panelRoot, "resistance_catalog.json");
+
+// Fast no-op exit when embeddedData.ts is newer than all source panel files and this script.
+if (fs.existsSync(outPath)) {
+  const outMtime = fs.statSync(outPath).mtimeMs;
+  const inputs = [
+    fileURLToPath(import.meta.url),
+    markersPath,
+    cdsPath,
+    catalogPath,
+    ...POOLS.flatMap((pool) => {
+      const dir = path.join(panelRoot, pool);
+      return [
+        path.join(dir, `${pool}_amplicon_info.tsv`),
+        path.join(dir, `${pool}_reference.fasta`),
+        path.join(dir, `${pool}_trf.mask`),
+      ];
+    }),
+  ];
+  const upToDate = inputs.every((p) => !fs.existsSync(p) || fs.statSync(p).mtimeMs <= outMtime);
+  if (upToDate) process.exit(0);
+}
+
 function parseFasta(text) {
   const entries = [];
   let header = "";
@@ -94,9 +119,6 @@ for (const pool of POOLS) {
   data[pool] = entry;
 }
 
-const markersPath = path.join(panelRoot, "principal_resistance_marker_info_table.tsv");
-const cdsPath = path.join(panelRoot, "cds.tsv");
-const catalogPath = path.join(panelRoot, "resistance_catalog.json");
 const markersTsv = fs.existsSync(markersPath) ? fs.readFileSync(markersPath, "utf8") : "";
 const cdsTsv = fs.existsSync(cdsPath) ? fs.readFileSync(cdsPath, "utf8") : "";
 const resistanceCatalogJson = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : "";

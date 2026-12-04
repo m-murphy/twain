@@ -1,15 +1,12 @@
 /**
- * QC write-back planner: given freshly read Google Sheets tabs and the run's QC rows under the
- * active profile, works out exactly which `twain_*` cells (and `twain_qc` tab rows) to write.
- * Pure: no network, no clock. Every range it returns lies inside a `twain_*` column of a source
- * tab or inside the `twain_qc` tab.
+ * Pure QC write-back planner. Every planned range lies strictly inside a `twain_*` column of a
+ * long source tab or inside the `twain_qc` tab (for grid plate maps).
  */
 import { describeSheetLayout, isSampleHeaderCell } from "../sampleSheet";
 import { isUndetermined, resolveSheetSampleId } from "../sampleSheetMerge";
 import type { SampleQcRow } from "../../types";
 import { sheetRangeForTab } from "./rest/sheets";
 
-/** The columns write-back owns in a long-format tab, in append order. */
 export const TWAIN_COLUMNS = [
   "twain_status",
   "twain_reason",
@@ -20,13 +17,11 @@ export const TWAIN_COLUMNS = [
 ] as const;
 export type TwainColumn = (typeof TWAIN_COLUMNS)[number];
 
-/** The long-format tab grid plate maps write to instead of their own cells. */
 export const TWAIN_QC_TAB = "twain_qc";
-/** `twain_qc` columns; rows are keyed by (`twain_run`, `sample`). */
 export const TWAIN_QC_COLUMNS = ["twain_run", "sample", ...TWAIN_COLUMNS.filter((c) => c !== "twain_run")] as const;
 type TwainQcColumn = (typeof TWAIN_QC_COLUMNS)[number];
 
-/** Size of a new `twain_qc` tab (Sheets' default grid), grown when the rows need more. */
+// Sheets' default grid size for a newly added tab.
 const NEW_TAB_ROWS = 1000;
 const NEW_TAB_COLUMNS = 26;
 
@@ -40,7 +35,6 @@ export interface GridSize {
   columnCount: number;
 }
 
-/** One source tab as just re-read, with the layout recorded at import. */
 export interface WriteBackTab {
   sheetId: number;
   title: string;
@@ -51,11 +45,9 @@ export interface WriteBackTab {
 
 export interface WriteBackInput {
   tabs: WriteBackTab[];
-  /** The existing `twain_qc` tab, or null when the spreadsheet has none. */
   qcTab: { sheetId: number; cells: string[][]; grid: GridSize } | null;
   samples: WriteBackSample[];
   runName: string;
-  /** ISO timestamp written to `twain_updated`. */
   updatedAt: string;
 }
 
@@ -64,16 +56,13 @@ export type CellValue = string | number;
 export interface CellUpdate {
   a1Range: string;
   values: CellValue[][];
-  /** The run sample this row describes; absent for header rows. */
   sample?: string;
 }
 
 export interface GridResize {
   sheetId: number;
-  /** The tab's title, for the preview. */
   tab: string;
   dimension: "ROWS" | "COLUMNS";
-  /** Rows or columns to append (Sheets `appendDimension.length`). */
   length: number;
 }
 
@@ -81,18 +70,15 @@ export interface ReadyWriteBackPlan {
   kind: "ready";
   columnsToAdd: { tab: string; header: string; column: string }[];
   cellUpdates: CellUpdate[];
-  /** Grid size of the `twain_qc` tab to create first, or null when none is needed. */
   addQcTab: GridSize | null;
   gridResizes: GridResize[];
-  /** Run samples no sheet row (and no `twain_qc` row) describes. */
-  /** Sheet rows (and `twain_qc` rows) that get written. */
   rowsToUpdate: number;
+  /** Run samples with no matching sheet or `twain_qc` row. */
   unmatchedRunSamples: string[];
-  /** Sheet rows (1-based) whose sample ID matches no run sample. */
+  /** 1-based sheet rows whose sample ID matches no run sample. */
   unmatchedSheetRows: { tab: string; row: number; sampleId: string }[];
 }
 
-/** A resize in the preview's words: `adds 6 columns to the end of "Plate map"`. */
 export function describeGridResize(r: GridResize): string {
   const unit = r.dimension === "COLUMNS" ? "column" : "row";
   return `adds ${r.length} ${unit}${r.length === 1 ? "" : "s"} to the end of "${r.tab}"`;
@@ -100,7 +86,6 @@ export function describeGridResize(r: GridResize): string {
 
 export type WriteBackPlan = ReadyWriteBackPlan | { kind: "refused"; reason: string };
 
-/** 0 → A, 25 → Z, 26 → AA. */
 export function columnLetters(index: number): string {
   let n = index + 1;
   let out = "";
@@ -112,7 +97,6 @@ export function columnLetters(index: number): string {
   return out;
 }
 
-/** A1 range of one row segment: `'Tab'!C5:E5`. `row` is 0-based. */
 function rowRange(title: string, row: number, firstCol: number, lastCol: number): string {
   return `${sheetRangeForTab(title)}!${columnLetters(firstCol)}${row + 1}:${columnLetters(lastCol)}${row + 1}`;
 }
@@ -142,10 +126,6 @@ function valueFor(column: TwainColumn | TwainQcColumn, s: WriteBackSample, input
   }
 }
 
-/**
- * Where each named column sits in a header row: existing ones are reused, missing ones are
- * appended after `lastUsedColumn`.
- */
 function placeColumns<C extends string>(
   header: readonly string[],
   names: readonly C[],
@@ -166,7 +146,6 @@ function placeColumns<C extends string>(
   return { columns, appended };
 }
 
-/** One range per contiguous run of columns in a row, values in column order. */
 function rowSegments<C extends string>(
   title: string,
   row: number,
@@ -255,7 +234,6 @@ function planLongTab(tab: WriteBackTab, input: WriteBackInput, byId: Map<string,
   return plan;
 }
 
-/** Upserts one `twain_qc` row per run sample, keyed by (`twain_run`, `sample`). */
 function planQcTab(
   input: WriteBackInput,
   samples: WriteBackSample[]
@@ -302,12 +280,6 @@ function planQcTab(
   return { cellUpdates, gridResizes, addQcTab: null };
 }
 
-/**
- * Plans a write-back of the run's QC status into the source tabs. Long tabs get `twain_*` cells
- * on the rows whose sample ID matches a run sample (by the sample-sheet fuzzy matcher, so
- * re-sorted rows still line up); grid tabs send every run sample to the `twain_qc` tab instead.
- * Refuses when a long tab's sample column can't be found again.
- */
 export function planSheetWriteBack(input: WriteBackInput): WriteBackPlan {
   const samples = input.samples.filter((s) => !isUndetermined(s.sample));
   const byId = new Map(samples.map((s) => [s.sample, s] as const));

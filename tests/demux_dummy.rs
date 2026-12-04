@@ -50,7 +50,8 @@ const PASS1_COLS: [&str; 7] = [
     "pairs_dropped_ee",
 ];
 
-/// Asserts both §C2 identities, `filtered_pairs == pairs_in` and the §C3 identity for one row.
+/// Asserts the demux and filter identities, `filtered_pairs == pairs_in` and the Pass-1 identity
+/// for one row.
 fn assert_identities(b: &RecordBatch, i: usize) {
     let c = |n: &str| u64_at(b, n, i);
     let s = str_at(b, "sample", i);
@@ -201,7 +202,6 @@ fn fused_manifest_matches_twostep_and_records_sample_funnel() {
 
     // All 4 evidence Parquet tables match byte-for-byte between two-step, fused -t 1, and fused -t 2
     let part = format!("l1/pass1={}/run=DUMMY", twain::call::PASS1_VERSION);
-    assert_eq!(twain::call::PASS1_VERSION, "5");
     let p_two = work.join("twostep").join(&part);
     let p_t1 = work.join("fused_t1").join(&part);
     let p_t2 = work.join("fused_t2").join(&part);

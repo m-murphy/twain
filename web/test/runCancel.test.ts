@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { calledCompletedMessage, cancelledMessage } from "../src/lib/runCancel";
-import type { RunRecord } from "../src/types";
+import {
+  calledCompletedMessage,
+  callCompletedStoppedMessage,
+  cancelAction,
+  cancelledMessage,
+  idleRunningMessage,
+} from "../src/lib/runCancel";
+import { inFlightSamples, installLeaveGuard, pausingMessage } from "../src/lib/runPause";
+import type { ActiveRunProgress, LiveWorkerSlot, RunRecord } from "../src/types";
 
 const NP = "Not processed (run cancelled before this sample finished)";
 
@@ -42,8 +49,7 @@ describe("calledCompletedMessage", () => {
 });
 
 describe("cancelling the job running here", () => {
-  it("asks only for a new run or resume with finished samples; Call completed samples now just stops", async () => {
-    const { cancelAction, callCompletedStoppedMessage } = await import("../src/lib/runCancel");
+  it("asks only for a new run or resume with finished samples; Call completed samples now just stops", () => {
     expect(cancelAction("new-run", 2)).toBe("ask");
     expect(cancelAction("resume", 1)).toBe("ask");
     expect(cancelAction("new-run", 0)).toBe("stop");
@@ -55,10 +61,46 @@ describe("cancelling the job running here", () => {
 });
 
 describe("the Running view when this tab runs nothing", () => {
-  it("says another tab owns the queue rather than showing an empty view", async () => {
-    const { idleRunningMessage } = await import("../src/lib/runCancel");
+  it("says another tab owns the queue rather than showing an empty view", () => {
     expect(idleRunningMessage({ held: false, heldCount: 0, startable: 2 })).toMatch(/2 queued runs are waiting\. Another twain tab/);
     expect(idleRunningMessage({ held: true, heldCount: 1, startable: 1 })).toMatch(/paused here \(1 waiting\)/);
     expect(idleRunningMessage({ held: false, heldCount: 0, startable: 0 })).toBe("No runs are queued.");
+  });
+});
+
+const unload = () => new Event("beforeunload", { cancelable: true });
+
+describe("leave guard", () => {
+  it("asks the browser to confirm leaving while installed, and not after it's removed", () => {
+    const win = new EventTarget();
+    const remove = installLeaveGuard(win);
+    const during = unload();
+    win.dispatchEvent(during);
+    expect(during.defaultPrevented).toBe(true);
+
+    remove();
+    const after = unload();
+    win.dispatchEvent(after);
+    expect(after.defaultPrevented).toBe(false);
+  });
+});
+
+describe("pausing copy", () => {
+  const slot = (sample: string | null, phase: LiveWorkerSlot["phase"]): LiveWorkerSlot => ({
+    workerIdx: 0, sample, phase, progress: 0.5, wasmBytes: 0,
+  });
+  const progress = (workers: LiveWorkerSlot[], phase: ActiveRunProgress["phase"] = "demux") =>
+    ({ phase, telemetry: { workers } }) as unknown as ActiveRunProgress;
+
+  it("counts samples still downloading or demultiplexing", () => {
+    expect(inFlightSamples(progress([slot("A", "demux"), slot(null, "idle"), slot("B", "demux")]))).toBe(2);
+    expect(inFlightSamples(progress([slot("A", "call")], "call"))).toBe(0);
+    expect(inFlightSamples(progress([]))).toBe(0);
+  });
+
+  it("says how many in-flight samples Pause is waiting for", () => {
+    expect(pausingMessage(3)).toBe("Pausing… waiting for 3 in-flight samples");
+    expect(pausingMessage(1)).toBe("Pausing… waiting for 1 in-flight sample");
+    expect(pausingMessage(0)).toBe("Pausing…");
   });
 });

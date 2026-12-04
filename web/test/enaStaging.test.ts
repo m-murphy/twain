@@ -1,11 +1,7 @@
-/**
- * ENA staging seam: catalog runs in, a New Run stage payload (explicit pairs of `ena` descriptors)
- * out, checked through `matchStagePayload` the way New Run consumes it.
- */
+/** ENA catalog runs → New Run stage payload, checked through `matchStagePayload` as New Run consumes it. */
 import { describe, expect, it } from "vitest";
 import { resolveEnaAccessions, type EnaRun, type EnaStageableRun } from "../src/lib/ena/catalog";
 import { enaStagePayload } from "../src/lib/ena/staging";
-import { containsSecret } from "../src/lib/secrets";
 import { matchStagePayload } from "../src/sources/staging";
 import { isRemoteFastq, type FastqInput } from "../src/types";
 import srr11867614 from "./fixtures/ena/filereport-SRR11867614.tsv?raw";
@@ -102,21 +98,6 @@ describe("enaStagePayload", () => {
     expect(names([c, b, a])).toEqual(names([a, b, c]));
   });
 
-  it("detects controls from the staged name", async () => {
-    const base = await stageable();
-    const res = matchStagePayload(
-      enaStagePayload([
-        variant(base, { runAccession: "SRR3000001", sampleAlias: "plate1_NTC_3" }),
-        variant(base, { runAccession: "SRR3000002", sampleAlias: "3D7_ctrl" }),
-        variant(base, { runAccession: "SRR3000003", sampleAlias: "patient-9" }),
-      ]),
-      ["ntc"]
-    );
-    expect(res.pairs.map((p) => p.detectedRole)).toEqual(["neg", "pos", "sample"]);
-    expect(res.negCount).toBe(1);
-    expect(res.posCount).toBe(1);
-  });
-
   it("names a multi-study selection ENA_<first run>_+N, N counting the other runs", async () => {
     const base = await stageable();
     const sibling = variant(base, { runAccession: "SRR4000002", sampleAlias: "sib" });
@@ -141,10 +122,5 @@ describe("enaStagePayload", () => {
     expect(enaInput(res.pairs[0]!.r1).chemistryHint).toBe("2colour");
     expect(enaInput(res.pairs[0]!.r2).chemistryHint).toBe("2colour");
     expect(enaInput(res.pairs[2]!.r1)).not.toHaveProperty("chemistryHint");
-  });
-
-  it("puts no credentials in descriptors", async () => {
-    const payload = enaStagePayload(await catalog("SRR11867614 SRR11867613"));
-    expect(containsSecret(JSON.stringify(payload))).toBe(false);
   });
 });

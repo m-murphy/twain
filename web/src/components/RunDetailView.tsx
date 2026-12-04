@@ -366,7 +366,7 @@ export function RunDetailView({
     [allRuns, run.id]
   );
 
-  // Instant (<1ms) client-side evaluation against active global QC threshold profile & role overrides
+  // Client-side evaluation against the active QC threshold profile and role overrides
   const qc = useMemo(
     () => reapplyQcThresholds(run.qc, qcThresholds, run.sampleMeta, run.options.negativePatterns),
     [run.qc, qcThresholds, run.sampleMeta, run.options.negativePatterns]
@@ -441,8 +441,8 @@ export function RunDetailView({
 
   const depthSkew = useMemo(() => computeDepthSkew(qc.samples), [qc.samples]);
 
-  // Per-sample demux/Pass-1 counters for TSV exports. Records saved before the §C9 summary have no
-  // such counters, so those cells stay blank.
+  // Per-sample demux/Pass-1 counters for TSV exports. Records saved before the native-demux summary
+  // have no such counters, so those cells stay blank.
   const pass1CountsBySample = useMemo(() => {
     const m = new Map<string, (string | number)[]>();
     for (const d of run.demuxSummaries) {
@@ -534,7 +534,7 @@ export function RunDetailView({
     onChangeView(next, mode);
   };
 
-  // Cross-link navigation helpers (each pushes a clean browser history step!)
+  // Cross-link navigation helpers (each pushes a browser history step)
   const jumpToSample = (sample: string) => {
     patchView(
       {
@@ -851,7 +851,7 @@ export function RunDetailView({
     [qc.pools, qc.loci]
   );
 
-  // Exclude tiny species-only pools (<5 loci with all species markers) from Overview pool KPI summary
+  // Exclude species-only pools (every locus a species marker) from the Overview pool KPI summary
   const mainPools = useMemo(() => {
     const pools = qc.pools ?? [];
     if (pools.length <= 1) return pools;
@@ -1045,7 +1045,7 @@ export function RunDetailView({
 
   return (
     <div className={`run-workspace ${isTableTab ? "fill" : ""}`}>
-      {/* Unified compact single-line Run Header on ALL tabs */}
+      {/* Run header (all tabs) */}
       <div className="run-header-wrap">
         <div className="run-header-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
@@ -1570,7 +1570,7 @@ export function RunDetailView({
         </div>
       )}
 
-      {/* 4 Subtabs */}
+      {/* 5 Subtabs */}
       <div className="subtabs" role="tablist" aria-label="Run views">
         <button
           type="button"
@@ -1636,7 +1636,7 @@ export function RunDetailView({
 
       {sub === "qc" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {/* 4 Clean KPI Cards (zero duplicate sublines; Pools replaces raw cross-talk hero) */}
+          {/* KPI cards */}
           <div className="kpi-grid">
             <button
               type="button"
@@ -1736,7 +1736,7 @@ export function RunDetailView({
             )}
           </div>
 
-          {/* Actionable Lab Findings (one causal row per real decision — zero repetition) */}
+          {/* Actionable Lab Findings: one causal row per decision */}
           {(rerunSummary.rows.length > 0 ||
             contamNegs.length > 0 ||
             (qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0) ||

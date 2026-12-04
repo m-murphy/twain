@@ -1,7 +1,7 @@
 /**
  * Cloud storage mode plug-in contract. The "Cloud storage" source tab renders one sub-mode per
  * module in `src/sources/cloud/modes/*.tsx` (each default-exports a `CloudStorageMode`), so a new
- * mode such as "S3-compatible bucket" is one new file beside "Presigned links".
+ * mode is one new file beside the existing ones.
  */
 import type { ComponentType } from "react";
 import type { FastqSourceTabProps } from "../sourceTab";

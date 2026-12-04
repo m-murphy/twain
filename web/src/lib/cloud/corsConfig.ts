@@ -1,5 +1,5 @@
 /**
- * CORS configuration generator. Pure and UI-free: emits a copy-paste bucket CORS configuration that
+ * CORS configuration generator: emits a copy-paste bucket CORS configuration that
  * allows exactly the twain origin, for AWS S3, MinIO, Cloudflare R2 and Google Cloud Storage.
  *
  * `access: "read-only"` (import) allows GET/HEAD with `Range` and exposes the size headers the link

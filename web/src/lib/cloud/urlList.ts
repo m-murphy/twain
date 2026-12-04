@@ -1,5 +1,5 @@
 /**
- * Pasted presigned-URL list parser. Pure and UI-free. Accepts anything from a clean one-URL-per-line
+ * Pasted presigned-URL list parser. Accepts anything from a clean one-URL-per-line
  * list to a pasted delivery email: every `http(s)://` token on every line is considered, comments
  * and prose are skipped, non-FASTQ links (checksums, reports) are skipped by name, and plain
  * `http://` links are rejected. Skipped and rejected entries carry redacted URLs only.

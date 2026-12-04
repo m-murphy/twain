@@ -1,8 +1,3 @@
-/**
- * The Google Drive FASTQ source: opens the Google Picker (FASTQ mode), keeps the tab's own running
- * selection so "Add more" and "Clear" work, and re-stages the whole selection through the generic
- * staging path on every change.
- */
 import { useState } from "react";
 import { CheckCircle2, FolderOpen, Loader2, Plus, X } from "lucide-react";
 import { describeGoogleError } from "../../lib/google/errors";
@@ -17,7 +12,6 @@ import type { FastqSourceTabProps } from "../../sources/sourceTab";
 import type { GDriveRemoteFastq } from "../../types";
 import { formatBytes } from "../../lib/format";
 
-/** A token for the Picker, reconnecting inside the click when the session needs it. */
 async function pickerToken(): Promise<string> {
   try {
     return await googleAccessToken(GDRIVE_MIN_TOKEN_VALIDITY_SECONDS);
@@ -28,10 +22,7 @@ async function pickerToken(): Promise<string> {
   }
 }
 
-/**
- * The common parent folder's name, for the run-name suggestion. Best-effort: with `drive.file`,
- * Google only answers for folders twain was granted, so a failure just means no suggestion.
- */
+/** Best-effort: under `drive.file`, Drive only reveals parent folders twain was granted. */
 async function folderNameOf(selection: readonly GDriveRemoteFastq[]): Promise<string | undefined> {
   const parentId = commonDriveParent(selection);
   if (!parentId) return undefined;

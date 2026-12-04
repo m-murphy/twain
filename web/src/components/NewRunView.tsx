@@ -502,7 +502,6 @@ export function NewRunView({
         </div>
       )}
 
-      {/* Panel & Prior pickers */}
       <div className="form-grid-2">
         <div className="field">
           <label>
@@ -683,7 +682,6 @@ export function NewRunView({
         </div>
       )}
 
-      {/* Collapsible Advanced Options & Sample Sheet */}
       <div>
         <button
           type="button"
@@ -816,7 +814,6 @@ export function NewRunView({
         </div>
       )}
 
-      {/* Footer CTA */}
       <div
         style={{
           display: "flex",

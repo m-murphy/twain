@@ -1,7 +1,7 @@
 /**
  * Turns parsed presigned links into staged pairs: pairs R1/R2 with the shared FASTQ name rules,
  * then (after the link check) builds secret-free `presigned` descriptors for pairs whose mates both
- * passed. UI-free.
+ * passed.
  */
 import { parseFastqName } from "../fastqMatch";
 import type { PresignedLinkStore } from "../remote/presignedLinkStore";

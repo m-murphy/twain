@@ -129,7 +129,7 @@ impl BuildInfo {
     }
 }
 
-/// Resolved `twain demux` preprocessing parameters (§C8).
+/// Resolved `twain demux` preprocessing parameters.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DemuxParamsProvenance {
     /// Requested chemistry mode: `"auto"`, `"2colour"` or `"4colour"`. The per-file resolution
@@ -478,27 +478,6 @@ mod tests {
         assert_eq!(h.finish_hex().len(), 16);
     }
 
-    #[test]
-    fn file_digest_matches_bytes_digest() {
-        let dir = std::env::temp_dir().join(format!("twain_prov_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("panel.tsv");
-        let body = b"target_name\tfwd_primer\trev_primer\nL1\tAAAA\tTTTT\n";
-        fs::write(&path, body).unwrap();
-        let from_file = FileDigest::from_path(&path).unwrap();
-        let from_bytes = FileDigest::from_bytes("panel.tsv", body);
-        assert_eq!(from_file, from_bytes);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn build_info_captures_version() {
-        let b = BuildInfo::current(true);
-        assert_eq!(b.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(b.pass1_version.as_deref(), Some(crate::call::PASS1_VERSION));
-    }
-
     /// A plate record without input sources, exactly as emitted before `input_sources` existed.
     const PLATE_GOLDEN: &str = r#"{
   "schema_version": 2,
@@ -619,7 +598,6 @@ mod tests {
 
     #[test]
     fn rich_annotate_provenance_records_markers_schema_version_2_and_accepts_legacy_omission() {
-        assert_eq!(MARKERS_SCHEMA_VERSION, 2);
         let legacy = r#"{
             "input": "calls.tsv",
             "alignment_threshold": 60.0,

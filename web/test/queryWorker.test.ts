@@ -1,8 +1,10 @@
 /**
  * Warm query worker seam: the real `QueryWorkerClient` talks to a fake `Worker` that runs the real
- * worker-side query handler and cache over a mocked OPFS, with a fake projection engine.
+ * worker-side query handler and cache over a mocked OPFS, with a fake projection engine. Also covers
+ * `RunOutputCache` directly and the worker-side handlers against the real WASM projection engine.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as wasm from "../../ts/wasm/twain_wasm.js";
 import { RunOutputCache } from "../src/engine/queryCache";
 import { handleQueryMessage, type QueryEngine, type QueryWorkerPayload } from "../src/engine/queryHandlers";
 import {
@@ -15,7 +17,12 @@ import {
   type QueryRun,
 } from "../src/engine/queryWorker";
 import { isAbortError } from "../src/lib/abort";
-import { DEFAULT_RESISTANCE_SETTINGS, resistanceSettingsToFilterPolicyJson } from "../src/lib/resistanceProfiles";
+import type { ResistanceBundle } from "../src/lib/resistanceBundle";
+import {
+  BUILTIN_RESISTANCE_PROFILES,
+  DEFAULT_RESISTANCE_SETTINGS,
+  resistanceSettingsToFilterPolicyJson,
+} from "../src/lib/resistanceProfiles";
 
 /** Mocked OPFS: `${runId}/${opfsKey}` → text, with a read log. */
 const opfs = new Map<string, string>();
@@ -210,5 +217,140 @@ describe("warm singleton query worker", () => {
     const legacy = makeRun("old", { "calls.tsv": "x" });
     await expect(queryResistanceBundle(legacy, DEFAULT_RESISTANCE_SETTINGS)).rejects.toThrow(/aa_calls\.tsv/);
     await expect(queryProjectAlleles(legacy, { policyJson: "{}" })).rejects.toThrow(/alleles\.tsv/);
+  });
+});
+
+function fakeOpfs(files: Record<string, string>) {
+  const reads: string[] = [];
+  let release: (() => void) | null = null;
+  let gate: Promise<void> | null = null;
+  return {
+    reads,
+    files,
+    hold() {
+      gate = new Promise((r) => (release = r));
+    },
+    release() {
+      release?.();
+      gate = null;
+    },
+    async read(runId: string, opfsKey: string) {
+      reads.push(`${runId}/${opfsKey}`);
+      if (gate) await gate;
+      const t = files[`${runId}/${opfsKey}`];
+      if (t === undefined) throw new Error(`missing ${opfsKey}`);
+      return t;
+    },
+  };
+}
+
+const ref = (opfsKey: string, fingerprint = "10:5") => ({ opfsKey, fingerprint });
+
+describe("RunOutputCache", () => {
+  it("serves repeat reads from memory and reports hits", async () => {
+    const opfs = fakeOpfs({ "r1/a.gz": "AAA" });
+    const cache = new RunOutputCache(opfs.read);
+    expect(await cache.get("r1", ref("a.gz"))).toEqual({ text: "AAA", hit: false });
+    expect(await cache.get("r1", ref("a.gz"))).toEqual({ text: "AAA", hit: true });
+    expect(opfs.reads).toEqual(["r1/a.gz"]);
+  });
+
+  it("re-reads when the output fingerprint changes (self-healing after a missed invalidation)", async () => {
+    const opfs = fakeOpfs({ "r1/a.gz": "old" });
+    const cache = new RunOutputCache(opfs.read);
+    await cache.get("r1", ref("a.gz", "3:1"));
+    opfs.files["r1/a.gz"] = "newer";
+    expect(await cache.get("r1", ref("a.gz", "5:2"))).toEqual({ text: "newer", hit: false });
+  });
+
+  it("keeps only one run: switching runs drops the previous run's files", async () => {
+    const opfs = fakeOpfs({ "r1/a.gz": "1", "r2/a.gz": "2" });
+    const cache = new RunOutputCache(opfs.read);
+    await cache.get("r1", ref("a.gz"));
+    await cache.get("r2", ref("a.gz"));
+    expect(cache.stats()).toEqual({ runId: "r2", files: 1, totalChars: 1 });
+    await cache.get("r1", ref("a.gz"));
+    expect(opfs.reads).toEqual(["r1/a.gz", "r2/a.gz", "r1/a.gz"]);
+  });
+
+  it("invalidates one run or everything", async () => {
+    const opfs = fakeOpfs({ "r1/a.gz": "1" });
+    const cache = new RunOutputCache(opfs.read);
+    await cache.get("r1", ref("a.gz"));
+    cache.invalidate("other");
+    expect((await cache.get("r1", ref("a.gz"))).hit).toBe(true);
+    cache.invalidate("r1");
+    expect((await cache.get("r1", ref("a.gz"))).hit).toBe(false);
+    cache.invalidate(null);
+    expect(cache.stats().files).toBe(0);
+  });
+
+  it("evicts least-recently-used files past the character cap", async () => {
+    const opfs = fakeOpfs({ "r/a": "aaaa", "r/b": "bbbb", "r/c": "cccc" });
+    const cache = new RunOutputCache(opfs.read, 10);
+    await cache.get("r", ref("a"));
+    await cache.get("r", ref("b"));
+    await cache.get("r", ref("a")); // a is now most recent
+    await cache.get("r", ref("c")); // evicts b
+    expect(cache.stats()).toEqual({ runId: "r", files: 2, totalChars: 8 });
+    expect((await cache.get("r", ref("a"))).hit).toBe(true);
+    expect((await cache.get("r", ref("b"))).hit).toBe(false);
+  });
+
+  it("de-duplicates concurrent reads of the same file (single flight)", async () => {
+    const opfs = fakeOpfs({ "r/a": "x" });
+    const cache = new RunOutputCache(opfs.read);
+    opfs.hold();
+    const p = Promise.all([cache.get("r", ref("a")), cache.get("r", ref("a")), cache.get("r", ref("a"))]);
+    opfs.release();
+    expect((await p).map((x) => x.text)).toEqual(["x", "x", "x"]);
+    expect(opfs.reads).toEqual(["r/a"]);
+  });
+
+  it("does not cache a read that finished after its run was invalidated", async () => {
+    const opfs = fakeOpfs({ "r/a": "stale" });
+    const cache = new RunOutputCache(opfs.read);
+    opfs.hold();
+    const p = cache.get("r", ref("a"));
+    cache.invalidate("r");
+    opfs.release();
+    await p;
+    opfs.files["r/a"] = "fresh";
+    expect(await cache.get("r", ref("a"))).toEqual({ text: "fresh", hit: false });
+  });
+});
+
+describe("query handlers with real WASM", () => {
+  const AA_CALLS =
+    "sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\tsensitive_effect\n" +
+    "S1\tcrt\tPF3D7_0709000\t76\tR1\th1\tAAA\tAAA\tK\tK\tK\tsynonymous\tfalse\t97\t0.97\tok\t\tref\n" +
+    "S1\tcrt\tPF3D7_0709000\t76\tR1\th2\tAAA\tACA\tK\tK\tT\tmissense\tfalse\t3\t0.03\tok\t\tmissense\n";
+
+  const files = { aaCalls: { opfsKey: "aa_calls.tsv.gz", fingerprint: "1:1" } };
+  const cache = new RunOutputCache(async () => AA_CALLS);
+  const [standard, , , raw] = BUILTIN_RESISTANCE_PROFILES.map((p) => resistanceSettingsToFilterPolicyJson(p.settings));
+
+  beforeAll(async () => {
+    const fs = (await import("node:fs" as string)) as { readFileSync(p: URL): Uint8Array };
+    wasm.initSync({ module: fs.readFileSync(new URL("../../ts/wasm/twain_wasm_bg.wasm", import.meta.url)) });
+  });
+
+  it("projects the resistance bundle under each profile's policy", async () => {
+    const statusUnder = async (policyJson: string) => {
+      const r = await handleQueryMessage({ type: "query_resistance_bundle", runId: "r", files, policyJson }, cache, wasm);
+      const bundle = JSON.parse(String(r.bundleJson)) as ResistanceBundle;
+      return bundle.calls.find((c) => c.gene === "crt" && c.aa_position === 76)?.status;
+    };
+    expect(await statusUnder(standard!)).toBe("WT");
+    expect(await statusUnder(raw!)).toBe("MIXED");
+  });
+
+  it("formats the summary export identically to the legacy summary wrapper", async () => {
+    const r = await handleQueryMessage(
+      { type: "query_project_resistance", runId: "r", files, policyJson: standard!, format: "summary" },
+      cache,
+      wasm
+    );
+    expect(r.primaryTsv).toBe(wasm.project_resistance_tsv(AA_CALLS, standard!).primary_tsv);
   });
 });

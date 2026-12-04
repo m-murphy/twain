@@ -30,7 +30,6 @@ import type { WorkerRequest } from "./worker.js";
 export interface BrowserRunnerOptions {
   /** Number of parallel Web Workers. Defaults to `clamp(hardwareConcurrency - 1, 1, 8)`. */
   workers?: number;
-  /** Optional custom factory for constructing the module Worker (e.g. for custom bundlers). */
   createWorker?: () => Worker;
   /** Prefix for OPFS scratch namespaces. Default: `"twain-ts"`. */
   opfsPrefix?: string;
@@ -113,11 +112,7 @@ function assertBrowserFastq(src: FastqSource): Blob | Uint8Array {
   throw new Error("BrowserRunner requires File/Blob or Uint8Array FASTQ inputs (transferable to Web Workers)");
 }
 
-/**
- * Multi-worker local-first browser runner using `FileReaderSync` streaming and OPFS scratch storage.
- * Works out of the box with Vite (`new Worker(new URL('./worker.js', import.meta.url))`) with no
- * SharedArrayBuffer or COOP/COEP headers required.
- */
+/** Multi-worker browser runner using `FileReaderSync` streaming and OPFS (no COOP/COEP required). */
 export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRunner {
   const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
   const workerCount = config.workers ?? Math.min(Math.max(1, hw - 1), 8);
@@ -158,7 +153,6 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
     signal: AbortSignal | undefined,
     tStart: number
   ): Promise<PlateResult> {
-    // Stage 3: Parallel R7 calling
     const tCall0 = performance.now();
     const callOptionsJson = serializeCallOptions(callOpts);
     let completed = 0;
@@ -220,7 +214,6 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
       };
     });
 
-    // Stage 4 (optional): Plate-level contamination
     let flagsTsv: string | null = null;
     let contaminationTsv: string | null = null;
     let contamSummary: ContamSummary | null = null;
@@ -246,7 +239,6 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
       onProgress?.({ stage: "contamination", completed: 1, total: 1, elapsedMs: contamMs });
     }
 
-    // Stage 5 (optional, default true): Annotate
     let annotateResult: AnnotateResult | null = null;
     let annotateMs = 0;
     if (annotateOpt !== false) {
@@ -335,7 +327,6 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
 
       const activePool = ensurePool(sorted.length);
 
-      // Stage 1: Parallel streaming demux + Pass 1 into OPFS
       const tDemux0 = performance.now();
       const demuxOptionsJson = serializeDemuxOptions(options.demux);
       let demuxCompleted = 0;
@@ -363,7 +354,6 @@ export function createBrowserRunner(config: BrowserRunnerOptions = {}): TwainRun
       });
       const demuxMs = performance.now() - tDemux0;
 
-      // Stage 2: Two-pass streaming calibration from OPFS
       const calibrationPinned = Boolean(options.calibrationTsv);
       let calibrationTsv = options.calibrationTsv ?? "";
       let calMs = 0;

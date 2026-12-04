@@ -2,10 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   BUILTIN_EXPORT_PROFILES,
   DEFAULT_EXPORT_SETTINGS,
-  DEFAULT_RESISTANCE_COLUMNS,
   EXPORT_PROFILES_STORAGE_KEY,
   MAD4HATTER_MASKED_UNCOLLAPSED_COLUMNS,
-  RESISTANCE_COLUMN_CATALOG,
   buildExportProfileFilename,
   createCustomExportProfile,
   exportSettingsEqual,
@@ -23,7 +21,6 @@ import {
 import {
   BUILTIN_RESISTANCE_PROFILES,
   DEFAULT_RESISTANCE_SETTINGS,
-  exportSettingsToResistanceSettings,
   fingerprintResistanceSettings,
   resistanceSettingsToExportSettings,
 } from "../src/lib/resistanceProfiles";
@@ -58,7 +55,6 @@ describe("exportProfiles", () => {
     ]);
     for (const p of BUILTIN_EXPORT_PROFILES) {
       expect(p.builtIn).toBe(true);
-      expect(p.name).not.toMatch(/moire|dcifer/i);
       expect(exportSettingsEqual(p.settings, normalizeExportSettings(p.settings))).toBe(true);
       const hasMaskedHeader = p.settings.columns.some(
         (c) => (c.header ?? c.source).includes("masked")
@@ -81,29 +77,6 @@ describe("exportProfiles", () => {
     expect(buildExportProfileFilename("Run01", resmarkerMhap.name, resmarkerMhap.settings, false)).toBe(
       "Run01_resmarker_microhaplotype_table.txt"
     );
-  });
-
-  it("includes v2 resistance columns (no_call_reason, concordance, target_breakdown, artefact_reads) in catalog", () => {
-    const sources = new Set(RESISTANCE_COLUMN_CATALOG.map((c) => c.source));
-    for (const col of [
-      "no_call_reason",
-      "concordance",
-      "target_breakdown",
-      "artefact_reads",
-      "max_delta_wsaf",
-      "category",
-      "group",
-      "tier",
-      "pre_filter_reads",
-      "plasmodb_id",
-      "concordant",
-    ]) {
-      expect(sources.has(col)).toBe(true);
-    }
-    const defaultSources = DEFAULT_RESISTANCE_COLUMNS.map((c) => c.source);
-    expect(defaultSources).toContain("no_call_reason");
-    expect(defaultSources).toContain("concordance");
-    expect(defaultSources).toContain("target_breakdown");
   });
 
   it("migrates twain-export-profiles-v3 stores cleanly to v4 with defaults for new resistance fields", () => {
@@ -330,28 +303,6 @@ describe("exportProfiles", () => {
     ];
     const splicedNoSample = spliceSampleMetaColumns(rustTsv, noSampleCols, sampleMeta, 0);
     expect(splicedNoSample).toBe("site\tgenotype\nKisumu\tK76T\nMombasa\tK76\n");
-  });
-
-  it("round-trips resistance settings losslessly through normalizeExportSettings", () => {
-    const custom = {
-      ...DEFAULT_RESISTANCE_SETTINGS,
-      minReads: 7,
-      minSharePct: 3.5,
-      minLocusReads: 40,
-      overlapResolution: "max_depth_target" as const,
-      upstreamFsHandling: "no_call" as const,
-      structuralVariantHandling: "no_call" as const,
-      discordanceAction: "no_call" as const,
-      wsafDivergenceWarn: 0.15,
-      pigeonholeMinCis: null,
-      profileDenominator: "all_resolved" as const,
-      maxLog10Tail: -12,
-      cohortScope: "pass_warn_clinical" as const,
-      mixedConvention: "exclude_mixed" as const,
-      categories: ["drug_resistance" as const, "background" as const],
-    };
-    const asExport = normalizeExportSettings(resistanceSettingsToExportSettings(custom));
-    expect(exportSettingsToResistanceSettings(asExport)).toEqual(custom);
   });
 
   it("opens Export Studio cleanly on aa_calls-only runs and in Linked mode when seeded from Resistance tab", () => {

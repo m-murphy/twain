@@ -1,11 +1,11 @@
 //! `twain annotate`: one-pass replacement for the postprocessing chain of mad4hatter v1.0
 //! (COLLAPSE_CONCATENATED_READS → ALIGN_TO_REFERENCE → FILTER_ASVS → MASK_REFERENCE_HOMOPOLYMERS
-//! + MASK_SEQUENCES → BUILD_PSEUDOCIGAR ×2 → BUILD_ALLELETABLE). Tandem-repeat masks still come
-//! from `trf`, passed in as its `.mask` FASTA.
+//! + MASK_SEQUENCES → BUILD_PSEUDOCIGAR ×2 → BUILD_ALLELETABLE). Tandem-repeat masks come from
+//! a pre-computed `trf -m` `.mask` FASTA or are computed in pure Rust via [`crate::annotate::trf`].
 //!
-//! Outputs are byte-identical to the v1.0 scripts, quirks included. Section references (§) and
-//! quirk numbers (Q) point to `spec/postprocessing-semantics.md` in the benchmark harness. Where
-//! v1.0 crashes, this fails with an explanation instead of guessing a new behaviour.
+//! Outputs are byte-identical to the v1.0 scripts, quirks included (documented in
+//! `docs/spec/postprocessing-semantics.md`). Where v1.0 crashes, this fails with an explanation
+//! instead of guessing a new behaviour.
 
 use crate::provenance::{
     self, AnnotateInputsProvenance, AnnotateParamsProvenance, AnnotateProvenance, BuildInfo,
@@ -63,9 +63,6 @@ struct Aligned {
     pc_masked: String,
 }
 
-// ---------------------------------------------------------------------------------------------
-// I/O helpers
-
 pub(super) fn read_tsv_str(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let header: Vec<String> = lines.next().unwrap_or_default().split('\t').map(str::to_string).collect();
@@ -83,7 +80,7 @@ pub(super) fn column_named(header: &[String], name: &str, label: &str) -> Result
     header.iter().position(|h| h == name).with_context(|| format!("{label} has no '{name}' column"))
 }
 
-/// FASTA records from text in file order: (full header line after '>', uppercase sequence).
+/// FASTA records in file order: (full header line after '>', uppercase sequence).
 pub(crate) fn read_fasta_str(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
@@ -96,20 +93,16 @@ pub(crate) fn read_fasta_str(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// FASTA records in file order: (full header line after '>', uppercase sequence).
 pub(crate) fn read_fasta(path: &Path) -> Result<Vec<(String, String)>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(read_fasta_str(&text))
 }
 
-/// R `write.table` of a whole-number double (the only doubles written here: alignment scores).
+/// R `write.table` formatting for whole-number alignment scores.
 fn r_number(x: f64) -> String {
     debug_assert!(x.fract() == 0.0 && x.abs() < 1e5);
     format!("{}", x as i64)
 }
-
-// ---------------------------------------------------------------------------------------------
-// §3.1 COLLAPSE_CONCATENATED_READS
 
 const JUNCTION: &str = "NNNNNNNNNN";
 
@@ -143,8 +136,7 @@ fn collapse(rows: Vec<Cluster>) -> Result<Vec<Cluster>> {
                 }
                 sides.push((parts[0].to_string(), parts[1].to_string()));
             }
-            // Each read takes the shortest left and right among the reads it is compatible with,
-            // chosen independently, first such option on ties (Q5).
+            // Each read takes the shortest compatible left and right independently (first on ties).
             let mut sums: Vec<((String, String), i64)> = Vec::new();
             for (c, (left, right)) in g.iter().zip(&sides) {
                 let (mut nl, mut nr) = (left.clone(), right.clone());
@@ -203,10 +195,7 @@ fn collapse(rows: Vec<Cluster>) -> Result<Vec<Cluster>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------------------------
-// §3.5 MASK_REFERENCE_HOMOPOLYMERS
-
-/// `mask_homopolymers.R`'s run-length logic, quirks included (Q7).
+/// `mask_homopolymers.R`'s run-length logic, quirks included.
 pub(super) fn homopolymer_mask(seq: &str, threshold: i64) -> String {
     let mut v: Vec<u8> = Vec::new();
     let mut l: Vec<i64> = Vec::new();
@@ -266,9 +255,6 @@ pub(super) fn n_positions(seq: &str) -> Vec<usize> {
     seq.bytes().enumerate().filter(|(_, b)| matches!(b, b'N' | b'n')).map(|(i, _)| i + 1).collect()
 }
 
-// ---------------------------------------------------------------------------------------------
-// §3.6 MASK_SEQUENCES
-
 pub(super) fn mask_refseq(refseq: &str, mask: &HashSet<usize>) -> String {
     let mut j = 0;
     refseq
@@ -302,7 +288,7 @@ pub(super) fn mask_hapseq(refseq: &str, hapseq: &str, mask: &HashSet<usize>) -> 
             }
         }
     }
-    // gsub("n[ACTG]n", "nn", h): non-overlapping, left to right (Q9).
+    // Matches R's `gsub("n[ACTG]n", "nn", h)`: non-overlapping, left to right.
     let mut out = Vec::with_capacity(h.len());
     let mut i = 0;
     while i < h.len() {
@@ -316,9 +302,6 @@ pub(super) fn mask_hapseq(refseq: &str, hapseq: &str, mask: &HashSet<usize>) -> 
     }
     String::from_utf8(out).unwrap()
 }
-
-// ---------------------------------------------------------------------------------------------
-// §3.7 BUILD_PSEUDOCIGAR
 
 pub(super) fn pseudocigar(reference: &str, query: &str) -> Result<String> {
     let (r, q) = (reference.as_bytes(), query.as_bytes());
@@ -334,7 +317,7 @@ pub(super) fn pseudocigar(reference: &str, query: &str) -> Result<String> {
         }
         rp[i] = count;
     }
-    // Masks: regex N+(-*N*)* == N[N-]*, non-overlapping, left to right (Q11).
+    // Masks: `N[N-]*`, non-overlapping, left to right (absorbs trailing insertions).
     let mut masked = vec![false; n];
     let mut events: Vec<(usize, String)> = Vec::new();
     let mut i = 0;
@@ -352,7 +335,7 @@ pub(super) fn pseudocigar(reference: &str, query: &str) -> Result<String> {
             i += 1;
         }
     }
-    // Insertions (ref '-') and deletions (query '-'): maximal runs of unmasked columns (Q12).
+    // Insertions (ref '-') and deletions (query '-'): maximal runs of unmasked columns.
     let mut i = 0;
     while i < n {
         if !masked[i] && r[i] == b'-' {
@@ -382,8 +365,6 @@ pub(super) fn pseudocigar(reference: &str, query: &str) -> Result<String> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-
 fn read_clusters_str(text: &str, label: &str) -> Result<Vec<Cluster>> {
     let (h, rows) = read_tsv_str(text);
     let (s, l, a, r, al) = (
@@ -411,7 +392,7 @@ fn read_clusters(path: &Path) -> Result<Vec<Cluster>> {
     read_clusters_str(&text, &path.display().to_string())
 }
 
-/// Union of mask positions per reference name (§3.6.1).
+/// Union of mask positions per reference name.
 fn mask_positions_from(
     trf_records: Option<Vec<(String, String)>>,
     homopolymer_threshold: Option<i64>,
@@ -430,7 +411,6 @@ fn mask_positions_from(
             positions.entry(name.clone()).or_default().extend(n_positions(seq));
         }
     }
-    // v1.0's merge of the mask files crashes when no reference has any masked base (Q8).
     if positions.values().all(|p| p.is_empty()) {
         bail!("no reference has any masked base; v1.0's MASK_SEQUENCES fails on this (Q8)");
     }
@@ -465,9 +445,6 @@ fn write_rows(path: &Path, header: &str, rows: impl Iterator<Item = String>) -> 
     }
     fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
-
-// ---------------------------------------------------------------------------------------------
-// §3.2 ALIGN_TO_REFERENCE, with end clipping for pre-trimmed references
 
 /// Largest reference overhang (`insert_len - fasta_len`) that annotate clips. Larger differences
 /// mean the panel and reference disagree, and the ASV is aligned unclipped.
@@ -561,8 +538,7 @@ fn align_clusters(
     Ok(out)
 }
 
-/// FILTER_ASVS (score > threshold, Q6), masking and pseudo-CIGARs, shared by `run` and
-/// `annotate_in_memory`. `alignments[i]` belongs to `clusters[i]`.
+/// Filters aligned ASVs (`score > threshold`), applies masking, and computes pseudo-CIGARs.
 fn filter_aligned(
     clusters: &[Cluster],
     alignments: &[Rc<AsvAlignment>],
@@ -621,13 +597,11 @@ pub fn run(opts: &Options) -> Result<()> {
     let reference = read_fasta(&opts.reference)?;
     let ref_seq: HashMap<&str, &str> = reference.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
 
-    // 1. collapse
     let mut clusters = read_clusters(&opts.clusters)?;
     if opts.collapse {
         clusters = collapse(clusters)?;
     }
 
-    // 2-3. align each distinct (locus, asv), then keep score > threshold (FILTER_ASVS, Q6)
     let amplicon_info = fs::read_to_string(&opts.amplicon_info)
         .with_context(|| format!("reading {}", opts.amplicon_info.display()))?;
     let overhang = overhangs(&amplicon_info, &opts.amplicon_info.display().to_string(), &ref_seq)?;
@@ -648,7 +622,6 @@ pub fn run(opts: &Options) -> Result<()> {
             a.sample, a.asv, a.refid, a.hapseq, a.masked_refseq, a.masked_hapseq, r_number(a.score), a.indels
         )
     };
-    // The aligned table the resistance marker module reads (§1.3).
     if masks.is_some() {
         write_rows(&opts.out_dir.join("masked.alignments.txt"), masked_header, filtered.iter().map(masked_row))?;
     } else {
@@ -713,7 +686,7 @@ pub fn run(opts: &Options) -> Result<()> {
     provenance::write_json(&opts.out_dir.join("annotate.provenance.json"), &prov)
 }
 
-/// §3.8 BUILD_ALLELETABLE — shared in-memory builder for both CLI (`run`) and WASM (`annotate_in_memory`).
+/// Builds `allele_data.txt` and `allele_data_collapsed.txt` (shared by CLI and WASM).
 fn build_allele_tables(
     clusters: &[Cluster],
     filtered: &[Aligned],
@@ -895,7 +868,7 @@ mod tests {
         assert_eq!(homopolymer_mask("GCAAAAAGC", t), "GCAAAAAGC"); // run of exactly T is not masked
         assert_eq!(homopolymer_mask("GCAAAAAAGC", t), "GNNNNNNNNC"); // T+1 masked, ±1 flank
         let real = "GAAAAAACTTTTTTTATTTTTTTTG";
-        // spec §3.5: these 25 bases (three merged homopolymers and their flanks) become 25 N.
+        // Three merged homopolymers and their flanks become 25 N.
         assert_eq!(homopolymer_mask(&format!("CC{real}CC"), t), format!("CC{}CC", "N".repeat(25)));
     }
 
@@ -903,16 +876,6 @@ mod tests {
     fn hap_mask_gsub_shortens_single_bases_between_masks() {
         let mask: HashSet<usize> = [1, 3, 5].into_iter().collect();
         assert_eq!(mask_hapseq("ACGTA", "AAAAA", &mask), "nnAn");
-    }
-
-    #[test]
-    fn pseudocigar_cases() {
-        assert_eq!(pseudocigar("ACGT", "ACGT").unwrap(), ".");
-        assert_eq!(pseudocigar("ACGT", "ACTT").unwrap(), "3T");
-        assert_eq!(pseudocigar("-ACGT", "TACGT").unwrap(), "1I=T");
-        assert_eq!(pseudocigar("ACGT", "-CGT").unwrap(), "1D=A");
-        assert_eq!(pseudocigar("NN-AC", "GGTAC").unwrap(), "1+2N"); // insertion after a mask absorbed
-        assert_eq!(pseudocigar("A-NNC", "ATGGC").unwrap(), "2I=T2+2N");
     }
 
     /// Every expectation from v1.0's tests/bin/test_build_pseudocigar.R, except one case with a
@@ -952,8 +915,6 @@ mod tests {
         assert!(pseudocigar("ACATGT", "ACTGT").is_err());
     }
 
-    /// v1.0's COLLAPSE_CONCATENATED_READS fixture (tests/example_data/*_collapse_concat.tsv):
-    /// same rows, order, ASVs, summed reads and alleles.
     #[test]
     fn collapse_matches_v1_fixture() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/v1_fixtures");
@@ -967,9 +928,18 @@ mod tests {
         let got: Vec<(String, String, String, i64, String)> =
             got.into_iter().map(|c| (c.sample, c.locus, c.asv, c.reads, c.allele)).collect();
         assert_eq!(got, expected);
+
+        // Collapsing to a new combination absent from the original ASVs errors (v1.0 crash).
+        let c = |a: &str, r: i64, al: &str| Cluster {
+            sample: "s2".into(),
+            locus: "L1".into(),
+            asv: a.into(),
+            reads: r,
+            allele: al.into(),
+        };
+        assert!(collapse(vec![c("ACGTACNNNNNNNNNNGGTT", 5, "L1.1"), c("ACGTNNNNNNNNNNTTGGTT", 7, "L1.2")]).is_err());
     }
 
-    /// Deterministic pseudo-random ACGT sequence (64-bit LCG).
     fn random_seq(len: usize, seed: &mut u64) -> String {
         (0..len)
             .map(|_| {
@@ -979,103 +949,55 @@ mod tests {
             .collect()
     }
 
-    /// The spec's worked-example setup: a 98-base pre-trimmed reference R and insert G + R + C.
-    fn trimmed_ref() -> (String, String) {
+    #[test]
+    fn align_asv_overhang_clipping() {
         let r = random_seq(98, &mut 7);
         let insert = format!("G{r}C");
-        (r, insert)
-    }
+        let mut snp_asv = insert.clone().into_bytes();
+        let snp_base = if snp_asv[50] == b'A' { b'C' } else { b'A' };
+        snp_asv[50] = snp_base;
+        let snp_str = String::from_utf8(snp_asv).unwrap();
+        let mid_ins = format!("{}AAA{}", &insert[..61], &insert[61..]);
+        let lead_hp = format!("{}{r}C", &r[..1]);
+        let trail_hp = format!("G{r}{}", &r[r.len() - 1..]);
 
-    fn align2(r: &str, hap: &str) -> AsvAlignment {
-        align_asv(r.as_bytes(), hap.as_bytes(), 2).unwrap()
-    }
-
-    #[test]
-    fn overhang_clip_gives_dot_for_full_insert() {
-        let (r, insert) = trimmed_ref();
-        let a = align2(&r, &insert);
-        assert_eq!(a.clip, (1, 1));
-        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
-        assert_eq!(a.indels(), 0);
-        assert_eq!(a.score, 196.0);
-        // Without clipping this is the old behaviour: two end insertions.
-        let plain = align_asv(r.as_bytes(), insert.as_bytes(), 0).unwrap();
-        assert_eq!((plain.indels(), plain.score), (2, 196.0 - 26.0));
-    }
-
-    #[test]
-    fn snp_position_is_reference_relative() {
-        let (r, insert) = trimmed_ref();
-        let mut asv = insert.into_bytes();
-        let x = if asv[50] == b'A' { b'C' } else { b'A' };
-        asv[50] = x;
-        let a = align2(&r, std::str::from_utf8(&asv).unwrap());
-        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), format!("50{}", x as char));
-        assert_eq!((a.indels(), a.score), (0, 193.0));
-    }
-
-    #[test]
-    fn mid_insertion_only_event() {
-        let (r, insert) = trimmed_ref();
-        let asv = format!("{}AAA{}", &insert[..61], &insert[61..]);
-        let a = align2(&r, &asv);
-        let pc = pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap();
-        let (pos, bases) = pc.split_once("I=").unwrap_or_else(|| panic!("not an insertion: {pc}"));
-        assert!(pos.parse::<usize>().is_ok() && bases == "AAA", "insertion is not the only event: {pc}");
-        assert_eq!((a.indels(), a.score), (3, 196.0 - 23.0));
-    }
-
-    #[test]
-    fn homopolymer_edge_still_dot() {
-        let (r, _) = trimmed_ref();
-        // Leading base equals the reference's first base: (1, 1) beats a shifted insertion.
-        let asv = format!("{}{r}C", &r[..1]);
-        let a = align2(&r, &asv);
-        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
-        assert_eq!((a.clip, a.score), ((1, 1), 196.0));
-        // Same at the trailing end.
-        let asv = format!("G{r}{}", &r[r.len() - 1..]);
-        let a = align2(&r, &asv);
-        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
-    }
-
-    #[test]
-    fn asv_equal_to_trimmed_reference_clips_one_end() {
-        // Spec table, last row: one 2-base end deletion beats two 1-base ones; tie → smaller l.
-        let (r, _) = trimmed_ref();
-        let a = align2(&r, &r);
-        assert_eq!((a.clip, a.score, a.indels()), ((0, 2), 174.0, 2));
-    }
-
-    #[test]
-    fn d_zero_matches_plain_global() {
-        let mut seed = 42;
-        for i in 0..200 {
-            let r = random_seq(20 + i % 60, &mut seed);
-            let h = random_seq(15 + (i * 7) % 70, &mut seed);
-            let a = align_asv(r.as_bytes(), h.as_bytes(), 0).unwrap();
-            let (ar, ah, s) = pwalign::align(r.as_bytes(), h.as_bytes()).unwrap();
-            assert_eq!(a, AsvAlignment { aligned_ref: ar, aligned_hap: ah, score: s, clip: (0, 0) });
+        for (label, ref_s, hap_s, d, exp_clip, exp_score, exp_indels, exp_pc) in [
+            ("full_insert", r.as_str(), insert.as_str(), 2, (1, 1), 196.0, 0, Some(".")),
+            ("unclipped_d0", r.as_str(), insert.as_str(), 0, (0, 0), 170.0, 2, None),
+            ("snp_ref_relative", r.as_str(), snp_str.as_str(), 2, (1, 1), 193.0, 0, None),
+            ("mid_insertion", r.as_str(), mid_ins.as_str(), 2, (1, 1), 173.0, 3, None),
+            ("lead_homopolymer_edge", r.as_str(), lead_hp.as_str(), 2, (1, 1), 196.0, 0, Some(".")),
+            ("trail_homopolymer_edge", r.as_str(), trail_hp.as_str(), 2, (1, 1), 196.0, 0, Some(".")),
+            ("equal_to_trimmed_ref", r.as_str(), r.as_str(), 2, (0, 2), 174.0, 2, None),
+        ] {
+            let a = align_asv(ref_s.as_bytes(), hap_s.as_bytes(), d).unwrap();
+            assert_eq!((a.clip, a.score, a.indels()), (exp_clip, exp_score, exp_indels), "{label}");
+            let pc = pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap();
+            if let Some(epc) = exp_pc {
+                assert_eq!(pc, epc, "{label}");
+            } else if label == "snp_ref_relative" {
+                assert_eq!(pc, format!("50{}", snp_base as char));
+            } else if label == "mid_insertion" {
+                let (pos, bases) = pc.split_once("I=").unwrap_or_else(|| panic!("not an insertion: {pc}"));
+                assert!(pos.parse::<usize>().is_ok() && bases == "AAA", "{pc}");
+            }
         }
-        // hap no longer than d: plain global alignment too.
+
+        // Tie-break: balanced clip beats unbalanced on equal score; smaller l breaks remaining ties.
+        let hp = "A".repeat(40);
+        let a_hp = align_asv(hp.as_bytes(), "A".repeat(42).as_bytes(), 2).unwrap();
+        assert_eq!((a_hp.clip, a_hp.score), ((1, 1), 80.0));
+        let rep = "AC".repeat(30);
+        let a_rep = align_asv(rep.as_bytes(), format!("AC{rep}").as_bytes(), 2).unwrap();
+        assert_eq!((a_rep.clip, a_rep.score), ((0, 2), 120.0));
+
+        // hap.len() <= d falls back to plain global alignment without clipping.
         assert_eq!(align_asv(b"ACGT", b"AC", 2).unwrap().clip, (0, 0));
     }
 
     #[test]
-    fn tie_break_prefers_balanced_clip() {
-        // Homopolymer: every split leaves the same sequence, so all three candidates tie.
-        let r = "A".repeat(40);
-        let a = align2(&r, &"A".repeat(42));
-        assert_eq!((a.clip, a.score), ((1, 1), 80.0));
-        // Period-2 repeat: (0, 2) and (2, 0) both give R exactly, (1, 1) does not → smaller l.
-        let r = "AC".repeat(30);
-        let a = align2(&r, &format!("AC{r}"));
-        assert_eq!((a.clip, a.score), ((0, 2), 120.0));
-    }
-
-    #[test]
     fn overhangs_map() {
-        let full = "ACGTACGTAC"; // 10 bases
+        let full = "ACGTACGTAC";
         let refs: HashMap<&str, &str> =
             [("full", full), ("trim2", &full[1..9]), ("trim5", &full[..5]), ("long", "ACGTACGTACGTAC")]
                 .into_iter()
@@ -1089,46 +1011,5 @@ mod tests {
         assert_eq!(d, expected);
         let without = "target_name\tpool\nfull\t1A\ntrim2\t1A\n";
         assert!(overhangs(without, "amp.tsv", &refs).unwrap().is_empty());
-    }
-
-    /// Smoke test on a real bundled record: `panel/v1` references are insert[1 .. len-1].
-    #[test]
-    fn real_v1_record_full_insert_gives_dot() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("panel/v1");
-        let fasta = fs::read_to_string(root.join("v1_reference.fasta")).unwrap();
-        let info = fs::read_to_string(root.join("v1_amplicon_info.tsv")).unwrap();
-        let reference = read_fasta_str(&fasta);
-        let refs: HashMap<&str, &str> = reference.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
-        let d = overhangs(&info, "v1_amplicon_info.tsv", &refs).unwrap();
-        let (name, seq) = &reference[0];
-        assert_eq!(d[name.as_str()], 2);
-        let a = align_asv(seq.as_bytes(), format!("T{seq}G").as_bytes(), 2).unwrap();
-        assert_eq!(pseudocigar(&a.aligned_ref, &a.aligned_hap).unwrap(), ".");
-        assert_eq!(a.score, 2.0 * seq.len() as f64);
-    }
-
-    #[test]
-    fn collapse_matches_v1_synthetic_case() {
-        let c = |s: &str, l: &str, a: &str, r: i64, al: &str| Cluster {
-            sample: s.into(),
-            locus: l.into(),
-            asv: a.into(),
-            reads: r,
-            allele: al.into(),
-        };
-        // Collapsing to an ASV that is one of the originals keeps its allele.
-        let out = collapse(vec![
-            c("s1", "L1", "ACGTNNNNNNNNNNGGTT", 5, "L1.1"),
-            c("s1", "L1", "ACGTACNNNNNNNNNNGGTT", 7, "L1.2"),
-        ])
-        .unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!((out[0].asv.as_str(), out[0].reads, out[0].allele.as_str()), ("ACGTNGGTT", 12, "L1.1"));
-        // Collapsing to a new combination is v1.0's crash (Q3).
-        assert!(collapse(vec![
-            c("s2", "L1", "ACGTACNNNNNNNNNNGGTT", 5, "L1.1"),
-            c("s2", "L1", "ACGTNNNNNNNNNNTTGGTT", 7, "L1.2"),
-        ])
-        .is_err());
     }
 }

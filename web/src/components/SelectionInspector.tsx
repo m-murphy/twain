@@ -405,7 +405,7 @@ export function SampleInspector({
           </div>
         )}
 
-        {/* Compact 2-row metrics summary (replaces 7 bordered tiles) */}
+        {/* 2-row metrics summary */}
         <div className="inspector-summary-strip">
           <div className="inspector-stat">
             <span>Depth</span>
@@ -514,7 +514,6 @@ export function SampleInspector({
           </div>
         )}
 
-        {/* Search mode */}
         {!loadingCalls && queryMatches !== null && (
           queryMatches.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--fg-3)", padding: "6px 0" }}>
@@ -540,7 +539,6 @@ export function SampleInspector({
           )
         )}
 
-        {/* Default exception-first view */}
         {!loadingCalls && calls && calls.length > 0 && queryMatches === null && (
           <>
             {exceptionCalls.length > 0 ? (
@@ -931,7 +929,6 @@ export function LocusInspector({
           <div className="inspector-note">{locus.statusReason}</div>
         )}
 
-        {/* Compact 4-stat summary strip */}
         <div className="inspector-summary-strip">
           <div className="inspector-stat">
             <span>{locus.effectiveScope === "passing" ? "Passing Cov." : "Coverage"}</span>

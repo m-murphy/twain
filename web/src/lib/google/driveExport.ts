@@ -1,9 +1,6 @@
 /**
- * Uploads a run export bundle into a new Drive folder: entries other than the manifest go up at
- * most `concurrency` at a time, then the manifest goes up after every other entry succeeded, so a
- * folder holding `twain_run.json` is complete by construction. Returns the receipt the run keeps.
- *
- * Provider-specific logic for the `gdrive` export destination (`lib/export/destinations/gdrive.ts`).
+ * Uploads a run export bundle into a new Drive folder, writing `twain_run.json` last so any
+ * folder holding the manifest is complete by construction.
  */
 import { abortError, isAbortError } from "../abort";
 import type { ExportContext, ExportFileProgress } from "../export/destinationRegistry";
@@ -22,9 +19,7 @@ import {
 
 export const DRIVE_EXPORT_CONCURRENCY = 3;
 
-/** Where the user chose to save, and what to include. */
 export interface DriveExportChoice {
-  /** The picked parent folder. */
   folderId: string;
   folderName: string;
   files: "compact" | "all";
@@ -35,15 +30,15 @@ export interface DriveExportDeps {
   rest: GoogleRestDeps;
   now: Date;
   concurrency?: number;
+  multipartMaxBytes?: number;
+  chunkBytes?: number;
 }
 
-/** `<runName>_twain_<YYYYMMDD-HHmm>`, in local time. */
 export function driveExportFolderName(runName: string, at: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${runName}_twain_${at.getFullYear()}${p(at.getMonth() + 1)}${p(at.getDate())}-${p(at.getHours())}${p(at.getMinutes())}`;
 }
 
-/** Whether the dialog can offer "Include Pass-1 evidence", and how big it is or why it can't. */
 export type DriveEvidenceOption =
   | { available: true; bytes: number; sizeLabel: string }
   | { available: false; reason: string };
@@ -82,13 +77,11 @@ async function createExportFolder(deps: DriveExportDeps, choice: DriveExportChoi
   }
 }
 
-/** `evidence/S1.tpe1` → `{ dir: "evidence", name: "S1.tpe1" }`; a bare name has `dir: ""`. */
 function splitPath(relativePath: string): { dir: string; name: string } {
   const slash = relativePath.lastIndexOf("/");
   return slash < 0 ? { dir: "", name: relativePath } : { dir: relativePath.slice(0, slash), name: relativePath.slice(slash + 1) };
 }
 
-/** Runs `task` over `items` with at most `limit` in flight; the first rejection stops new work. */
 async function forEachLimited<T>(items: readonly T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const worker = async () => {
@@ -129,7 +122,6 @@ export async function uploadBundleToDrive(
     }
     return made;
   };
-  /** Reports progress; `path` is the file this update is about ("" before any file starts). */
   const emit = (path = "") => {
     const done = files.filter((f) => f.state === "done" || f.state === "failed").length;
     ctx.onProgress({
@@ -142,6 +134,7 @@ export async function uploadBundleToDrive(
     });
   };
 
+  const multipartMax = deps.multipartMaxBytes ?? MULTIPART_MAX_BYTES;
   const uploadEntry = async (index: number) => {
     cancelled(signal);
     const entry = bundle[index]!;
@@ -156,18 +149,22 @@ export async function uploadBundleToDrive(
       const bytes = await entry.read();
       file.bytesTotal = bytes.byteLength;
       report();
-      const send = bytes.byteLength >= MULTIPART_MAX_BYTES ? uploadResumable : uploadMultipart;
-      await send(deps.rest, {
+      const uploadArgs = {
         name,
         parentId,
         contentType: entry.contentType,
         bytes,
         signal,
-        onProgress: (n) => {
+        onProgress: (n: number) => {
           file.bytesDone = n;
           report();
         },
-      });
+      };
+      if (bytes.byteLength >= multipartMax) {
+        await uploadResumable(deps.rest, { ...uploadArgs, chunkBytes: deps.chunkBytes });
+      } else {
+        await uploadMultipart(deps.rest, uploadArgs);
+      }
       file.state = "done";
     } catch (err) {
       if (isAbortError(err) || signal.aborted) throw abortError("Export cancelled");

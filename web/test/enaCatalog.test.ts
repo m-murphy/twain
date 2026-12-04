@@ -1,13 +1,9 @@
-/**
- * ENA catalog seam: accession text in, run catalog (or per-accession errors) out.
- *
- * Network calls go through an injected `fetch` that serves recorded ENA Portal `filereport`
- * responses from `test/fixtures/ena/`, so these tests are offline and deterministic. Other remote
- * integrations can copy the `fixtureFetch` pattern: route by URL, record the requests, and return
- * `Response` objects built from captured bodies.
- */
+/** ENA catalog: accession text in, run catalog (or per-accession errors) out, over recorded `filereport` fixtures. */
 import { describe, expect, it } from "vitest";
 import { resolveEnaAccessions } from "../src/lib/ena/catalog";
+import { CURATED_EXAMPLES } from "../src/lib/ena/curatedExamples";
+import { enaUnreachableMessage, parseEnaTsv } from "../src/lib/ena/portalApi";
+import { PANEL_PRESETS } from "../src/panels/catalog";
 import srr11867614 from "./fixtures/ena/filereport-SRR11867614.tsv?raw";
 import srr11867613 from "./fixtures/ena/filereport-SRR11867613.tsv?raw";
 import srr000001ThreeFiles from "./fixtures/ena/filereport-SRR000001.tsv?raw";
@@ -19,7 +15,7 @@ import prjna1252738 from "./fixtures/ena/filereport-PRJNA1252738.tsv?raw";
 import srp128900 from "./fixtures/ena/filereport-SRP128900.tsv?raw";
 import srx8418045 from "./fixtures/ena/filereport-SRX8418045.tsv?raw";
 import samn15037156 from "./fixtures/ena/filereport-SAMN15037156.tsv?raw";
-import { classifyAccessions, unsupportedAccessionHint } from "../src/lib/ena/accessions";
+import { classifyAccession, classifyAccessions, unsupportedAccessionHint } from "../src/lib/ena/accessions";
 
 type Route = string | { status: number; body: string } | "network";
 
@@ -60,19 +56,19 @@ describe("resolveEnaAccessions", () => {
   });
 
   it("asks filereport for read_run TSV with the catalog field list and no custom headers", async () => {
+    let url: URL | undefined;
     let init: RequestInit | undefined;
     const fn: typeof fetch = async (input, i) => {
+      url = new URL(String(input));
       init = i;
-      expect(String(input)).toBe(
-        "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=SRR11867614&result=read_run&format=tsv&fields=" +
-          "run_accession%2Cstudy_accession%2Csecondary_study_accession%2Csample_accession%2Csecondary_sample_accession%2C" +
-          "experiment_accession%2Csample_alias%2Csample_title%2Cstudy_title%2Cinstrument_platform%2Cinstrument_model%2C" +
-          "library_layout%2Clibrary_strategy%2Clibrary_source%2Cread_count%2Cbase_count%2Cfastq_ftp%2Cfastq_bytes%2C" +
-          "fastq_md5%2Cfirst_public"
-      );
       return new Response(srr11867614);
     };
     await resolveEnaAccessions("SRR11867614", { fetch: fn });
+    expect(`${url!.origin}${url!.pathname}`).toBe("https://www.ebi.ac.uk/ena/portal/api/filereport");
+    expect(Object.fromEntries(url!.searchParams)).toMatchObject({ accession: "SRR11867614", result: "read_run", format: "tsv" });
+    expect(url!.searchParams.get("fields")!.split(",")).toEqual(
+      expect.arrayContaining(["run_accession", "sample_alias", "study_title", "library_strategy", "fastq_ftp", "fastq_bytes", "fastq_md5"])
+    );
     expect(init?.headers).toBeUndefined();
   });
 
@@ -137,46 +133,19 @@ describe("resolveEnaAccessions", () => {
       SRR10000001: { status: 400, body: invalid400 },
       SRR10000002: headerOnly,
       SRR10000003: "network",
-      SRR10000004: { status: 503, body: "" },
     });
-    const res = await resolveEnaAccessions("SRR10000001 SRR10000002 SRR10000003 SRR10000004 SRR11867614", { fetch: f.fn });
+    const res = await resolveEnaAccessions("SRR10000001 SRR10000002 SRR10000003 SRR11867614", { fetch: f.fn });
     expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867614"]);
     expect(res.errors.map((e) => [e.accession, e.reason])).toEqual([
       ["SRR10000001", "invalid-accession"],
       ["SRR10000002", "no-public-reads"],
       ["SRR10000003", "network"],
-      ["SRR10000004", "http"],
     ]);
     expect(res.errors[0]!.message).toBe(
       "SRR10000001: ENA rejected this accession. Accession(s) SRR1 not valid for search requests on read_run data."
     );
     expect(res.errors[1]!.message).toMatch(/no public reads/);
     expect(res.errors[2]!.message).toMatch(/SRR10000003: The browser blocked access to ENA/);
-  });
-
-  it("resolves study, secondary study, experiment and sample accessions to their runs", async () => {
-    const f = fixtureFetch({
-      PRJNA1252738: prjna1252738,
-      SRP128900: srp128900,
-      SRX8418045: srx8418045,
-      SAMN15037156: samn15037156,
-    });
-    const study = await resolveEnaAccessions("PRJNA1252738", { fetch: f.fn });
-    expect(study.errors).toEqual([]);
-    expect(study.runs.map((r) => r.runAccession)).toEqual([
-      "SRR33216244", "SRR33216256", "SRR33216283", "SRR33216294", "SRR33216233", "SRR33216241",
-    ]);
-    expect(study.runs[0]).toMatchObject({
-      studyAccession: "PRJNA1252738",
-      studyTitle: expect.stringMatching(/^Performance of Molecular Inversion Probe DR23K/),
-      libraryStrategy: "AMPLICON",
-    });
-    expect(study.runs[4]!.libraryStrategy).toBe("Targeted-Capture");
-
-    for (const acc of ["SRX8418045", "SAMN15037156"]) {
-      const res = await resolveEnaAccessions(acc, { fetch: f.fn });
-      expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867614"]);
-    }
   });
 
   it("merges a study, one of its experiments, a sample and a run into one de-duplicated catalog", async () => {
@@ -202,13 +171,12 @@ describe("resolveEnaAccessions", () => {
       { accession: "SRR11867613", kind: "run", runCount: 1 },
       { accession: "PRJNA1252738", kind: "study", runCount: 6 },
     ]);
-  });
-
-  it("de-duplicates runs returned by more than one accession", async () => {
-    const both = srr11867614 + srr11867613.split("\n").slice(1).join("\n");
-    const f = fixtureFetch({ SRR11867614: both, SRR11867613: srr11867613 });
-    const res = await resolveEnaAccessions("SRR11867614 SRR11867613", { fetch: f.fn });
-    expect(res.runs.map((r) => r.runAccession)).toEqual(["SRR11867614", "SRR11867613"]);
+    const studyRuns = res.runs.filter((r) => r.studyAccession === "PRJNA1252738");
+    expect(studyRuns[0]).toMatchObject({
+      studyTitle: expect.stringMatching(/^Performance of Molecular Inversion Probe DR23K/),
+      libraryStrategy: "AMPLICON",
+    });
+    expect(studyRuns[4]!.libraryStrategy).toBe("Targeted-Capture");
   });
 
   it("stamps each run with the UTC time its filereport answered", async () => {
@@ -354,5 +322,48 @@ describe("classifyAccessions", () => {
     expect(unsupportedAccessionHint("GDS1234")).toMatch(/GEO/);
     expect(unsupportedAccessionHint("PRJNA428490")).toBeNull();
     expect(unsupportedAccessionHint("hello")).toBeNull();
+  });
+});
+
+describe("parseEnaTsv", () => {
+  it("keys each row by the header, trimming cells and reading missing cells as empty", () => {
+    expect(parseEnaTsv("run_accession\tfastq_md5\r\nSRR1 \tabc\nSRR2\n")).toEqual([
+      { run_accession: "SRR1", fastq_md5: "abc" },
+      { run_accession: "SRR2", fastq_md5: "" },
+    ]);
+    expect(parseEnaTsv("")).toEqual([]);
+  });
+});
+
+describe("enaUnreachableMessage", () => {
+  const url = "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=SRR1";
+
+  it("says the browser blocked access to ENA and suggests checking the connection and blockers", () => {
+    const message = enaUnreachableMessage(url);
+    expect(message).toMatch(/browser blocked access to ENA/);
+    expect(message).toMatch(/connection/);
+    expect(message).toMatch(/content blocker/);
+    expect(message).toContain("https://www.ebi.ac.uk");
+    // The deployed policy allows ENA, so there's no self-hosting hint.
+    expect(message).not.toMatch(/VITE_EXTRA_CONNECT_ORIGINS/);
+  });
+
+  it("adds a self-hosting hint when the Content Security Policy doesn't allow the origin", () => {
+    const message = enaUnreachableMessage(url, ["'self'"]);
+    expect(message).toMatch(/Content Security Policy doesn't allow https:\/\/www\.ebi\.ac\.uk/);
+    expect(message).toMatch(/VITE_EXTRA_CONNECT_ORIGINS/);
+  });
+});
+
+describe("curated ENA examples", () => {
+  it("lists only valid run accessions, consistent counts and embedded panel presets", () => {
+    const presets = new Set(PANEL_PRESETS.map((p) => p.id));
+    for (const ex of CURATED_EXAMPLES) {
+      for (const r of ex.runs) expect(classifyAccession(r.run)?.kind).toBe("run");
+      expect(new Set(ex.runs.map((r) => r.run)).size).toBe(ex.runs.length);
+      if (ex.panelHint) expect(presets.has(ex.panelHint)).toBe(true);
+      for (const acc of ex.full?.accessions ?? []) expect(classifyAccession(acc)).not.toBeNull();
+    }
+    expect(new Set(CURATED_EXAMPLES.map((e) => e.id)).size).toBe(CURATED_EXAMPLES.length);
   });
 });

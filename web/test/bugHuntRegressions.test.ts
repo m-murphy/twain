@@ -6,7 +6,7 @@ import { pinnedProfileDeleteNote } from "../src/components/ResistanceProfilePopo
 import { selectVisibleWorkerLanes } from "../src/components/RunProgressView";
 import { Sidebar } from "../src/components/Sidebar";
 
-describe("bug-hunt regressions", () => {
+describe("component input, copy, and layout edge cases", () => {
   it("NumericInput helpers allow clearing and entering 0 without snapping to defaults", () => {
     // Clearing to empty or partial signs/decimals must not commit 0/default mid-edit.
     expect(parseLiveNumericDraft("", { min: 0 })).toBeNull();
@@ -70,8 +70,9 @@ describe("bug-hunt regressions", () => {
         onOpenPrivacy: () => {},
       })
     );
-    expect(html).toContain('class="sidebar open "');
-    expect(html).not.toContain("sidebar open collapsed");
+    const classes = html.match(/<aside class="([^"]*)"/)?.[1]?.split(/\s+/);
+    expect(classes).toContain("open");
+    expect(classes).not.toContain("collapsed");
     expect(html).toContain("New Run");
     expect(html).toContain("Panels &amp; Priors");
   });

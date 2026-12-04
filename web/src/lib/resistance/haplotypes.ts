@@ -93,15 +93,9 @@ export function diffHaplotypeResidues(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Within-amplicon curated physically phased windows
-// ---------------------------------------------------------------------------
-
 export interface PhasedHaplotypeRow {
-  /** Unique row key: `${selectionId}:${haplotype}`. */
   key: string;
   windowId: string;
-  /** Inspector selection ID (`hap:<selectionId>`). */
   selectionId: string;
   windowLabel: string;
   gene: string;
@@ -109,33 +103,23 @@ export interface PhasedHaplotypeRow {
   positions: number[];
   sensitiveHaplotype: string;
   haplotype: string;
-  /** Curated alias from `haplotype_labels` or catalog `named_haplotypes`, else null. */
   alias: string | null;
   diff: HaplotypeDiff;
   isSensitive: boolean;
   nEligible: number;
   nGenotyped: number;
   nSingle: number;
-  /** Cohort samples carrying this haplotype (sole + mixed). */
   carriersCount: number;
-  /** Cohort samples where this haplotype is the sole surviving haplotype in the window. */
   soleCount: number;
-  /** Cohort samples carrying this haplotype alongside >=1 other haplotype in the window. */
   mixedCount: number;
-  /** Numerator / denominator under active `MixedConvention`. */
   k: number;
   n: number;
   prevalence: number | null;
   ci: readonly [number, number] | null;
-  /** Highest within-sample share among genotyped cohort samples carrying this haplotype. */
   maxWsaf: number | null;
-  /** Naive mean within-sample share over genotyped cohort samples. */
   meanWsaf: number | null;
-  /** Deduplicated amplicon targets covering this window in the cohort. */
   targets: string[];
-  /** Cohort samples carrying this haplotype (sorted). */
   carriers: string[];
-  /** Cohort samples where this haplotype is sole (sorted). */
   soleCarriers: string[];
 }
 
@@ -414,11 +398,6 @@ export function computePhasedWindowGroups(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Cross-amplicon multi-locus profiles & OR rollups
-// ---------------------------------------------------------------------------
-
-/** Formats a catalog profile's components cleanly, e.g. `dhfr 51I 59R 108N + dhps 437G 540E`. */
 export function formatProfileDefinition(def: MultiLocusProfileDef): string {
   const byGene = new Map<string, string[]>();
   for (const c of def.components) {
@@ -453,20 +432,16 @@ export interface MultiLocusProfileRow {
   kind: "and" | "any";
   genes: string[];
   nEligible: number;
-  /** Confirmed samples included in denominator `n`. */
   confirmed: number;
-  /** For OR rollups (`kind === "any"`): confirmed carriers with >=1 missing unit, excluded from `complete_only`. */
+  /** OR rollups (`kind === "any"`): confirmed carriers with >=1 missing unit, excluded from `complete_only`. */
   confirmedPartial: number;
   /** Polyclonal phase-ambiguous samples (never given fabricated phased strings). */
   possible: number;
-  /** Completely genotyped absent samples. */
   absent: number;
   /** Partially genotyped absent samples (excluded from `complete_only`, included in `all_resolved`). */
   absentPartial: number;
-  /** Total absent (`absent + absentPartial`). */
   absentTotal: number;
   incomplete: number;
-  /** Active denominator under `denominatorRule`. */
   n: number;
   denominatorRule: ProfileDenominator;
   lower: number | null;
@@ -476,7 +451,6 @@ export interface MultiLocusProfileRow {
   rangeText: string;
   confirmedSamples: string[];
   possibleSamples: string[];
-  /** Confirmed + Possible cohort samples (for brushing). */
   carriers: string[];
 }
 
@@ -653,15 +627,9 @@ export function computeMultiLocusProfiles(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Group by stratification
-// ---------------------------------------------------------------------------
-
 export interface PhasedWindowStratum {
   value: string;
-  /** Cohort samples in this stratum. */
   n: number;
-  /** Haplotype rows keyed by `PhasedHaplotypeRow.key` (`${selectionId}:${haplotype}`). */
   byKey: ReadonlyMap<string, PhasedHaplotypeRow>;
   /** Genotyped count per window `id` in this stratum (so 0%-carrier cells still show `n`). */
   genotypedByWindow: ReadonlyMap<string, number>;
@@ -700,7 +668,6 @@ export function computeGroupedPhasedWindows(
 
 export interface MultiLocusProfileStratum {
   value: string;
-  /** Cohort samples in this stratum. */
   n: number;
   byId: ReadonlyMap<string, MultiLocusProfileRow>;
 }
@@ -729,10 +696,6 @@ export function computeGroupedMultiLocusProfiles(
   });
   return { overall, groups };
 }
-
-// ---------------------------------------------------------------------------
-// HaplotypeInspector view models & phasing rationale
-// ---------------------------------------------------------------------------
 
 function formatComponentKey(key: string): string {
   const [gene, pos, aa] = key.split(":");

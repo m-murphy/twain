@@ -4,8 +4,8 @@
  * into memory. Sheet bytes go straight from BaseSpace (presigned URL) into the browser: never to the
  * auth worker, never to OPFS.
  *
- * The app-session property names and dataset layout are unverified against a live account (see the
- * spec's "API assumptions"), so lookups are deliberately forgiving.
+ * The app-session property names and dataset layout are unverified against a live account, so
+ * lookups are deliberately forgiving.
  */
 import { BASESPACE_FORBIDDEN_MESSAGE, BaseSpaceApiError, bsApiGet, isBaseSpaceApiBase, type BaseSpaceSession } from "./basespace";
 import { isAbortError } from "./abort";
@@ -234,8 +234,8 @@ async function downloadText(api: Api, fileId: string, doFetch: typeof fetch, sig
 
 /**
  * Finds and reads the `SampleSheet.csv` for each group of staged datasets (grouped by project and
- * app session), using only the `read project` tokens already in the session. Returns one outcome per
- * group, in first-staged order:
+ * app session), using the `read project` and any `read run` tokens already in the session.
+ * Returns one outcome per group, in first-staged order:
  * - `found`: the sheet was in a non-FASTQ output dataset of the producing app session (or referenced
  *   by a `file` property) and has been read into memory.
  * - `needs-run-consent`: the app session names an input run but no sheet is reachable with project
@@ -254,7 +254,7 @@ export async function discoverBaseSpaceSampleSheets(input: BaseSpaceSheetDiscove
   const projectDatasets = new Map<string, Promise<RawDataset[]>>();
   const outcomes: BaseSpaceSheetOutcome[] = [];
 
-  /** Step 3: the run's root sheet, with the run's own `read run <id>` token. */
+  /** The run's root sheet, read with the run's own `read run <id>` token. */
   const fetchRunSheet = async (
     group: BaseSpaceSheetGroup & { appSessionId: string; runId: string },
     runToken: string

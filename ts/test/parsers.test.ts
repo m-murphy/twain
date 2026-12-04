@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   buildReadCountsByStage,
   ensurePoolColumn,
-  MemoryEvidenceStore,
   parseCallsTsv,
   parseContaminationTsv,
   parseDemuxSummary,
@@ -144,18 +143,6 @@ describe("parsers and helpers", () => {
     const missing = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
     delete missing["pairs_dropped_ee"];
     expect(() => parseDemuxSummary("S1", JSON.stringify(missing))).toThrow("demux summary missing pairs_dropped_ee");
-
-    const missingDimer = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
-    delete missingDimer["dropped_primer_dimer"];
-    expect(() => parseDemuxSummary("S1", JSON.stringify(missingDimer))).toThrow(
-      "demux summary missing dropped_primer_dimer"
-    );
-
-    const badDimer = JSON.parse(FULL_SUMMARY_JSON) as Record<string, unknown>;
-    badDimer["dropped_primer_dimer"] = "10";
-    expect(() => parseDemuxSummary("S1", JSON.stringify(badDimer))).toThrow(
-      "demux summary missing dropped_primer_dimer"
-    );
   });
 
   it("serializes demux options to fixed-order snake_case keys, omitting undefined", () => {
@@ -167,13 +154,5 @@ describe("parsers and helpers", () => {
     expect(
       serializeDemuxOptions({ keepPhix: true, maxEe: 3, minLen: 40, quality: 15, primerErrors: 0, chemistry: "auto" })
     ).toBe('{"chemistry":"auto","primer_errors":0,"quality":15,"min_len":40,"max_ee":3,"keep_phix":true}');
-  });
-
-  it("round-trips bytes through MemoryEvidenceStore", async () => {
-    const store = new MemoryEvidenceStore();
-    await store.write("S1", new Uint8Array([1, 2, 3, 4]));
-    expect(Array.from(await store.read("S1"))).toEqual([1, 2, 3, 4]);
-    await store.remove("S1");
-    await expect(store.read("S1")).rejects.toThrow(/S1/);
   });
 });

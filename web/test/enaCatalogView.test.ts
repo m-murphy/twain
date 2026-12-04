@@ -1,8 +1,5 @@
-/**
- * ENA catalog view seam (pure): catalog runs in → filtered/sorted rows, selection, selection
- * summary and warnings out. Rows come from the recorded `filereport` fixtures via the catalog seam.
- */
-import { describe, expect, it } from "vitest";
+/** ENA catalog view: catalog runs (from the recorded `filereport` fixtures) → rows, selection, summary and warnings. */
+import { beforeAll, describe, expect, it } from "vitest";
 import { resolveEnaAccessions, type EnaRun } from "../src/lib/ena/catalog";
 import {
   catalogFacets,
@@ -24,7 +21,7 @@ import err499386NoFastq from "./fixtures/ena/filereport-ERR499386.tsv?raw";
 
 const MiB = 1024 * 1024;
 
-async function catalog(): Promise<EnaRun[]> {
+async function loadCatalog(): Promise<EnaRun[]> {
   const bodies: Record<string, string> = {
     PRJNA1252738: prjna1252738,
     SRP128900: srp128900,
@@ -38,13 +35,19 @@ async function catalog(): Promise<EnaRun[]> {
   return res.runs;
 }
 
+let fixtureRuns: EnaRun[] = [];
+beforeAll(async () => {
+  fixtureRuns = await loadCatalog();
+});
+const catalog = (): EnaRun[] => [...fixtureRuns];
+
 const noFilter: CatalogFilter = { query: "", instruments: [], strategies: [] };
 const byInput = { key: "input", dir: "asc" } as const;
 const accs = (rows: readonly EnaRun[]) => rows.map((r) => r.runAccession);
 
 describe("viewCatalog", () => {
-  it("searches accessions, sample alias and titles case-insensitively", async () => {
-    const runs = await catalog();
+  it("searches accessions, sample alias and titles case-insensitively", () => {
+    const runs = catalog();
     expect(accs(viewCatalog(runs, { ...noFilter, query: "uganda" }, byInput))).toEqual(["SRR33216241"]);
     expect(accs(viewCatalog(runs, { ...noFilter, query: "srs6729676" }, byInput))).toEqual(["SRR11867614"]);
     expect(accs(viewCatalog(runs, { ...noFilter, query: "SRX8418045" }, byInput))).toEqual(["SRR11867614"]);
@@ -52,8 +55,8 @@ describe("viewCatalog", () => {
     expect(viewCatalog(runs, { ...noFilter, query: "SRP579777" }, byInput)).toHaveLength(6);
   });
 
-  it("filters by instrument and library strategy", async () => {
-    const runs = await catalog();
+  it("filters by instrument and library strategy", () => {
+    const runs = catalog();
     const amplicon = viewCatalog(runs, { ...noFilter, strategies: ["AMPLICON"] }, byInput);
     expect(accs(amplicon)).toEqual([
       "SRR33216244", "SRR33216256", "SRR33216283", "SRR33216294", "SRR11867614", "SRR18550801", "SRR18550804",
@@ -62,8 +65,8 @@ describe("viewCatalog", () => {
     expect(accs(capture)).toEqual(["SRR33216233", "SRR33216241"]);
   });
 
-  it("sorts by size and read count in either direction, unknown counts last", async () => {
-    const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA1252738");
+  it("sorts by size and read count in either direction, unknown counts last", () => {
+    const runs = catalog().filter((r) => r.studyAccession === "PRJNA1252738");
     expect(accs(viewCatalog(runs, noFilter, { key: "size", dir: "asc" }))).toEqual([
       "SRR33216241", "SRR33216256", "SRR33216294", "SRR33216233", "SRR33216283", "SRR33216244",
     ]);
@@ -73,8 +76,8 @@ describe("viewCatalog", () => {
     expect(accs(viewCatalog(withUnknown, noFilter, { key: "reads", dir: "desc" })).at(-1)).toBe("SRR33216244");
   });
 
-  it("sorts by sample name", async () => {
-    const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA1252738");
+  it("sorts by sample name", () => {
+    const runs = catalog().filter((r) => r.studyAccession === "PRJNA1252738");
     expect(viewCatalog(runs, noFilter, { key: "sample", dir: "asc" }).map((r) => r.sampleAlias)).toEqual([
       "AG-07-016", "AG-07-019", "AG-07-038", "AG-07-073", "AG-07-073-Uganda-UCSF-1", "AG-07-078-PRX-07-030-1",
     ]);
@@ -82,8 +85,8 @@ describe("viewCatalog", () => {
 });
 
 describe("viewCatalog sorting by the remaining columns", () => {
-  it("sorts by sample accession", async () => {
-    const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA428490");
+  it("sorts by sample accession", () => {
+    const runs = catalog().filter((r) => r.studyAccession === "PRJNA428490");
     expect(accs(viewCatalog(runs, noFilter, { key: "sampleAccession", dir: "asc" }))).toEqual([
       "SRR11867614", "SRR18550801", "SRR18550804",
     ]);
@@ -92,8 +95,8 @@ describe("viewCatalog sorting by the remaining columns", () => {
     ]);
   });
 
-  it("sorts by chemistry, runs without a hint last", async () => {
-    const runs = (await catalog()).map((r) =>
+  it("sorts by chemistry, runs without a hint last", () => {
+    const runs = catalog().map((r) =>
       r.runAccession === "SRR18550804" ? { ...r, instrumentModel: "NextSeq 500", chemistryHint: "2colour" as const } : r
     );
     const asc = accs(viewCatalog(runs, noFilter, { key: "chemistry", dir: "asc" }));
@@ -104,8 +107,8 @@ describe("viewCatalog sorting by the remaining columns", () => {
     expect(desc.slice(-2)).toEqual(["ERR499391", "ERR499386"]);
   });
 
-  it("sorts by layout and by status", async () => {
-    const runs = await catalog();
+  it("sorts by layout and by status", () => {
+    const runs = catalog();
     expect(accs(viewCatalog(runs, noFilter, { key: "layout", dir: "desc" })).slice(0, 2)).toEqual(["ERR499391", "ERR499386"]);
     const byStatus = accs(viewCatalog(runs, noFilter, { key: "status", dir: "asc" }));
     // Stageable runs first, then the unavailable ones by reason.
@@ -115,8 +118,8 @@ describe("viewCatalog sorting by the remaining columns", () => {
 });
 
 describe("catalogFacets and catalogStudies", () => {
-  it("lists instruments and strategies with counts", async () => {
-    const facets = catalogFacets(await catalog());
+  it("lists instruments and strategies with counts", () => {
+    const facets = catalogFacets(catalog());
     expect(facets.strategies).toEqual([
       { value: "AMPLICON", count: 7 },
       { value: "Targeted-Capture", count: 2 },
@@ -125,8 +128,8 @@ describe("catalogFacets and catalogStudies", () => {
     expect(facets.instruments.map((f) => f.value)).toContain("Illumina MiSeq");
   });
 
-  it("names each study with its title and run count", async () => {
-    const studies = catalogStudies(await catalog());
+  it("names each study with its title and run count", () => {
+    const studies = catalogStudies(catalog());
     expect(studies.slice(0, 2)).toEqual([
       { accession: "PRJNA1252738", title: expect.stringMatching(/^Performance of Molecular Inversion Probe/), runCount: 6 },
       { accession: "PRJNA428490", title: "Malaria Resistance Surveillance (MaRS)", runCount: 3 },
@@ -135,8 +138,8 @@ describe("catalogFacets and catalogStudies", () => {
 });
 
 describe("selection", () => {
-  it("select-all and clear-all touch only the filtered, selectable rows", async () => {
-    const runs = await catalog();
+  it("select-all and clear-all touch only the filtered, selectable rows", () => {
+    const runs = catalog();
     const start = new Set(["SRR11867614"]);
     const wgs = viewCatalog(runs, { ...noFilter, strategies: ["WGS"] }, byInput);
     expect(wgs.every((r) => r.availability !== "ok")).toBe(true);
@@ -148,8 +151,8 @@ describe("selection", () => {
     expect([...clearVisible(selected, capture)]).toEqual(["SRR11867614"]);
   });
 
-  it("toggles a selectable run and refuses an unselectable one", async () => {
-    const runs = await catalog();
+  it("toggles a selectable run and refuses an unselectable one", () => {
+    const runs = catalog();
     const single = runs.find((r) => r.runAccession === "ERR499391")!;
     const paired = runs.find((r) => r.runAccession === "SRR11867614")!;
     expect(toggleRun(new Set(), single).size).toBe(0);
@@ -157,8 +160,8 @@ describe("selection", () => {
     expect(toggleRun(new Set(["SRR11867614"]), paired).size).toBe(0);
   });
 
-  it("selects every stageable run of a small catalog by default and none of a large one", async () => {
-    const runs = await catalog();
+  it("selects every stageable run of a small catalog by default and none of a large one", () => {
+    const runs = catalog();
     expect(defaultSelection(runs).size).toBe(9);
     const big: EnaRun[] = Array.from({ length: 500 }, (_, i) => ({ ...runs[0]!, runAccession: `SRR9${i}` }));
     expect(defaultSelection(big).size).toBe(0);
@@ -178,7 +181,7 @@ describe("pageOf", () => {
 describe("summariseSelection", () => {
   /** A stageable run with the given mate sizes in MiB. */
   async function sized(acc: string, r1MiB: number, r2MiB: number): Promise<EnaRun> {
-    const base = (await catalog()).find((r) => r.runAccession === "SRR11867614")!;
+    const base = catalog().find((r) => r.runAccession === "SRR11867614")!;
     if (base.availability !== "ok") throw new Error("fixture run should be stageable");
     return {
       ...base,
@@ -240,23 +243,23 @@ describe("summariseSelection", () => {
 describe("selectionWarnings", () => {
   const kinds = (rows: readonly EnaRun[]) => selectionWarnings(rows).map((w) => w.kind);
 
-  it("warns about a selection spanning studies", async () => {
-    const runs = await catalog();
+  it("warns about a selection spanning studies", () => {
+    const runs = catalog();
     const two = runs.filter((r) => r.runAccession === "SRR33216244" || r.runAccession === "SRR11867614");
     expect(kinds(two)).toEqual(["mixed-study"]);
     expect(selectionWarnings(two)[0]!.message).toMatch(/PRJNA1252738.*PRJNA428490/);
     expect(kinds(two.slice(0, 1))).toEqual([]);
   });
 
-  it("flags non-AMPLICON library strategies", async () => {
-    const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA1252738");
+  it("flags non-AMPLICON library strategies", () => {
+    const runs = catalog().filter((r) => r.studyAccession === "PRJNA1252738");
     const w = selectionWarnings(runs);
     expect(w.map((x) => x.kind)).toEqual(["non-amplicon"]);
     expect(w[0]!.message).toMatch(/2 runs.*Targeted-Capture/);
   });
 
-  it("warns about mixed 2-colour and 4-colour chemistry", async () => {
-    const runs = (await catalog()).filter((r) => r.studyAccession === "PRJNA428490");
+  it("warns about mixed 2-colour and 4-colour chemistry", () => {
+    const runs = catalog().filter((r) => r.studyAccession === "PRJNA428490");
     expect(kinds(runs)).toEqual([]);
     const mixed: EnaRun[] = [runs[0]!, { ...runs[1]!, instrumentModel: "NextSeq 550", chemistryHint: "2colour" }];
     expect(kinds(mixed)).toEqual(["mixed-chemistry"]);

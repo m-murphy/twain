@@ -279,8 +279,8 @@ async function sumDirectoryBytes(dir: FileSystemDirectoryHandle): Promise<number
 }
 
 /**
- * Measures ONLY `twain-pwa/` OPFS storage (split into outputs, Pass-1 evidence, prior DBs,
- * and orphaned scratch from crashed/cancelled runs), alongside the browser origin estimate.
+ * Measures ONLY `twain-pwa/` OPFS storage (split into outputs, Pass-1 evidence, checkpointed runs,
+ * prior DBs, and orphaned scratch from crashed/cancelled runs), alongside the browser origin estimate.
  */
 export async function inspectTwainStorage(
   knownRunIds: string[],
@@ -300,7 +300,6 @@ export async function inspectTwainStorage(
 
   try {
     const root = await getDir([], false);
-    // Walk `runs/`
     try {
       const runsDir = await root.getDirectoryHandle("runs", { create: false });
       // @ts-expect-error values() async iterator
@@ -336,7 +335,6 @@ export async function inspectTwainStorage(
       // no runs dir yet
     }
 
-    // Walk `priors/`
     try {
       const priorsDir = await root.getDirectoryHandle("priors", { create: false });
       // @ts-expect-error values() async iterator
@@ -372,7 +370,7 @@ export async function inspectTwainStorage(
 }
 
 /**
- * Removes any OPFS files/directories inside `twain-pwa/` not referenced by IndexedDB.
+ * Removes entries under `twain-pwa/runs/` and `twain-pwa/priors/` not referenced by IndexedDB.
  * `extraKnownRunIds` keeps run directories that have no saved run record yet (checkpointed runs).
  * `stillInUse`, when given, is asked once more after the directories are listed and before any is
  * removed, so a run another tab started (or saved) meanwhile is kept.

@@ -172,8 +172,8 @@ export function classifyPanel(selection: Pick<PanelSelection, "id" | "pools" | "
 
 /**
  * Maps a sequencing platform label onto the closed SEQUENCING_PLATFORMS list.
- * Order matters: `miniseq` and `hiseq` contain `iseq` as a substring and must
- * be matched before `iseq`.
+ * Order matters: `miniseq`, `hiseq` and `miseq` all contain `iseq` as a substring
+ * and must be matched before it.
  */
 export function classifyPlatform(raw: unknown): UsagePlatform {
   if (typeof raw !== "string" || !raw.trim()) return "unknown";

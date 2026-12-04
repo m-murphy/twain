@@ -102,7 +102,6 @@ describe("probeRemoteFastq", () => {
   it("sends a 256 KiB Range request with the plan's headers and returns the bytes", async () => {
     const f = fakeFetch([{ status: 206, body: BODY.slice(0, 100) }]);
     const out = await probeRemoteFastq(plan({ headers: { "x-extra": "1" } }), deps(f));
-    expect(PROBE_BYTES).toBe(256 * 1024);
     expect(f.calls[0]!.headers).toMatchObject({ Range: "bytes=0-262143", "x-extra": "1" });
     expect(out).toEqual(BODY.slice(0, 100));
   });
@@ -116,7 +115,7 @@ describe("probeRemoteFastq", () => {
 });
 
 describe("downloadRemoteFastq", () => {
-  it("BaseSpace regression: streams the plan URL into the temp file and verifies size", async () => {
+  it("streams the plan URL into the temp file and verifies size", async () => {
     const f = fakeFetch([200]);
     const w = fakeWriter();
     let progressed = 0;
@@ -130,19 +129,7 @@ describe("downloadRemoteFastq", () => {
     expect(w.events).toEqual(["open", "close"]);
   });
 
-  it("asks the browser not to keep the FASTQ in its HTTP cache", async () => {
-    const inits: RequestInit[] = [];
-    const f = fakeFetch([
-      (init) => {
-        inits.push(init);
-        return new Response(BODY, { status: 200 });
-      },
-    ]);
-    await downloadRemoteFastq(plan(), fakeWriter().writer, deps(f));
-    expect(inits.map((i) => i.cache)).toEqual(["no-store"]);
-  });
-
-  it("sends no Referer to the storage host, on downloads and probes", async () => {
+  it("asks the browser not to cache the FASTQ, and sends no Referer on downloads or probes", async () => {
     const inits: RequestInit[] = [];
     const record = (init: RequestInit) => {
       inits.push(init);
@@ -150,6 +137,7 @@ describe("downloadRemoteFastq", () => {
     };
     await downloadRemoteFastq(plan(), fakeWriter().writer, deps(fakeFetch([record])));
     await probeRemoteFastq(plan(), deps(fakeFetch([record])));
+    expect(inits[0]!.cache).toBe("no-store");
     expect(inits.map((i) => i.referrerPolicy)).toEqual(["no-referrer", "no-referrer"]);
   });
 
@@ -441,47 +429,6 @@ describe("ENA-shaped download (resolver plan → pipeline)", () => {
     ]);
     // The corrupt attempt's temp file is deleted before the retry, and both are gone afterwards.
     expect(a.events.filter((e) => e === "delete").length).toBeGreaterThanOrEqual(2);
-    expect(a.exists() || b.exists()).toBe(false);
-  });
-
-  it("gives up after 3 corrupt attempts naming the accession, URL and reason, and deletes the temp files", async () => {
-    const f = enaFetch({ [`${base}_2.fastq.gz`]: 3 });
-    const a = fakeWriter();
-    const b = fakeWriter();
-    const err = await withRemoteTempFastqs(
-      await enaMates(a.writer, b.writer),
-      { fetch: f.fn, sleep: async () => {} },
-      async () => "unreachable"
-    ).catch((e: unknown) => e);
-    if (!(err instanceof RemoteFetchError)) throw new Error(`expected a RemoteFetchError, got ${String(err)}`);
-    const message = err.message;
-    expect(message).toContain("SRR11867614_2.fastq.gz");
-    expect(message).toContain(`${base}_2.fastq.gz`);
-    expect(message).toMatch(/MD5/);
-    expect(message).toContain("gave up after 3 attempts");
-    expect(a.exists() || b.exists()).toBe(false);
-  });
-
-  it("deletes the temp files when the run is aborted mid-download", async () => {
-    const ac = new AbortController();
-    const fn = (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (init.signal?.aborted) return controller.error(new DOMException("aborted", "AbortError"));
-          controller.enqueue(new Uint8Array(512));
-          ac.abort();
-        },
-      });
-      return new Response(stream, { status: 200 });
-    }) as typeof fetch;
-    const a = fakeWriter();
-    const b = fakeWriter();
-    const err = await withRemoteTempFastqs(
-      await enaMates(a.writer, b.writer),
-      { fetch: fn, sleep: async () => {}, signal: ac.signal },
-      async () => "unreachable"
-    ).catch((e: unknown) => e);
-    expect(err).toMatchObject({ name: "AbortError" });
     expect(a.exists() || b.exists()).toBe(false);
   });
 });

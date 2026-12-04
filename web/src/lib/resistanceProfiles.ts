@@ -1,14 +1,10 @@
 /**
- * Saveable Resistance Calling Profiles.
+ * Saveable Resistance Calling Profiles (`twain-resistance-profiles-v1`).
  *
- * - `ResistanceFilterSettings`: calling fields (serialized to the Rust `FilterPolicy` by
- *   `resistanceSettingsToFilterPolicyJson`, the only path from settings to Rust) plus aggregation
- *   fields (`cohortScope`, `mixedConvention`, `categories`) recomputed in JS.
- * - `ResistanceProfileStore`: versioned localStorage store (`twain-resistance-profiles-v1`) with four
- *   immutable built-in presets, custom profiles, an explicit working copy, and per-run pinned
- *   overrides that keep a settings snapshot.
- *
- * Every store operation is pure: it returns a new store and never mutates its input.
+ * `ResistanceFilterSettings` holds calling fields (serialized to Rust `FilterPolicy` via
+ * `resistanceSettingsToFilterPolicyJson` or Export Studio's `exportSettingsToProjectOptions`)
+ * plus aggregation fields (`cohortScope`, `mixedConvention`, `categories`) recomputed in JS.
+ * Every store operation is pure and returns a new store without mutating its input.
  */
 import {
   BUILTIN_EXPORT_PROFILES,
@@ -17,20 +13,11 @@ import {
   type ExportProfileSettings,
 } from "./exportProfiles";
 
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
-
 export type CallerFlag = (typeof KNOWN_CALLER_FLAGS)[number];
-/** Rust `OverlapStrategy`. */
 export type OverlapResolution = "sum_reads" | "equal_target_weight" | "max_depth_target";
-/** Rust `UpstreamFsHandling`. */
 export type UpstreamFsHandling = "artefact" | "no_call" | "flag";
-/** Rust `StructuralVariantHandling`. */
 export type StructuralVariantHandling = "artefact_status" | "no_call";
-/** Rust `DiscordanceAction`. */
 export type DiscordanceAction = "flag" | "no_call";
-/** Rust `ProfileDenominator`. */
 export type ProfileDenominator = "complete_only" | "all_resolved";
 export type CohortScope = "passing_clinical" | "pass_warn_clinical" | "all_clinical";
 export type MixedConvention = "carrier" | "pure_only" | "exclude_mixed";
@@ -43,49 +30,41 @@ export const DISCORDANCE_ACTIONS: readonly DiscordanceAction[] = ["flag", "no_ca
 export const PROFILE_DENOMINATORS: readonly ProfileDenominator[] = ["complete_only", "all_resolved"];
 export const COHORT_SCOPES: readonly CohortScope[] = ["passing_clinical", "pass_warn_clinical", "all_clinical"];
 export const MIXED_CONVENTIONS: readonly MixedConvention[] = ["carrier", "pure_only", "exclude_mixed"];
-/** Canonical category order. */
 export const MARKER_CATEGORIES: readonly MarkerCategory[] = ["drug_resistance", "vaccine_antigen", "background"];
 
 export interface ResistanceFilterSettings {
-  // --- Calling (drives the Rust projection; changes re-project in the query worker) ---
-  /** Min reads for an amino acid to count at a codon (per target). Integer, 0..1e6. */
   minReads: number;
-  /** Min within-sample share for an amino acid, in percent (0..50). Rust gets `/ 100`. */
+  /** Min within-sample share in percent (0..50); Rust receives `/ 100`. */
   minSharePct: number;
-  /** Min surviving reads at sample × codon before it counts as genotyped. Integer, 0..1e6. */
   minLocusReads: number;
-  /** Caller flags whose rows are dropped. Sorted, deduped subset of `KNOWN_CALLER_FLAGS`. */
+  /** Sorted, deduped subset of `KNOWN_CALLER_FLAGS`. */
   dropFlags: CallerFlag[];
-  /** Admit `aln_status = "junction"` reads. */
   keepJunction: boolean;
   overlapResolution: OverlapResolution;
   upstreamFsHandling: UpstreamFsHandling;
   structuralVariantHandling: StructuralVariantHandling;
   discordanceAction: DiscordanceAction;
-  /** Max pairwise |Δwsaf| between overlapping targets before `wsaf_divergent` (0..1, `null` disables). */
+  /** Max pairwise |Δwsaf| across overlapping targets before `wsaf_divergent` (0..1; `null` disables). */
   wsafDivergenceWarn: number | null;
-  /** Min pigeonhole cis frequency to confirm a multi-locus profile (0..1, `null` disables). */
+  /** Min pigeonhole cis frequency to confirm a multi-locus profile (0..1; `null` disables). */
   pigeonholeMinCis: number | null;
   profileDenominator: ProfileDenominator;
   /** Optional quantitative cutoffs (joined from `alleles.tsv` / `haplotypes.tsv` when any is set). */
-  minAlnIdentityPct: number | null; // 0..100
+  minAlnIdentityPct: number | null;
   minAlnScore: number | null;
-  maxLog10Tail: number | null; // <= 0
+  maxLog10Tail: number | null;
   maxChimeraScore: number | null;
-  maxCrosstalkP: number | null; // 0..1
-  maxPlateMatchPct: number | null; // 0..100
+  maxCrosstalkP: number | null;
+  maxPlateMatchPct: number | null;
   maxDamageDelta: number | null;
   maxSingleReadRatio: number | null;
-  maxStutterRate: number | null; // 0..1
-
-  // --- Aggregation (JS-only recompute over projected rows) ---
+  maxStutterRate: number | null;
   cohortScope: CohortScope;
   mixedConvention: MixedConvention;
   /** Non-empty, canonical order. */
   categories: MarkerCategory[];
 }
 
-/** Calling-field keys (everything that changes the Rust projection). */
 export const RESISTANCE_CALLING_KEYS = [
   "minReads",
   "minSharePct",
@@ -337,9 +316,9 @@ export function resistanceSettingsNeedMetrics(s: ResistanceFilterSettings): bool
 }
 
 /**
- * The only serializer from settings to the Rust `FilterPolicy` JSON
- * (`FilterPolicy::from_json_with_preset_defaults`, which rejects unknown keys). Keys are emitted in
- * a fixed order, so equal settings give byte-identical JSON.
+ * Serializes `ResistanceFilterSettings` to the strict Rust `FilterPolicy` JSON
+ * (`FilterPolicy::from_json_with_preset_defaults`, which rejects unknown keys), including
+ * `categories` for native Rust filtering. Keys are emitted in fixed order for deterministic JSON.
  */
 export function resistanceSettingsToFilterPolicyJson(settings: ResistanceFilterSettings): string {
   const s = normalizeResistanceSettings(settings);
@@ -429,49 +408,36 @@ export function summarizeResistanceSettings(settings: ResistanceFilterSettings):
   return parts.join(" · ");
 }
 
-// ---------------------------------------------------------------------------
-// Store
-// ---------------------------------------------------------------------------
-
 export const RESISTANCE_PROFILES_STORAGE_KEY = "twain-resistance-profiles-v1";
 
 export interface ResistanceRunOverride {
   /** May point at a deleted profile; the snapshot then wins. */
   profileId: string;
-  /** Profile name at pin time (kept current on rename), for "(deleted · snapshot)" display. */
   profileName: string;
-  /** Run-local settings snapshot, so the run stays reproducible if the profile changes or goes away. */
+  /** Run-local settings snapshot so the run stays reproducible if the profile changes or is deleted. */
   settings: ResistanceFilterSettings;
 }
 
 export interface ResistanceProfileStore {
   version: 1;
-  /** Profile used by every run without an override. */
   defaultProfileId: string;
   customProfiles: ResistanceProfile[];
   /** Unsaved edits on top of the default profile (`null` = none). */
   workingSettings: ResistanceFilterSettings | null;
-  /** Keyed by `RunRecord.id`. */
   runOverrides: Record<string, ResistanceRunOverride>;
 }
 
-/** Where an edit or selection applies: every run without a pin, or one run's pinned override. */
 export type ResistanceScopeRef = { scope: "default" } | { scope: "run"; runId: string };
 
 export interface ResolvedResistance {
-  /** The default or pinned profile (live copy if it still exists, else rebuilt from the snapshot). */
   profile: ResistanceProfile;
-  /** Effective settings: override snapshot, or working copy, or the profile's saved settings. */
   settings: ResistanceFilterSettings;
   scope: "default" | "run";
-  /** Effective settings differ from the saved profile. */
   modified: boolean;
-  /** The pinned profile was deleted. */
   orphaned: boolean;
   fingerprint: string;
 }
 
-/** Minimal `Storage` subset, injectable for tests. */
 export interface ResistanceProfileStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -784,11 +750,7 @@ export function runsPinnedToProfile(store: ResistanceProfileStore, profileId: st
     .map(([runId]) => runId);
 }
 
-// ---------------------------------------------------------------------------
-// Export Studio sync
-// ---------------------------------------------------------------------------
-
-/** Resistance-only fields carried alongside `ExportProfileSettings` (Export Studio v4 adds them). */
+/** Resistance-only fields carried alongside `ExportProfileSettings`. */
 export type ResistanceExportFields = Pick<
   ResistanceFilterSettings,
   | "overlapResolution"

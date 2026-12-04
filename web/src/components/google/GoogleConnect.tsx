@@ -1,8 +1,3 @@
-/**
- * Google account state shared by every Google feature: offline notice, "Connect Google",
- * popup-blocked / cancelled messages, and the connected account chip with Disconnect. Children
- * render only while connected and online.
- */
 import { useEffect, useState, type ReactNode } from "react";
 import { HardDrive, Loader2, LogOut, WifiOff } from "lucide-react";
 import { describeGoogleError } from "../../lib/google/errors";
@@ -10,9 +5,7 @@ import { googleSession, type GoogleProfile } from "../../lib/google/session";
 import { useGoogleProfile, useOnline } from "./useGoogleSession";
 
 export interface GoogleConnectProps {
-  /** Header text while disconnected, e.g. "Connect Google Drive". */
   title: string;
-  /** What connecting unlocks, shown while disconnected. */
   description: ReactNode;
   children?: (profile: GoogleProfile) => ReactNode;
 }

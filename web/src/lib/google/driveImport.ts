@@ -1,13 +1,11 @@
 /**
- * Turns a twain export in Google Drive into a `RunImportSource`: either a picked export folder
- * (listed, descending into `evidence/`) or, for folders shared from another account, the files
- * the user multi-selected inside it.
+ * Adapts a picked Drive export folder (or multi-selected files inside a shared folder) to
+ * `RunImportSource`, descending only into `evidence/`.
  */
 import type { RunImportSource } from "../import/importRun";
 import type { PickedItem } from "./picker";
 import { downloadDriveFile, FOLDER_MIME_TYPE, listFolderChildren, type DriveFile, type GoogleRestDeps } from "./rest/drive";
 
-/** The only subfolder a twain export has. */
 const EVIDENCE_DIR = "evidence";
 
 type DriveEntry = Pick<DriveFile, "id" | "name" | "mimeType" | "resourceKey">;
@@ -24,7 +22,6 @@ async function evidenceFiles(rest: GoogleRestDeps, folder: DriveEntry, signal?: 
   return files;
 }
 
-/** Files at the top of the export, plus the evidence folder's files when there is one. */
 async function exportFiles(rest: GoogleRestDeps, entries: readonly DriveEntry[], signal?: AbortSignal): Promise<Map<string, DriveEntry>> {
   const files = new Map<string, DriveEntry>();
   for (const entry of entries) {
@@ -50,7 +47,6 @@ function sourceFrom(rest: GoogleRestDeps, locator: string, files: ReadonlyMap<st
   };
 }
 
-/** A picked twain export folder. */
 export async function driveFolderImportSource(
   rest: GoogleRestDeps,
   args: { folderId: string; signal?: AbortSignal }
@@ -59,7 +55,6 @@ export async function driveFolderImportSource(
   return sourceFrom(rest, args.folderId, await exportFiles(rest, children, args.signal));
 }
 
-/** Files (and optionally the `evidence` folder) picked inside an export folder. */
 export async function drivePickedImportSource(
   rest: GoogleRestDeps,
   items: readonly PickedItem[],

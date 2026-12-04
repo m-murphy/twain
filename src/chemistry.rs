@@ -131,8 +131,7 @@ fn classify_instrument(inst: &str) -> Option<(&'static str, bool)> {
 }
 
 /// Extracts the `<instrument>:<run>:<flowcell>` byte prefix from a standard 7-field FASTQ header
-/// (or `None` if the header does not follow Casava 1.8+ format). Used for O(1) per-read drift
-/// checking without heap allocation.
+/// (or `None` if the header does not follow Casava 1.8+ format). Used for per-read drift checks.
 #[inline]
 pub fn run_prefix_bytes(head: &[u8]) -> Option<&[u8]> {
     let s = head.strip_prefix(b"@").unwrap_or(head);

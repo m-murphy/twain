@@ -116,7 +116,6 @@ export class LiveTelemetryCollector {
   };
   private readonly trace: LiveTracePoint[] = [];
 
-  // Pool accumulation across called non-neg samples
   private readonly poolCovSum = new Map<string, number>();
   private readonly poolDepthSamples = new Map<string, number[]>();
   private calledNonNegCount = 0;

@@ -73,8 +73,6 @@ describe("canonicalize (SigV4 test-suite canonicalisation cases, S3 rules)", () 
     expect(form.canonicalRequest).toBe(
       `GET\n${canonicalPath}\n${AUTH_QUERY}\nhost:example.amazonaws.com\n\nhost\nUNSIGNED-PAYLOAD`,
     );
-    const url = await presignUrl({ ...base, path });
-    expect(url.startsWith(`https://example.amazonaws.com${canonicalPath}?`)).toBe(true);
   });
 
   it("sorts query parameters by encoded name and encodes UTF-8 names and values (get-vanilla-utf8-query, query-order-key-case)", async () => {

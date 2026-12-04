@@ -1,8 +1,3 @@
-/**
- * "Import run from Google Drive…": connect, pick a twain export folder (or, for a folder shared
- * from another account, select the files inside it), then download, validate and save the run.
- * A duplicate of an earlier import asks "open it / import as copy".
- */
 import { useEffect, useRef, useState } from "react";
 import { FolderOpen, Files, Loader2 } from "lucide-react";
 import { isAbortError } from "../../lib/abort";
@@ -17,13 +12,11 @@ import { GoogleConnect } from "./GoogleConnect";
 
 export interface DriveImportDialogProps {
   existingRuns: readonly RunRecord[];
-  /** `note`: why the run came in read-only although its export had evidence. */
   onImported(run: RunRecord, note?: string): void;
   onOpenExisting(run: RunRecord): void;
   onClose(): void;
 }
 
-/** The notice for a run imported without the evidence files its export lists. */
 export function missingEvidenceNote(count: number): string {
   return (
     `${count} Pass-1 evidence file${count === 1 ? " wasn't" : "s weren't"} readable, so the run was imported read-only ` +
@@ -31,7 +24,6 @@ export function missingEvidenceNote(count: number): string {
   );
 }
 
-/** Long enough for a large evidence download to finish. */
 const getDriveToken = () => googleAccessToken(TRANSFER_TOKEN_VALIDITY_SECONDS);
 const rest = googleRestDeps(TRANSFER_TOKEN_VALIDITY_SECONDS);
 
@@ -55,7 +47,6 @@ export function DriveImportDialog({ existingRuns, onImported, onOpenExisting, on
     onClose();
   };
 
-  // Escape closes the dialog (and cancels an import in progress), like the Close button.
   const closeRef = useRef(close);
   closeRef.current = close;
   useEffect(() => {

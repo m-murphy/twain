@@ -1,8 +1,14 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Download, RefreshCw, X } from "lucide-react";
-import { isWellBeyond96 } from "../lib/sampleSheet";
-import type { SampleSheetField, SampleSheetLayer, SampleSheetMergeResult } from "../lib/sampleSheetMerge";
+import {
+  sampleSheetSummaryLine,
+  type SampleSheetField,
+  type SampleSheetLayer,
+  type SampleSheetMergeResult,
+} from "../lib/sampleSheetMerge";
 import { listSampleSheetProducers } from "../sampleSheet/registry";
+
+export { sampleSheetSummaryLine };
 
 interface SampleSheetPanelProps {
   layers: SampleSheetLayer[];
@@ -30,26 +36,6 @@ const PREVIEW_COLUMNS: Array<{ field: SampleSheetField; label: string }> = [
 ];
 
 const PREVIEW_LIMIT = 400;
-
-/** 384 when any merged well lies past row H or column 12, else 96. */
-function plateFormat(merge: SampleSheetMergeResult): 96 | 384 {
-  return Object.values(merge.metaBySample).some((m) => m.well && isWellBeyond96(m.well)) ? 384 : 96;
-}
-
-/** One-line summary: "96-well layout ready · indexes loaded · densities loaded". */
-export function sampleSheetSummaryLine(merge: SampleSheetMergeResult): string {
-  const parts: string[] = [];
-  if (merge.summary.hasWells) {
-    parts.push(
-      merge.summary.plates.length > 1
-        ? `${merge.summary.plates.length} plates laid out`
-        : `${plateFormat(merge)}-well layout ready`
-    );
-  }
-  if (merge.summary.hasIndexes) parts.push("indexes loaded");
-  if (merge.summary.hasDensities) parts.push("densities loaded");
-  return parts.join(" · ");
-}
 
 function formatFetchedAt(ts: number | undefined): string {
   if (!ts) return "";

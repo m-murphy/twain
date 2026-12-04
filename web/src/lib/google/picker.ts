@@ -1,10 +1,6 @@
 /**
- * Google Picker gateway. `pick(mode)` loads the Picker lazily (gapi `picker` module), shows it with
- * the session token, and returns plain descriptors. `drive.file` grants access to exactly what the
- * user picks here. Mode specs and result mapping are pure and tested; `pick` is browser-only.
- *
- * Modes: `fastq` (05), `spreadsheet` (07), `folder` (09 export destination), `exportFolder` and
- * `exportFiles` (11: an export folder, or the files inside one shared from another account).
+ * Google Picker gateway (loads `gapi` picker lazily). `drive.file` grants access to exactly what
+ * the user picks here.
  */
 import { getGoogleConfig } from "./config";
 import { FOLDER_MIME_TYPE, SPREADSHEET_MIME_TYPE } from "./rest/drive";
@@ -95,7 +91,7 @@ function str(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-/** Maps Picker `docs` to descriptors, dropping entries without an id. Native Google files report size 0: omitted. */
+/** Native Google files report size 0, so `sizeBytes` is omitted when <= 0. */
 export function toPickedItems(docs: readonly unknown[]): PickedItem[] {
   const items: PickedItem[] = [];
   for (const doc of docs) {
@@ -118,7 +114,6 @@ export function toPickedItems(docs: readonly unknown[]): PickedItem[] {
   return items;
 }
 
-/** The subset of the Picker API used here. */
 interface PickerDocsView {
   setIncludeFolders(v: boolean): PickerDocsView;
   setSelectFolderEnabled(v: boolean): PickerDocsView;
@@ -149,7 +144,6 @@ function pickerNamespace(): PickerNamespace | null {
   if (typeof google !== "object" || google === null) return null;
   const picker: unknown = Reflect.get(google, "picker");
   if (typeof picker !== "object" || picker === null || typeof Reflect.get(picker, "PickerBuilder") !== "function") return null;
-  // Shape checked above: the Picker's own namespace, typed by the interface.
   return picker as PickerNamespace;
 }
 
@@ -175,13 +169,10 @@ function loadPicker(): Promise<PickerNamespace> {
 }
 
 export interface PickOptions {
-  /** A Drive-scoped token from `googleSession.getAccessToken`. */
   token: string;
-  /** Overrides the mode's default. */
   multiselect?: boolean;
 }
 
-/** Shows the Picker. Resolves with the picked items, or `null` when the user cancels. Browser-only. */
 export async function pick(mode: PickMode, opts: PickOptions): Promise<PickedItem[] | null> {
   const config = getGoogleConfig();
   if (!config) throw new Error("Google isn't configured for this build.");

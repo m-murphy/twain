@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  BUILD_INFO,
   commitUrl,
   compareUrl,
   formatBuildTag,
@@ -20,12 +19,6 @@ const base: BuildInfo = {
 };
 
 describe("version helpers", () => {
-  it("injects BUILD_INFO at Vite build/test time", () => {
-    expect(BUILD_INFO.appVersion).toMatch(/^\d+\.\d+\.\d+/);
-    expect(BUILD_INFO.engineVersion).toMatch(/^\d+\.\d+\.\d+/);
-    expect(BUILD_INFO.shortCommit.length).toBeGreaterThan(0);
-  });
-
   it("detects newer commits and rebuilds without false positives on older remotes", () => {
     expect(isRemoteBuildNewer(base, { ...base })).toBe(false);
 

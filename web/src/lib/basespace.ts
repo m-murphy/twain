@@ -648,7 +648,7 @@ export async function listProjectFastqDatasets(
 }
 
 /**
- * Fetches `.fastq.gz` / `.fq.gz` / `.fastq` file metadata for the given datasets in parallel.
+ * Fetches `.fastq.gz` / `.fq.gz` / `.fastq` / `.fq` file metadata for the given datasets in parallel.
  */
 export async function fetchDatasetFastqFiles(
   apiBase: string,

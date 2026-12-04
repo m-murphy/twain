@@ -268,7 +268,7 @@ export function App() {
     saveExportProfileStore(exportProfileStore);
   }, [exportProfileStore]);
 
-  // Runs with verdicts dynamically evaluated against the active global QC profile (keeps Sidebar dots in sync!)
+  // Runs with verdicts evaluated against the active global QC profile (keeps Sidebar dots in sync).
   // A corrupt stored record keeps its stored QC instead of crashing the app shell.
   const evaluatedRuns = useMemo(() => reapplyRunsQc(runs, qcThresholds), [runs, qcThresholds]);
 
@@ -641,7 +641,6 @@ export function App() {
 
   // A database upgrade waits for older twain tabs to close: say so instead of loading forever.
   useEffect(() => onDbBlocked((message) => notify(message)), [notify]);
-  // Initialize anonymous usage counts (opt-out, offline-queued, honors GPC/DNT)
   useEffect(() => {
     usageAnalytics.init();
   }, []);
@@ -1136,7 +1135,7 @@ export function App() {
   const startableCount = queueLenRef.current;
   /** Queued runs a Pause here is holding back. */
   const heldCount = queueHeld ? queue.filter((e) => !e.needsInput).length : 0;
-  // If user is on the "running" screen and everything finishes/cancels with nothing left, return cleanly
+  // Leave the Running view once nothing is running or queued.
   useEffect(() => {
     if (route.kind === "running" && !activeRun && !waitingRun && !drainBusy && startableCount === 0 && !runningRef.current) {
       navigateRoute(defaultRoute(runs), "replace");

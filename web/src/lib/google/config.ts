@@ -1,14 +1,9 @@
-/**
- * Build-time Google configuration. Every Google entry point is hidden unless all three values are
- * set. `import.meta.env` is read lazily (inside functions) so this module is import-safe in Node.
- */
+/** Build-time Google config; `import.meta.env` is read lazily so this module is import-safe in Node. */
 
 export interface GoogleConfig {
-  /** OAuth 2.0 web client id. */
   clientId: string;
-  /** Browser API key (HTTP-referrer-restricted), used only by the Picker. */
   apiKey: string;
-  /** Cloud project number: the Picker `appId`, required for `drive.file` grants. */
+  /** Cloud project number (Picker `appId`), required for `drive.file` grants. */
   appId: string;
 }
 

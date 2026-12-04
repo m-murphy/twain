@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { runExportDestination } from "../src/lib/export/destinationRegistry";
-import { listExportDestinations } from "../src/lib/export/destinationRegistry";
-import {
-  createPresignedPutDestination,
-  type PresignedPutChoice,
-} from "../src/lib/cloud/presignedPutExport";
+import { createPresignedPutDestination, type PresignedPutChoice } from "../src/lib/cloud/presignedPutExport";
 import type { ExportTransferRequest } from "../src/lib/cloud/exportTransfer";
-import { parsePutManifest } from "../src/lib/cloud/putManifest";
+import { parsePutManifest, matchPutManifest } from "../src/lib/cloud/putManifest";
 import type { QcProfile } from "../src/lib/qcThresholds";
+import { createTransferSession, summariseTransfers, type TransferOutcome } from "../src/lib/cloud/transferSession";
 import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
+
+/** Node's macrotask scheduler (the DOM lib this project types against doesn't declare it). */
+declare function setImmediate(callback: () => void): unknown;
 
 const profile = { id: "default", name: "Default", thresholds: {} } as unknown as QcProfile;
 const NOW = Date.UTC(2026, 11, 3, 10, 30);
@@ -92,12 +92,6 @@ function zipNames(bytes: Uint8Array): string[] {
 }
 
 describe("presigned PUT export destination", () => {
-  it("is registered after ZIP download", () => {
-    const ids = listExportDestinations().map((d) => d.id);
-    expect(ids[0]).toBe("zip");
-    expect(ids).toContain("presigned");
-  });
-
   describe("single URL", () => {
     it("uploads the full-run ZIP once with application/zip and confirms", async () => {
       const { fetch, calls } = fakeFetch();
@@ -291,5 +285,144 @@ describe("presigned PUT export destination", () => {
     const { receipt } = await exportWith(null, fetch);
     expect(receipt).toBeNull();
     expect(calls).toHaveLength(0);
+  });
+});
+
+
+describe("parsePutManifest", () => {
+  it("reads a TSV with a header, using header aliases", () => {
+    const text = `filename\tupload_url\ncalls.tsv\t${putUrl("calls.tsv")}\nprovenance.json\t${putUrl("provenance.json")}\n`;
+    const result = parsePutManifest(text);
+    expect(result.errors).toEqual([]);
+    expect(result.entries).toEqual([
+      { line: 2, file: "calls.tsv", url: putUrl("calls.tsv"), displayUrl: "https://bucket.s3.amazonaws.com/out/calls.tsv" },
+      { line: 3, file: "provenance.json", url: putUrl("provenance.json"), displayUrl: "https://bucket.s3.amazonaws.com/out/provenance.json" },
+    ]);
+  });
+
+  it("reads a CSV with quoted cells and an optional content type column", () => {
+    const text = `file,url,content_type\n"calls.tsv","${putUrl("calls.tsv")}",text/plain\n`;
+    const result = parsePutManifest(text);
+    expect(result.entries).toMatchObject([{ file: "calls.tsv", url: putUrl("calls.tsv"), contentType: "text/plain" }]);
+  });
+
+  it("reads a headerless two-column list and a one-column URL list (name from the URL path)", () => {
+    expect(parsePutManifest(`calls.tsv,${putUrl("calls.tsv")}`).entries.map((e) => e.file)).toEqual(["calls.tsv"]);
+    expect(parsePutManifest(`${putUrl("calls.tsv")}\n${putUrl("db_bundle.tsv")}`).entries.map((e) => e.file)).toEqual([
+      "calls.tsv",
+      "db_bundle.tsv",
+    ]);
+  });
+
+  it("reads JSON as an object map, an array of records, or a wrapped array", () => {
+    const map = JSON.stringify({ "calls.tsv": putUrl("calls.tsv") });
+    const arr = JSON.stringify([{ name: "calls.tsv", put_url: putUrl("calls.tsv") }]);
+    const wrapped = JSON.stringify({ files: [{ path: "calls.tsv", url: putUrl("calls.tsv") }] });
+    for (const text of [map, arr, wrapped]) {
+      const result = parsePutManifest(text);
+      expect(result.errors).toEqual([]);
+      expect(result.entries.map((e) => [e.file, e.url])).toEqual([["calls.tsv", putUrl("calls.tsv")]]);
+    }
+  });
+
+  it("reports row errors without the signature: http links, missing URLs, duplicates", () => {
+    const text = [
+      "file\turl",
+      `calls.tsv\t${putUrl("calls.tsv").replace("https:", "http:")}`,
+      "samples.tsv\t",
+      `db_bundle.tsv\t${putUrl("db_bundle.tsv")}`,
+      `db_bundle.tsv\t${putUrl("db_bundle.tsv")}`,
+    ].join("\n");
+    const result = parsePutManifest(text);
+    expect(result.entries.map((e) => e.file)).toEqual(["db_bundle.tsv"]);
+    expect(result.errors.map((e) => e.line)).toEqual([2, 3, 5]);
+    expect(result.errors[0]!.message).toMatch(/https/);
+    expect(result.errors[2]!.message).toMatch(/more than once/);
+    expect(JSON.stringify(result.errors)).not.toMatch(/Signature|X-Amz/);
+  });
+
+  it("reports invalid JSON as one error", () => {
+    expect(parsePutManifest("{ nope").errors).toEqual([{ line: 1, message: expect.stringMatching(/JSON/) }]);
+  });
+});
+
+describe("matchPutManifest", () => {
+  const bundle = ["calls.tsv", "allele_data.txt", "evidence/S1.tpe1", "qc_summary.tsv", "twain_run.json"];
+
+  it("matches exact paths, run-name-prefixed paths and unique base names; lists the leftovers", () => {
+    const { entries } = parsePutManifest(
+      [
+        `calls.tsv\t${putUrl("calls.tsv")}`,
+        `Plate7/qc_summary.tsv\t${putUrl("qc_summary.tsv")}`,
+        `S1.tpe1\t${putUrl("S1.tpe1")}`,
+        `report.html\t${putUrl("report.html")}`,
+      ].join("\n")
+    );
+    const match = matchPutManifest(bundle, entries, { runName: "Plate7" });
+    expect(match.matched.map((m) => [m.path, m.entry.file])).toEqual([
+      ["calls.tsv", "calls.tsv"],
+      ["evidence/S1.tpe1", "S1.tpe1"],
+      ["qc_summary.tsv", "Plate7/qc_summary.tsv"],
+    ]);
+    expect(match.unmatchedFiles).toEqual(["allele_data.txt", "twain_run.json"]);
+    expect(match.unmatchedEntries.map((e) => e.file)).toEqual(["report.html"]);
+  });
+});
+
+const items = ["a", "b", "c", "d"].map((id) => ({ id, label: `${id}.tsv`, bytes: 10 }));
+
+describe("transfer session", () => {
+  it("runs every item with bounded concurrency and records outcomes", async () => {
+    let active = 0;
+    let peak = 0;
+    const session = createTransferSession(items, async (item): Promise<TransferOutcome> => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise<void>((r) => setImmediate(r));
+      active--;
+      return item.id === "c" ? { ok: false, error: "HTTP 503" } : { ok: true, bytes: 10 };
+    }, { concurrency: 2 });
+    const seen: string[] = [];
+    session.subscribe(() => seen.push(session.items().map((i) => i.status[0]).join("")));
+    await session.start();
+    expect(peak).toBe(2);
+    expect(session.items().map((i) => i.status)).toEqual(["done", "done", "failed", "done"]);
+    expect(session.items()[2]!.error).toBe("HTTP 503");
+    expect(seen.at(-1)).toBe("ddfd");
+    expect(summariseTransfers(session.items())).toEqual({ done: 3, failed: 1, pending: 0, active: 0, total: 4, bytesDone: 30 });
+  });
+
+  it("retries only the failed items", async () => {
+    const calls: string[] = [];
+    let fail = true;
+    const session = createTransferSession(items, async (item): Promise<TransferOutcome> => {
+      calls.push(item.id);
+      return item.id === "b" && fail ? { ok: false, error: "network" } : { ok: true, bytes: 10 };
+    });
+    await session.start();
+    fail = false;
+    await session.retryFailed();
+    expect(calls.sort()).toEqual(["a", "b", "b", "c", "d"]);
+    expect(session.items().every((i) => i.status === "done")).toBe(true);
+    expect(session.items()[1]!.attempts).toBe(2);
+  });
+
+  it("turns a thrown error into a failure with the URL query redacted", async () => {
+    const session = createTransferSession(items.slice(0, 1), async () => {
+      throw new Error("boom at https://h.example/x?X-Amz-Signature=secret");
+    });
+    await session.start();
+    expect(session.items()[0]).toMatchObject({ status: "failed", error: "boom at https://h.example/x" });
+  });
+
+  it("cancel aborts the running item and marks the rest failed as cancelled", async () => {
+    const session = createTransferSession(items, (_item, { signal }) =>
+      new Promise<TransferOutcome>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("x", "AbortError")));
+      }), { concurrency: 1 });
+    const done = session.start();
+    session.cancel();
+    await done;
+    expect(session.items().map((i) => [i.status, i.error])).toEqual(items.map(() => ["failed", "Cancelled"]));
   });
 });

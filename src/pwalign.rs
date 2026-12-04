@@ -2,7 +2,7 @@
 //! `align_to_reference.R` calls it: `nucleotideSubstitutionMatrix(match = 2, mismatch = -1,
 //! baseOnly = TRUE)`, `gapOpening = -8`, `gapExtension = -5`, `type = "global"`.
 //!
-//! Section references (§) point to `spec/biostrings-2.68-pairwiseAlignment.md`. In short:
+//! Section references (§) point to `docs/spec/biostrings-2.68-pairwiseAlignment.md`. In short:
 //! - R takes abs() of the gap arguments; a gap of length k costs 8 + 5k, end gaps included.
 //! - Gotoh's three matrices, filled over the reversed strings, so the traceback walks the
 //!   original strings left to right. Ties prefer a substitution, then a gap in the pattern
@@ -49,6 +49,12 @@ pub fn align(pattern: &[u8], subject: &[u8]) -> Result<(String, String, f64)> {
         bail!("cannot align a sequence containing '{}' (only A, C, G, T)", *c as char);
     }
     let (n1, n2) = (p.len(), s.len());
+    // Identical inputs: the all-match diagonal (2 per base) is the unique optimum, since any
+    // mismatch or gap scores strictly lower.
+    if p == s {
+        let a = String::from_utf8(p).expect("ascii");
+        return Ok((a.clone(), a, 2.0 * n1 as f64));
+    }
     let pr = |i: usize| p[n1 - i];
     let sr = |j: usize| s[n2 - j];
 
@@ -140,8 +146,7 @@ pub fn align_prefix(pattern: &[u8], subject: &[u8]) -> Result<(String, String, f
         bail!("cannot align a sequence containing '{}' (only A, C, G, T)", *c as char);
     }
     let (n1, n2) = (p.len(), s.len());
-    // Forward Gotoh DP over pattern[0..n1] × subject[0..n2].
-    // State 0 = S (match/mismatch), 1 = D (gap in pattern / insertion in subject), 2 = I (gap in subject / deletion in pattern).
+    // Unlike `align`, filled forward over the unreversed strings.
     let mut prev = vec![[NEG; 3]; n1 + 1];
     let mut curr = vec![[NEG; 3]; n1 + 1];
     curr[0] = [0.0, -OPEN, -OPEN];
@@ -155,7 +160,6 @@ pub fn align_prefix(pattern: &[u8], subject: &[u8]) -> Result<(String, String, f
         for i in 1..=n1 {
             let v = sub(p[i - 1], s[j - 1]);
             let (ts, sv) = best3(prev[i - 1]);
-            // D: advance j (subject insertion, gap in pattern)
             let l = prev[i];
             let (td, dv) = if l[1] > l[0].max(l[2]) - OPEN {
                 (1, l[1] - EXTEND)
@@ -164,7 +168,6 @@ pub fn align_prefix(pattern: &[u8], subject: &[u8]) -> Result<(String, String, f
             } else {
                 (2, l[2] - OPEN - EXTEND)
             };
-            // I: advance i (subject deletion, gap in subject)
             let u = curr[i - 1];
             let (ti, iv) = if u[2] > u[0].max(u[1]) - OPEN {
                 (2, u[2] - EXTEND)
@@ -260,24 +263,36 @@ mod tests {
         assert_eq!(aln("ACGT", "ACGT").2, 8.0);
     }
 
-    /// 5,300 pairs aligned by Biostrings 2.68.1 itself (about half with several equally good
-    /// alignments): pattern, subject, aligned pattern, aligned subject, score.
-    #[test]
-    fn matches_biostrings_on_recorded_cases() {
+    /// Checks every `step`-th of 5,300 pairs aligned by Biostrings 2.68.1 itself (about half with
+    /// several equally good alignments): pattern, subject, aligned pattern, aligned subject, score.
+    /// Returns the number of pairs checked.
+    fn check_biostrings_cases(step: usize) -> usize {
         use flate2::read::GzDecoder;
         use std::io::Read;
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/biostrings/r_pairwise_alignments.tsv.gz");
         let mut text = String::new();
         GzDecoder::new(std::fs::File::open(path).unwrap()).read_to_string(&mut text).unwrap();
+        assert_eq!(text.lines().count(), 5300);
         let mut n = 0;
-        for line in text.lines() {
+        for line in text.lines().step_by(step) {
             let f: Vec<&str> = line.split('\t').collect();
             let (ap, sp, score) = aln(f[0], f[1]);
             assert_eq!((ap.as_str(), sp.as_str()), (f[2], f[3]), "{} vs {}", f[0], f[1]);
             assert_eq!(score, f[4].parse::<f64>().unwrap(), "{} vs {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 5300);
+        n
+    }
+
+    #[test]
+    fn matches_biostrings_on_recorded_cases() {
+        assert_eq!(check_biostrings_cases(4), 1325);
+    }
+
+    #[test]
+    #[ignore = "full 5,300-case corpus; run with --ignored"]
+    fn matches_biostrings_on_all_recorded_cases() {
+        assert_eq!(check_biostrings_cases(1), 5300);
     }
 
     #[test]

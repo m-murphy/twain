@@ -1,10 +1,10 @@
 /**
- * Delivery manifest parser. Pure and UI-free. Turns an uploaded or pasted manifest into pairs of
+ * Delivery manifest parser. Turns an uploaded or pasted manifest into pairs of
  * presigned links, sample metadata rows and row-level problems:
  *
  * - TSV / CSV with a header naming the sample and R1/R2 URL columns (common aliases accepted);
- *   extra columns (`well`, `plate`, `role`, `density`, …) become sample metadata via the
- *   sample-sheet rows core.
+ *   extra columns (`well`, `plate`, `role`, `density`, …) become sample metadata via
+ *   `parseSampleSheetRows`.
  * - JSON: an array of `{ sample, r1, r2, … }` objects, or `{ sample_sheet, samples: [...] }`.
  * - Anything else is read as a plain URL list and paired by file name (see `parseUrlList`).
  *
@@ -66,10 +66,6 @@ export interface DeliveryManifest {
   unpaired: string[];
 }
 
-// ---------------------------------------------------------------------------------------------
-// Column vocabulary
-// ---------------------------------------------------------------------------------------------
-
 const normKey = (k: string) =>
   k
     .trim()
@@ -124,10 +120,6 @@ function columnRole(header: string): ColumnRole {
 
 const SHEET_DIRECTIVE = /^\s*(?:#|\/\/)\s*([A-Za-z_ -]+?)\s*[:=]\s*(\S+)\s*$/;
 const COMMENT = /^\s*(#|\/\/)/;
-
-// ---------------------------------------------------------------------------------------------
-// Shared row builder (TSV, CSV and JSON)
-// ---------------------------------------------------------------------------------------------
 
 interface RawRow {
   row: number;
@@ -265,10 +257,6 @@ function readSheet(row: number, raw: string, problems: ManifestProblem[]): Manif
   return { url, displayUrl: info.displayUrl, fileName: info.fileName || "sample sheet", row };
 }
 
-// ---------------------------------------------------------------------------------------------
-// TSV / CSV
-// ---------------------------------------------------------------------------------------------
-
 interface Line {
   row: number;
   text: string;
@@ -322,10 +310,6 @@ function parseTable(lines: Line[], sheetLine: Line | undefined): DeliveryManifes
     unpaired: [],
   };
 }
-
-// ---------------------------------------------------------------------------------------------
-// JSON
-// ---------------------------------------------------------------------------------------------
 
 function cellText(v: unknown): string | null {
   if (v === null || v === undefined) return "";
@@ -414,10 +398,6 @@ function parseJson(text: string): DeliveryManifest {
   };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------------------------
-
 function parseUrlListManifest(text: string, sheetLine: Line | undefined): DeliveryManifest {
   const problems: ManifestProblem[] = [];
   const sampleSheet = sheetLine ? readSheet(sheetLine.row, sheetLine.text, problems) : undefined;
@@ -485,10 +465,6 @@ export function pastedLinkUrls(text: string): string[] {
   if (manifest.urlList) return manifest.urlList.links.map((l) => l.url);
   return manifest.pairs.flatMap((p) => [p.r1.url, p.r2.url]);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Template
-// ---------------------------------------------------------------------------------------------
 
 export const DELIVERY_MANIFEST_TEMPLATE_NAME = "twain_delivery_manifest.tsv";
 

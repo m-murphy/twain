@@ -25,7 +25,7 @@ const tab: FastqSourceTab = {
   label: "Google Drive",
   icon: HardDrive,
   order: 40,
-  // Pure env config: evaluated once at load. Offline is handled inside the component.
+  // Build-time env config only; offline state is handled inside the component.
   available: isGoogleConfigured,
   component: GoogleDriveSourceTab,
 };

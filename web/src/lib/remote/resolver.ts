@@ -40,8 +40,8 @@ export interface RemoteFetchResolver<K extends RemoteFastqKind = RemoteFastqKind
   /** Builds a fetch plan. Throws `CredentialError` when credentials can't produce one. */
   resolve(descriptor: RemoteFastqOf<K>, ctx: ResolveContext): Promise<FetchPlan>;
   /**
-   * Optional pre-dispatch credential refresh hook, called before every probe/demux dispatch with
-   * the descriptors about to be fetched. Throw `CredentialError` with `needs-user-gesture` to pause
+   * Optional pre-dispatch credential refresh hook, called with the descriptors about to be fetched
+   * before every dispatch (`probe` or `download`) and before every mid-run re-plan. Throw `CredentialError` with `needs-user-gesture` to pause
    * the run until the user re-authorises.
    */
   refreshBeforeDispatch?(descriptors: RemoteFastqOf<K>[], ctx: { signal?: AbortSignal }): Promise<void>;

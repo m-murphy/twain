@@ -1,8 +1,6 @@
 /**
- * Google Drive remote fetch resolver (main thread). Turns a secret-free `gdrive` descriptor into an
- * `alt=media` fetch plan stamped with a Google session token. Downloads first read Drive's metadata
- * so the worker can verify size and `md5Checksum`. The token stays in the plan's headers only: never
- * in descriptors, input sources or provenance.
+ * Google Drive remote fetch resolver. Tokens live only in the returned fetch plan headers,
+ * never in descriptors, input sources, or provenance.
  */
 import type { GDriveRemoteFastq } from "../../../types";
 import { GoogleApiError, toCredentialError } from "../../google/errors";
@@ -14,11 +12,9 @@ import type { FetchPlan } from "../fetchPlan";
 import { registerReconnect, type ReconnectProvider } from "../reconnect";
 import { defineResolver, type RemoteFetchResolver } from "../resolver";
 
-/** Every dispatch gets a token good for at least this long (a 256 KiB probe or one FASTQ download). */
 export const GDRIVE_MIN_TOKEN_VALIDITY_SECONDS = 600;
 
 export interface GDriveResolverDeps {
-  /** `invalidateAccessToken` drops a token Drive refused (401), so a reconnect replaces it. */
   session: Pick<GoogleSession, "getAccessToken"> & Partial<Pick<GoogleSession, "invalidateAccessToken">>;
   fetch?: typeof fetch;
   retry?: GoogleRestDeps["retry"];
@@ -26,7 +22,6 @@ export interface GDriveResolverDeps {
 
 const DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/";
 
-/** Maps a metadata failure to the seam's errors: credentials pause or fail the sample, HTTP errors name the file. */
 function toResolveError(err: unknown, d: GDriveRemoteFastq, url: string): unknown {
   if (!(err instanceof GoogleApiError)) return err;
   const named = new GoogleApiError({ kind: err.kind, status: err.status, message: `${d.name}: ${err.message}` });
@@ -53,7 +48,6 @@ export function createGDriveResolver(deps: GDriveResolverDeps): RemoteFetchResol
     kind: "gdrive",
 
     async refreshBeforeDispatch() {
-      // One token covers every Drive file; this throws `needs-user-gesture` when a click is needed.
       await getToken();
     },
 
@@ -98,7 +92,6 @@ export function createGDriveResolver(deps: GDriveResolverDeps): RemoteFetchResol
   });
 }
 
-/** The paused-run "Reconnect Google" action: an interactive sign-in that refreshes the session token. */
 export function createGDriveReconnect(session: Pick<GoogleSession, "connect" | "prepare">): ReconnectProvider {
   return {
     label: "Google",

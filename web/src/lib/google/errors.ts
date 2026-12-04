@@ -1,15 +1,7 @@
-/**
- * Typed Google errors: Identity Services failures, connect failures shown to the user, and REST
- * failures. Messages never include tokens or query strings.
- */
+/** Typed Google errors (GIS, connect, REST). Messages never include tokens or query strings. */
 import { CredentialError, scrubUrls } from "../remote/fetchPlan";
 
-/**
- * Identity Services failure types: the `error_callback` types (`popup_failed_to_open`,
- * `popup_closed`, `unknown`), OAuth `error` codes from the token callback (`access_denied`,
- * `interaction_required`, …), plus `timeout` from the session's own silent-request timer and
- * `unavailable` when the script can't load.
- */
+/** GIS `error_callback` types, OAuth token callback error codes, plus local `timeout`/`unavailable`. */
 export type IdentityErrorType =
   | "popup_failed_to_open"
   | "popup_closed"
@@ -29,7 +21,6 @@ export class IdentityGatewayError extends Error {
   }
 }
 
-/** Why an interactive `connect()` failed, in user terms. */
 export type GoogleConnectFailure = "popup-blocked" | "cancelled" | "denied" | "unavailable" | "failed";
 
 const CONNECT_MESSAGES: Record<GoogleConnectFailure, string> = {
@@ -50,7 +41,6 @@ export class GoogleConnectError extends Error {
   }
 }
 
-/** Maps an Identity Services failure during an interactive connect to a user-facing error. */
 export function toConnectError(err: unknown): GoogleConnectError {
   if (err instanceof GoogleConnectError) return err;
   if (err instanceof IdentityGatewayError) {
@@ -76,7 +66,6 @@ export function toConnectError(err: unknown): GoogleConnectError {
   return new GoogleConnectError("failed");
 }
 
-/** The user-facing message for any error a Google UI action can throw. */
 export function describeGoogleError(err: unknown): string {
   if (err instanceof GoogleConnectError || err instanceof GoogleApiError) return err.message;
   if (err instanceof IdentityGatewayError) return toConnectError(err).message;
@@ -84,14 +73,13 @@ export function describeGoogleError(err: unknown): string {
   return err instanceof Error ? scrubUrls(err.message) : "Something went wrong talking to Google.";
 }
 
-/** A silent token request failed: the next Google call needs a click. Pauses runs rather than failing them. */
+/** Pauses runs on silent token failure instead of failing them. */
 export function needsGestureError(message = "Google needs you to reconnect."): CredentialError {
   return new CredentialError("gdrive", "needs-user-gesture", message);
 }
 
 export type GoogleApiErrorKind = "unauthorized" | "forbidden" | "not_found" | "rate_limited" | "server" | "network";
 
-/** A failed Google REST call. `what` names the operation ("read the spreadsheet") for the message. */
 export class GoogleApiError extends Error {
   readonly kind: GoogleApiErrorKind;
   readonly status: number | null;
@@ -121,10 +109,7 @@ const KIND_MESSAGES: Record<GoogleApiErrorKind, string> = {
   network: "Couldn't reach Google. Check your connection.",
 };
 
-/**
- * Maps an HTTP status to a typed error. `what` is a short verb phrase, e.g. "read the spreadsheet".
- * `kind` overrides the status's usual kind (a 403 whose body says it's a rate limit).
- */
+/** `kind` overrides the status mapping (e.g. a 403 whose body reports rate limiting). */
 export function mapGoogleHttpError(status: number, what: string, kind: GoogleApiErrorKind = googleApiErrorKind(status)): GoogleApiError {
   return new GoogleApiError({ kind, status, message: `Couldn't ${what} (HTTP ${status}). ${KIND_MESSAGES[kind]}` });
 }
@@ -134,10 +119,8 @@ export function googleNetworkError(what: string): GoogleApiError {
 }
 
 /**
- * For callers that sit behind the remote-FASTQ seam: 401 (token expired or revoked) becomes
- * `needs-user-gesture`, which pauses the run until Google is reconnected; 403 becomes `rejected`
- * (under `drive.file` that is one file twain wasn't given, which a reconnect can't fix), failing
- * only that sample. Anything else is returned unchanged.
+ * 401 becomes `needs-user-gesture` (pauses the run until reconnected); 403 becomes `rejected`
+ * (under `drive.file`, an unpicked file that reconnecting won't fix, failing only that sample).
  */
 export function toCredentialError(err: GoogleApiError): CredentialError | GoogleApiError {
   if (err.kind === "unauthorized") {

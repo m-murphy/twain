@@ -1,8 +1,8 @@
 /**
  * Export run outputs to an S3-compatible bucket prefix: default prefix from the run's input sources,
  * prefix validation, a list-based overwrite check, and the destination itself (presigned PUT per
- * file through the shared transfer session). UI-free; the plug-in file
- * (`export/destinations/s3.ts`) wires in the dialogs, and tests inject a headless UI and `fetch`.
+ * file through the shared transfer session). The plug-in file (`export/destinations/s3.ts`) wires
+ * in the dialogs, and tests inject a headless UI and `fetch`.
  *
  * Keys stay in the credential session. Presigned PUT URLs are made per attempt and never leave the
  * transfer runner; receipts, notices and errors carry `s3://bucket/key` only.
@@ -25,7 +25,8 @@ import { formatBytes } from "../format";
 import { containsSecret, isUrlWithQuery } from "../secrets";
 import type { RunRecord } from "../../types";
 import { S3Error, type S3Client } from "./client";
-import { s3CredentialSession, type NeedsReconnectReason, type S3CredentialSession } from "./credentialSession";
+import { s3CredentialSession, type S3CredentialSession } from "./credentialSession";
+import { credentialFailureReason } from "./errors";
 
 /** The bucket a destination writes to, as `describeConnection` reports its host. */
 export interface S3ExportTarget {
@@ -109,8 +110,6 @@ export function normalizeExportPrefix(input: string, bucket: string): PrefixResu
   return { ok: true, prefix: `${segments.join("/")}/` };
 }
 
-// ---- destination ----
-
 /** What the chooser hands the destination. Secret-free. */
 export interface S3ExportChoice {
   connectionId: string;
@@ -166,13 +165,6 @@ export async function findExistingKeys(client: S3Client, prefix: string, keys: r
 
 const RECONNECT_HINT = "Reconnect the bucket under New run → Cloud storage → S3-compatible bucket, then export again.";
 
-function reconnectReason(err: unknown): NeedsReconnectReason | null {
-  if (!(err instanceof S3Error)) return null;
-  if (err.diagnosis.kind === "expired") return "expired";
-  if (err.diagnosis.code === "InvalidAccessKeyId" || err.diagnosis.code === "SignatureDoesNotMatch") return "rejected";
-  return null;
-}
-
 export function createS3ExportDestination(deps: S3ExportDestinationDeps): ExportDestinationPlugin<S3ExportChoice> {
   const session = deps.session ?? s3CredentialSession;
   const now = deps.now ?? Date.now;
@@ -218,7 +210,7 @@ export function createS3ExportDestination(deps: S3ExportDestinationDeps): Export
         }
       } catch (err) {
         if (ctx.signal.aborted) throw err;
-        const reason = reconnectReason(err);
+        const reason = credentialFailureReason(err);
         if (reason) {
           session.markNeedsReconnect(choice.connectionId, reason);
           throw new Error(`${err instanceof Error ? err.message : "The keys were rejected."} ${RECONNECT_HINT}`);

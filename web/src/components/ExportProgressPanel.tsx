@@ -11,7 +11,7 @@ import {
   type ExportFileProgress,
   type ExportProgress,
   type RunExportRequest,
-} from "../lib/export/destinationRegistry";
+} from "../lib/export/runExportDestination";
 import { formatBytes } from "../lib/format";
 import type { ExportReceipt } from "../types";
 
@@ -123,13 +123,10 @@ export function useDestinationExport({ request, onReceipt }: DestinationExportOp
 }
 
 export interface ExportProgressPanelProps {
-  /** Destination label, e.g. "Save to Google Drive…". */
   label: string;
-  /** Set while the export runs. */
   progress: ExportProgress | null;
   running: boolean;
   onCancel(): void;
-  /** Set after an export finishes with a link to open. */
   result: ExportReceipt | null;
   onDismiss(): void;
 }

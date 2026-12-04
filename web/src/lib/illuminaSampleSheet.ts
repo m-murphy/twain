@@ -3,7 +3,6 @@ import { detectRoleFromName } from "./fastqMatch";
 import { normalizeWell, parseRole, type SampleSheetRow } from "./sampleSheet";
 import { newLayerId, type SampleSheetLayer } from "./sampleSheetMerge";
 
-/** One Illumina sample after lane rows are collapsed. */
 export interface IlluminaSampleRow {
   sampleId: string;
   sampleName?: string;
@@ -11,18 +10,14 @@ export interface IlluminaSampleRow {
   plate?: string;
   project?: string;
   description?: string;
-  /** i7 sequence, uppercased. */
   i7?: string;
-  /** i5 sequence, uppercased, as written (never reverse-complemented). Absent when single-indexed. */
+  /** i5 sequence, uppercased, as written (never reverse-complemented). */
   i5?: string;
   i7Id?: string;
   i5Id?: string;
-  /** Control hint from a role-like column or the ID/name/description; absent when nothing hints at a control. */
   role?: SampleRole;
   strain?: string;
-  /** `[Cloud_Data]` `LibraryName` (v2). */
   libraryName?: string;
-  /** Lanes the sample was listed on (empty when the sheet has no `Lane` column). */
   lanes: string[];
 }
 
@@ -35,14 +30,11 @@ export interface IlluminaReads {
 
 export interface IlluminaSampleSheet {
   version: "v1" | "v2";
-  /** `[Header]` key/values as written. */
   header: Record<string, string>;
-  /** Run name from the header (`RunName` in v2, `Experiment Name` in v1). */
   runName?: string;
   reads: IlluminaReads;
   /** Samples in sheet order (first appearance), one per `Sample_ID`. */
   rows: IlluminaSampleRow[];
-  /** Other sections kept raw (cells per line), keyed by section name, e.g. `Cloud_Data`, `Settings`. */
   otherSections: Record<string, string[][]>;
   warnings: string[];
 }

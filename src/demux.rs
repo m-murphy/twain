@@ -1,7 +1,7 @@
 //! `twain demux`: native paired-read preprocessing, dereplication and (with `--level1-dir`) fused
 //! Pass 1 straight to Level-1 Parquet (`pass1=5`).
 //!
-//! Each read pair goes through `preprocess_pair` (§C2), in order:
+//! Each read pair goes through `preprocess_pair`, in order:
 //! 1. joint primer-pair match: the forward primer at R1's 5′ end and the reverse primer at R2's
 //!    5′ end, with up to `--primer-errors` mismatches each (`primers::PairMatcher`);
 //! 2. read-through trim & primer-dimer screen: each mate is scanned for the opposite primer's
@@ -94,7 +94,7 @@ impl PreprocessParams {
     }
 }
 
-/// Exact per-sample read-pair loss funnel through demux (§C2). Identities:
+/// Exact per-sample read-pair loss funnel through demux. Identities:
 /// - `input_pairs == dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers
 ///   + dropped_ambiguous_primer + dropped_primer_dimer + demuxed_pairs`
 /// - `demuxed_pairs == dropped_short + dropped_phix + filtered_pairs`
@@ -122,7 +122,7 @@ pub struct DemuxStats {
 }
 
 impl DemuxStats {
-    /// Both §C2 identities and `trimmed_readthrough <= demuxed_pairs`.
+    /// Both funnel identities and `trimmed_readthrough <= demuxed_pairs`.
     pub fn is_consistent(&self) -> bool {
         self.input_pairs
             == self.dropped_no_fwd_primer
@@ -207,7 +207,7 @@ struct DemuxContext {
     fwd_probe: Vec<Vec<u8>>,
     /// `Some` iff `rm_phix`.
     phix: Option<PhixIndex>,
-    /// Per target: `panel.expected_insert_len(t)` (§C5).
+    /// Per target: `panel.expected_insert_len(t)`.
     ref_lens: Vec<Option<usize>>,
 }
 
@@ -415,7 +415,7 @@ fn n_trimmed(v: View, r: &Record) -> View {
     v.sub(trim_n(v.seq(r)))
 }
 
-/// Where one read pair ends up (§C2).
+/// Where one read pair ends up.
 #[derive(Debug)]
 enum PairFate {
     NoFwd,
@@ -476,7 +476,8 @@ fn is_unpaired_primer_dimer(
     false
 }
 
-/// §C2 steps 2–7 for one pair. Returns the fate and whether read-through trimming fired.
+/// Steps 1–4 of the module docs for one pair. Returns the fate and whether read-through trimming
+/// fired.
 fn preprocess_pair(
     ctx: &DemuxContext,
     p: &PreprocessParams,
@@ -1159,7 +1160,6 @@ mod tests {
         assert_eq!(jobs[0].sample, "CUSTOM_S0");
         assert_eq!(jobs[1].sample, "S2");
 
-        // Duplicate sample names must error cleanly
         let dup = dir.join("dup.tsv");
         fs::write(
             &dup,
@@ -1168,12 +1168,10 @@ mod tests {
         .unwrap();
         assert!(load_manifest(&dup).is_err());
 
-        // Missing FASTQ files must fail fast
         let missing = dir.join("missing.tsv");
         fs::write(&missing, format!("{}\t{}\n", dir.join("nope_R1.fq.gz").display(), s1_r2.display())).unwrap();
         assert!(load_manifest(&missing).is_err());
 
-        // Path-traversal / separator sample IDs must be rejected
         let bad_id = dir.join("bad_id.tsv");
         fs::write(&bad_id, format!("{}\t{}\t../escape\n", s1_r1.display(), s1_r2.display())).unwrap();
         assert!(load_manifest(&bad_id).is_err());
@@ -1335,7 +1333,7 @@ mod tests {
 
     #[test]
     fn primer_dimer_classification() {
-        // Construct targets where:
+        // Targets:
         // - A = (F1, R1, 150 bp): F1 and R1 share a 5 bp 3′ complementary overlap
         // - B = (F2, R2, 150 bp): F2 also shares a 5 bp 3′ complementary overlap with R1
         // - C = (F3, R3, 35 bp): genuine short-insert target (< default min_len 50, like AMPLseq)

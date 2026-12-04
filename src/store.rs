@@ -76,8 +76,7 @@ fn push_u32(buf: &mut Vec<u8>, v: u32) {
 }
 
 /// Encodes one amplicon's block into the reused `scratch` buffer and compresses it in a single
-/// `write_all` directly to `bin_out`, keeping `.derep.bin` byte-for-byte identical to the
-/// original one-shot zlib path while eliminating the full-sample `bin` buffer in RAM.
+/// `write_all` to `bin_out`.
 fn write_compressed_block<W: io::Write>(
     fwd: &Derep,
     rev: &Derep,
@@ -344,8 +343,8 @@ where
     Ok(())
 }
 
-/// Streams each owned amplicon's compressed block directly to `<sample>.derep.bin` and drops it
-/// immediately before moving to the next amplicon, avoiding any full-sample `.bin` buffer in RAM.
+/// Streams each owned amplicon's compressed block to `<sample>.derep.bin`, dropping the amplicon
+/// before moving to the next.
 pub fn write_iter<I>(dir: &Path, sample: &str, amplicons: I) -> Result<()>
 where
     I: IntoIterator<Item = OwnedAmpliconReads>,

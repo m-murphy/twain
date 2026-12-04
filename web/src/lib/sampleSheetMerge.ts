@@ -1,12 +1,7 @@
 import type { JsonValue, SampleMeta, SampleRole, SampleSheetSourceRef } from "../types";
-import type { SampleSheetRow } from "./sampleSheet";
+import { isWellBeyond96, type SampleSheetRow } from "./sampleSheet";
 
-/** Plate name given to wells whose sheets name no plate. */
 export const DEFAULT_PLATE = "Plate 1";
-
-// ---------------------------------------------------------------------------------------------
-// Layer model and precedence table
-// ---------------------------------------------------------------------------------------------
 
 /** Fields a layer can supply, in display order. `sheetSampleId` follows the placement group. */
 export const PLACEMENT_FIELDS = ["well", "plate", "role", "strain", "density"] as const;
@@ -23,9 +18,8 @@ export type PrecedenceTable = Readonly<Record<string, PrecedenceRow>>;
 const MANUAL_TIER: PrecedenceRow = { placement: 0, index: 1 };
 
 /**
- * Every layer kind the shared foundation and its four features use. The manual tier wins
- * well/plate/role/strain/density; BaseSpace wins the index fields; ENA sits below both.
- * Adding a layer kind means adding one row here.
+ * Precedence for the six built-in layer kinds. The manual tier wins well/plate/role/strain/density;
+ * BaseSpace wins the index fields; ENA sits below both. Adding a layer kind means adding one row here.
  */
 export const SAMPLE_SHEET_PRECEDENCE = {
   "manual-upload": MANUAL_TIER,
@@ -58,10 +52,6 @@ export interface SampleSheetLayer {
   /** Dropped when staged FASTQs change (the layer describes a specific staging). */
   tiedToStaging?: boolean;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Shared fuzzy sample-ID resolver
-// ---------------------------------------------------------------------------------------------
 
 const stripSuffixes = (id: string) =>
   id
@@ -114,10 +104,6 @@ export function resolveSheetSampleId(
   return [];
 }
 
-// ---------------------------------------------------------------------------------------------
-// Merge
-// ---------------------------------------------------------------------------------------------
-
 type FieldValue = string | number;
 
 export interface SampleSheetConflict {
@@ -128,32 +114,27 @@ export interface SampleSheetConflict {
   winner: { layerId: string; value: FieldValue };
 }
 
-/** Two or more layers disagree on one study-metadata attribute of one sample. */
 export interface SampleSheetAttributeConflict {
   sample: string;
   key: string;
-  /** Every distinct layer value, winner first. */
   values: Array<{ layerId: string; value: string }>;
   winner: { layerId: string; value: string };
 }
 
 export interface SampleSheetMergeResult {
   metaBySample: Record<string, SampleMeta>;
-  /** Per sample, per field: the ID of the layer that supplied the merged value. */
   provenance: Record<string, Partial<Record<SampleSheetField, string>>>;
   conflicts: SampleSheetConflict[];
-  /** Per sample, per attribute key: the ID of the layer that supplied the merged value (samples with attributes only). */
   attributeProvenance: Record<string, Record<string, string>>;
   /** Attribute disagreements, resolved by placement precedence like well/plate/role. */
   attributeConflicts: SampleSheetAttributeConflict[];
-  /** Per layer: sheet sample IDs that matched no staged sample (only layers with any). */
   unmatchedRows: Record<string, string[]>;
   /** Staged samples no layer row describes (excluding `Undetermined*`). */
   unmatchedSamples: string[];
   matchCounts: Record<string, { matched: number; total: number }>;
   /** Layers where fewer than half the rows matched. */
   lowMatch: Array<{ layerId: string; matched: number; total: number }>;
-  /** Per layer, per row (sheet order): the staged samples the row resolved to (`[]` when unmatched). */
+  /** Per layer, per row (sheet order): staged samples the row resolved to (`[]` when unmatched). */
   rowTargets: Record<string, string[][]>;
   summary: { hasWells: boolean; hasDensities: boolean; hasIndexes: boolean; plates: string[] };
 }
@@ -410,7 +391,26 @@ export function sliceSampleSheetForSamples(
   return { sampleMeta, sampleSheetSources: layersToSourceRefs(layers, merge, set) };
 }
 
-/** A fresh, unique layer ID. */
 export function newLayerId(): string {
   return `layer_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 384 when any merged well lies past row H or column 12, else 96. */
+function plateFormat(merge: SampleSheetMergeResult): 96 | 384 {
+  return Object.values(merge.metaBySample).some((m) => m.well && isWellBeyond96(m.well)) ? 384 : 96;
+}
+
+/** One-line summary: "96-well layout ready · indexes loaded · densities loaded". */
+export function sampleSheetSummaryLine(merge: SampleSheetMergeResult): string {
+  const parts: string[] = [];
+  if (merge.summary.hasWells) {
+    parts.push(
+      merge.summary.plates.length > 1
+        ? `${merge.summary.plates.length} plates laid out`
+        : `${plateFormat(merge)}-well layout ready`
+    );
+  }
+  if (merge.summary.hasIndexes) parts.push("indexes loaded");
+  if (merge.summary.hasDensities) parts.push("densities loaded");
+  return parts.join(" · ");
 }

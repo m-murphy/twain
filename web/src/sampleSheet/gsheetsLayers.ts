@@ -1,33 +1,24 @@
-/**
- * Google Sheets tabs → sample-sheet layers. One layer per tab, built by the shared rows core from
- * the tab's displayed values. Lives outside `producers/` so it has no default export to discover.
- */
+/** Google Sheets tabs → sample-sheet layers (kept outside `producers/` so it has no default export to discover). */
 import { batchGetValues, getSpreadsheet, sheetRangeForTab, type GoogleRestDeps, type SheetTab, type SpreadsheetMeta } from "../lib/google/rest/sheets";
 import { describeSheetLayout, parseSampleSheetRows, type SheetLayout } from "../lib/sampleSheet";
 import { newLayerId, type SampleSheetLayer } from "../lib/sampleSheetMerge";
 import type { JsonValue } from "../types";
 
-/** A source tab: Sheets id, title at import, and the layout recorded then. */
 export interface SheetTabRef {
   sheetId: number;
   title: string;
   layout: SheetLayout["layout"];
 }
 
-/** One tab as recorded in a layer's `sourceRef`: a `SheetTabRef` plus where its header and sample column were. */
 export type GsheetsTabRef = SheetTabRef & SheetLayout;
 
-/** What `readGsheetsSourceRef` recovers from a layer's `sourceRef`. */
 export interface GsheetsSourceSummary {
   spreadsheetId: string;
   spreadsheetTitle: string;
   tabs: SheetTabRef[];
 }
 
-/**
- * The first of `tabs` that's gone from `spreadsheet` (matched by sheet id, so renames don't count),
- * with a message naming it; undefined when every tab is still there.
- */
+/** Matches tabs by sheet id so renames don't count as missing. */
 export function findMissingTab(
   tabs: readonly SheetTabRef[],
   spreadsheet: Pick<SpreadsheetMeta, "title" | "sheets">
@@ -42,18 +33,15 @@ export interface GsheetsSourceRef {
   spreadsheetId: string;
   spreadsheetTitle: string;
   tabs: GsheetsTabRef[];
-  /** ISO timestamp of the read. */
   fetchedAt: string;
 }
 
 export interface ImportSheetTabsArgs {
-  /** Metadata from `getSpreadsheet` (the tab chooser already has it). */
   spreadsheet: SpreadsheetMeta;
-  /** Tabs to import, in any order; layers come back in tab order. */
   sheetIds: readonly number[];
   now?: number;
   signal?: AbortSignal;
-  /** Layer ids to reuse, by sheet id (refresh keeps the layer's identity). */
+  /** Reused layer ids by sheet id so refresh preserves layer identity. */
   layerIds?: ReadonlyMap<number, string>;
 }
 
@@ -77,7 +65,6 @@ function sourceRefJson(ref: GsheetsSourceRef): JsonValue {
   };
 }
 
-/** Reads the chosen tabs' displayed values and turns each into one `gsheets` layer, in tab order. */
 export async function importSheetTabs(deps: GoogleRestDeps, args: ImportSheetTabsArgs): Promise<SampleSheetLayer[]> {
   const { spreadsheet } = args;
   const wanted = new Set(args.sheetIds);
@@ -114,7 +101,6 @@ export async function importSheetTabs(deps: GoogleRestDeps, args: ImportSheetTab
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The spreadsheet id, title and tabs (id, title, recorded layout) a layer was imported from, or null. */
 export function readGsheetsSourceRef(value: JsonValue | undefined): GsheetsSourceSummary | null {
   if (!isRecord(value) || typeof value.spreadsheetId !== "string" || !Array.isArray(value.tabs)) return null;
   const tabs: SheetTabRef[] = [];
@@ -130,10 +116,7 @@ export function readGsheetsSourceRef(value: JsonValue | undefined): GsheetsSourc
   return { spreadsheetId: value.spreadsheetId, spreadsheetTitle, tabs };
 }
 
-/**
- * Re-reads the tabs a `gsheets` layer came from (by sheet id, so renamed tabs still resolve) and
- * returns the replacement layers, keeping the layer id.
- */
+/** Re-reads tabs by sheet id (survives renames) and preserves the layer's id. */
 export async function refreshSheetLayer(
   deps: GoogleRestDeps,
   layer: SampleSheetLayer,

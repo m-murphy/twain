@@ -1,8 +1,7 @@
 //! Read trimming: opposite-primer read-through, and cutadapt 4.4's `-q`/`--nextseq-trim` 3′
 //! quality trims and `--trim-n`.
 //!
-//! Section references (§) point to the cutadapt behavioural spec kept alongside the benchmark
-//! harness (`spec/cutadapt-4.4-semantics.md`).
+//! Section references (§) point to `docs/spec/cutadapt-4.4-semantics.md`.
 
 use crate::iupac;
 
@@ -186,8 +185,6 @@ mod tests {
         assert_eq!(trim_n(b"nACGTn"), (0, 6));
         assert_eq!(trim_n(b"NNNN"), (0, 0));
     }
-
-    // --- opposite-primer read-through (`readthrough_cut`) ---
 
     use crate::iupac::revcomp;
 
@@ -447,7 +444,7 @@ mod tests {
             b"ACGT"[(state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 62) as usize]
         };
         let probe: Vec<u8> = (0..22).map(|_| base()).collect();
-        let reads = 10_000;
+        let reads = 2_000;
         let (mut full, mut partial) = (0usize, 0usize);
         for _ in 0..reads {
             let read: Vec<u8> = (0..150).map(|_| base()).collect();

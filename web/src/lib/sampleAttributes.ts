@@ -69,16 +69,11 @@ export function sanitizeSampleAttributes(raw: unknown): Record<string, string> |
   return n > 0 ? out : undefined;
 }
 
-/** A categorical metadata field a cohort can be grouped by. */
 export interface StratifiableField {
-  /** `plate`, `project`, or `attributes.<key>`. */
   id: string;
-  /** Display label: the field or attribute key. */
   label: string;
   source: "builtin" | "attribute";
-  /** Distinct non-empty values, sorted. */
   values: string[];
-  /** Samples with a non-empty value. */
   coverage: number;
 }
 

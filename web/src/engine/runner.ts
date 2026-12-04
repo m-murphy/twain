@@ -456,7 +456,7 @@ export async function compilePriorFromRuns(runs: RunRecord[]): Promise<string> {
 }
 
 /**
- * Demux options for the WASM (§C9). The WASM rejects unknown keys, so send only `chemistry`.
+ * Demux options for the WASM. The WASM rejects unknown keys, so send only `chemistry`.
  * Under a run-level `auto`, a sample's chemistry hint (e.g. from the archive instrument model) is
  * sent as that sample's explicit chemistry; an explicit run-level choice always wins.
  */
@@ -580,7 +580,8 @@ export interface ExecuteNewRunArgs {
   /**
    * Soft stop (Pause). In Pass 1 no new samples are dispatched and in-flight ones finish (and are
    * checkpointed); in Pass 2 the run stops at once, since Pass 2 restarts from calibrate. Either way
-   * the run returns `{ status: "paused" }` without saving a record. Once saving starts it's ignored.
+   * the run returns `{ status: "paused" }` without saving a record. That includes a Pause while
+   * outputs are being saved (`untilStopped`); only once the record itself is written is it ignored.
    */
   stopSignal?: AbortSignal;
   /**
@@ -635,7 +636,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       if (!carriedDone(p.sample) && !carriedFailures.has(p.sample)) carriedFailures.set(p.sample, NOT_PROCESSED_MESSAGE);
     }
   }
-  // Earlier failures aren't retried; they're merged back into `failedSamples` at the end.
+  // Carried failures aren't dispatched; they're merged back into `failedSamples` at the end.
   const candidatePairs = allPairs.filter((p) => !carriedFailures.has(p.sample));
   const pending: MatchedFastqPair[] = [];
   for (const p of candidatePairs) {
@@ -654,7 +655,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
   const pool = new Pool(workerCount);
   const onAbort = () => pool.terminate();
   signal?.addEventListener("abort", onAbort, { once: true });
-  // Samples that can download at once under the per-origin limits (all of them for local runs).
+  // Samples that can download at once under the per-origin limits (`workerCount` for local runs).
   // Pass 2 still uses the whole pool.
   const demuxWorkers = cappedConcurrency(
     pending.map((p) => [knownOriginOf(p.r1), knownOriginOf(p.r2)]),
@@ -912,7 +913,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
     eta.finishDemux(evidenceBytes);
     await saveProgress(checkpoint && (() => checkpoint.setStage("pass2", Math.round(tDemux))));
 
-    // 2. Calibrate-run (two-pass streaming from OPFS)
+    // 2. Calibrate (two-pass streaming from OPFS)
     const calSnap = eta.updatePass2({ phase: "calibrate" });
     telemetry.setSingleWorkerPhase("calibrate", "Error model", 0.35, 0);
     emit(
@@ -953,7 +954,7 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
     }));
     const dbBundleTsv = String(bundleReply.bundleTsv);
 
-    // 3..6 shared Pass-2 + Contam + Annotate + Persist
+    // 3..5 shared Pass 2 + Contam + Annotate; outputs are persisted below.
     const pass2 = await untilStopped(stopSignal, runPass2Stages({
       pool,
       eta,
@@ -1068,9 +1069,7 @@ export interface RecallRunArgs {
   onProgress: (p: ActiveRunProgress) => void;
 }
 
-/**
- * Instant Pass-2 Re-call from cached OPFS `.tpe1` blobs and pinned `calibration.tsv` (zero re-demuxing).
- */
+/** Instant Pass-2 Re-call from cached OPFS `.tpe1` blobs and pinned `calibration.tsv` (zero re-demuxing). */
 export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> {
   const { run, panel, prior, options, signal, onProgress } = args;
   if (!run.hasEvidenceCache) {
@@ -1309,7 +1308,7 @@ async function runPass2Stages(args: {
     emit,
   } = args;
 
-  // Prepare WasmCaller once per active worker (reads prior DB straight from OPFS!)
+  // Prepare WasmCaller once per active worker (each reads the prior DB straight from OPFS)
   const activeWorkers = Math.min(pool.workers.length, Math.max(1, sampleNames.length));
   const callerKey = `${runId}:${prior?.contentHash ?? "none"}:${callOptsJson}:${calibrationTsv.length}`;
 
@@ -1395,7 +1394,6 @@ async function runPass2Stages(args: {
     { fileName: "dada2.clusters.txt", text: clustersTsv },
   ];
 
-  // Contamination
   let contamSummary: ContamSummary | null = null;
   let tContam = 0;
   if (options.contamination) {
@@ -1465,9 +1463,9 @@ async function runPass2Stages(args: {
     tAnnot = performance.now() - t0;
   }
 
-  // Provenance JSON (canonical deterministic record shared with native twain).
-  // When `options.annotate` ran, rich canonical annotation (not v1 TRF/homopolymer N-masking)
-  // produced the outputs, so record `richAnnotateJson` and omit v1 `annotate` / `trf_mask`.
+  // Provenance JSON (canonical deterministic record shared with native twain). The web app never
+  // runs v1 TRF/homopolymer N-masking, so v1 `annotate` / `trf_mask` are always omitted; when
+  // `options.annotate` ran, the rich canonical annotation is recorded as `richAnnotateJson`.
   const richAnnotateJson = options.annotate
     ? JSON.stringify({
         markers_tsv: panel.markersTsv ?? null,
@@ -1515,7 +1513,7 @@ async function persistRunOutputs(
   signal: AbortSignal | undefined,
   onFileDone: (done: number, total: number, estRemSec: number | null) => void
 ): Promise<RunOutputIndex[]> {
-  // Schedule largest files first in parallel across workers (using fast sync OPFS handles + streaming gzip)
+  // Largest files first, in parallel across workers (sync OPFS handles + streaming gzip)
   const totalChars = Math.max(1, files.reduce((a, f) => a + f.text.length, 0));
   const activeWorkers = Math.max(1, Math.min(pool.workers.length, files.length));
   const estInitSec = Math.max(1, Math.ceil(totalChars / (15 * 1024 * 1024 * activeWorkers)));
@@ -1841,7 +1839,6 @@ export async function executeReannotateRun(
           filesToSave.push({ fileName: "provenance.json", text: JSON.stringify(rawProv, null, 2) + "\n" });
         }
       } catch {
-        // Keep existing provenance if unparseable
       }
     }
 

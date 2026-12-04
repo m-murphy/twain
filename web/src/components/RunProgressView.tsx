@@ -840,7 +840,7 @@ export function RunProgressView({
         </>
       )}
 
-      {/* Completed Processing view: pure execution telemetry (3 stats + Phase Timings + Yield/Throughput) */}
+      {/* Completed Processing view: execution telemetry (stats, phase timings, yield/throughput) */}
       {completed ? (
         <>
           <div className="kpi-grid kpi-grid-3">

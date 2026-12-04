@@ -1,9 +1,8 @@
 /**
- * Docked `HaplotypeInspector` (`sel=hap:<windowOrProfileId>`): handles both curated physically
+ * Docked `HaplotypeInspector` (`rsel=hap:<windowOrProfileId>`): handles both curated physically
  * phased within-amplicon windows and cross-amplicon multi-locus profiles / OR rollups.
- *
- * Reuses `InspectorShell` from `../ResistanceInspectors`. Never renders fabricated phased strings
- * for `POSSIBLE` cross-amplicon samples — shows per-locus component WSAFs and phasing rationale only.
+ * Never renders fabricated phased strings for `POSSIBLE` cross-amplicon samples — shows per-locus
+ * component WSAFs and phasing rationale only.
  */
 import { useMemo, type ReactNode } from "react";
 import { ExternalLink, Users } from "lucide-react";

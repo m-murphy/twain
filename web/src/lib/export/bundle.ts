@@ -8,7 +8,7 @@ const QC_SUMMARY_HEADER =
 
 /**
  * `qc_summary.tsv` for a QC summary already evaluated under the active QC profile.
- * Records saved before the §C9 demux summary have no Pass-1 counters, so those cells stay blank.
+ * Records saved without Pass-1 demux summaries leave those cells blank.
  */
 export function buildQcSummaryTsv(qc: RunQcSummary, demuxSummaries: DemuxSummary[]): string {
   const pass1 = new Map<string, (string | number)[]>();
@@ -80,22 +80,17 @@ export interface RunExportOptions {
 
 /** Byte source for a run's saved files (OPFS in the app, in-memory in tests). */
 export interface RunBundleReader {
-  /** Decompressed bytes of a saved run output. */
   readOutput(opfsKey: string): Promise<Uint8Array>;
-  /** Cached Pass-1 evidence (`.tpe1`) for one sample. */
   readEvidence(sample: string): Promise<Uint8Array>;
 }
 
 export interface RunExportContext {
-  /** Clock for `exportedAt`. */
   now?: () => Date;
-  /** Build metadata recorded in the manifest. */
   build?: Pick<BuildInfo, "appVersion" | "engineVersion" | "commit">;
 }
 
 export interface RunExportSource {
   run: RunRecord;
-  /** QC summary evaluated under `profile`. */
   qc: RunQcSummary;
   profile: QcProfile;
 }

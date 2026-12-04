@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
 /**
- * Dedicated Web Worker for `twain.eppi.center`.
+ * Dedicated Web Worker for the run pipeline.
  *
- * Key memory & scaling optimizations:
+ * Memory and scaling:
  * 1. Streams `.fastq.gz` directly from `File` via `FileReaderSync` (never loads raw FASTQs into RAM).
  * 2. Writes Pass-1 evidence blobs straight to OPFS (`createSyncAccessHandle`).
  * 3. `prepare_caller` loads `db.tsv` once directly from OPFS (`priors/<contentHash>.tsv.gz`) so a
@@ -107,7 +107,7 @@ export interface DemuxReply {
   id: number;
   ok: true;
   summaryJson: string;
-  /** Bytes of `<sample>.tpe1` as written to OPFS; flushed and renamed into place before this reply. */
+  /** Bytes of `<sample>.tpe1` as written to OPFS; flushed (and renamed into place where `move()` exists) before this reply. */
   evidenceByteLength: number;
   mates: DemuxMateResult[];
   wasmMemoryBytes: number;

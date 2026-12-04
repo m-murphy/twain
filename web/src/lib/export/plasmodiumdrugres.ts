@@ -45,21 +45,13 @@ export type PlasmodiumDrugResFileName = (typeof PLASMODIUMDRUGRES_FILES)[number]
 export interface PlasmodiumDrugResBundleInput {
   run: Pick<RunRecord, "id" | "name" | "panel" | "sampleMeta">;
   panel: Pick<MergedPanelPayload, "ampliconInfo" | "referenceFasta" | "markersTsv">;
-  /** Resolved Resistance calling profile & settings. */
   resistance: ResolvedResistance;
-  /** QC-evaluated sample rows under the active QC profile. */
   qcSamples: readonly CohortSampleInput[];
-  /** Active QC profile display name (recorded in `report.json`). */
   qcProfileName?: string;
-  /** Active sample brush (empty / null = full QC-scoped clinical cohort). */
   brushedSamples?: ReadonlySet<string> | null;
-  /** Active `Group by` metadata field (`plate`, `project`, or `attributes.<key>`), or `null`. */
   groupBy?: string | null;
-  /** Warm query-worker allele projection callback (routes through `QueryWorkerClient`). */
   projectAlleles: (opts: ProjectRunOptions) => Promise<ProjectRunResult>;
-  /** Optional clock override for deterministic `exported_at`. */
   now?: () => Date;
-  /** Optional build metadata override for deterministic provenance. */
   build?: Pick<BuildInfo, "appVersion" | "engineVersion" | "commit">;
 }
 

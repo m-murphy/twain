@@ -1,15 +1,10 @@
-/**
- * The real `IdentityGateway` over Google Identity Services' token model
- * (`google.accounts.oauth2.initTokenClient`). Browser-only and not unit-tested; the request rules
- * live in `tokenRequests.ts` and the session's behaviour is tested against a fake gateway.
- */
+/** Real `IdentityGateway` over GIS `google.accounts.oauth2.initTokenClient` (browser-only). */
 import { GOOGLE_SCOPES, getGoogleConfig } from "./config";
 import { IdentityGatewayError, type IdentityErrorType } from "./errors";
 import { GIS_SCRIPT_URL, loadScriptOnce } from "./scripts";
 import type { IdentityGateway, TokenRequest } from "./session";
 import { createTokenRequestCoordinator, type TokenAttempt } from "./tokenRequests";
 
-/** The subset of the GIS token-model API twain uses. */
 interface GisTokenResponse {
   access_token?: string;
   expires_in?: number | string;
@@ -40,7 +35,6 @@ function gisOAuth2(): GisOAuth2 | null {
   const oauth2: unknown = Reflect.get(accounts, "oauth2");
   if (typeof oauth2 !== "object" || oauth2 === null) return null;
   if (typeof Reflect.get(oauth2, "initTokenClient") !== "function") return null;
-  // Shape checked above: GIS's own object, typed by the interface.
   return oauth2 as GisOAuth2;
 }
 
@@ -60,7 +54,6 @@ export interface GisGatewayDeps {
   getClientId?: () => string | null;
 }
 
-/** Settles `attempt` from a GIS token callback. */
 function settleFromResponse(attempt: TokenAttempt, res: GisTokenResponse): void {
   if (res.error || !res.access_token) {
     attempt.reject(new IdentityGatewayError(errorType(res.error), res.error_description ?? res.error ?? "No token returned"));

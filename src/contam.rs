@@ -208,7 +208,7 @@ pub fn run(names: &[String], evidence: &[Vec<LocusEvidence>], chosen: &[Vec<Vec<
     Report { rate, negatives: neg.len(), flags, best_match, crosstalk_p, plate_match_frac }
 }
 
-/// Output of `StreamingContam::finish`: byte-for-byte identical to `twain call --model --contamination`.
+/// Output of `StreamingContam::finish`.
 pub struct StreamingContamOutput {
     pub rate: f64,
     pub negatives: usize,
@@ -357,7 +357,7 @@ impl StreamingContam {
         self.calls.push(sample_calls);
     }
 
-    /// Pass 2 (zero-allocation): add `reads` to the plate-wide total if `(locus, seq)` is a major
+    /// Pass 2: add `reads` to the plate-wide total if `(locus, seq)` is a major
     /// allele in at least one sample.
     pub fn observe_haplotype_total(&mut self, locus: &str, seq: &[u8], reads: u64) {
         if let Some(by_seq) = self.total.get_mut(locus) {
@@ -381,7 +381,7 @@ impl StreamingContam {
     }
 
     /// Computes contamination flags/scores and streams `calls.tsv`, `flags.tsv`, and
-    /// `contamination.tsv` directly to the provided writers (no giant in-memory Strings).
+    /// `contamination.tsv` directly to the provided writers.
     pub fn finish_to_writers<W1: std::io::Write, W2: std::io::Write, W3: std::io::Write>(
         self,
         calls_w: &mut W1,

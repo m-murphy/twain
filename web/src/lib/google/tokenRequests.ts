@@ -1,17 +1,12 @@
 /**
- * Coordinates Identity Services token requests. Pure (no GIS, no `window`), so the rules are
- * tested in Node; `gisGateway.ts` supplies the real `issue` callback.
- *
- * - A silent (non-interactive) request never disturbs an interactive one in flight: it waits for that
- *   request and shares its outcome.
- * - Any other new request supersedes the one in flight, which rejects with `popup_closed`.
- * - Each issued request gets its own `TokenAttempt`. Its callbacks only settle that attempt, so a
- *   late callback from an abandoned request can't settle a newer one.
+ * Coordinates GIS token requests:
+ * - Silent requests join an interactive request in flight instead of cancelling it.
+ * - Any other new request supersedes the one in flight (rejecting it with `popup_closed`).
+ * - Each request gets its own `TokenAttempt` so late GIS callbacks from abandoned requests are ignored.
  */
 import { IdentityGatewayError } from "./errors";
 import type { GoogleTokenResponse, TokenRequest } from "./session";
 
-/** One issued GIS request. Calls after the attempt has settled or been superseded are ignored. */
 export interface TokenAttempt {
   readonly id: number;
   resolve(token: GoogleTokenResponse): void;
@@ -19,7 +14,6 @@ export interface TokenAttempt {
 }
 
 export interface TokenRequestCoordinator {
-  /** Calls `issue` synchronously when a new GIS request is needed; not when joining one in flight. */
   request(req: TokenRequest, issue: (attempt: TokenAttempt) => void): Promise<GoogleTokenResponse>;
 }
 

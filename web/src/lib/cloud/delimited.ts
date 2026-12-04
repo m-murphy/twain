@@ -1,6 +1,6 @@
 /**
  * Delimited text (TSV/CSV) shared by the manifest parsers: one line at a time, since manifests
- * never quote line breaks. Pure and UI-free.
+ * never quote line breaks.
  */
 
 export type Delimiter = "\t" | ",";

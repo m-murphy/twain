@@ -1,7 +1,6 @@
 /**
  * When will the run reach a link? Estimates, per staged pair, how long after the run starts it will
  * begin downloading that pair, so the link check can warn about links that will expire first.
- * Pure and UI-free.
  *
  * The estimate is deliberately conservative: pairs are taken one after another in staging order,
  * at `REACH_THROUGHPUT_BYTES_PER_SEC` (download plus in-browser demux of compressed FASTQ on a

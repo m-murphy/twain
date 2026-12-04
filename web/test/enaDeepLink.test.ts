@@ -1,7 +1,3 @@
-/**
- * ENA deep-link seam: New Run hash params in → accessions, run subset and panel hint out, and the
- * current catalog selection in → the share link text out.
- */
 import { describe, expect, it } from "vitest";
 import { resolveEnaAccessions } from "../src/lib/ena/catalog";
 import { enaDeepLinkFromCatalog, enaDeepLinkParams, enaShareUrl, parseEnaDeepLink } from "../src/lib/ena/deepLink";

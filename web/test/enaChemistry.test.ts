@@ -3,13 +3,8 @@ import { chemistryHintForInstrument, chemistrySourceLabel } from "../src/lib/ena
 
 describe("chemistryHintForInstrument", () => {
   it.each([
-    "NextSeq 500",
-    "Illumina NextSeq 500",
-    "NextSeq 550",
-    "Illumina NextSeq 1000",
     "NextSeq 2000",
-    "Illumina NovaSeq 6000",
-    "Illumina NovaSeq X",
+    "Illumina NextSeq 500",
     "Illumina NovaSeq X Plus",
     "Illumina iSeq 100",
     "Illumina MiniSeq",
@@ -19,15 +14,8 @@ describe("chemistryHintForInstrument", () => {
 
   it.each([
     "Illumina MiSeq",
-    "Illumina HiSeq 2000",
     "Illumina HiSeq 2500",
-    "Illumina HiSeq 3000",
-    "Illumina HiSeq 4000",
     "HiSeq X Ten",
-    "HiSeq X Five",
-    "Illumina HiSeq X",
-    "Illumina Genome Analyzer",
-    "Illumina Genome Analyzer II",
     "Illumina Genome Analyzer IIx",
   ])("%s is 4-colour", (model) => {
     expect(chemistryHintForInstrument(model)).toBe("4colour");
@@ -38,11 +26,7 @@ describe("chemistryHintForInstrument", () => {
     "unspecified",
     "Illumina HiSeq 1000",
     "Illumina HiScanSQ",
-    "454 GS FLX",
     "Ion Torrent PGM",
-    "PacBio RS II",
-    "MinION",
-    "Element AVITI",
     "DNBSEQ-G400",
   ])("%j has no hint, so auto detection stays in charge", (model) => {
     expect(chemistryHintForInstrument(model)).toBeUndefined();

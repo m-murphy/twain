@@ -1,7 +1,7 @@
 /**
  * Run recovery planner: pure decisions about stored run checkpoints. `classifyCheckpoints` says
- * what each one is right now; `planResume`, `rebindLocal` and `rebindPresigned` (tickets 03–10)
- * say what resuming one needs.
+ * what each one is right now; `planResume`, `rebindLocal` and `rebindPresigned` say what resuming
+ * one needs.
  */
 import {
   checkpointProgress,
@@ -75,7 +75,6 @@ const CHIPS: Record<CheckpointState, string> = {
   saved: "Saved",
 };
 
-/** The sidebar status chip and "N/M done" for a classified checkpoint. */
 /**
  * Whether the card offers Discard (and its resume steps): never for a run executing in a tab
  * (Discard would fail; Cancel stops a run running here).
@@ -84,6 +83,7 @@ export function canDiscardCheckpoint(state: ClassifiedCheckpoint["state"]): bool
   return state !== "running-elsewhere" && state !== "running-here";
 }
 
+/** The sidebar status chip and "N/M done" for a classified checkpoint. */
 export function checkpointStatusLabel(c: ClassifiedCheckpoint): { chip: string; progress: string | null } {
   if (!c.checkpoint || c.checkpoint.job !== "new-run") return { chip: CHIPS[c.state], progress: null };
   const { completed, total } = checkpointProgress(c.checkpoint);
@@ -395,8 +395,7 @@ export function rebindLocal(
   return result;
 }
 
-/** The rebind result as the resume card shows it, before the user confirms. */
-/** A rebind result as the resume card lists it. */
+/** A rebind result as the resume card lists it, before the user confirms. */
 export interface RebindSummary {
   found: string;
   missing: string[];

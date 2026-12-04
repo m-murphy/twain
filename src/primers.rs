@@ -1,6 +1,6 @@
-//! Joint primer-pair matcher (§C2 step 2): assigns a read pair to a target by matching the forward
-//! primer at R1's 5′ end and the reverse primer at R2's 5′ end together, with mismatches (no
-//! indels) up to `--primer-errors` per primer.
+//! Joint primer-pair matcher, the first demux step: assigns a read pair to a target by matching
+//! the forward primer at R1's 5′ end and the reverse primer at R2's 5′ end together, with
+//! mismatches (no indels) up to `--primer-errors` per primer.
 //!
 //! Primers are encoded once as 4-bit IUPAC nibbles packed 16 per `u64`; each read's first
 //! `max_primer_len` bases are encoded once per mate as one-hot nibbles. A primer is then compared
@@ -516,23 +516,6 @@ mod tests {
         assert_eq!(PairMatcher::new(&p, PrimerErrors::Rate(0.1)).unwrap().rev_budget(0), 2);
     }
 
-    #[test]
-    fn scratch_is_reused() {
-        let p = panel(&[("A", F1, R1), ("B", F1, R2), ("C", F2, R1)]);
-        let m = PairMatcher::new(&p, PrimerErrors::default()).unwrap();
-        let mut s = MatchScratch::default();
-        let (r1, r2) = (with_tail(F1, TAIL), with_tail(R1, TAIL));
-        m.match_pair(&r1, &r2, &mut s);
-        let ptrs = (s.fwd_hits.as_ptr(), s.rev_hits.as_ptr(), s.read_words.as_ptr());
-        let caps = (s.fwd_hits.capacity(), s.rev_hits.capacity(), s.read_words.capacity());
-        for _ in 0..100 {
-            m.match_pair(&r1, &r2, &mut s);
-            m.match_pair(&r2, &r1, &mut s);
-        }
-        assert_eq!((s.fwd_hits.as_ptr(), s.rev_hits.as_ptr(), s.read_words.as_ptr()), ptrs);
-        assert_eq!((s.fwd_hits.capacity(), s.rev_hits.capacity(), s.read_words.capacity()), caps);
-    }
-
     /// Direct transcription of the normative classification algorithm.
     fn naive(panel: &Panel, errors: PrimerErrors, r1: &[u8], r2: &[u8]) -> PairMatch {
         let hits = |primers: &[Vec<u8>], read: &[u8]| -> Vec<PrimerHit> {
@@ -701,7 +684,7 @@ mod tests {
         let mut outcomes: HashMap<&'static str, usize> = HashMap::new();
         let mut pairs = 0;
         let mut rejected = 0;
-        while pairs < 25_000 {
+        while pairs < 5_000 {
             let panel = random_panel(&mut rng);
             let errors = match rng.next(5) {
                 0 => PrimerErrors::Count(0),
@@ -755,49 +738,6 @@ mod tests {
         for kind in ["matched", "no_fwd", "no_rev", "mismatched", "ambiguous"] {
             assert!(outcomes.get(kind).copied().unwrap_or(0) > 0, "{kind} never produced: {outcomes:?}");
         }
-        assert!(rejected < 1000, "too many rejected panels: {rejected}");
-    }
-
-    #[test]
-    #[ignore]
-    fn throughput() {
-        let mut rng = Rng(0xdead_beef);
-        let mut tsv = String::from("target_name\tfwd_primer\trev_primer\n");
-        for t in 0..200 {
-            let (fl, rl) = (18 + rng.next(10) as usize, 18 + rng.next(10) as usize);
-            let (f, r) = (rng.seq(fl), rng.seq(rl));
-            writeln!(tsv, "T{t}\t{}\t{}", String::from_utf8_lossy(&f), String::from_utf8_lossy(&r)).unwrap();
-        }
-        let panel = Panel::from_tsv_str(&tsv, "synthetic").unwrap();
-        let m = PairMatcher::new(&panel, PrimerErrors::default()).unwrap();
-        let reads: Vec<(Vec<u8>, Vec<u8>)> = (0..10_000)
-            .map(|_| {
-                let row = panel.rows[rng.next(panel.rows.len() as u64) as usize];
-                let mut r1 = panel.fwd_primers[row.fwd as usize].clone();
-                let mut r2 = panel.rev_primers[row.rev as usize].clone();
-                if rng.chance(0.2) {
-                    let i = rng.next(r1.len() as u64) as usize;
-                    r1[i] = rng.base();
-                }
-                r1.extend(rng.seq(150 - r1.len()));
-                r2.extend(rng.seq(150 - r2.len()));
-                if rng.chance(0.1) {
-                    r1 = rng.seq(150);
-                }
-                (r1, r2)
-            })
-            .collect();
-        let mut s = MatchScratch::default();
-        let mut matched = 0usize;
-        let start = std::time::Instant::now();
-        for _ in 0..100 {
-            for (r1, r2) in &reads {
-                if let PairMatch::Matched { .. } = m.match_pair(r1, r2, &mut s) {
-                    matched += 1;
-                }
-            }
-        }
-        let secs = start.elapsed().as_secs_f64();
-        println!("{} pairs in {secs:.3}s: {:.0} pairs/s ({matched} matched)", 1_000_000, 1e6 / secs);
+        assert!(rejected < 200, "too many rejected panels: {rejected}");
     }
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { UNASSIGNED_STRATUM, summarizeMarkerTargets, buildPrevalenceTable, buildDrugClassCards, computeProfilePrevalence, classifyEmptyState, needsMarkerRefresh, panelHasResistanceMarkers, computeAlerts, computeAllelePrevalence, computeGroupedPrevalence, resolveCohort, stratifyCohort, wilsonCi95 } from "../src/lib/resistance/aggregate";
-import type { CallStatus, PhasedWindowCall, ProfileState, ResistanceCall, SampleProfileCall } from "../src/lib/resistanceBundle";
-import { call } from "./resistanceFixtures";
+import type { CallStatus, PhasedWindowCall, ResistanceCall } from "../src/lib/resistanceBundle";
+import { call, profCall } from "./resistanceFixtures";
 
 const f4 = (ci: readonly [number, number] | null) => ci && ci.map((v) => v.toFixed(4));
 
@@ -253,42 +253,21 @@ describe("panel and schema helpers", () => {
     expect(panelHasResistanceMarkers({ pools: ["custom"], isCustom: true })).toBe(true);
   });
 
-  it("asks pre-redesign runs (markers_schema_version < 2 or missing) to refresh", () => {
+  it("asks pre-v2 curated table runs (markers_schema_version < 2 or missing) to refresh", () => {
     expect(needsMarkerRefresh(null)).toBe(true);
     expect(needsMarkerRefresh(1)).toBe(true);
     expect(needsMarkerRefresh(2)).toBe(false);
   });
 });
 
-function profile(sample: string, profileId: string, state: ProfileState, isComplete = true, extra: Partial<SampleProfileCall> = {}): SampleProfileCall {
-  return {
-    sample,
-    profile_id: profileId,
-    label: profileId,
-    drug_group: "sp",
-    kind: "and",
-    state,
-    phasing_basis: "",
-    is_complete: isComplete,
-    w_min_cis: null,
-    w_max_cis: null,
-    n_units: 5,
-    n_mixed_units: 0,
-    missing_units: [],
-    component_wsafs: {},
-    flags: [],
-    ...extra,
-  };
-}
-
 describe("computeProfilePrevalence", () => {
   const profiles = [
-    profile("S1", "sp_quintuple", "CONFIRMED"),
-    profile("S2", "sp_quintuple", "POSSIBLE"),
-    profile("S3", "sp_quintuple", "ABSENT"),
-    profile("S4", "sp_quintuple", "ABSENT", false),
-    profile("S5", "sp_quintuple", "INCOMPLETE", false),
-    profile("OUT", "sp_quintuple", "CONFIRMED"),
+    profCall("S1", "sp_quintuple", "CONFIRMED"),
+    profCall("S2", "sp_quintuple", "POSSIBLE"),
+    profCall("S3", "sp_quintuple", "ABSENT"),
+    profCall("S4", "sp_quintuple", "ABSENT", { is_complete: false }),
+    profCall("S5", "sp_quintuple", "INCOMPLETE", { is_complete: false }),
+    profCall("OUT", "sp_quintuple", "CONFIRMED"),
   ];
   const cohort = new Set(["S1", "S2", "S3", "S4", "S5"]);
 
@@ -317,8 +296,8 @@ describe("buildDrugClassCards", () => {
     const prevalence = computeAllelePrevalence(calls, { cohort, convention: "carrier", categories: ["drug_resistance"] });
     const profiles = computeProfilePrevalence(
       [
-        profile("S1", "k13_who_validated_any", "CONFIRMED", true, { drug_group: "artemisinin", kind: "any", label: "k13 WHO-validated (any)" }),
-        profile("S2", "k13_who_validated_any", "ABSENT", true, { drug_group: "artemisinin", kind: "any", label: "k13 WHO-validated (any)" }),
+        profCall("S1", "k13_who_validated_any", "CONFIRMED", { drug_group: "artemisinin", kind: "any", label: "k13 WHO-validated (any)" }),
+        profCall("S2", "k13_who_validated_any", "ABSENT", { drug_group: "artemisinin", kind: "any", label: "k13 WHO-validated (any)" }),
       ],
       cohort,
       "complete_only"
@@ -354,25 +333,24 @@ describe("buildDrugClassCards", () => {
     const prevalence = computeAllelePrevalence(calls, { cohort, convention: "carrier", categories: ["drug_resistance"] });
     const allProfiles = computeProfilePrevalence(
       [
-        // Intentionally supply SP profiles in raw catalog order (dhfr_quadruple, dhps_west_africa before sp_quintuple)
-        profile("S1", "dhfr_triple", "CONFIRMED", true, { drug_group: "sp", label: "dhfr Triple (IRN)" }),
-        profile("S2", "dhfr_triple", "ABSENT", true, { drug_group: "sp", label: "dhfr Triple (IRN)" }),
-        profile("S1", "dhfr_quadruple", "CONFIRMED", true, { drug_group: "sp", label: "dhfr Quadruple (IRNL)" }),
-        profile("S2", "dhfr_quadruple", "ABSENT", true, { drug_group: "sp", label: "dhfr Quadruple (IRNL)" }),
-        profile("S1", "dhps_double", "CONFIRMED", true, { drug_group: "sp", label: "dhps Double (GE)" }),
-        profile("S2", "dhps_double", "ABSENT", true, { drug_group: "sp", label: "dhps Double (GE)" }),
-        profile("S1", "dhps_west_africa", "CONFIRMED", true, { drug_group: "sp", label: "dhps West Africa" }),
-        profile("S2", "dhps_west_africa", "ABSENT", true, { drug_group: "sp", label: "dhps West Africa" }),
-        profile("S1", "sp_quintuple", "CONFIRMED", true, { drug_group: "sp", label: "SP Quintuple (IRN + GE)" }),
-        profile("S2", "sp_quintuple", "ABSENT", true, { drug_group: "sp", label: "SP Quintuple (IRN + GE)" }),
-        profile("S1", "k13_who_validated_any", "CONFIRMED", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Validated k13 Mutation" }),
-        profile("S2", "k13_who_validated_any", "CONFIRMED", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Validated k13 Mutation" }),
-        profile("S1", "k13_who_candidate_any", "ABSENT", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Candidate k13 Mutation" }),
-        profile("S2", "k13_who_candidate_any", "ABSENT", true, { drug_group: "artemisinin", kind: "any", label: "Any WHO-Candidate k13 Mutation" }),
-        profile("S1", "mdr1_nfd", "ABSENT", true, { drug_group: "lumefantrine", label: "mdr1 NFD" }),
-        profile("S2", "mdr1_nfd", "CONFIRMED", true, { drug_group: "lumefantrine", label: "mdr1 NFD" }),
-        profile("S1", "crt_ppq_any", "ABSENT", true, { drug_group: "piperaquine", kind: "any", label: "Any crt Piperaquine Mutation" }),
-        profile("S2", "crt_ppq_any", "ABSENT", true, { drug_group: "piperaquine", kind: "any", label: "Any crt Piperaquine Mutation" }),
+        profCall("S1", "dhfr_triple", "CONFIRMED", { drug_group: "sp", label: "dhfr Triple (IRN)" }),
+        profCall("S2", "dhfr_triple", "ABSENT", { drug_group: "sp", label: "dhfr Triple (IRN)" }),
+        profCall("S1", "dhfr_quadruple", "CONFIRMED", { drug_group: "sp", label: "dhfr Quadruple (IRNL)" }),
+        profCall("S2", "dhfr_quadruple", "ABSENT", { drug_group: "sp", label: "dhfr Quadruple (IRNL)" }),
+        profCall("S1", "dhps_double", "CONFIRMED", { drug_group: "sp", label: "dhps Double (GE)" }),
+        profCall("S2", "dhps_double", "ABSENT", { drug_group: "sp", label: "dhps Double (GE)" }),
+        profCall("S1", "dhps_west_africa", "CONFIRMED", { drug_group: "sp", label: "dhps West Africa" }),
+        profCall("S2", "dhps_west_africa", "ABSENT", { drug_group: "sp", label: "dhps West Africa" }),
+        profCall("S1", "sp_quintuple", "CONFIRMED", { drug_group: "sp", label: "SP Quintuple (IRN + GE)" }),
+        profCall("S2", "sp_quintuple", "ABSENT", { drug_group: "sp", label: "SP Quintuple (IRN + GE)" }),
+        profCall("S1", "k13_who_validated_any", "CONFIRMED", { drug_group: "artemisinin", kind: "any", label: "Any WHO-Validated k13 Mutation" }),
+        profCall("S2", "k13_who_validated_any", "CONFIRMED", { drug_group: "artemisinin", kind: "any", label: "Any WHO-Validated k13 Mutation" }),
+        profCall("S1", "k13_who_candidate_any", "ABSENT", { drug_group: "artemisinin", kind: "any", label: "Any WHO-Candidate k13 Mutation" }),
+        profCall("S2", "k13_who_candidate_any", "ABSENT", { drug_group: "artemisinin", kind: "any", label: "Any WHO-Candidate k13 Mutation" }),
+        profCall("S1", "mdr1_nfd", "ABSENT", { drug_group: "lumefantrine", label: "mdr1 NFD" }),
+        profCall("S2", "mdr1_nfd", "CONFIRMED", { drug_group: "lumefantrine", label: "mdr1 NFD" }),
+        profCall("S1", "crt_ppq_any", "ABSENT", { drug_group: "piperaquine", kind: "any", label: "Any crt Piperaquine Mutation" }),
+        profCall("S2", "crt_ppq_any", "ABSENT", { drug_group: "piperaquine", kind: "any", label: "Any crt Piperaquine Mutation" }),
       ],
       cohort,
       "complete_only"

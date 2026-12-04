@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { IndexHtmlTransformContext } from "vite";
 import readme from "../README.md?raw";
+import { twainCspPlugin } from "../build/cspPlugin";
+import { workboxOptions } from "../build/pwaWorkbox";
+import { isOriginAllowed } from "../src/lib/csp/allowed";
 import { REMOTE_ORIGINS } from "../src/lib/csp/registry";
 import {
   buildPolicy,
@@ -176,5 +180,129 @@ describe("README origin list", () => {
     for (const entry of REMOTE_ORIGINS) {
       expect(readme, entry.source).toContain(`| \`${entry.directive}\` | \`${entry.source}\` |`);
     }
+  });
+});
+
+const indexHtml = `<!doctype html><html><head><meta charset="UTF-8" /><script type="module" src="/src/main.tsx"></script></head><body></body></html>`;
+
+function transform(
+  ctx: Partial<IndexHtmlTransformContext>,
+  options?: Parameters<typeof twainCspPlugin>[0],
+): unknown {
+  const hook = twainCspPlugin(options).transformIndexHtml;
+  if (!hook || typeof hook === "function" || !("handler" in hook)) throw new Error("expected an object hook");
+  return (hook.handler as (html: string, ctx: IndexHtmlTransformContext) => unknown)(
+    indexHtml,
+    { path: "/index.html", filename: "index.html", ...ctx } as IndexHtmlTransformContext,
+  );
+}
+
+describe("twainCspPlugin", () => {
+  it("adds the meta CSP to production index.html", () => {
+    expect(String(transform({}))).toContain(`<meta http-equiv="Content-Security-Policy"`);
+  });
+
+  it("leaves the dev server's index.html without a meta CSP", () => {
+    expect(transform({ server: {} as IndexHtmlTransformContext["server"] })).toBe(indexHtml);
+  });
+
+  it("fails on invalid VITE_EXTRA_CONNECT_ORIGINS", () => {
+    expect(() => twainCspPlugin({ extraConnectOrigins: "http://minio.local" })).toThrow(/VITE_EXTRA_CONNECT_ORIGINS/);
+  });
+
+  it("adds VITE_ANALYTICS_URL origin to connect-src and rejects invalid URLs", () => {
+    const out = String(transform({}, { analyticsUrl: "https://twain-usage.example.workers.dev/ingest" }));
+    expect(out).toContain("https://twain-usage.example.workers.dev");
+    expect(() => twainCspPlugin({ analyticsUrl: "http://example.com" })).toThrow(/VITE_ANALYTICS_URL/);
+  });
+});
+
+type Matcher = string | RegExp | ((ctx: { url: URL; request: Request; sameOrigin: boolean }) => unknown);
+
+function matches(pattern: Matcher, url: URL): boolean {
+  if (typeof pattern === "string") return url.href.startsWith(pattern) || url.pathname === pattern;
+  if (pattern instanceof RegExp) return pattern.test(url.href);
+  return Boolean(pattern({ url, request: new Request(url), sameOrigin: false }));
+}
+
+/** Concrete URLs a registry source covers, e.g. `https://*.x.com` → `https://a.b.x.com/k`. */
+function sampleUrls(source: string): URL[] {
+  if (!source.startsWith("https://")) return [];
+  const bases = source.includes("*.")
+    ? [source.replace("*.", "bucket."), source.replace("*.", "a.b.")]
+    : [source];
+  return bases.map((base) => {
+    const url = new URL(base);
+    if (url.pathname === "/") url.pathname = "/bucket/run1/S1_R1.fastq.gz";
+    url.search = "?X-Amz-Signature=x";
+    return url;
+  });
+}
+
+describe("service worker caching", () => {
+  it("has no runtime caching rule that matches any registry origin", () => {
+    const urls = REMOTE_ORIGINS.flatMap((entry) => sampleUrls(entry.source));
+    expect(urls.length).toBeGreaterThanOrEqual(REMOTE_ORIGINS.length);
+    for (const rule of workboxOptions.runtimeCaching ?? []) {
+      for (const url of urls) {
+        expect(matches(rule.urlPattern as Matcher, url), `${String(rule.urlPattern)} matches ${url.href}`).toBe(false);
+      }
+    }
+  });
+});
+
+describe("isOriginAllowed against the deployed connect-src", () => {
+  it("allows registry hosts, including path-style URLs with query strings", () => {
+    expect(isOriginAllowed("https://www.ebi.ac.uk/ena/portal/api/filereport?accession=PRJEB1")).toBe(true);
+    expect(isOriginAllowed("https://s3.us-west-2.amazonaws.com/my-bucket/run1/S1_R1.fastq.gz?X-Amz-Signature=abc")).toBe(true);
+    expect(isOriginAllowed("https://storage.googleapis.com/bucket/key.fastq.gz")).toBe(true);
+  });
+
+  it("wildcards match any subdomain depth but not the apex", () => {
+    expect(isOriginAllowed("https://bucket.s3.amazonaws.com/key")).toBe(true);
+    expect(isOriginAllowed("https://a.b.c.s3.eu-central-1.amazonaws.com/key")).toBe(true);
+    expect(isOriginAllowed("https://amazonaws.com/key")).toBe(false);
+    expect(isOriginAllowed("https://evilamazonaws.com/key")).toBe(false);
+  });
+
+  it("rejects hosts that are not listed", () => {
+    expect(isOriginAllowed("https://ebi.ac.uk/x")).toBe(false);
+    expect(isOriginAllowed("https://ftp.ebi.ac.uk/x")).toBe(false);
+    expect(isOriginAllowed("https://example.org/")).toBe(false);
+  });
+
+  it("rejects http: and other schemes, and malformed URLs", () => {
+    expect(isOriginAllowed("http://www.ebi.ac.uk/ena")).toBe(false);
+    expect(isOriginAllowed("ftp://ftp.sra.ebi.ac.uk/vol1/x.fastq.gz")).toBe(false);
+    expect(isOriginAllowed("not a url")).toBe(false);
+  });
+
+  it("requires a non-default port to be listed explicitly", () => {
+    expect(isOriginAllowed("https://www.ebi.ac.uk:8443/ena")).toBe(false);
+    expect(isOriginAllowed("https://www.ebi.ac.uk:443/ena")).toBe(true);
+  });
+});
+
+describe("isOriginAllowed with explicit sources", () => {
+  const sources = ["'self'", "https://minio.lab.example.org:9000", "https://*.s3.example.net"];
+
+  it("matches a listed port and only that port", () => {
+    expect(isOriginAllowed("https://minio.lab.example.org:9000/bucket/k", sources)).toBe(true);
+    expect(isOriginAllowed("https://minio.lab.example.org/bucket/k", sources)).toBe(false);
+    expect(isOriginAllowed("https://minio.lab.example.org:9001/bucket/k", sources)).toBe(false);
+  });
+
+  it("matches wildcard extras at any depth, not the apex", () => {
+    expect(isOriginAllowed("https://a.b.s3.example.net/k", sources)).toBe(true);
+    expect(isOriginAllowed("https://s3.example.net/k", sources)).toBe(false);
+  });
+
+  it("treats 'self' as the page origin", () => {
+    expect(isOriginAllowed("https://twain.eppi.center/version.json", sources, "https://twain.eppi.center")).toBe(true);
+    expect(isOriginAllowed("https://other.eppi.center/x", sources, "https://twain.eppi.center")).toBe(false);
+  });
+
+  it("is case-insensitive for hosts", () => {
+    expect(isOriginAllowed("https://MINIO.lab.example.org:9000/k", sources)).toBe(true);
   });
 });

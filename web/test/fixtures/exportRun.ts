@@ -131,3 +131,57 @@ export function memoryReader(run: RunRecord) {
     },
   };
 }
+
+export interface ZipEntryInfo {
+  data: Uint8Array;
+  versionMadeBy: number;
+  externalAttrs: number;
+}
+
+/** Parses and validates a STORE-method ZIP archive (EOCD, central directory, and local headers). */
+export function readZipEntries(bytes: Uint8Array): Map<string, ZipEntryInfo> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const eocdOff = bytes.byteLength - 22;
+  if (eocdOff < 0 || view.getUint32(eocdOff, true) !== 0x06054b50) {
+    throw new Error("Invalid ZIP EOCD signature");
+  }
+  const entryCount = view.getUint16(eocdOff + 10, true);
+  const cdOffset = view.getUint32(eocdOff + 16, true);
+
+  const dec = new TextDecoder();
+  const entries = new Map<string, ZipEntryInfo>();
+  let pos = cdOffset;
+  for (let i = 0; i < entryCount; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) throw new Error(`Invalid central directory header at ${pos}`);
+    const versionMadeBy = view.getUint16(pos + 4, true);
+    const method = view.getUint16(pos + 10, true);
+    if (method !== 0) throw new Error(`Expected STORE method (0), got ${method}`);
+    const compSize = view.getUint32(pos + 20, true);
+    const uncompSize = view.getUint32(pos + 24, true);
+    if (compSize !== uncompSize) throw new Error(`STORE size mismatch: ${compSize} != ${uncompSize}`);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const externalAttrs = view.getUint32(pos + 38, true);
+    const localOffset = view.getUint32(pos + 42, true);
+    const name = dec.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+
+    if (view.getUint32(localOffset, true) !== 0x04034b50) throw new Error(`Invalid local header for ${name}`);
+    const lNameLen = view.getUint16(localOffset + 26, true);
+    const lExtraLen = view.getUint16(localOffset + 28, true);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    entries.set(name, {
+      data: bytes.slice(dataStart, dataStart + uncompSize),
+      versionMadeBy,
+      externalAttrs,
+    });
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+export async function readZipTexts(blob: Blob): Promise<Map<string, string>> {
+  const entries = readZipEntries(new Uint8Array(await blob.arrayBuffer()));
+  const dec = new TextDecoder();
+  return new Map([...entries.entries()].map(([k, v]) => [k, dec.decode(v.data)]));
+}

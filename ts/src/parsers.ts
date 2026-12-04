@@ -20,9 +20,6 @@ export function sampleIdFromFilename(filename: string): string | null {
   return base.slice(0, idx);
 }
 
-/**
- * Pairs R1 and R2 browser `File` objects by `sampleIdFromFilename`, sorted alphabetically by sample ID.
- */
 export function pairFastqFiles(files: Iterable<File>): Array<{ sample: string; r1: File; r2: File }> {
   const map = new Map<string, { sample: string; r1?: File; r2?: File }>();
   for (const file of files) {
@@ -56,7 +53,6 @@ export function ensurePoolColumn(ampliconInfoTsv: string, defaultPool = "panel")
   return lines.map((line, i) => (i === 0 ? `${line}\tpool` : `${line}\t${defaultPool}`)).join("\n") + "\n";
 }
 
-/** Parses a two-column `sample\tdensity` TSV into a `Map<string, number>`. */
 export function parseDensities(tsv: string): Map<string, number> {
   const out = new Map<string, number>();
   for (const line of tsv.split(/\r?\n/)) {
@@ -84,7 +80,6 @@ function dataLines(tsv: string): string[] {
     .slice(1);
 }
 
-/** Parses `calls.tsv` into strongly typed `CallRecord` objects. */
 export function parseCallsTsv(tsv: string): CallRecord[] {
   const out: CallRecord[] = [];
   for (const line of dataLines(tsv)) {
@@ -113,7 +108,6 @@ export function parseCallsTsv(tsv: string): CallRecord[] {
   return out;
 }
 
-/** Parses `samples.tsv` into strongly typed `SampleQcRecord` objects. */
 export function parseSamplesTsv(tsv: string): SampleQcRecord[] {
   const out: SampleQcRecord[] = [];
   for (const line of dataLines(tsv)) {
@@ -132,7 +126,6 @@ export function parseSamplesTsv(tsv: string): SampleQcRecord[] {
   return out;
 }
 
-/** Parses `flags.tsv` into strongly typed `FlagRecord` objects. */
 export function parseFlagsTsv(tsv: string): FlagRecord[] {
   const out: FlagRecord[] = [];
   for (const line of dataLines(tsv)) {
@@ -149,7 +142,6 @@ export function parseFlagsTsv(tsv: string): FlagRecord[] {
   return out;
 }
 
-/** Parses `contamination.tsv` into strongly typed `ContamMatchRecord` objects. */
 export function parseContaminationTsv(tsv: string): ContamMatchRecord[] {
   const out: ContamMatchRecord[] = [];
   for (const line of dataLines(tsv)) {
@@ -165,7 +157,6 @@ export function parseContaminationTsv(tsv: string): ContamMatchRecord[] {
   return out;
 }
 
-/** Parses `allele_data.txt` into strongly typed `AlleleRow` objects. */
 export function parseAlleleDataTsv(tsv: string): AlleleRow[] {
   const out: AlleleRow[] = [];
   for (const line of dataLines(tsv)) {
@@ -185,7 +176,6 @@ export function parseAlleleDataTsv(tsv: string): AlleleRow[] {
   return out;
 }
 
-/** Parses `allele_data_collapsed.txt` into strongly typed `CollapsedAlleleRow` objects. */
 export function parseCollapsedAlleleDataTsv(tsv: string): CollapsedAlleleRow[] {
   const out: CollapsedAlleleRow[] = [];
   for (const line of dataLines(tsv)) {

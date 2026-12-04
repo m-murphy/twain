@@ -1,7 +1,7 @@
 /**
- * The single staging entry point for FASTQ source tabs. A tab hands New Run either loose files
- * (paired by name) or explicit pairs (from a manifest or accession list), never both shapes of
- * logic of its own.
+ * The single staging entry point for FASTQ source tabs. A tab hands New Run loose files (paired by
+ * name), explicit pairs (from a manifest or accession list), or both; the results are merged, so
+ * no tab carries pairing logic of its own.
  */
 import { detectRoleFromName, matchFastqInputs, type FastqMatchResult } from "../lib/fastqMatch";
 import { containsSecret, isUrlWithQuery } from "../lib/secrets";

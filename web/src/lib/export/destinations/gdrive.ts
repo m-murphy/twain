@@ -14,9 +14,8 @@ export {
 } from "../../google/driveExport";
 
 export interface GDriveDestinationDeps {
-  /** Built per export, so nothing touches the session or `fetch` at import. */
+  /** Built per export so importing this module touches neither the session nor `fetch`. */
   rest(): GoogleRestDeps;
-  /** Folder picker for `choose()` (Run Detail normally uses the dialog instead). */
   pickFolder(): Promise<PickedItem | null>;
   now?(): Date;
 }

@@ -1,7 +1,7 @@
 /**
  * Companion sample-sheet detection for a bucket staging: lists the staged folder and its parent,
  * ranks sample-sheet-like objects, downloads candidates through the `s3` resolver (a fresh presigned
- * GET each time) and parses them with the foundation sniffing entry point into `s3-companion`
+ * GET each time) and parses them with `sampleSheetTextToLayer` into `s3-companion`
  * layers with a match count. UI-free; the client, resolver and text fetch are injected.
  */
 import { abortError } from "../abort";

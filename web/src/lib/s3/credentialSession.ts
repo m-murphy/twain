@@ -2,7 +2,7 @@
  * S3 credential session: the main-thread owner of S3 keys, keyed by `connectionId`.
  *
  * Memory only by default. With `remember`, the entry is also kept in tab-scoped `sessionStorage`
- * under a versioned key (the BaseSpace session pattern), so a reload mid-setup keeps it. Keys never
+ * under a versioned key, so a reload mid-setup keeps it. Keys never
  * go to localStorage, IndexedDB, OPFS, URL state, run records, provenance, logs or worker messages:
  * everything this module returns except `getCredentials` and `getClient` is secret-free.
  *

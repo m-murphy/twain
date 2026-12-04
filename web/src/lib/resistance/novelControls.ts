@@ -15,10 +15,6 @@ import type { RunViewState } from "../urlState";
 import type { SampleMeta, SampleQcRow } from "../../types";
 import { computeAlerts, computeAllelePrevalence, type AlertTone, type ResistanceAlert } from "./aggregate";
 
-// ---------------------------------------------------------------------------
-// Novel CDS variants
-// ---------------------------------------------------------------------------
-
 /** Effects (against the sensitive allele) that make a novel variant worth reviewing. */
 export const NOVEL_SIGNAL_EFFECTS: ReadonlySet<string> = new Set(["nonsyn", "stop", "frameshift", "codon_indel"]);
 /** A variant seen in fewer samples than this is low-support unless its max share reaches `NOVEL_MIN_MAX_SHARE`. */
@@ -28,49 +24,40 @@ export const K13_PROPELLER: readonly [number, number] = [440, 680];
 
 export interface NovelCarrier {
   sample: string;
-  /** Highest within-sample share across targets. */
   share: number;
-  /** Reads summed across targets. */
   reads: number;
   targets: string[];
   flags: string[];
 }
 
 export interface NovelVariantRow {
-  /** `gene:pos:aa`, also the `novel:` selection id. */
   key: string;
   gene: string;
   aaPosition: number;
   refAa: string;
   aa: string;
-  /** `p.K189T`. */
   change: string;
   effect: string;
   category: string;
   inK13Propeller: boolean;
   /** Also seen in a positive control (often a strain marker or an artefact). */
   inControls: boolean;
-  /** Cohort carriers, highest share first. */
   carriers: NovelCarrier[];
   samples: number;
   maxShare: number;
   totalReads: number;
-  /** Surviving caller flags across carriers, sorted. */
   flags: string[];
-  /** `< NOVEL_MIN_SAMPLES` samples and max share `< NOVEL_MIN_MAX_SHARE`. */
   lowSupport: boolean;
 }
 
 export interface NovelRowOptions {
   /** Clinical cohort (`resolveCohort().samples`). Controls are never in it. */
   cohort: ReadonlySet<string>;
-  /** Positive-control samples, for the `In controls` flag. */
   positiveControls: ReadonlySet<string>;
   categories: readonly MarkerCategory[];
   minReads: number;
   minSharePct: number;
   showLowSupport: boolean;
-  /** Gene chip (`"all"` or empty for every gene). */
   gene?: string;
   query?: string;
 }
@@ -161,10 +148,6 @@ export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opt
   );
 }
 
-// ---------------------------------------------------------------------------
-// Controls validation
-// ---------------------------------------------------------------------------
-
 /** Key-marker columns in the Controls table (every expected marker still drives the verdict). */
 export const CONTROL_KEY_COLUMNS: readonly string[] = [
   "crt_72_76",
@@ -188,10 +171,8 @@ export type ControlCheckVerdict = "match" | "mismatch" | "unexpected_mixed" | "n
 export type PositiveControlVerdict = "match" | "mismatch" | "unexpected_mixed" | "no_call" | "unknown_strain";
 
 export interface ControlCheck {
-  /** `gene:pos` for markers, window id (e.g. `crt_72_76`) for phased windows. */
   targetKey: string;
   kind: "marker" | "window";
-  /** Expected allele / haplotype (`null` for an unknown strain). */
   expected: string | null;
   observed: string;
   status: string;
@@ -201,12 +182,10 @@ export interface ControlCheck {
 
 export interface PositiveControlRow {
   sample: string;
-  /** Canonical catalog strain, the raw sheet value when not curated, or `null`. */
   strain: string | null;
   strainKnown: boolean;
   verdict: PositiveControlVerdict;
   verdictText: string;
-  /** Every expected marker then window, in catalog order. */
   checks: ControlCheck[];
   mismatches: ControlCheck[];
   noCalls: number;
@@ -217,7 +196,6 @@ export interface NegativeControlRow {
   verdict: "clean" | "leak";
   verdictText: string;
   leaks: NegativeControlLeak[];
-  /** Distinct codons with reads. */
   codons: number;
   maxReads: number;
 }
@@ -422,10 +400,6 @@ export function controlCheckCells(check: ControlCheck): { observed: GenotypeGlyp
     mismatch: check.verdict === "mismatch" || check.verdict === "unexpected_mixed",
   };
 }
-
-// ---------------------------------------------------------------------------
-// Overview & QC: critical resistance findings
-// ---------------------------------------------------------------------------
 
 export interface ResistanceLabFinding {
   id: "pos-control-mismatch" | "neg-control-leak" | "k13-validated";

@@ -16,26 +16,22 @@ import {
 import { normalizeRunRecord } from "../../storage/db";
 import type { ExportProvider, RunRecord } from "../../types";
 
-/** An export's files, addressed by their path inside the export (`calls.tsv`, `evidence/S1.tpe1`). */
 export interface RunImportSource {
   provider: ExportProvider;
-  /** Secret-free locator recorded on `importedFrom` (for Drive, the folder ID). */
+  /** Secret-free locator recorded on `importedFrom` (e.g. Drive folder ID). */
   locator: string;
   paths: ReadonlySet<string>;
   read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
-/** Where imported files and the record go (OPFS and IndexedDB in the app). */
 export interface RunImportStore {
   writeOutput(runId: string, fileName: string, bytes: Uint8Array): Promise<{ compressedBytes: number }>;
   writeEvidence(runId: string, sample: string, bytes: Uint8Array): Promise<void>;
-  /** Drops the run's evidence only (an import that keeps the compact run without it). */
   deleteRunEvidence?(runId: string): Promise<void>;
   deleteRunFiles(runId: string): Promise<void>;
   saveRun(run: RunRecord): Promise<void>;
 }
 
-/** The user's answer to "Already imported — open it / import as copy". */
 export type DuplicateChoice = "open" | "copy" | "cancel";
 
 export interface ImportProgress {
@@ -51,18 +47,15 @@ export interface ImportRunOptions {
   onProgress?(progress: ImportProgress): void;
   signal?: AbortSignal;
   newRunId?: () => string;
-  /** Epoch milliseconds. */
   now?: () => number;
   /**
-   * When the only listed files missing or unreadable are Pass-1 evidence (`evidence/*.tpe1`, say a
-   * Drive folder shared under `drive.file` whose evidence files weren't selected), import the
-   * compact run read-only instead of failing; the result names what was left out.
+   * When the only listed files missing or unreadable are Pass-1 evidence (`evidence/*.tpe1`),
+   * import the compact run read-only instead of failing and list what was left out.
    */
   evidenceOptional?: boolean;
 }
 
 export type ImportRunResult =
-  /** `missingEvidence`: listed evidence files that couldn't be read, so the run was imported without evidence. */
   | { kind: "imported"; run: RunRecord; missingEvidence?: string[] }
   | { kind: "opened"; run: RunRecord }
   | { kind: "cancelled" };

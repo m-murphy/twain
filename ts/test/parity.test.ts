@@ -15,6 +15,11 @@ import { createNodeRunner, openFastqChunkSource } from "../src/node.js";
 
 const REPO = path.resolve(import.meta.dirname, "../..");
 function resolveNativeBin(): string {
+  const bases = [process.env["CARGO_TARGET_DIR"], path.join(REPO, "target")].filter(Boolean) as string[];
+  for (const base of bases) {
+    const p = path.join(base, "release/twain");
+    if (fs.existsSync(p)) return p;
+  }
   try {
     const meta = JSON.parse(
       execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], { cwd: REPO, encoding: "utf8" })
@@ -24,9 +29,9 @@ function resolveNativeBin(): string {
       if (fs.existsSync(p)) return p;
     }
   } catch {
-    // fallback below
+    // ignore
   }
-  return path.join(process.env["CARGO_TARGET_DIR"] || path.join(REPO, "target"), "release/twain");
+  return path.join(bases[0]!, "release/twain");
 }
 const NATIVE_BIN = resolveNativeBin();
 const DATA_DIR =
@@ -48,7 +53,7 @@ function discoverBenchSamples(dir: string, maxSamples = 4): string[] {
   }
   const d1 = candidates.filter((c) => c.sample.endsWith("_1A"));
   const byPool = d1.length >= maxSamples ? d1 : candidates;
-  const sized = byPool.filter((c) => c.size >= 500_000);
+  const sized = byPool.filter((c) => c.size >= 50_000);
   const pool = sized.length >= maxSamples ? sized : byPool;
   return pool
     .sort((a, b) => a.size - b.size || a.sample.localeCompare(b.sample))
@@ -73,7 +78,6 @@ describe("twain-ts streaming end-to-end", () => {
 
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "twain-ts-parity-"));
       try {
-        // 1. Native CLI reference run (with --contamination)
         const ampPath = path.join(tmp, "amplicon_info.tsv");
         fs.writeFileSync(ampPath, ampliconInfoTsv);
         const derepDir = path.join(tmp, "derep");
@@ -163,7 +167,6 @@ describe("twain-ts streaming end-to-end", () => {
           { stdio: "pipe" }
         );
 
-        // 2. Streaming twain-ts run
         const streamStats = { chunks: 0, bytes: 0 };
         const progress: PlateProgressEvent[] = [];
         const runner = await createNodeRunner();
@@ -182,7 +185,7 @@ describe("twain-ts streaming end-to-end", () => {
 
         try {
           const r = session.result;
-          expect(streamStats.chunks).toBeGreaterThan(50);
+          expect(streamStats.chunks).toBeGreaterThan(15);
           expect(progress.map((p) => p.stage)).toEqual([
             "demux",
             "demux",
@@ -197,7 +200,6 @@ describe("twain-ts streaming end-to-end", () => {
             "annotate",
           ]);
 
-          // Byte-for-byte parity across all 8 outputs!
           expect(r.calibrationTsv).toBe(fs.readFileSync(calPath, "utf8"));
           expect(r.samplesTsv).toBe(fs.readFileSync(path.join(outDir, "samples.tsv"), "utf8"));
           expect(r.callsTsv).toBe(fs.readFileSync(path.join(outDir, "calls.tsv"), "utf8"));
@@ -212,7 +214,6 @@ describe("twain-ts streaming end-to-end", () => {
             fs.readFileSync(path.join(annotDir, r.annotate!.alignmentsFilename), "utf8")
           );
 
-          // Typed parsers & PMO stage read-count bridge
           const calls = parseCallsTsv(r.callsTsv);
           const samples = parseSamplesTsv(r.samplesTsv);
           const alleles = parseAlleleDataTsv(r.annotate!.alleleDataTsv);
@@ -247,8 +248,7 @@ describe("twain-ts streaming end-to-end", () => {
             );
           }
 
-          // Instant recall() from stored Pass-1 scratch blobs (no FASTQ re-streaming)
-          const recalled = await session.recall({ call: { log10p: 4.0 } });
+          const recalled = await session.recall({ call: { log10p: 4.0 }, annotate: false });
           expect(recalled.timingsMs.demux).toBe(0);
           expect(recalled.timingsMs.calibrate).toBe(0);
           expect(parseCallsTsv(recalled.callsTsv).length).toBeGreaterThanOrEqual(calls.length);

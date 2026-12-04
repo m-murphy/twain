@@ -15,9 +15,9 @@ const QUAL_BASE: u8 = 33;
 const PROMOTED_BIT: u32 = 1 << 31;
 const CHUNK_MASK: u32 = !PROMOTED_BIT;
 
-/// Compact dereplication table using a flat byte arena + `hashbrown::HashTable<u32>` (zero
-/// duplicate sequence copies and zero per-unique heap allocations) and two-tier exact integer
-/// quality sums (`u8` in-place until any position overflows 255, then promoted to `Vec<u32>`).
+/// Compact dereplication table: a flat byte arena indexed by a `hashbrown::HashTable<u32>`, with
+/// two-tier exact integer quality sums (`u8` in place until any position overflows 255, then
+/// promoted to `Vec<u32>`).
 #[derive(Default)]
 pub struct Derep {
     table: HashTable<u32>,

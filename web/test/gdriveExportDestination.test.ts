@@ -1,22 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { runExportDestination, type ExportProgress } from "../src/lib/export/destinationRegistry";
+import { buildRunExportBundle } from "../src/lib/export/bundle";
+import type { ExportProgress } from "../src/lib/export/destinationRegistry";
+import { sha256Hex } from "../src/lib/export/manifest";
 import {
-  createGDriveDestination,
   driveEvidenceOption,
   driveExportFolderName,
+  uploadBundleToDrive,
   type DriveExportChoice,
-} from "../src/lib/export/destinations/gdrive";
-import { sha256Hex } from "../src/lib/export/manifest";
+  type DriveExportDeps,
+} from "../src/lib/google/driveExport";
 import type { QcProfile } from "../src/lib/qcThresholds";
+import type { ExportReceipt } from "../src/types";
 import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
 
 const profile = { id: "default", name: "Default", thresholds: {} } as unknown as QcProfile;
 const TOKEN = "ya29.secret-token";
+const KIB = 1024;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 
 interface Upload {
   name: string;
   parents: string[];
-  body: string;
+  body?: string;
   bytes: Uint8Array;
   via: "multipart" | "resumable";
   startedAt: number;
@@ -43,21 +49,31 @@ function concat(parts: Uint8Array[]): Uint8Array {
 }
 
 /**
- * A fake Drive: folder creates answer immediately; multipart uploads finish a few ticks later so
- * that concurrency shows; resumable sessions store what each chunk PUT sends. `fail` maps a file
- * name (or "folder") to an HTTP status, and `chunk:<name>` to a status for that file's first
- * resumable chunk only.
+ * Fake Drive backend. `fail` maps a file name (or `"folder"`) to an HTTP status, and
+ * `"chunk:<name>"` to a status for that file's first resumable chunk only. When `gateMultipart` is
+ * true, multipart uploads pause on deferred promises until released by the test.
  */
-function fakeDrive(fail: Record<string, number> = {}) {
+function fakeDrive(fail: Record<string, number> = {}, opts: { gateMultipart?: boolean } = {}) {
   let clock = 0;
   let inFlight = 0;
   let maxInFlight = 0;
+  let gating = opts.gateMultipart ?? false;
+  const pending: Array<() => void> = [];
+  let pendingWaiter: { count: number; resolve: () => void } | null = null;
   const folders: Array<{ id: string; name: string; parents: string[]; url: string }> = [];
   const uploads: Upload[] = [];
   const sessions = new Map<string, Session>();
   const chunkRanges: string[] = [];
   const authHeaders = new Set<string>();
   const failedChunks = new Set<string>();
+
+  const notifyPending = () => {
+    if (pendingWaiter && pending.length >= pendingWaiter.count) {
+      const resolve = pendingWaiter.resolve;
+      pendingWaiter = null;
+      resolve();
+    }
+  };
 
   const putChunk = (session: Session, headers: Headers, chunk: Uint8Array): Response => {
     const range = headers.get("Content-Range")!;
@@ -80,7 +96,6 @@ function fakeDrive(fail: Record<string, number> = {}) {
       name: session.name,
       parents: session.parents,
       bytes,
-      body: new TextDecoder().decode(bytes),
       via: "resumable",
       startedAt: session.startedAt,
       finishedAt: ++clock,
@@ -108,37 +123,41 @@ function fakeDrive(fail: Record<string, number> = {}) {
       sessions.set(location, { ...meta, total, parts: [], received: 0, startedAt: ++clock });
       return new Response(null, { status: 200, headers: { Location: location } });
     }
-    const raw = new TextDecoder().decode(init?.body as Uint8Array);
+    const raw = dec.decode(init?.body as Uint8Array);
     const meta = JSON.parse(raw.split("\r\n\r\n")[1]!.split("\r\n")[0]!) as { name: string; parents: string[] };
     const body = raw.split("\r\n\r\n")[2]!.split("\r\n--")[0]!;
     const startedAt = ++clock;
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
-    await new Promise((r) => setTimeout(r, 2));
+    if (gating) {
+      await new Promise<void>((resolve) => {
+        pending.push(resolve);
+        notifyPending();
+      });
+    }
     inFlight--;
-    uploads.push({ ...meta, body, bytes: new TextEncoder().encode(body), via: "multipart", startedAt, finishedAt: ++clock });
+    uploads.push({ ...meta, body, bytes: enc.encode(body), via: "multipart", startedAt, finishedAt: ++clock });
     const status = fail[meta.name];
     if (status) return new Response("{}", { status });
     return Response.json({ id: `file-${meta.name}`, name: meta.name });
   };
+
   return {
     fetch: fetch as typeof globalThis.fetch,
     folders,
     uploads,
     chunkRanges,
     authHeaders,
+    pending,
     maxInFlight: () => maxInFlight,
+    waitForPending: (count: number) =>
+      pending.length >= count ? Promise.resolve() : new Promise<void>((resolve) => (pendingWaiter = { count, resolve })),
+    releaseOne: () => pending.shift()?.(),
+    releaseAll: () => {
+      gating = false;
+      while (pending.length > 0) pending.shift()!();
+    },
   };
-}
-
-function setup(fail: Record<string, number> = {}) {
-  const drive = fakeDrive(fail);
-  const plugin = createGDriveDestination({
-    rest: () => ({ fetch: drive.fetch, getToken: async () => TOKEN, retry: { sleep: async () => {}, random: () => 0 } }),
-    pickFolder: async () => null,
-    now: () => new Date(2026, 11, 3, 9, 5),
-  });
-  return { drive, plugin };
 }
 
 const choice = (patch: Partial<DriveExportChoice> = {}): DriveExportChoice => ({
@@ -150,23 +169,50 @@ const choice = (patch: Partial<DriveExportChoice> = {}): DriveExportChoice => ({
 });
 
 async function exportRun(
-  plugin: ReturnType<typeof setup>["plugin"],
+  drive: ReturnType<typeof fakeDrive>,
   destination: DriveExportChoice,
-  mem: ReturnType<typeof memoryReader> = memoryReader(fixtureRun())
+  opts: {
+    mem?: ReturnType<typeof memoryReader>;
+    signal?: AbortSignal;
+    onProgress?: (p: ExportProgress) => void;
+    deps?: Partial<DriveExportDeps>;
+  } = {}
 ) {
   const run = fixtureRun();
+  const mem = opts.mem ?? memoryReader(run);
   const notes: string[] = [];
   const progress: ExportProgress[] = [];
-  const receipt = await runExportDestination(plugin, {
-    source: { run, qc: fixtureQc(), profile },
-    reader: mem.reader,
-    notify: (m) => notes.push(m),
-    download: () => {
-      throw new Error("Drive export must not download");
-    },
-    onProgress: (p) => progress.push(structuredClone(p)),
-    destination,
-  });
+  const bundle = buildRunExportBundle(
+    { run, qc: fixtureQc(), profile },
+    { files: destination.files, includeEvidence: destination.includeEvidence, includeManifest: true },
+    mem.reader
+  );
+  let receipt: ExportReceipt | null = null;
+  try {
+    receipt = await uploadBundleToDrive(
+      bundle,
+      destination,
+      {
+        run,
+        notify: (m) => notes.push(m),
+        download: () => {
+          throw new Error("Drive export must not download");
+        },
+        onProgress: (p) => {
+          progress.push(p);
+          opts.onProgress?.(p);
+        },
+        signal: opts.signal ?? new AbortController().signal,
+      },
+      {
+        rest: { fetch: drive.fetch, getToken: async () => TOKEN, retry: { sleep: async () => {}, random: () => 0 } },
+        now: new Date(2026, 11, 3, 9, 5),
+        ...opts.deps,
+      }
+    );
+  } catch (err) {
+    notes.push(err instanceof Error ? err.message : "Google Drive export failed");
+  }
   return { receipt, notes, progress };
 }
 
@@ -178,8 +224,8 @@ describe("Drive export folder name", () => {
 
 describe("Google Drive export destination", () => {
   it("creates a dated subfolder in the chosen folder and uploads the compact files, manifest last", async () => {
-    const { drive, plugin } = setup();
-    const { receipt } = await exportRun(plugin, choice());
+    const drive = fakeDrive();
+    const { receipt } = await exportRun(drive, choice());
 
     expect(drive.folders).toHaveLength(1);
     expect(drive.folders[0]).toMatchObject({ name: "Plate7_twain_20261203-0905", parents: ["team-folder"] });
@@ -202,7 +248,7 @@ describe("Google Drive export destination", () => {
     const manifest = drive.uploads.find((u) => u.name === "twain_run.json")!;
     const others = drive.uploads.filter((u) => u !== manifest);
     expect(manifest.startedAt).toBeGreaterThan(Math.max(...others.map((u) => u.finishedAt)));
-    expect((JSON.parse(manifest.body) as { files: Array<{ path: string }> }).files.map((f) => f.path)).toHaveLength(6);
+    expect((JSON.parse(manifest.body!) as { files: Array<{ path: string }> }).files.map((f) => f.path)).toHaveLength(6);
 
     expect(receipt).toMatchObject({
       provider: "gdrive",
@@ -219,31 +265,37 @@ describe("Google Drive export destination", () => {
   });
 
   it("never reuses a folder: each export creates its own", async () => {
-    const { drive, plugin } = setup();
-    await exportRun(plugin, choice());
-    await exportRun(plugin, choice());
+    const drive = fakeDrive();
+    await exportRun(drive, choice());
+    await exportRun(drive, choice());
     expect(drive.folders).toHaveLength(2);
     expect(new Set(drive.uploads.map((u) => u.parents[0]))).toEqual(new Set(["folder-1", "folder-2"]));
   });
 
   it("uploads at most 3 files at once", async () => {
-    const { drive, plugin } = setup();
-    await exportRun(plugin, choice({ files: "all" }));
+    const drive = fakeDrive({}, { gateMultipart: true });
+    const done = exportRun(drive, choice({ files: "all" }));
+    await drive.waitForPending(3);
+    expect(drive.pending).toHaveLength(3);
+    drive.releaseOne();
+    await drive.waitForPending(3);
+    expect(drive.pending).toHaveLength(3);
+    drive.releaseAll();
+    await done;
     expect(drive.uploads).toHaveLength(9);
     expect(drive.maxInFlight()).toBe(3);
   });
 
   it("uploads qc_summary.tsv with the bytes the bundle builder produces", async () => {
-    const { drive, plugin } = setup();
-    await exportRun(plugin, choice());
-    const uploaded = drive.uploads.find((u) => u.name === "qc_summary.tsv")!.body;
+    const drive = fakeDrive();
+    await exportRun(drive, choice());
+    const uploaded = drive.uploads.find((u) => u.name === "qc_summary.tsv")!.body!;
     expect(uploaded.startsWith("sample\trole\tplate\twell\tstatus")).toBe(true);
     expect(uploaded).toContain("S1\tsample\tP1\tA1\tpass\tPass\t1000");
   });
 
   it("reports per-file and overall byte progress ending at 100%", async () => {
-    const { plugin } = setup();
-    const { progress } = await exportRun(plugin, choice());
+    const { progress } = await exportRun(fakeDrive(), choice());
     const last = progress.at(-1)!;
     expect(last.done).toBe(7);
     expect(last.total).toBe(7);
@@ -254,8 +306,7 @@ describe("Google Drive export destination", () => {
   });
 
   it("names the file each progress event is about, even with uploads running in parallel", async () => {
-    const { plugin } = setup();
-    const { progress } = await exportRun(plugin, choice());
+    const { progress } = await exportRun(fakeDrive(), choice());
     let checked = 0;
     for (let i = 1; i < progress.length; i++) {
       const before = progress[i - 1]!.files!;
@@ -268,16 +319,16 @@ describe("Google Drive export destination", () => {
   });
 
   it("stores no token anywhere in the receipt", async () => {
-    const { drive, plugin } = setup();
-    const { receipt } = await exportRun(plugin, choice());
+    const drive = fakeDrive();
+    const { receipt } = await exportRun(drive, choice());
     expect(drive.authHeaders).toEqual(new Set([`Bearer ${TOKEN}`]));
     expect(JSON.stringify(receipt)).not.toContain(TOKEN);
     expect(JSON.stringify(receipt)).not.toContain("ya29");
   });
 
   it("gives a clear read-only error and no receipt when the folder can't be created", async () => {
-    const { drive, plugin } = setup({ folder: 403 });
-    const { receipt, notes } = await exportRun(plugin, choice());
+    const drive = fakeDrive({ folder: 403 });
+    const { receipt, notes } = await exportRun(drive, choice());
     expect(receipt).toBeNull();
     expect(drive.uploads).toHaveLength(0);
     expect(notes.at(-1)).toMatch(/“Team results”/);
@@ -285,8 +336,8 @@ describe("Google Drive export destination", () => {
   });
 
   it("reports a partial failure as partial and leaves the manifest out", async () => {
-    const { drive, plugin } = setup({ "allele_data.txt": 404 });
-    const { receipt, notes } = await exportRun(plugin, choice());
+    const drive = fakeDrive({ "allele_data.txt": 404 });
+    const { receipt, notes } = await exportRun(drive, choice());
     expect(drive.uploads.map((u) => u.name)).not.toContain("twain_run.json");
     expect(receipt!.partial).toBe(true);
     expect(receipt!.files.find((f) => f.path === "allele_data.txt")!.ok).toBe(false);
@@ -296,21 +347,21 @@ describe("Google Drive export destination", () => {
   });
 
   it("fails with no receipt when every upload fails", async () => {
-    const { plugin } = setup(
+    const drive = fakeDrive(
       Object.fromEntries(
         ["calls.tsv", "allele_data.txt", "allele_data_collapsed.txt", "qc_summary.tsv", "provenance.json", "db_bundle.tsv"].map(
           (n) => [n, 403]
         )
       )
     );
-    const { receipt, notes } = await exportRun(plugin, choice());
+    const { receipt, notes } = await exportRun(drive, choice());
     expect(receipt).toBeNull();
     expect(notes.at(-1)).toMatch(/^Couldn't upload/);
   });
 
   it("with evidence, puts each .tpe1 in an evidence/ subfolder and a manifest whose hashes match the uploads", async () => {
-    const { drive, plugin } = setup();
-    const { receipt } = await exportRun(plugin, choice({ includeEvidence: true }));
+    const drive = fakeDrive();
+    const { receipt } = await exportRun(drive, choice({ includeEvidence: true }));
 
     expect(drive.folders.map((f) => [f.name, f.parents[0]])).toEqual([
       ["Plate7_twain_20261203-0905", "team-folder"],
@@ -333,7 +384,7 @@ describe("Google Drive export destination", () => {
     );
     expect(where["folder-2/S1.tpe1"]!.body).toBe("tpe1:S1");
 
-    const manifest = JSON.parse(where["folder-1/twain_run.json"]!.body) as {
+    const manifest = JSON.parse(where["folder-1/twain_run.json"]!.body!) as {
       includesEvidence: boolean;
       files: Array<{ path: string; bytes: number; sha256: string }>;
     };
@@ -344,18 +395,23 @@ describe("Google Drive export destination", () => {
       expect(f.bytes).toBe(uploadFor(f.path).bytes.byteLength);
       expect(f.sha256).toBe(await sha256Hex(uploadFor(f.path).bytes));
     }
-    expect(manifest.files.map((f) => f.path)).toEqual(expect.arrayContaining(["evidence/S1.tpe1", "evidence/NTC1.tpe1", "calibration.tsv"]));
+    expect(manifest.files.map((f) => f.path)).toEqual(
+      expect.arrayContaining(["evidence/S1.tpe1", "evidence/NTC1.tpe1", "calibration.tsv"])
+    );
 
     expect(receipt).toMatchObject({ includedEvidence: true, partial: false });
     expect(receipt!.files.map((f) => f.path)).toContain("evidence/S1.tpe1");
   });
 
-  it("uploads files of 5 MB or more through a resumable session that survives a 503", async () => {
-    const { drive, plugin } = setup({ "chunk:S1.tpe1": 503 });
+  it("uploads large files through a resumable session that survives a 503", async () => {
+    const drive = fakeDrive({ "chunk:S1.tpe1": 503 });
     const mem = memoryReader(fixtureRun());
-    const big = new Uint8Array(9 * 1024 * 1024 + 17).map((_, i) => i % 253);
+    const big = new Uint8Array(300 * KIB + 17).fill(0xab);
     mem.evidence.set("S1", big);
-    const { receipt } = await exportRun(plugin, choice({ includeEvidence: true }), mem);
+    const { receipt } = await exportRun(drive, choice({ includeEvidence: true }), {
+      mem,
+      deps: { multipartMaxBytes: 128 * KIB, chunkBytes: 256 * KIB },
+    });
 
     const s1 = drive.uploads.find((u) => u.name === "S1.tpe1")!;
     expect(s1.via).toBe("resumable");
@@ -364,29 +420,21 @@ describe("Google Drive export destination", () => {
     expect(drive.uploads.filter((u) => u.name !== "S1.tpe1").every((u) => u.via === "multipart")).toBe(true);
     const total = big.byteLength;
     expect(drive.chunkRanges).toEqual([
-      `S1.tpe1 bytes 0-8388607/${total}`,
+      `S1.tpe1 bytes 0-262143/${total}`,
       `S1.tpe1 bytes */${total}`,
-      `S1.tpe1 bytes 0-8388607/${total}`,
-      `S1.tpe1 bytes 8388608-${total - 1}/${total}`,
+      `S1.tpe1 bytes 0-262143/${total}`,
+      `S1.tpe1 bytes 262144-${total - 1}/${total}`,
     ]);
     expect(receipt!.files.find((f) => f.path === "evidence/S1.tpe1")).toEqual({ path: "evidence/S1.tpe1", bytes: total, ok: true });
   });
 
   it("stops without a receipt when cancelled", async () => {
-    const { plugin } = setup();
-    const run = fixtureRun();
     const ac = new AbortController();
-    const notes: string[] = [];
-    const receipt = await runExportDestination(plugin, {
-      source: { run, qc: fixtureQc(), profile },
-      reader: memoryReader(run).reader,
-      notify: (m) => notes.push(m),
-      download: () => {},
+    const { receipt } = await exportRun(fakeDrive(), choice(), {
+      signal: ac.signal,
       onProgress: (p) => {
         if (p.files?.some((f) => f.state === "done")) ac.abort();
       },
-      signal: ac.signal,
-      destination: choice(),
     });
     expect(receipt).toBeNull();
   });

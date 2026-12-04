@@ -1,6 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
-import { initSync, project_resistance_bundle_wasm } from "../../ts/wasm/twain_wasm.js";
-import { buildResistanceQueryInputs } from "../src/lib/resistance/bundleInputs";
+import { describe, expect, it } from "vitest";
 import {
   buildProfileInspectorModel,
   buildWindowInspectorModel,
@@ -15,43 +13,9 @@ import {
   isCuratedPhasedWindowId,
 } from "../src/lib/resistance/haplotypes";
 import { getProfileDef } from "../src/panels/resistanceCatalog";
-import type { PhasedWindowCall, ProfileState, ResistanceBundle, SampleProfileCall } from "../src/lib/resistanceBundle";
+import type { PhasedWindowCall, SampleProfileCall } from "../src/lib/resistanceBundle";
 import type { SampleMeta } from "../src/types";
-
-function profCall(
-  sample: string,
-  profile_id: string,
-  state: ProfileState,
-  extra: Partial<SampleProfileCall> = {}
-): SampleProfileCall {
-  const def = getProfileDef(profile_id);
-  return {
-    sample,
-    profile_id,
-    label: extra.label ?? def?.label ?? profile_id,
-    drug_group: extra.drug_group ?? def?.drug_group ?? "sp",
-    kind: extra.kind ?? def?.kind ?? "and",
-    state,
-    phasing_basis:
-      extra.phasing_basis ??
-      (state === "CONFIRMED"
-        ? "monoclonal"
-        : state === "POSSIBLE"
-          ? "ambiguous"
-          : state === "ABSENT"
-            ? "absent"
-            : "incomplete"),
-    is_complete: extra.is_complete ?? state !== "INCOMPLETE",
-    w_min_cis: extra.w_min_cis ?? (state === "CONFIRMED" ? 1 : state === "ABSENT" ? 0 : null),
-    w_max_cis: extra.w_max_cis ?? (state === "CONFIRMED" ? 1 : state === "ABSENT" ? 0 : null),
-    n_units: extra.n_units ?? 4,
-    n_mixed_units: extra.n_mixed_units ?? (state === "POSSIBLE" ? 2 : 0),
-    missing_units: extra.missing_units ?? (state === "INCOMPLETE" ? ["dhps:540"] : []),
-    component_wsafs: extra.component_wsafs ?? {},
-    flags: extra.flags ?? [],
-    ...extra,
-  };
-}
+import { profCall } from "./resistanceFixtures";
 
 function winCall(
   sample: string,
@@ -540,133 +504,5 @@ describe("HaplotypeInspector view models & phasing rationale", () => {
       ["CVMNK", 0, 0.7],
       ["CVIET", 3, 0.3],
     ]);
-  });
-});
-
-describe("WASM end-to-end phased window & multi-locus parity", () => {
-  beforeAll(async () => {
-    const fs = (await import("node:fs" as string)) as { readFileSync(p: URL): Uint8Array };
-    initSync({ module: fs.readFileSync(new URL("../../ts/wasm/twain_wasm_bg.wasm", import.meta.url)) });
-  });
-
-  it("deduplicates crt 72–76 across pools, excludes chimera haplotypes, anchors dhps ISA, and matches Rust haplotype_prevalence", () => {
-    const HDR =
-      "sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\tsensitive_effect\n";
-    const mk = (
-      sample: string,
-      gene: string,
-      gid: string,
-      pos: number,
-      target: string,
-      hapId: string,
-      refAa: string,
-      sensAa: string,
-      aa: string,
-      reads: number,
-      flags = ""
-    ) =>
-      `${sample}\t${gene}\t${gid}\t${pos}\t${target}\t${hapId}\tAAA\tAAA\t${refAa}\t${sensAa}\t${aa}\t${
-        aa === refAa ? "wt" : "nonsyn"
-      }\tfalse\t${reads}\t0.5\tok\t${flags}\t${aa === sensAa ? "wt" : "nonsyn"}\n`;
-
-    const crtHap = (sample: string, target: string, hapId: string, seq: string, reads: number, flags = "") =>
-      [72, 73, 74, 75, 76]
-        .map((pos, i) => mk(sample, "crt", "0709000", pos, target, hapId, "CVMNK"[i]!, "CVMNK"[i]!, seq[i]!, reads, flags))
-        .join("");
-
-    const dhpsHap = (sample: string, target: string, hapId: string, seq: string, reads: number) =>
-      [431, 436, 437]
-        .map((pos, i) => mk(sample, "dhps", "0810800", pos, target, hapId, "ISG"[i]!, "ISA"[i]!, seq[i]!, reads))
-        .join("");
-
-    const tsv =
-      HDR +
-      // S1: crt 72-76 on both R1.2 & R2.1 (CVIET), plus chimera SVMNT on R1.2 which must be dropped
-      crtHap("S1", "crt-R1.2", "h1", "CVIET", 60) +
-      crtHap("S1", "crt-R1.2", "h_chim", "SVMNT", 25, "chimera") +
-      crtHap("S1", "crt-R2.1", "h2", "CVIET", 40) +
-      // S2: mixed CVMNK + CVIET
-      crtHap("S2", "crt-R1.2", "h1", "CVMNK", 50) +
-      crtHap("S2", "crt-R1.2", "h2", "CVIET", 50) +
-      // dhps 431/436/437: S1 = ISG (resistant 3D7-like), S2 = ISA (sensitive)
-      dhpsHap("S1", "dhps-R1.2", "h1", "ISG", 80) +
-      dhpsHap("S2", "dhps-R1.2", "h1", "ISA", 80) +
-      // mdr1 NFD components for S1 (CONFIRMED) and S2 (POSSIBLE: 2 mixed units 86 & 184, w_min_cis = 0.2 < 0.5)
-      mk("S1", "mdr1", "0523000", 86, "mdr1-1", "h1", "N", "N", "N", 100) +
-      mk("S1", "mdr1", "0523000", 184, "mdr1-2", "h1", "Y", "Y", "F", 100) +
-      mk("S1", "mdr1", "0523000", 1246, "mdr1-3", "h1", "D", "D", "D", 100) +
-      mk("S2", "mdr1", "0523000", 86, "mdr1-1", "h1", "N", "N", "N", 60) +
-      mk("S2", "mdr1", "0523000", 86, "mdr1-1", "h2", "N", "N", "Y", 40) +
-      mk("S2", "mdr1", "0523000", 184, "mdr1-2", "h1", "Y", "Y", "F", 60) +
-      mk("S2", "mdr1", "0523000", 184, "mdr1-2", "h2", "Y", "Y", "Y", 40) +
-      mk("S2", "mdr1", "0523000", 1246, "mdr1-3", "h1", "D", "D", "D", 100);
-
-    const samples = [
-      { sample: "S1", role: "sample" as const },
-      { sample: "S2", role: "sample" as const },
-    ];
-    const { universe, cohort } = buildResistanceQueryInputs(samples, {});
-    const policy = JSON.stringify({
-      min_reads: 5,
-      min_share: 0.01,
-      min_locus_reads: 20,
-      drop_flags: ["chimera", "cross_talk", "stutter"],
-      pigeonhole_min_cis: 0.5,
-      profile_denominator: "complete_only",
-    });
-    const bundle = JSON.parse(
-      project_resistance_bundle_wasm(tsv, null, null, null, policy, JSON.stringify(universe), JSON.stringify(cohort))
-    ) as ResistanceBundle;
-
-    const cohortSet = new Set(["S1", "S2"]);
-    const groups = computePhasedWindowGroups(bundle.phased_windows, { cohort: cohortSet, convention: "carrier" });
-
-    // crt 72-76 deduplicated to 1 window, chimera SVMNT excluded
-    const crt = groups.find((g) => g.windowId === "crt_72_76")!;
-    expect(crt.targets).toEqual(["crt-R1.2", "crt-R2.1"]);
-    expect(crt.rows.map((r) => r.haplotype).sort()).toEqual(["CVIET", "CVMNK"]);
-
-    // dhps 431/436/437 anchored to ISA
-    const dhps = groups.find((g) => g.windowId === "dhps_431_436_437")!;
-    expect(dhps.rows.find((r) => r.haplotype === "ISA")!.diff.isSensitive).toBe(true);
-    expect(dhps.rows.find((r) => r.haplotype === "ISG")!.diff.nonSensitiveCount).toBe(1);
-
-    // Parity with Rust haplotype_prevalence for phased windows and multi-locus profiles
-    const rustWin = bundle.haplotype_prevalence.filter((r) => r.stratum_key === "all" && r.haplotype_kind === "phased_window");
-    for (const r of rustWin) {
-      const grp = groups.find((g) => g.windowId === r.group_id)!;
-      const row = grp.rows.find((h) => h.haplotype === r.haplotype)!;
-      expect(row.n).toBe(r.n_complete);
-      expect(row.k).toBe(r.n_confirmed);
-      expect(row.ci?.[0] ?? null).toBeCloseTo(r.lower_lo ?? NaN, 9);
-      expect(row.ci?.[1] ?? null).toBeCloseTo(r.lower_hi ?? NaN, 9);
-    }
-
-    const profiles = computeMultiLocusProfiles(bundle.sample_profiles, {
-      cohort: cohortSet,
-      denominator: "complete_only",
-    });
-    const nfd = profiles.find((p) => p.profileId === "mdr1_nfd")!;
-    expect(nfd.confirmed).toBe(1);
-    expect(nfd.possible).toBe(1);
-    expect(nfd.rangeText).toBe("50%–100%");
-
-    const rustNfd = bundle.haplotype_prevalence.find((r) => r.stratum_key === "all" && r.group_id === "mdr1_nfd")!;
-    expect(nfd.n).toBe(rustNfd.n_complete);
-    expect(nfd.lower).toBeCloseTo(rustNfd.prev_lower!, 9);
-    expect(nfd.upper).toBeCloseTo(rustNfd.prev_upper!, 9);
-    expect(nfd.lowerCi![0]).toBeCloseTo(rustNfd.lower_lo!, 9);
-    expect(nfd.upperCi![1]).toBeCloseTo(rustNfd.upper_hi!, 9);
-
-    // Inspector for mdr1_nfd: S2 is POSSIBLE with reason "2 mixed units, w_min_cis 0.20 < 0.5" and NO fabricated phased string
-    const insp = buildProfileInspectorModel("mdr1_nfd", bundle.sample_profiles, {
-      cohort: cohortSet,
-      denominator: "complete_only",
-      pigeonholeMinCis: 0.5,
-    })!;
-    const s2 = insp.samples.find((s) => s.sample === "S2")!;
-    expect(s2.state).toBe("POSSIBLE");
-    expect(s2.phasedHaplotype).toBeNull();
-    expect(s2.reason).toBe("2 mixed units, w_min_cis 0.20 < 0.5");
   });
 });

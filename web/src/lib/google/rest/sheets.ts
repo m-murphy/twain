@@ -1,18 +1,10 @@
-/**
- * Google Sheets v4 REST client. Every function takes `GoogleRestDeps` (injected `fetch` and token
- * getter) and goes through `createGoogleFetch`.
- *
- * Call groups, appended by later tickets (append; don't reorganise):
- * - spreadsheet metadata + values `batchGet` with FORMATTED_VALUE (07)
- * - values `batchUpdate` with RAW + `addSheet` for the `twain_qc` tab (08)
- */
+/** Google Sheets v4 REST client. */
 import { GoogleApiError } from "../errors";
 import { createGoogleFetch, readGoogleJson, SHEETS_API, type GoogleRestDeps } from "./http";
 
 export type { GoogleRestDeps } from "./http";
 export { SHEETS_API } from "./http";
 
-/** One tab, from `spreadsheets.get?fields=properties.title,sheets.properties`. */
 export interface SheetTab {
   sheetId: number;
   title: string;
@@ -27,13 +19,11 @@ export interface SpreadsheetMeta {
   sheets: SheetTab[];
 }
 
-/** One range of cells as displayed (FORMATTED_VALUE), ragged rows padded by the caller. */
 export interface SheetValueRange {
   range: string;
   values: string[][];
 }
 
-/** One A1 range to write with `valueInputOption=RAW`. */
 export interface SheetValueUpdate {
   range: string;
   values: (string | number)[][];
@@ -41,13 +31,9 @@ export interface SheetValueUpdate {
 
 export interface SheetBatchUpdateResult {
   totalUpdatedCells: number;
-  /** Per requested range, in request order: the range Sheets reports updating, or null. */
+  /** Per requested range, in request order (null if Sheets omitted it). */
   updatedRanges: (string | null)[];
 }
-
-// ---------------------------------------------------------------------------------------------
-// Spreadsheet metadata + values batchGet (07)
-// ---------------------------------------------------------------------------------------------
 
 const SPREADSHEET_FIELDS =
   "spreadsheetId,properties.title,sheets.properties(sheetId,title,index,gridProperties(rowCount,columnCount))";
@@ -66,7 +52,6 @@ function spreadsheetUrl(spreadsheetId: string, suffix = ""): string {
   return `${SHEETS_API}/spreadsheets/${encodeURIComponent(spreadsheetId)}${suffix}`;
 }
 
-/** The whole-tab A1 range for a tab title: quoted, with `'` doubled. */
 export function sheetRangeForTab(title: string): string {
   return `'${title.replace(/'/g, "''")}'`;
 }
@@ -85,7 +70,6 @@ function toSheetTab(raw: unknown, what: string): SheetTab {
   };
 }
 
-/** Spreadsheet title and tabs (in tab order) with their grid sizes. */
 export async function getSpreadsheet(
   deps: GoogleRestDeps,
   spreadsheetId: string,
@@ -111,10 +95,7 @@ function cellText(v: unknown): string {
   return "";
 }
 
-/**
- * Displayed cell values (`FORMATTED_VALUE`: formula results and number formats as shown) for each
- * A1 range, in request order. Sheets trims trailing blank rows and cells, so rows are ragged.
- */
+/** Uses `FORMATTED_VALUE` (displayed values); Sheets trims trailing blanks, so rows are ragged. */
 export async function batchGetValues(
   deps: GoogleRestDeps,
   spreadsheetId: string,
@@ -143,11 +124,6 @@ export async function batchGetValues(
   });
 }
 
-// ---------------------------------------------------------------------------------------------
-// Values batchUpdate (RAW) + structural batchUpdate (`addSheet`, `appendDimension`) (08)
-// ---------------------------------------------------------------------------------------------
-
-/** The structural requests write-back sends; Sheets accepts many more. */
 export type SpreadsheetRequest =
   | { addSheet: { properties: { title: string; gridProperties: { rowCount: number; columnCount: number } } } }
   | { appendDimension: { sheetId: number; dimension: "ROWS" | "COLUMNS"; length: number } };
@@ -158,7 +134,7 @@ const jsonPost = (body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
-/** `spreadsheets.batchUpdate`: applies the requests atomically (all or none). */
+/** Atomic structural `spreadsheets.batchUpdate`. */
 export async function batchUpdateSpreadsheet(
   deps: GoogleRestDeps,
   spreadsheetId: string,
@@ -174,10 +150,7 @@ export async function batchUpdateSpreadsheet(
   await readGoogleJson(res, what);
 }
 
-/**
- * `values.batchUpdate` with `valueInputOption=RAW` (strings are never parsed as formulas or
- * dates). Sheets applies it atomically: one rejected range fails the whole request.
- */
+/** Atomic `valueInputOption=RAW` update (strings are never parsed as formulas or dates). */
 export async function batchUpdateValues(
   deps: GoogleRestDeps,
   spreadsheetId: string,

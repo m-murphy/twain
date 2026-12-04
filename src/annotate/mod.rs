@@ -1,7 +1,11 @@
-//! Post-calling annotation modules:
+//! Post-calling annotation and projection modules:
 //! - [`v1`]: byte-identical MAD4HatTeR v1.0 postprocessing (homopolymer + TRF N-masking).
-//! - [`rich`]: lossless `twain` canonical annotation (alignment QC, exact-period HP/STR variant
-//!   typing, deterministic `core_asv`, and `haplotypes.tsv` + `alleles.tsv`).
+//! - [`trf`]: pure-Rust Benson (1999) WDP tandem-repeat masker matching MAD4HatTeR's `trf` parameters.
+//! - [`rich`]: lossless canonical annotation (`haplotypes.tsv`, `alleles.tsv`, exact-period HP/STR typing).
+//! - [`aa`]: reference-anchored amino-acid, phased microhaplotype, and CDS variant calling.
+//! - [`catalog`]: versioned clinical curation catalog for resistance markers, windows, profiles, and controls.
+//! - [`project`]: deterministic allele filtering, collapse-mode projection, and `FilterPolicy`.
+//! - [`resistance`]: unified clinical resistance projection engine (calls, windows, profiles, prevalence, exports).
 
 pub mod aa;
 pub mod catalog;

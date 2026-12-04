@@ -1,6 +1,6 @@
 import { parseSampleSheetRows, splitSampleSheetText } from "../lib/sampleSheet";
 import { newLayerId, type SampleSheetLayer } from "../lib/sampleSheetMerge";
-import { listSampleSheetSniffers } from "./registry";
+import { listSampleSheetSniffers } from "./sniffersRegistry";
 import type { SampleSheetSniffer } from "./types";
 
 /**

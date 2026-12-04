@@ -10,7 +10,7 @@
 //!    idempotence).
 
 use crate::annotate::v1::{
-    align_asv, column_named, overhangs, pseudocigar, read_fasta, read_fasta_str, read_tsv_str,
+    align_asv, column_named, overhangs, pseudocigar, read_fasta_str, read_tsv_str,
 };
 use crate::provenance::fnv1a64_hex;
 use crate::pwalign;
@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const JUNCTION: &str = "NNNNNNNNNN";
 
@@ -27,18 +27,13 @@ pub const HAPLOTYPES_HEADER: &str = "hap_id\tlocus\tasv\taln_status\taln_score\t
     repeat_variants\tcore_id\tcore_asv\tcore_pseudocigar\tcore_variants\tn_snp\tn_indel_core\t\
     n_hp_indel\tn_str_indel\tn_complex\tannot_flags\n";
 
-/// Parameters controlling rich annotation and repeat tract detection.
 #[derive(Debug, Clone)]
 pub struct RichOptions {
     /// Score threshold separating `aln_status = "ok"` from `"low_score"`. Rows are never dropped.
     pub alignment_threshold: f64,
-    /// Minimum homopolymer run length (`p = 1`) in reference to define an HP tract.
     pub hp_min_run: usize,
-    /// Minimum repeat copy count for dinucleotide (`p = 2`) STR tracts.
     pub str_min_copies_p2: usize,
-    /// Minimum repeat copy count for `p ∈ 3..=str_max_period` STR tracts.
     pub str_min_copies: usize,
-    /// Maximum repeat period (inclusive) classified as STR.
     pub str_max_period: usize,
 }
 
@@ -54,7 +49,6 @@ impl Default for RichOptions {
     }
 }
 
-/// CLI options for `twain annotate-rich`.
 pub struct CliRichOptions {
     pub calls: PathBuf,
     pub reference: PathBuf,
@@ -66,7 +60,6 @@ pub struct CliRichOptions {
     pub rich: RichOptions,
 }
 
-/// Output of [`annotate_rich_in_memory`] (zero disk I/O; shared by CLI and WASM).
 pub struct RichAnnotateOutput {
     pub haplotypes_tsv: String,
     pub alleles_tsv: String,
@@ -179,7 +172,6 @@ pub fn find_reference_tracts(seq: &[u8], opts: &RichOptions) -> Vec<ReferenceTra
         }
         let mut i = 0;
         while i + min_len <= n {
-            // Check maximal run with period `p` starting at `i`.
             let mut end = i + p;
             while end < n && seq[end] == seq[end - p] && b"ACGT".contains(&seq[end]) {
                 end += 1;
@@ -187,7 +179,7 @@ pub fn find_reference_tracts(seq: &[u8], opts: &RichOptions) -> Vec<ReferenceTra
             if end - i >= min_len && seq[i..i + p].iter().all(|b| b"ACGT".contains(b)) {
                 let unit = &seq[i..i + p];
                 if primitive_unit(unit).len() == p {
-                    // Ensure `i` is maximal on the left too (never emit a suffix of an already-emitted run).
+                    // Require left-maximality so we never emit a suffix of an already-emitted run.
                     let extends_left = i > 0 && seq[i - 1] == seq[i - 1 + p];
                     if !extends_left {
                         tracts.push(ReferenceTract {
@@ -390,7 +382,6 @@ fn extract_variants(
     let mut core_body = String::with_capacity(cols.len());
     let mut annot_flags: BTreeSet<&'static str> = BTreeSet::new();
 
-    // Track per-tract SNP counts and net repeat deltas.
     let mut snps_per_tract: HashMap<usize, usize> = HashMap::new();
     let mut repeat_deltas: BTreeMap<(usize, usize, String), isize> = BTreeMap::new();
 
@@ -399,7 +390,7 @@ fn extract_variants(
 
     while idx < cols.len() {
         let (r, q) = cols[idx];
-        // Match column or junction uncovered column ('N' in hap): copy directly to core_body.
+        // Match or uncovered junction ('N') column: copy directly to core_body.
         if (r == q && r != b'-') || q == b'N' {
             if q != b'-' {
                 core_body.push(q as char);
@@ -411,7 +402,6 @@ fn extract_variants(
             continue;
         }
 
-        // Collect a contiguous non-match edit span `[span_start_col, idx)`.
         let span_start_ref = ref_pos;
         let span_start_col = idx;
         let mut has_del = false;
@@ -446,7 +436,7 @@ fn extract_variants(
         }
 
         if has_sub && !has_del && !has_ins {
-            // Pure substitution run: emit one SNP per column so adjacent SNPs stay separate.
+            // Emit one SNP per column so adjacent SNPs stay separate.
             for (k, (&rb, &ab)) in ref_bases.iter().zip(&alt_bases).enumerate() {
                 let p = span_start_ref + k;
                 core_body.push(ab as char);
@@ -457,9 +447,7 @@ fn extract_variants(
                     kind: VariantKind::Snp,
                     tract: None,
                 });
-                // Check Fable's `repeat_complex` heuristics:
-                // 1) >=2 SNPs inside one tract
-                // 2) SNP at a tract boundary extending the adjacent run
+                // Flag `repeat_complex` on >=2 SNPs inside one tract or a boundary SNP extending a run.
                 for (ti, t) in tracts.iter().enumerate() {
                     if t.start <= p && p < t.end {
                         let cnt = snps_per_tract.entry(ti).or_default();
@@ -484,7 +472,6 @@ fn extract_variants(
             }
             let (kind, tract) = classify_deletion(span_start_ref, &ref_bases, tracts, opts);
             if let Some((t_start, ref unit, delta)) = tract {
-                // Revert HP/STR deletion back to reference bases in core_body!
                 for &rb in &ref_bases {
                     core_body.push(rb as char);
                 }
@@ -507,7 +494,6 @@ fn extract_variants(
             }
             let (kind, tract) = classify_insertion(ref_seq, span_start_ref, &alt_bases, tracts, opts);
             if let Some((t_start, ref unit, delta)) = tract {
-                // Revert HP/STR insertion by omitting it from core_body!
                 *repeat_deltas.entry((t_start, unit.len(), unit.clone())).or_default() += delta;
             } else {
                 for &ab in &alt_bases {
@@ -781,6 +767,15 @@ struct HaplotypeRecord {
 /// `clip = (0, 0)` when `d > 0` so both full-insert (`trimLeft = 0`) and pre-trimmed (`trimLeft = 1`)
 /// ASVs align without spurious 2-bp edge deletions (scoring margin is >= 22 points).
 fn align_rich_asv(refseq: &[u8], hap: &[u8], d: usize) -> Result<crate::annotate::v1::AsvAlignment> {
+    if hap == refseq {
+        let s = std::str::from_utf8(refseq).expect("ascii");
+        return Ok(crate::annotate::v1::AsvAlignment {
+            aligned_ref: s.to_string(),
+            aligned_hap: s.to_string(),
+            score: 2.0 * refseq.len() as f64,
+            clip: (0, 0),
+        });
+    }
     let clipped = align_asv(refseq, hap, d)?;
     if d == 0 || clipped.clip == (0, 0) {
         return Ok(clipped);
@@ -958,8 +953,7 @@ fn annotate_one_haplotype(
     let has_repeat = ext.variants.iter().any(|v| v.kind.is_repeat_indel());
     let (core_asv, core_pseudocigar, core_variants) = if has_repeat {
         let core_asv = format!("{clip_left}{}{clip_right}", ext.core_body);
-        // Key `core_id` on `core_asv`, and re-annotate `core_body` so `core_variants` is a pure
-        // function of `core_asv` (Fable's idempotence invariant).
+        // Re-annotate `core_body` so `core_variants` is an idempotent function of `core_asv`.
         let core_aln = align_asv(refseq.as_bytes(), ext.core_body.as_bytes(), 0)?;
         let re = extract_variants(refseq.as_bytes(), &core_aln.aligned_ref, &core_aln.aligned_hap, tracts, opts);
         let residual: Vec<TypedVariant> =
@@ -1009,7 +1003,6 @@ fn annotate_one_haplotype(
     })
 }
 
-/// Runs rich canonical annotation completely in memory (shared by CLI and WASM).
 pub fn annotate_rich_in_memory(
     calls_tsv: &str,
     reference_fasta: &str,
@@ -1024,7 +1017,7 @@ pub fn annotate_rich_in_memory(
         .collect();
     let overhang = overhangs(amplicon_info_tsv, "amplicon_info", &ref_seq)?;
 
-    // Build deduplicated `target_name -> "pool1;pool2"` map (never double-counting multi-pool targets).
+    // Deduplicate multi-pool targets into `target_name -> "pool1;pool2"` to avoid double-counting.
     let (ah, arows) = read_tsv_str(amplicon_info_tsv);
     let t_col = column_named(&ah, "target_name", "amplicon_info")?;
     let p_col = ah.iter().position(|h| h == "pool");
@@ -1046,7 +1039,6 @@ pub fn annotate_rich_in_memory(
         .map(|(k, v)| (k, v.join(";")))
         .collect();
 
-    // Parse calls.tsv verbatim.
     let (ch, crows) = read_tsv_str(calls_tsv);
     if ch.is_empty() {
         bail!("calls.tsv is empty");
@@ -1056,7 +1048,6 @@ pub fn annotate_rich_in_memory(
     let c_asv = column_named(&ch, "asv", "calls.tsv")?;
     let c_reads = column_named(&ch, "reads", "calls.tsv")?;
 
-    // Annotate each distinct (locus, asv) once, checking for hash collisions.
     let mut hap_map: HashMap<(String, String), HaplotypeRecord> = HashMap::new();
     let mut id_check: HashMap<String, (String, String)> = HashMap::new();
     let empty_tracts: Vec<ReferenceTract> = Vec::new();
@@ -1090,7 +1081,6 @@ pub fn annotate_rich_in_memory(
         hap_map.insert(key, rec);
     }
 
-    // Build deterministic haplotypes.tsv sorted by (locus, hap_id).
     let mut haps_sorted: Vec<&HaplotypeRecord> = hap_map.values().collect();
     haps_sorted.sort_by(|a, b| a.locus.cmp(&b.locus).then_with(|| a.hap_id.cmp(&b.hap_id)));
 
@@ -1142,7 +1132,6 @@ pub fn annotate_rich_in_memory(
     }
     summary.unique_core_haplotypes = unique_cores.len();
 
-    // Build deterministic alleles.tsv sorted by (sample, locus, reads desc, hap_id).
     let mut row_order: Vec<(usize, &str, &str, i64, &str)> = crows
         .iter()
         .enumerate()
@@ -1187,7 +1176,6 @@ pub fn annotate_rich_in_memory(
     Ok(RichAnnotateOutput { haplotypes_tsv, alleles_tsv, tracts_tsv, summary })
 }
 
-/// CLI entrypoint for `twain annotate-rich`.
 pub fn run(opts: &CliRichOptions) -> Result<(RichSummary, Option<crate::annotate::aa::AaSummary>)> {
     let calls_tsv = fs::read_to_string(&opts.calls)
         .with_context(|| format!("reading {}", opts.calls.display()))?;
@@ -1234,7 +1222,6 @@ pub fn run(opts: &CliRichOptions) -> Result<(RichSummary, Option<crate::annotate
         None
     };
 
-    let _ = read_fasta as fn(&Path) -> Result<Vec<(String, String)>>;
     Ok((out.summary, aa_summary))
 }
 
@@ -1250,13 +1237,11 @@ mod tests {
     #[test]
     fn finds_exact_period_tracts_and_decomposes_imperfect_crt_repeat() {
         let opts = RichOptions::default();
-        // R1.2 Pf3D7_07_v3-0404357-0404564 imperfect repeat region (Fable's example)
+        // R1.2 Pf3D7_07_v3-0404357-0404564 imperfect repeat region
         let seq = b"CCATATATAAATAAATAAATATATATATATATATATATATATGG";
         let tracts = find_reference_tracts(seq, &opts);
-        // Should find period-4 ATAA run AND period-2 AT run (without blanking the whole sequence).
         assert!(tracts.iter().any(|t| t.period == 4 && t.unit == "ATAA" && t.end - t.start >= 12), "tracts: {tracts:?}");
         assert!(tracts.iter().any(|t| t.period == 2 && (t.unit == "AT" || t.unit == "TA") && t.end - t.start >= 20), "tracts: {tracts:?}");
-        // Should NOT emit redundant period-2/4 tracts for a homopolymer.
         let hp = find_reference_tracts(b"GCAAAAAAGC", &opts);
         assert_eq!(hp.len(), 1);
         assert_eq!((hp[0].start, hp[0].end, hp[0].period, hp[0].unit.as_str()), (2, 8, 1, "A"));
@@ -1268,18 +1253,15 @@ mod tests {
         let refseq = "GCTACGCTAGAAAAAAATGCTAGATGATGATGATGATCCGTAATCGGCTAG";
         let tracts = find_reference_tracts(refseq.as_bytes(), &opts);
 
-        // 1. +A homopolymer insertion, -A homopolymer deletion
         let hp_ins = refseq.replacen("AAAAAAA", "AAAAAAAA", 1);
         let hp_del = refseq.replacen("AAAAAAA", "AAAAAA", 1);
-        // 2. +GAT STR insertion, -GAT STR deletion
         let str_ins = refseq.replacen("GATGATGATGATGAT", "GATGATGATGATGATGAT", 1);
         let str_del = refseq.replacen("GATGATGATGATGAT", "GATGATGATGAT", 1);
-        // 3. SNP inside the STR tract + STR insertion: SNP MUST survive while STR reverts!
+        // Clean SNP outside the STR tract (0-based pos 3: A -> T) + STR insertion: SNP survives while STR reverts.
         let mut snp_and_str = str_ins.clone();
-        // Change a base inside the STR tract (offset of GATGAT... + 4: A -> C)
         let str_start = refseq.find("GATGATGATGATGAT").unwrap();
         let mut b = refseq.as_bytes().to_vec();
-        b[3] = b'T'; // clean SNP outside tract (A -> T at 0-based 3)
+        b[3] = b'T';
         let ref_with_snp = String::from_utf8(b).unwrap();
         snp_and_str.replace_range(3..4, "T");
 
@@ -1291,7 +1273,6 @@ mod tests {
         let h_snp_only = annotate_one_haplotype("L1", &ref_with_snp, Some(refseq), &tracts, 0, &opts).unwrap();
         let h_snp_str = annotate_one_haplotype("L1", &snp_and_str, Some(refseq), &tracts, 0, &opts).unwrap();
 
-        // All pure HP/STR insertions AND deletions collapse identically to ref's core_id & core_asv!
         for h in [&h_hp_ins, &h_hp_del, &h_str_ins, &h_str_del] {
             assert_eq!(h.core_asv, refseq, "failed for variants={}", h.variants);
             assert_eq!(h.core_id, h_ref.core_id);
@@ -1303,15 +1284,14 @@ mod tests {
         assert!(h_str_ins.repeat_variants.contains(":+1:STR"));
         assert!(h_str_del.repeat_variants.contains(":-1:STR"));
 
-        // SNP + STR insertion collapses to the exact same core_id as SNP-only!
         assert_eq!(h_snp_str.core_asv, ref_with_snp);
         assert_eq!(h_snp_str.core_id, h_snp_only.core_id);
         assert_eq!(h_snp_str.core_variants, "4:A>T:SNP");
         assert_eq!(h_snp_str.core_pseudocigar, "4T");
 
-        // SNP strictly INSIDE the STR tract is preserved (not wiped out like TRF N-masking)!
+        // SNP strictly inside the STR tract is preserved (not wiped out like TRF N-masking).
         let mut inner_snp = refseq.as_bytes().to_vec();
-        inner_snp[str_start + 7] = b'C'; // A -> C inside (GAT)5
+        inner_snp[str_start + 7] = b'C';
         let inner_snp_s = String::from_utf8(inner_snp).unwrap();
         let h_inner = annotate_one_haplotype("L1", &inner_snp_s, Some(refseq), &tracts, 0, &opts).unwrap();
         assert_eq!(h_inner.n_snp, 1);

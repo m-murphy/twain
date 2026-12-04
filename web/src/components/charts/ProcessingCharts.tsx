@@ -209,7 +209,7 @@ export function QcDistributionChart({
   const w = Math.max(240, width);
   const h = 180;
 
-  // --- Pools horizontal bar chart (generous right gutter so values never clip) ---
+  // Pools horizontal bar chart (wide right gutter so values never clip)
   if (mode === "pools") {
     if (poolStats.length === 0) {
       return (
@@ -279,7 +279,7 @@ export function QcDistributionChart({
     );
   }
 
-  // --- Depth or Loci distribution (dot strip for N < 30, histogram with y-axis for N >= 30) ---
+  // Depth or loci distribution: dot strip for N < 30, histogram with a y-axis for N >= 30
   const clinical = samples.filter((s) => {
     if (s.role === "neg") return false;
     if (mode === "depth") return s.stage === "called";
@@ -337,7 +337,6 @@ export function QcDistributionChart({
     return "var(--viz-pass)";
   };
 
-  // Dot strip when N < 30 (much more informative than 2 lonely histogram bars)
   if (clinical.length < 30) {
     const hovered = hoveredSample ? clinical.find((s) => s.sample === hoveredSample) ?? null : null;
     const labelW = threshLabel.length * 6.5 + 10;
@@ -454,7 +453,6 @@ export function QcDistributionChart({
     );
   }
 
-  // Histogram with count y-axis when N >= 30
   const binsCount = 16;
   const counts = new Array<number>(binsCount).fill(0);
   for (const s of clinical) {

@@ -1,7 +1,4 @@
-/**
- * ENA study search seam: a keyword in → paired amplicon studies with run counts and sizes out,
- * replayed from recorded ENA Portal API `search` responses.
- */
+/** ENA study search, replayed from recorded Portal API `search` responses. */
 import { describe, expect, it } from "vitest";
 import { searchEnaStudies } from "../src/lib/ena/studySearch";
 import readRuns from "./fixtures/ena/search-read_run-amplicon.tsv?raw";

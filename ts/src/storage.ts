@@ -1,6 +1,5 @@
 import type { EvidenceStore } from "./types.js";
 
-/** In-memory `EvidenceStore` (ideal for small plates, unit tests, and Node without tempfiles). */
 export class MemoryEvidenceStore implements EvidenceStore {
   private readonly map = new Map<string, Uint8Array>();
 
@@ -91,7 +90,7 @@ export class OpfsEvidenceStore implements EvidenceStore {
     try {
       await d.removeEntry(OpfsEvidenceStore.filename(sample));
     } catch {
-      // ignore missing entry
+      // missing entry
     }
   }
 
@@ -101,7 +100,7 @@ export class OpfsEvidenceStore implements EvidenceStore {
     try {
       await root.removeEntry(this.namespace, { recursive: true });
     } catch {
-      // ignore missing directory
+      // missing directory
     }
   }
 }

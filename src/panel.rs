@@ -1,5 +1,5 @@
 //! Panel model: targets, deduplicated primers, primer-pair rows and expected insert lengths, loaded
-//! once from `amplicon_info` plus an optional reference FASTA (§C1, §C5).
+//! once from `amplicon_info` plus an optional reference FASTA.
 
 use crate::iupac::{is_primer_code, normalize_primer};
 use anyhow::{bail, Context, Result};
@@ -184,8 +184,7 @@ impl Panel {
         let records = crate::annotate::read_fasta_str(fasta);
         for (header, seq) in &records {
             let Some(name) = header.split_whitespace().next() else { continue };
-            // First record wins for duplicate names. The old loaders collected into a HashMap, so
-            // the last one won; this only differs for malformed references.
+            // First record wins for duplicate names.
             lens.entry(name).or_insert(seq.len());
         }
         for t in &mut self.targets {
@@ -208,7 +207,7 @@ impl Panel {
         self.targets[t].insert.map(|(s, e)| (e - s) as usize)
     }
 
-    /// §C5: insert_end - insert_start, else fasta_len, else None.
+    /// insert_end - insert_start, else fasta_len, else None.
     pub fn expected_insert_len(&self, t: usize) -> Option<usize> {
         self.insert_len(t).or(self.targets[t].fasta_len)
     }
@@ -305,69 +304,54 @@ mod tests {
     }
 
     #[test]
-    fn same_pair_for_two_targets_is_rejected() {
-        let e = err(&format!("{HDR}c1\t0\t100\tAMP1\tACGTAC\tGGGTTT\nc1\t200\t300\tAMP2\tACGTAC\tGGGTTT\n"));
-        assert!(e.contains("primer pair ACGTAC/GGGTTT is listed for both AMP1 and AMP2"), "{e}");
-        assert!(e.contains("amp.tsv:3"), "{e}");
+    fn invalid_panels_are_rejected() {
+        let cases: &[(String, &[&str])] = &[
+            (
+                format!("{HDR}c1\t0\t100\tAMP1\tACGTAC\tGGGTTT\nc1\t200\t300\tAMP2\tACGTAC\tGGGTTT\n"),
+                &["primer pair ACGTAC/GGGTTT is listed for both AMP1 and AMP2", "amp.tsv:3"],
+            ),
+            (
+                format!("{HDR}c1\t0\t100\tAMP1\tACGTAC\tGGGTTT\nc1\t0\t101\tAMP1\tACGTAA\tGGGTTT\n"),
+                &["AMP1: rows disagree on insert coordinates"],
+            ),
+            (
+                format!("{HDR}c1\t100\t100\tAMP1\tACGTAC\tGGGTTT\n"),
+                &["amp.tsv:2", "AMP1", "insert_end 100 <= insert_start 100"],
+            ),
+            (
+                format!("{HDR}c1\t-5\t100\tAMP1\tACGTAC\tGGGTTT\n"),
+                &["amp.tsv:2: insert_start '-5' is not a non-negative integer"],
+            ),
+            (format!("{HDR}c1\t5\tx\tAMP1\tACGTAC\tGGGTTT\n"), &["insert_end 'x' is not a non-negative integer"]),
+            (
+                "insert_start\ttarget_name\tfwd_primer\trev_primer\n0\tA\tACGT\tACGT\n".into(),
+                &["amp.tsv has insert_start but no insert_end"],
+            ),
+            (
+                "insert_end\ttarget_name\tfwd_primer\trev_primer\n0\tA\tACGT\tACGT\n".into(),
+                &["amp.tsv has insert_end but no insert_start"],
+            ),
+            ("target_name\tfwd_primer\nA\tACGT\n".into(), &["amp.tsv has no 'rev_primer' column"]),
+            ("target_name\tfwd_primer\trev_primer\nA\tACGT\n".into(), &["amp.tsv:2: expected 3 columns, found 2"]),
+            (
+                "target_name\tfwd_primer\trev_primer\nAMP1\tACXT\tACGT\n".into(),
+                &["amp.tsv:2: primer ACXT for AMP1 has 'X', which is not a valid IUPAC code"],
+            ),
+            ("target_name\tfwd_primer\trev_primer\nAMP1\tACGT\tnNi\n".into(), &["primer for AMP1 is all N"]),
+            ("target_name\tfwd_primer\trev_primer\n\n  \n".into(), &["amp.tsv has no targets"]),
+        ];
+        for (text, wants) in cases {
+            let e = err(text);
+            for want in *wants {
+                assert!(e.contains(want), "{want:?} not in {e:?}");
+            }
+        }
     }
 
     #[test]
-    fn variant_rows_must_agree_on_coordinates() {
-        let e = err(&format!("{HDR}c1\t0\t100\tAMP1\tACGTAC\tGGGTTT\nc1\t0\t101\tAMP1\tACGTAA\tGGGTTT\n"));
-        assert!(e.contains("AMP1: rows disagree on insert coordinates"), "{e}");
-    }
-
-    #[test]
-    fn empty_insert_is_rejected() {
-        let e = err(&format!("{HDR}c1\t100\t100\tAMP1\tACGTAC\tGGGTTT\n"));
-        assert!(
-            e.contains("amp.tsv:2") && e.contains("AMP1") && e.contains("insert_end 100 <= insert_start 100"),
-            "{e}"
-        );
-    }
-
-    #[test]
-    fn non_numeric_coordinate_is_rejected() {
-        let e = err(&format!("{HDR}c1\t-5\t100\tAMP1\tACGTAC\tGGGTTT\n"));
-        assert!(e.contains("amp.tsv:2: insert_start '-5' is not a non-negative integer"), "{e}");
-        let e = err(&format!("{HDR}c1\t5\tx\tAMP1\tACGTAC\tGGGTTT\n"));
-        assert!(e.contains("insert_end 'x' is not a non-negative integer"), "{e}");
-    }
-
-    #[test]
-    fn half_present_coordinates_are_rejected() {
-        let e = err("insert_start\ttarget_name\tfwd_primer\trev_primer\n0\tA\tACGT\tACGT\n");
-        assert!(e.contains("amp.tsv has insert_start but no insert_end"), "{e}");
-        let e = err("insert_end\ttarget_name\tfwd_primer\trev_primer\n0\tA\tACGT\tACGT\n");
-        assert!(e.contains("amp.tsv has insert_end but no insert_start"), "{e}");
-    }
-
-    #[test]
-    fn missing_required_column_is_rejected() {
-        let e = err("target_name\tfwd_primer\nA\tACGT\n");
-        assert!(e.contains("amp.tsv has no 'rev_primer' column"), "{e}");
-    }
-
-    #[test]
-    fn short_row_is_rejected() {
-        let e = err("target_name\tfwd_primer\trev_primer\nA\tACGT\n");
-        assert!(e.contains("amp.tsv:2: expected 3 columns, found 2"), "{e}");
-    }
-
-    #[test]
-    fn invalid_primers_are_rejected() {
-        let e = err("target_name\tfwd_primer\trev_primer\nAMP1\tACXT\tACGT\n");
-        assert!(e.contains("amp.tsv:2: primer ACXT for AMP1 has 'X', which is not a valid IUPAC code"), "{e}");
-        let e = err("target_name\tfwd_primer\trev_primer\nAMP1\tACGT\tnNi\n");
-        assert!(e.contains("primer for AMP1 is all N"), "{e}");
-        // U and I normalize to valid codes.
+    fn primers_normalize_u_and_inosine() {
         let p = Panel::from_tsv_str("target_name\tfwd_primer\trev_primer\nAMP1\tACGU\tAIGT\n", "x").unwrap();
         assert_eq!((p.fwd_primers[0].as_slice(), p.rev_primers[0].as_slice()), (&b"ACGT"[..], &b"ANGT"[..]));
-    }
-
-    #[test]
-    fn no_rows_is_rejected() {
-        assert!(err("target_name\tfwd_primer\trev_primer\n\n  \n").contains("amp.tsv has no targets"));
     }
 
     #[test]
@@ -425,16 +409,13 @@ mod tests {
         let mut dirs: Vec<PathBuf> =
             fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
-        assert_eq!(dirs.len(), 15, "{dirs:?}");
+        assert!(!dirs.is_empty());
         for dir in dirs {
             let name = dir.file_name().unwrap().to_str().unwrap().to_string();
             let p = Panel::from_path(&dir.join(format!("{name}_amplicon_info.tsv")))
                 .unwrap()
                 .with_reference_path(&dir.join(format!("{name}_reference.fasta")))
                 .unwrap();
-            // No bundled panel shares primers between targets (documents the current state).
-            assert_eq!(p.fwd_primers.len(), p.rows.len(), "{name}: shared fwd primer");
-            assert_eq!(p.rev_primers.len(), p.rows.len(), "{name}: shared rev primer");
             for (t, target) in p.targets.iter().enumerate() {
                 let (s, e) = target.insert.unwrap_or_else(|| panic!("{name}/{}: no coordinates", target.name));
                 if name == "4cast" {

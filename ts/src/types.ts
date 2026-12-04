@@ -1,20 +1,10 @@
-/**
- * Synchronous chunked byte source for streaming FASTQ (or `.fastq.gz`) reads into WASM
- * without loading entire files into memory.
- */
+/** Synchronous chunked byte source for streaming FASTQ (or `.fastq.gz`) reads into WASM. */
 export interface ChunkReader {
   /** Read up to `length` bytes starting at `offset`; return an empty `Uint8Array` at EOF. */
   readChunk(offset: number, length: number): Uint8Array;
-  /** Optional cleanup hook called after streaming finishes or fails (e.g. closing an fd). */
   close?: () => void;
 }
 
-/**
- * Supported FASTQ inputs:
- * - Browser `File` / `Blob` (streamed in chunks via `FileReaderSync` inside Web Workers)
- * - In-memory `Uint8Array`
- * - Custom synchronous `ChunkReader` (e.g. `openFastqChunkSource` from `twain-ts/node`)
- */
 export type FastqSource = Blob | Uint8Array | ChunkReader;
 
 export interface SampleFastqPair {
@@ -26,15 +16,11 @@ export interface SampleFastqPair {
 }
 
 export interface PanelFiles {
-  /** MAD4HatTeR `amplicon_info.tsv` (must have target_name, fwd_primer, rev_primer; pool added if absent). */
   ampliconInfoTsv: string;
-  /** Panel insert `reference.fasta` (sets overlap lengths and aligns ASVs in `annotate`). */
   referenceFasta: string;
-  /** Optional `trf -m` tandem-repeat mask FASTA for `annotate`. */
   trfMaskFasta?: string;
 }
 
-/** Per-file trimming chemistry: auto-detect, 2-colour (NextSeq/NovaSeq poly-G), or 4-colour. */
 export type ChemistryMode = "auto" | "2colour" | "4colour";
 
 export interface DemuxOptions {
@@ -42,25 +28,20 @@ export interface DemuxOptions {
   chemistry?: ChemistryMode;
   /** Primer mismatches per primer: 0 = exact, integer >= 1 = count, 0 < x < 1 = rate. Default 1. */
   primerErrors?: number;
-  /** Quality cutoff for the single 3' trim. Default 20. */
   quality?: number;
-  /** Drop pairs where either read is shorter than this after trimming. Default 50. */
   minLen?: number;
-  /** Pass-1 overlap-aware expected-error cap per merged pair. Default 3. */
   maxEe?: number;
-  /** Keep phiX reads. Default false. */
   keepPhix?: boolean;
 }
 
 export interface CallOptions {
-  /** -log10(p) calling threshold. Default: 5.0. */
   log10p?: number;
   minShare?: number;
   minReads?: number;
   minParent?: number;
   pseudo?: number;
   phi?: number;
-  /** Weight on `--db` log10 prior odds (0 = neutral). Default: 1.0. */
+  /** Weight on `dbTsv` log10 prior odds (0 = neutral). Default: 1.0. */
   dbWeight?: number;
   /** Effective genomes per locus per parasite/uL. Default: 0.03 (DBS); ~0.15 for culture. */
   kappa?: number;
@@ -110,13 +91,11 @@ export interface PlateRunOptions {
   runName?: string;
   samples: SampleFastqPair[];
   panel: PanelFiles;
-  /** Optional cross-run field allele database snapshot (`db.tsv`). */
   dbTsv?: string;
   /** Optional pinned `calibration.tsv` (skips `calibrate-run` when provided). */
   calibrationTsv?: string;
   demux?: DemuxOptions;
   call?: CallOptions;
-  /** Enable plate-level contamination step (`true` for defaults, or pass `ContamOptions`). */
   contamination?: boolean | ContamOptions;
   /** Run `annotate` to produce `allele_data.txt` / `allele_data_collapsed.txt`. Default: true. */
   annotate?: boolean | AnnotateOptions;
@@ -126,7 +105,6 @@ export interface PlateRunOptions {
 
 export interface RecallOptions {
   dbTsv?: string | null;
-  /** Optional per-sample density overrides (parasites/uL). */
   densities?: ReadonlyMap<string, number> | Record<string, number>;
   call?: CallOptions;
   contamination?: boolean | ContamOptions;

@@ -2,30 +2,9 @@ import { describe, expect, it } from "vitest";
 import { resolveCohort } from "../src/lib/resistance/aggregate";
 import { buildMatrixColumns, buildMatrixModel, buildTargetCodonIndex, codonRanges, parseTargetBreakdown, summarizeSampleResistance, type MatrixModelInput } from "../src/lib/resistance/matrix";
 import type { SampleQcRow } from "../src/types";
-import type { ControlValidationRow, ProfileState, SampleProfileCall } from "../src/lib/resistanceBundle";
-import { call } from "./resistanceFixtures";
+import type { ControlValidationRow } from "../src/lib/resistanceBundle";
+import { call, profCall } from "./resistanceFixtures";
 
-function profile(sample: string, profileId: string, state: ProfileState, drugGroup = "sp"): SampleProfileCall {
-  return {
-    sample,
-    profile_id: profileId,
-    label: profileId,
-    drug_group: drugGroup,
-    kind: "and",
-    state,
-    phasing_basis: "",
-    is_complete: state !== "INCOMPLETE",
-    w_min_cis: null,
-    w_max_cis: null,
-    n_units: 0,
-    n_mixed_units: 0,
-    missing_units: [],
-    component_wsafs: {},
-    flags: [],
-  };
-}
-
-// crt 76 and 72 (key, cq_aq), crt 220 (not key, cq_aq), dhfr 108 (key, sp), k13 580 (key, artemisinin).
 const calls = [
   call("S1", "dhfr:108", "MUT", { N: 1 }, { group: "sp", sensitive_aa: "S" }),
   call("S1", "crt:220", "WT", { A: 1 }, { sensitive_aa: "A" }),
@@ -33,7 +12,11 @@ const calls = [
   call("S1", "crt:72", "WT", { C: 1 }, { sensitive_aa: "C" }),
   call("S1", "k13:580", "WT", { C: 1 }, { group: "artemisinin", sensitive_aa: "C" }),
 ];
-const profiles = [profile("S1", "sp_quintuple", "CONFIRMED"), profile("S1", "mdr1_nfd", "POSSIBLE", "lumefantrine"), profile("S1", "dhfr_triple", "ABSENT")];
+const profiles = [
+  profCall("S1", "sp_quintuple", "CONFIRMED"),
+  profCall("S1", "mdr1_nfd", "POSSIBLE"),
+  profCall("S1", "dhfr_triple", "ABSENT"),
+];
 
 describe("buildMatrixColumns", () => {
   it("orders key-marker columns by drug class, gene and codon, grouped under gene headers", () => {
@@ -67,10 +50,6 @@ describe("buildMatrixColumns", () => {
     expect(groups.at(-1)).toEqual({ kind: "composite", label: "Composite", span: 3 });
   });
 });
-
-// ---------------------------------------------------------------------------
-// Rows
-// ---------------------------------------------------------------------------
 
 type QcRow = { sample: string; role: "sample" | "pos" | "neg"; status: SampleQcRow["status"]; strain?: string };
 
@@ -215,14 +194,14 @@ describe("buildMatrixModel controls", () => {
   it("maps composite profile states to confirmed / possible / absent / incomplete cells", () => {
     const profCols = buildMatrixColumns({
       calls: rowCalls,
-      profiles: [profile("S2", "sp_quintuple", "CONFIRMED"), profile("S3", "sp_quintuple", "POSSIBLE"), profile("S10", "sp_quintuple", "ABSENT")],
+      profiles: [profCall("S2", "sp_quintuple", "CONFIRMED"), profCall("S3", "sp_quintuple", "POSSIBLE"), profCall("S10", "sp_quintuple", "ABSENT")],
       keyMarkersOnly: true,
       showComposites: true,
       gene: "all",
     }).columns;
     const m = model({
       columns: profCols,
-      profiles: [profile("S2", "sp_quintuple", "CONFIRMED"), profile("S3", "sp_quintuple", "POSSIBLE"), profile("S10", "sp_quintuple", "ABSENT")],
+      profiles: [profCall("S2", "sp_quintuple", "CONFIRMED"), profCall("S3", "sp_quintuple", "POSSIBLE"), profCall("S10", "sp_quintuple", "ABSENT")],
     });
     const states = m.sections.find((s) => s.kind === "cohort")!.rows.map((r) => [r.sample, r.cells.at(-1)!.glyph.state]);
     expect(states).toEqual([
@@ -242,7 +221,7 @@ describe("summarizeSampleResistance", () => {
         call("S3", "crt:220", "MUT", { S: 1 }, { sensitive_aa: "A" }),
         call("S3", "crt:72", "WT", { C: 1 }, { sensitive_aa: "C", concordance: "discordant" }),
       ],
-      profiles: [profile("S3", "sp_quintuple", "POSSIBLE"), profile("S3", "dhfr_triple", "ABSENT"), profile("S2", "mdr1_nfd", "CONFIRMED")],
+      profiles: [profCall("S3", "sp_quintuple", "POSSIBLE"), profCall("S3", "dhfr_triple", "ABSENT"), profCall("S2", "mdr1_nfd", "CONFIRMED")],
       sample: "S3",
     })!;
     expect(s.nKeyMarkers).toBe(3);

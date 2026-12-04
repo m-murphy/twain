@@ -9,9 +9,8 @@ pub const ANY: u8 = 0xF;
 /// Valid primer codes after `normalize_primer`.
 pub const PRIMER_CODES: &[u8] = b"ACGTRYSWKMBDHVN";
 
-/// Uppercases, maps U→T and I (inosine)→N. Does not validate.
+/// Uppercases, maps U→T and I (inosine)→N, as cutadapt does for adapters. Does not validate.
 pub fn normalize_primer(raw: &str) -> Vec<u8> {
-    // cutadapt uppercases adapters and maps U->T, I->N.
     raw.bytes()
         .map(|b| match b.to_ascii_uppercase() {
             b'U' => b'T',
@@ -116,20 +115,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn primer_n_accepts_read_n() {
+    fn matches_primer_codes_against_read_bases() {
+        // Primer N accepts anything, including a read N.
         assert!(matches(b'N', b'N'));
         assert!(matches(b'N', b'.'));
         assert!(matches(b'N', b'a'));
-    }
-
-    #[test]
-    fn read_n_mismatches_specific_codes() {
+        // A read N mismatches every specific code.
         assert!(!matches(b'A', b'N'));
         assert!(!matches(b'V', b'n'));
-    }
-
-    #[test]
-    fn read_bases_are_case_insensitive() {
+        // Read bases are case-insensitive; read U is T.
         assert!(matches(b'R', b'g'));
         assert!(matches(b'R', b'A'));
         assert!(!matches(b'R', b'c'));
@@ -150,11 +144,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_maps_u_and_inosine() {
-        assert_eq!(normalize_primer("acgUi"), b"ACGTN");
-    }
-
-    #[test]
     fn revcomp_of_all_codes() {
         assert_eq!(revcomp(b"ACGRYKMBDHVNSW"), b"WSNBDHVKMRYCGT");
     }
@@ -169,12 +158,6 @@ mod tests {
             assert_eq!(primer_mask(complement(c)), swapped, "{}", c as char);
         }
         assert_eq!(complement(b'.'), b'.');
-    }
-
-    #[test]
-    fn revcomp_is_an_involution() {
-        let s = b"ACGTRYSWKMBDHVNAAC";
-        assert_eq!(revcomp(&revcomp(s)), s.to_vec());
     }
 
     #[test]

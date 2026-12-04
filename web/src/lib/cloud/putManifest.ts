@@ -1,6 +1,6 @@
 /**
  * Presigned PUT manifest: file name → presigned PUT URL, for exporting a run one file per URL.
- * Pure and UI-free. Accepts TSV/CSV (with or without a header, two columns or one column of URLs),
+ * Accepts TSV/CSV (with or without a header, two columns or one column of URLs),
  * and JSON (an object map, an array of records, or `{ files | uploads | urls: [...] }`).
  *
  * Signed URLs are kept only in `entries[].url`. Errors and `displayUrl` never carry a query string.

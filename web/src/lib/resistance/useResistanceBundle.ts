@@ -21,18 +21,14 @@ export type ResistanceBundleStatus = "idle" | "loading" | "ready" | "error" | "u
 
 export interface ResistanceBundleState {
   status: ResistanceBundleStatus;
-  /** Set when `status === "unavailable"`. */
   unavailableReason?: "no_aa_outputs";
   /** Last successful bundle for this run (kept while re-projecting). */
   bundle: ResistanceBundle | null;
-  /** `bundle.calls`, or `[]`. */
   calls: readonly ResistanceCall[];
-  /** Worker round-trip of the last projection. */
   projectionMs: number | null;
-  /** A newer projection is in flight on top of a shown bundle. */
   reprojecting: boolean;
   error: string | null;
-  /** `rich_annotate.markers_schema_version` from provenance (`null` = pre-redesign or unknown). */
+  /** `rich_annotate.markers_schema_version` from provenance (`null` = pre-v2 curated table or unknown). */
   markersSchemaVersion: number | null;
   retry: () => void;
 }

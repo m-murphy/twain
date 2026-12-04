@@ -185,7 +185,7 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
           continue;
         }
         const all = opts.inputsOf(item);
-        // Parked slots wake on Pause (`acquireSignal` also fires on stop) and return the item.
+        // A slot parked on its origin wakes on a soft stop or abort (`acquireSignal`) and returns the item.
         let release: () => void;
         try {
           release = await limiter.acquire(

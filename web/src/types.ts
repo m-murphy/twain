@@ -13,7 +13,7 @@ export interface FastqMeta {
 }
 
 /**
- * Per-sample demux + Pass-1 summary from the WASM (§C9), plus the sample name. Identities:
+ * Per-sample demux + Pass-1 summary from the WASM, plus the sample name. Identities:
  * `input_pairs = dropped_no_fwd_primer + dropped_no_rev_primer + dropped_mismatched_primers +
  * dropped_ambiguous_primer + dropped_primer_dimer + demuxed_pairs`, `demuxed_pairs = dropped_short +
  * dropped_phix + filtered_pairs`, and `pairs_in = pairs_merged + pairs_joined + pairs_dropped_short +
@@ -270,7 +270,7 @@ export interface QcVerdictReason {
     | { tab: "loci"; pool?: string; status?: "all" | "warn" | "low" };
 }
 
-/** Read-loss funnel (§C10). The seven stages after `input` sum to `input` exactly. */
+/** Read-loss funnel. The seven stages after `input` sum to `input` exactly. */
 export interface FunnelTotals {
   input: number;
   kept: number; // pairs_merged + pairs_joined
@@ -395,7 +395,7 @@ export interface InputSourceRecord {
   attributes: Record<string, string>;
 }
 
-/** Export destination providers. Feature branches add destination plug-ins for the non-ZIP kinds. */
+/** Export destination providers. */
 export const EXPORT_PROVIDERS = ["zip", "gdrive", "s3", "presigned"] as const;
 export type ExportProvider = (typeof EXPORT_PROVIDERS)[number];
 
@@ -510,8 +510,7 @@ export interface ActiveRunProgress {
   resumed?: { completed: number; total: number };
 }
 
-/** Provider kinds a remote FASTQ descriptor can name. Every kind is declared up front so provider
- * branches add resolver and source-tab files without editing this union. */
+/** Provider kinds a remote FASTQ descriptor can name. */
 export const REMOTE_FASTQ_KINDS = ["basespace", "presigned", "s3", "gdrive", "ena"] as const;
 export type RemoteFastqKind = (typeof REMOTE_FASTQ_KINDS)[number];
 

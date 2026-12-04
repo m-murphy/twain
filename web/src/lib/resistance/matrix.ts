@@ -9,13 +9,8 @@ import { stratumValue } from "../sampleAttributes";
 import { drugGroupRank, isGenotyped, markerKeyOf, UNASSIGNED_STRATUM, type ResistanceCohort } from "./aggregate";
 import { genotypeOfCall, genotypeOfProfileState, type GenotypeGlyph, type GenotypeState } from "./genotype";
 
-// ---------------------------------------------------------------------------
-// Columns
-// ---------------------------------------------------------------------------
-
 export interface MarkerColumn {
   kind: "marker";
-  /** `gene:pos`. */
   key: string;
   gene: string;
   aaPosition: number;
@@ -26,7 +21,6 @@ export interface MarkerColumn {
 
 export interface ProfileColumn {
   kind: "profile";
-  /** `profile:<id>`. */
   key: string;
   profileId: string;
   label: string;
@@ -35,7 +29,6 @@ export interface ProfileColumn {
 
 export type MatrixColumn = MarkerColumn | ProfileColumn;
 
-/** Header cell spanning consecutive columns: one per gene, then one `Composite` group. */
 export interface MatrixColumnGroup {
   kind: "gene" | "composite";
   label: string;
@@ -47,7 +40,6 @@ export interface MatrixColumnOptions {
   profiles: readonly SampleProfileCall[];
   keyMarkersOnly: boolean;
   showComposites: boolean;
-  /** Gene filter (`"all"` = every gene). */
   gene: string;
 }
 
@@ -114,18 +106,14 @@ export function buildMatrixColumns(opts: MatrixColumnOptions): { columns: Matrix
   return { columns: [...markerCols, ...profileCols], groups };
 }
 
-// ---------------------------------------------------------------------------
-// Rows
-// ---------------------------------------------------------------------------
-
 export interface MatrixCell {
   column: MatrixColumn;
   glyph: GenotypeGlyph;
   call?: ResistanceCall;
   profile?: SampleProfileCall;
-  /** Positive controls: the strain's expected genotype (rendered as a 40% ghost beneath). */
+  /** Positive controls: expected genotype rendered as a 40% ghost beneath. */
   expected?: GenotypeGlyph;
-  /** Control QC signal: positive-control mismatch or a negative-control leak (red outline). */
+  /** Positive-control mismatch or negative-control leak (red outline). */
   mismatch: boolean;
   /** Negative controls: no genotyped reads here, render an empty slot. */
   blank: boolean;
@@ -135,10 +123,8 @@ export interface MatrixRow {
   sample: string;
   role: SampleQcRow["role"];
   qcStatus: SampleQcRow["status"];
-  /** QC-excluded clinical sample shown because `showExcluded` is on (render greyed). */
   excluded: boolean;
   cells: MatrixCell[];
-  /** Marker cells with a mutant, mixed, poly-mutant or other non-sensitive call. */
   nonWt: number;
 }
 
@@ -149,7 +135,6 @@ export interface MatrixSection {
   rows: MatrixRow[];
 }
 
-/** `name`, `qc`, `nonwt`, or `col:<column key>` (marker or composite column). */
 export type MatrixSortKey = "name" | "qc" | "nonwt" | `col:${string}`;
 
 export interface MatrixSort {
@@ -165,18 +150,14 @@ export interface MatrixModelInput {
   columns: readonly MatrixColumn[];
   qcSamples: readonly MatrixQcInput[];
   cohort: ResistanceCohort;
-  /** Show QC-excluded clinical samples (greyed) in the cohort section. */
   showExcluded: boolean;
   /** Active sample brush; while non-empty, excluded samples show only when brushed. */
   brushed?: ReadonlySet<string>;
-  /** `Group by` field id (`plate`, `project`, `attributes.<key>`). */
   groupBy: string | null;
   sampleMeta: Readonly<Record<string, SampleMeta | undefined>>;
   sort: MatrixSort;
   controlValidations: readonly ControlValidationRow[];
-  /** Case-insensitive substring over sample id and display label. */
   query: string;
-  /** Display label (defaults to the sample id); used for name sort and search. */
   labelOf?: (sample: string) => string;
 }
 
@@ -337,10 +318,6 @@ export function buildMatrixModel(input: MatrixModelInput): MatrixModel {
   return { sections };
 }
 
-// ---------------------------------------------------------------------------
-// SampleInspector resistance card
-// ---------------------------------------------------------------------------
-
 export interface SampleResistanceCell {
   key: string;
   gene: string;
@@ -352,13 +329,9 @@ export interface SampleResistanceCell {
 export interface SampleResistanceSummary {
   sample: string;
   nKeyMarkers: number;
-  /** Key-marker cells grouped by gene, in matrix column order. */
   genes: Array<{ gene: string; cells: SampleResistanceCell[] }>;
-  /** Composite profiles the sample confirms or possibly carries. */
   composites: Array<{ profileId: string; label: string; glyph: GenotypeGlyph }>;
-  /** Key markers without a genotype (no call or uncallable). */
   noCall: number;
-  /** Key markers with discordant overlapping-target calls. */
   discordant: number;
 }
 
@@ -400,12 +373,7 @@ export function summarizeSampleResistance(input: {
   return { sample: input.sample, nKeyMarkers: markerCols.length, genes, composites, noCall, discordant };
 }
 
-// ---------------------------------------------------------------------------
-// LocusInspector: target → resistance codons
-// ---------------------------------------------------------------------------
-
 export interface TargetCodon {
-  /** `gene:pos`. */
   key: string;
   gene: string;
   aaPosition: number;
@@ -454,16 +422,10 @@ export function codonRanges(codons: readonly TargetCodon[]): CodonRangeGroup[] {
   return groups;
 }
 
-// ---------------------------------------------------------------------------
-// CellInspector: one call's per-target evidence
-// ---------------------------------------------------------------------------
-
 export interface CallTargetEvidence {
   target: string;
-  /** Surviving (and artefact) reads per allele at this target. */
   reads: Record<string, number>;
   totalReads: number;
-  /** Set when the target produced no callable reads (`no_coverage`, `low_depth`, …). */
   noCallReason: string | null;
 }
 

@@ -3,16 +3,10 @@
  * never put in a descriptor, IndexedDB, or a worker message: descriptors carry only `linkId` and a
  * redacted display URL, and the `presigned` resolver looks the signed URL up here.
  */
+import { stripQuery } from "./fetchPlan";
 
 /** Removes the query string and fragment from a URL (or URL-like string). */
-export function redactUrlForDisplay(url: string): string {
-  try {
-    const u = new URL(url);
-    return `${u.origin}${u.pathname}`;
-  } catch {
-    return url.replace(/[?#].*$/s, "");
-  }
-}
+export const redactUrlForDisplay = stripQuery;
 
 export interface PresignedLinkStore {
   put(signedUrl: string): { linkId: string; displayUrl: string };

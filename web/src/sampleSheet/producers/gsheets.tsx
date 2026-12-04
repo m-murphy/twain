@@ -18,7 +18,6 @@ async function tokenFromClick(): Promise<string> {
 
 const sheetsDeps = () => googleRestDeps(REQUEST_TOKEN_VALIDITY_SECONDS);
 
-/** Tabs ticked when the tab list opens: the first tab, per the spec. */
 export function defaultSelectedTabs(sheets: readonly SheetTab[]): ReadonlySet<number> {
   const first = sheets[0];
   return new Set(first ? [first.sheetId] : []);
@@ -128,7 +127,6 @@ const producer: SampleSheetProducer = {
   kind: "gsheets",
   label: "Google Sheets",
   order: 20,
-  // Pure env config: offline and sign-in are handled when the user clicks.
   available: isGoogleConfigured,
   addAction: GoogleSheetsAction,
   async refresh(layer) {

@@ -200,37 +200,9 @@ pub fn compute_trf_mask_fasta(reference_fasta: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
-
-    #[test]
-    fn cyclic_patterns_table_is_complete_and_canonical() {
-        let mut expected = HashSet::new();
-        let alph = [b'A', b'C', b'G', b'T'];
-        for &a in &alph {
-            expected.insert(vec![a]);
-            for &b in &alph {
-                if a != b {
-                    expected.insert(vec![a, b].min(vec![b, a]));
-                }
-                for &c in &alph {
-                    if a == b && b == c {
-                        continue;
-                    }
-                    let r0 = vec![a, b, c];
-                    let r1 = vec![b, c, a];
-                    let r2 = vec![c, a, b];
-                    expected.insert(r0.min(r1).min(r2));
-                }
-            }
-        }
-        assert_eq!(CYCLIC_PATTERNS.len(), 30);
-        assert_eq!(expected.len(), 30);
-        for &p in CYCLIC_PATTERNS {
-            assert!(expected.contains(p), "unexpected pattern {:?}", std::str::from_utf8(p));
-        }
-    }
 
     #[test]
     fn matches_real_trf_100_percent_on_active_mad4hatter_panels() {

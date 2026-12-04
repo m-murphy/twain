@@ -691,8 +691,9 @@ fn u64_col<'a>(b: &'a arrow_array::RecordBatch, name: &str) -> Result<&'a UInt64
         .with_context(|| format!("no u64 column {name}"))
 }
 
-/// Streaming builder for a single-run evidence bundle directly from decoded Pass-1 `LocusEvidence`
-/// (used by WebAssembly / browser runs where Level-1 lives in OPFS `.tpe1` blobs instead of Parquet).
+/// Streaming builder for a single-run evidence bundle directly from decoded Pass-1 `LocusEvidence`.
+/// Used by WebAssembly / browser runs, where Level-1 lives in OPFS `.tpe1` files (TPE2 format)
+/// instead of Parquet.
 pub struct EvidenceBundleBuilder {
     run_name: String,
     thresholds: BundleThresholds,
@@ -777,7 +778,7 @@ impl EvidenceBundleBuilder {
 }
 
 /// Compiles one or more per-run evidence bundles into a canonical `db.tsv` allele prior snapshot
-/// (bit-for-bit identical format & math to `twain db-merge`, usable in both native and WASM builds).
+/// (same format and math as `twain db-merge`; native and WASM builds).
 pub fn compile_snapshot_from_bundles(bundles: &[Bundle], compile: &CompileOptions) -> Result<String> {
     if bundles.is_empty() {
         bail!("at least one evidence bundle is required to compile a prior snapshot");

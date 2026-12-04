@@ -1,7 +1,3 @@
-/**
- * Options dialog for the `gdrive` export destination: connect, pick the parent folder (shared
- * drives included), choose "All outputs" and whether to include Pass-1 evidence, then confirm.
- */
 import { useState } from "react";
 import { FolderOpen, Loader2 } from "lucide-react";
 import type { ExportDialogProps } from "../../lib/export/destinationRegistry";

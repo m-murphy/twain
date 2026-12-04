@@ -43,11 +43,7 @@ import type {
 
 let initPromise: Promise<unknown> | null = null;
 
-/**
- * Initializes the `twain-wasm` module once.
- * - In browsers/Vite, call with no arguments (loads `twain_wasm_bg.wasm` via `import.meta.url`).
- * - In Node.js, pass the `.wasm` `Buffer`/`Uint8Array` (or use `initNodeWasm()` from `twain-ts/node`).
- */
+/** Initializes `twain-wasm` once (pass bytes in Node.js, or omit in browser/Vite). */
 export async function initWasm(source?: InitInput | Promise<InitInput>): Promise<void> {
   if (!initPromise) {
     initPromise = source !== undefined ? init({ module_or_path: source }) : init();
@@ -110,16 +106,11 @@ interface RawContamSummary {
 }
 
 export interface DirectRunnerOptions {
-  /** Scratch store for Pass-1 evidence blobs. Defaults to `MemoryEvidenceStore`. */
   store?: EvidenceStore;
-  /** Optional WASM module source passed to `initWasm`. */
   wasmSource?: InitInput | Promise<InitInput>;
 }
 
-/**
- * Single-threaded direct runner (works in Node.js, Vitest, Deno, or inside a single Web Worker).
- * For multi-core browser apps (like `pmo-builder`), prefer `createBrowserRunner()`.
- */
+/** Single-threaded direct runner (Node.js, Vitest, or a single Web Worker). */
 export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunner {
   const store = config.store ?? new MemoryEvidenceStore();
 
@@ -144,7 +135,6 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
     signal: AbortSignal | undefined,
     tStart: number
   ): Promise<PlateResult> {
-    // Stage 3: Independent R7 per-sample calling
     const tCall0 = performance.now();
     const caller = new WasmCaller(calibrationTsv, dbTsv ?? null, serializeCallOptions(callOpts) ?? null);
     let clustersTsv = clusters_header();
@@ -193,7 +183,6 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
     }
     const callMs = performance.now() - tCall0;
 
-    // Stage 4 (optional): Two-pass streaming plate-level contamination
     let flagsTsv: string | null = null;
     let contaminationTsv: string | null = null;
     let contamSummary: ContamSummary | null = null;
@@ -238,7 +227,6 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
       });
     }
 
-    // Stage 5 (optional, default true): Annotate
     let annotateResult: AnnotateResult | null = null;
     let annotateMs = 0;
     if (annotateOpt !== false) {
@@ -333,7 +321,6 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
         }
       }
 
-      // Stage 1: Streaming demux + Pass 1
       const tDemux0 = performance.now();
       const demuxSummaries: DemuxSummary[] = [];
       const demuxJson = serializeDemuxOptions(options.demux) ?? null;
@@ -373,7 +360,6 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
       }
       const demuxMs = performance.now() - tDemux0;
 
-      // Stage 2: Two-pass streaming calibration (unless pinned calibrationTsv provided)
       const calibrationPinned = Boolean(options.calibrationTsv);
       let calibrationTsv = options.calibrationTsv ?? "";
       let calMs = 0;
@@ -463,8 +449,6 @@ export function createDirectRunner(config: DirectRunnerOptions = {}): TwainRunne
         },
       };
     },
-    terminate(): void {
-      // No background workers to terminate in direct mode.
-    },
+    terminate(): void {},
   };
 }

@@ -1,12 +1,8 @@
-/**
- * Lazy third-party script loading for Google Identity Services and the Picker (`gapi`). Nothing is
- * injected at import time; a script loads only when a Google feature first needs it.
- */
+/** Lazy third-party script loading for GIS and Google Picker (`gapi`). */
 
 export const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
 export const GAPI_SCRIPT_URL = "https://apis.google.com/js/api.js";
 
-/** The slice of `Document` the loader needs; tests pass a fake. */
 export interface ScriptHost {
   createElement(tag: "script"): HTMLScriptElement;
   head: { appendChild(node: HTMLScriptElement): unknown };
@@ -14,10 +10,7 @@ export interface ScriptHost {
 
 const loads = new Map<string, Promise<void>>();
 
-/**
- * Injects `<script src>` once per URL and resolves when it loads. A failed load is forgotten, so
- * a later call (for example after coming back online) retries.
- */
+/** Injects `<script src>` once per URL; failed loads are forgotten so a later call retries. */
 export function loadScriptOnce(src: string, host: ScriptHost = document): Promise<void> {
   const existing = loads.get(src);
   if (existing) return existing;

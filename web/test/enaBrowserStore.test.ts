@@ -1,7 +1,4 @@
-/**
- * ENA browser store: accession text in → catalog, filters and selection out. The store outlives
- * the source tab component, so switching tabs and coming back keeps the catalog and selection.
- */
+/** ENA browser store: outlives the source tab, so switching tabs keeps the catalog and selection. */
 import { describe, expect, it } from "vitest";
 import { createEnaBrowserStore } from "../src/lib/ena/browserStore";
 import prjna1252738 from "./fixtures/ena/filereport-PRJNA1252738.tsv?raw";

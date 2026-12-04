@@ -16,9 +16,15 @@ import {
   parseAnalyticsDestination,
   summarizeCompletedRun,
   type UsageEnvironment,
+  buildRunRecord,
+  buildSessionRecord,
+  buildVisitRecord,
+  buildAllowedFacts,
 } from "../src/analytics";
 import type { PreferenceStorage, PrivacySignals } from "../src/analytics/status";
 import type { RunRecord } from "../src/types";
+import allowedFactsRaw from "../usage-worker/src/allowed-facts.json?raw";
+import { createPayloadFilter } from "../usage-worker/src/facts";
 
 function createMemoryStorage(): PreferenceStorage & { store: Map<string, string> } {
   const store = new Map<string, string>();
@@ -496,5 +502,376 @@ describe("summarizeCompletedRun & vocabulary classifiers", () => {
     expect(classifyExportProfile("custom:my-lab", false)).toBe("profile:custom");
     expect(classifyStudioExport("resistance", "core")).toBe("studio:resistance");
     expect(classifyStudioExport("alleles", "masked")).toBe("studio:alleles:masked");
+  });
+});
+
+const SECRETS = [
+  "PF-UG-2026-0412",
+  "S12_L001_R1_001.fastq.gz",
+  "ATCGGCTAGCTAGCTAACGT",
+  "SecretLabPanel_v9",
+  "Clinic-Kampala-Plate3",
+  "Bearer_super_secret_token",
+  "SensitiveErrorDetail_XYZ",
+] as const;
+
+describe("analytics leak guard", () => {
+  it("never leaks sample names, filenames, sequences, custom panel names, or free text", async () => {
+    const sentBodies: string[] = [];
+    const storageMap = new Map<string, string>();
+    const env: UsageEnvironment = {
+      destinationUrl: "https://twain-usage.example.workers.dev",
+      appVersion: `0.1.0-${SECRETS[0]}`,
+      engineVersion: `0.2.0+${SECRETS[1]}`,
+      storage: {
+        getItem: (k) => storageMap.get(k) ?? null,
+        setItem: (k, v) => {
+          storageMap.set(k, v);
+        },
+        removeItem: (k) => {
+          storageMap.delete(k);
+        },
+      },
+      getPrivacySignals: () => ({}),
+      isOnline: () => true,
+      isStandalone: () => false,
+      now: () => 10_000,
+      sendBeacon: (_url, body) => {
+        sentBodies.push(body);
+        return true;
+      },
+      fetchFn: async (_url, init) => {
+        sentBodies.push(String(init.body ?? ""));
+        return { ok: true, status: 204 };
+      },
+    };
+
+    const client = new UsageAnalytics(env);
+    client.init();
+
+    // Push adversarial strings through every recording method
+    for (const secret of SECRETS) {
+      client.recordView(secret);
+      client.recordExport(secret, secret);
+      client.recordAction(secret);
+      client.recordError(secret);
+    }
+
+    // Also push a realistic RunRecord full of identifying metadata and extra properties
+    const fakeRun = {
+      id: SECRETS[4],
+      name: SECRETS[4],
+      createdAt: 1,
+      updatedAt: 2,
+      status: "completed" as const,
+      panel: {
+        id: `custom:${SECRETS[3]}`,
+        label: SECRETS[3],
+        pools: [SECRETS[3]],
+        targetCount: 42,
+        isCustom: true,
+      },
+      prior: {
+        id: SECRETS[5],
+        name: SECRETS[1],
+        contentHash: "deadbeef",
+        rowCount: 100,
+      },
+      options: {
+        chemistry: "auto" as const,
+        log10p: 5,
+        dbWeight: 1,
+        kappa: 0.03,
+        minReads: 3,
+        minShare: 0.005,
+        minParent: 50,
+        contamination: true,
+        plateMatch: false,
+        annotate: true,
+        keepEvidence: true,
+        workers: 4,
+        negativePatterns: [SECRETS[0]],
+      },
+      sampleNames: [SECRETS[0], SECRETS[2]],
+      sampleMeta: {
+        [SECRETS[0]]: { sample: SECRETS[0], plate: SECRETS[4], well: "A1" },
+      },
+      hasEvidenceCache: true,
+      evidenceBytes: 1024,
+      demuxSummaries: [
+        {
+          sample: SECRETS[0],
+          input_pairs: 5000,
+          dropped_no_fwd_primer: 0,
+          dropped_no_rev_primer: 0,
+          dropped_mismatched_primers: 0,
+          dropped_ambiguous_primer: 0,
+          dropped_primer_dimer: 0,
+          demuxed_pairs: 5000,
+          trimmed_readthrough: 0,
+          dropped_short: 0,
+          dropped_phix: 0,
+          filtered_pairs: 5000,
+          loci_with_reads: 40,
+          haplotypes: 100,
+          pairs_in: 5000,
+          pairs_merged: 4800,
+          pairs_joined: 0,
+          pairs_dropped_short: 0,
+          pairs_dropped_overlap: 200,
+          pairs_dropped_n: 0,
+          pairs_dropped_ee: 0,
+          evidence_bytes: 512,
+          nextseq_used: true,
+          chemistry_source: "auto",
+          instrument_id: SECRETS[5],
+          platform: SECRETS[6],
+          flowcell_id: SECRETS[4],
+          sequencing_run: SECRETS[4],
+          multiple_runs_in_file: false,
+        },
+      ],
+      callSummaries: [
+        {
+          sample: SECRETS[0],
+          pairs: 4800,
+          loci_called: 40,
+          total_calls: 65,
+          minor_calls: 5,
+          prior_genomes: null,
+          genomes: 100,
+          damage: 0,
+          detection_share: 0.01,
+        },
+      ],
+      contamSummary: null,
+      qc: {
+        passRate: 100,
+        passedSamples: 2,
+        nonNegSamples: 2,
+        clinicalPassed: 2,
+        clinicalTotal: 2,
+        medianDepth: 120,
+        medianLociCovered: 40,
+        crosstalkRate: 0,
+        negTotal: 0,
+        negClean: 0,
+        posTotal: 0,
+        posOk: 0,
+        flaggedCalls: 0,
+        flagBreakdown: {},
+        verdict: "pass" as const,
+        detectedPlatforms: [SECRETS[6]],
+        funnel: {
+          input: 5000,
+          kept: 4800,
+          noPrimer: 0,
+          primerDimers: 0,
+          primerMismatch: 0,
+          shortOrPhix: 0,
+          lowQuality: 0,
+          unmerged: 200,
+        },
+        samples: [],
+        loci: [],
+      },
+      outputs: [],
+      timingsMs: { demux: 100, calibrate: 10, call: 20, contam: 5, annotate: 15, total: 150 },
+      peakWasmMemoryBytes: 1024,
+      recallCount: 0,
+      inputSources: [
+        {
+          sample: SECRETS[0],
+          provider: "local" as const,
+          mates: [{ mate: 1 as const, name: SECRETS[1], bytes: 123, bytesVerified: true, md5Verified: false }],
+          attributes: { leak: SECRETS[5] },
+        },
+      ],
+      extraSecretProperty: SECRETS[2],
+    } as unknown as RunRecord;
+
+    client.recordCompletedRun(fakeRun, "new-run");
+    client.flushSession({ preferBeacon: true });
+
+    await vi.waitFor(() => {
+      expect(sentBodies.length).toBeGreaterThanOrEqual(3);
+    });
+
+    // Also test direct builders with poisoned inputs
+    const directRecords = [
+      buildVisitRecord({ app: SECRETS[0], engine: SECRETS[1], displayMode: SECRETS[2], online: true }),
+      buildRunRecord({
+        app: SECRETS[0],
+        engine: SECRETS[1],
+        runKind: SECRETS[2],
+        outcome: SECRETS[3],
+        source: SECRETS[4],
+        panel: SECRETS[5],
+        platform: SECRETS[6],
+        samples: 10,
+      }),
+      buildSessionRecord({
+        app: SECRETS[0],
+        engine: SECRETS[1],
+        views: SECRETS,
+        exports: SECRETS,
+        exportDestinations: SECRETS,
+        actions: SECRETS,
+        errors: SECRETS,
+        durationSec: 12,
+        exportCount: 1,
+      }),
+      summarizeCompletedRun(fakeRun, "new-run", "0.1.0", "0.2.0"),
+      classifyPanel({ id: SECRETS[3], pools: [SECRETS[3]], isCustom: true }),
+      classifyPlatform(SECRETS[6]),
+      classifyInputSources(SECRETS),
+      classifyExportProfile(SECRETS[5], false),
+    ];
+
+    const everything = JSON.stringify({
+      sentBodies,
+      log: client.getTransparencyLog(),
+      preview: client.previewCurrentSession(),
+      storage: [...storageMap.entries()],
+      directRecords,
+    });
+
+    for (const secret of SECRETS) {
+      expect(everything, `secret "${secret}" must never appear in telemetry output`).not.toContain(secret);
+    }
+  });
+});
+
+describe("analytics schema & worker allowlist", () => {
+  it("keeps usage-worker/src/allowed-facts.json in sync with client vocabulary", () => {
+    const generated = `${JSON.stringify(buildAllowedFacts(), null, 2)}\n`;
+    expect(allowedFactsRaw).toBe(generated);
+  });
+
+  it("accepts every fact and total from realistic visit, new-run, recall, and session records with zero drops", () => {
+    const allowed = buildAllowedFacts();
+    const filter = createPayloadFilter(allowed);
+
+    const visit = buildVisitRecord({
+      app: "0.1.0",
+      engine: "0.2.0",
+      displayMode: "standalone",
+      online: true,
+    });
+    const visitResult = filter(visit, "UG");
+    expect(visitResult).not.toBeNull();
+    expect(visitResult!.dropped).toBe(0);
+    expect(visitResult!.counts).toContainEqual(["geo.visit_country", "UG", 1]);
+
+    const run = buildRunRecord({
+      app: "0.1.0",
+      engine: "0.2.0",
+      runKind: "new-run",
+      outcome: "complete",
+      source: "basespace",
+      panel: "preset:d1.1+r1.2",
+      chemistry: "2-colour",
+      platform: "nextseq",
+      verdict: "pass",
+      samples: 96,
+      samplesPassed: 91,
+      clinicalTotal: 92,
+      failedSamples: 0,
+      readPairs: 8_420_000,
+      mergedPairs: 7_900_000,
+      loci: 214,
+      calls: 24_500,
+      elapsedSec: 185,
+      usedPrior: true,
+      usedSampleSheet: true,
+      usedPlateMap: true,
+      contamination: true,
+      annotate: true,
+      keepEvidence: true,
+    });
+    const runResult = filter(run, "MZ");
+    expect(runResult).not.toBeNull();
+    expect(runResult!.dropped).toBe(0);
+    expect(runResult!.counts).toContainEqual(["geo.run_country", "MZ", 1]);
+    expect(runResult!.totals).toContainEqual(["run.samples", 96, 1]);
+    expect(runResult!.totals).toContainEqual(["run.readPairs", 8_420_000, 1]);
+
+    // Recall must NOT count geo.run_country or run.samples/readPairs
+    const recall = buildRunRecord({
+      app: "0.1.0",
+      engine: "0.2.0",
+      runKind: "recall",
+      outcome: "complete",
+      source: "local",
+      panel: "preset:d1.1+r1.2",
+      samples: 96,
+      readPairs: 8_420_000,
+      elapsedSec: 12,
+    });
+    const recallResult = filter(recall, "MZ");
+    expect(recallResult).not.toBeNull();
+    expect(recallResult!.dropped).toBe(0);
+    expect(recallResult!.counts.some(([m]) => m === "geo.run_country")).toBe(false);
+    expect(recallResult!.totals).toEqual([["recall.elapsedSec", 12, 1]]);
+
+    const session = buildSessionRecord({
+      app: "0.1.0",
+      engine: "0.2.0",
+      views: ["new-run", "run:qc", "run:resistance"],
+      exports: ["zip", "profile:resistance-summary", "resistance-output", "rerun-list"],
+      exportDestinations: ["zip", "download"],
+      actions: ["plate-map-attached", "prior-built-from-runs"],
+      errors: [],
+      durationSec: 420,
+      exportCount: 4,
+    });
+    const sessionResult = filter(session, "GH");
+    expect(sessionResult).not.toBeNull();
+    expect(sessionResult!.dropped).toBe(0);
+    expect(sessionResult!.totals).toContainEqual(["session.durationSec", 420, 1]);
+    expect(sessionResult!.totals).toContainEqual(["session.exports", 4, 1]);
+  });
+
+  it("drops unknown facts, duplicate array items, cross-kind injections, oversized versions, and invalid totals", () => {
+    const allowed = buildAllowedFacts();
+    const filter = createPayloadFilter(allowed);
+
+    const poisonedVisit = {
+      ...buildVisitRecord({ app: "0.1.0", engine: "0.2.0", displayMode: "browser", online: true }),
+      app: "999999.0.0", // exceeds 1-3 digit bound
+      sampleName: "PF-SECRET-001",
+      panel: ["preset:d1.1+r1.2", "preset:d1.1+r1.2"], // wrong kind + array
+      totals: {
+        "run.samples": 96, // cross-kind injection on visit!
+        "run.readPairs": 999_999_999_999,
+        "evil.metric": 42,
+      },
+    };
+    const res = filter(poisonedVisit, "US");
+    expect(res).not.toBeNull();
+    expect(res!.totals).toEqual([]);
+    expect(res!.dropped).toBeGreaterThanOrEqual(6);
+    const serialized = JSON.stringify(res!.counts);
+    expect(serialized).not.toContain("PF-SECRET-001");
+    expect(serialized).not.toContain("999999.0.0");
+
+    // Duplicate views in one session record must only count once
+    const dupSession = {
+      v: 1,
+      kind: "session",
+      app: "0.1.0",
+      engine: "0.2.0",
+      views: ["library", "library", "library", "run:qc"],
+      exports: [],
+      exportDestinations: [],
+      actions: [],
+      errors: [],
+      durationBucket: "0-1m",
+      totals: { "session.durationSec": 10, "session.exports": 0 },
+    };
+    const dupRes = filter(dupSession, "US");
+    expect(dupRes).not.toBeNull();
+    expect(dupRes!.counts).toContainEqual(["views", "library", 1]);
+    expect(dupRes!.counts).toContainEqual(["views", "run:qc", 1]);
   });
 });

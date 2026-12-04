@@ -54,9 +54,7 @@ export interface RerunClassification {
   detail: string;
 }
 
-/**
- * Categorizes a non-passing clinical sample by recommended wet-lab remediation action.
- */
+/** Categorizes a non-passing clinical sample by recommended wet-lab remediation action. */
 export function classifyRerunAction(
   s: SampleQcRow,
   rawThresholds?: Partial<QcThresholds> | null
@@ -111,9 +109,7 @@ export interface DepthSkewSummary {
   sampleCount: number;
 }
 
-/**
- * Quantifies library pooling / normalization skew across clinical samples with reads.
- */
+/** Quantifies library pooling / normalization skew across clinical samples with reads. */
 export function computeDepthSkew(samples: readonly SampleQcRow[]): DepthSkewSummary | null {
   const clinical = samples.filter((s) => s.role === "sample" && s.medianDepth > 0);
   if (clinical.length < 10) return null;
@@ -303,9 +299,7 @@ function parseCallsHeader(line: string) {
   };
 }
 
-/**
- * Parses `calls.tsv` once into a per-sample map so expanding samples in `SamplesTable` is instant.
- */
+/** Parses `calls.tsv` once into a per-sample map so expanding samples in `SamplesTable` is instant. */
 export function parseCallsBySample(callsTsv: string): Map<string, ParsedCallEntry[]> {
   const bySample = new Map<string, ParsedCallEntry[]>();
   const lines = callsTsv.split(/\r?\n/);
@@ -345,9 +339,7 @@ export function parseCallsBySample(callsTsv: string): Map<string, ParsedCallEntr
   return bySample;
 }
 
-/**
- * Extracts all calls for a single sample from `calls.tsv` text.
- */
+/** Extracts all calls for a single sample from `calls.tsv` text. */
 export function extractCallsForSample(callsTsv: string, targetSample: string): ParsedCallEntry[] {
   const out: ParsedCallEntry[] = [];
   const lines = callsTsv.split(/\r?\n/);
@@ -600,8 +592,8 @@ export function reapplyQcThresholds(
   }
 
   // Re-evaluate loci with ONE consistent denominator for both Coverage % and Dropouts.
-  // Use passing clinical samples only when passing cohort is representative (>=25% of clinical,
-  // or >=3 in small runs with <12 clinical samples); otherwise evaluate over all clinical samples.
+  // Use passing clinical samples only when the passing cohort is representative (>=3 with <12
+  // clinical samples, else >=max(10, 25% of clinical)); otherwise use all clinical samples.
   const passingTotal = passingClinicalNames.size;
   const usePassingScope =
     clinicalTotal > 0 &&
@@ -944,7 +936,6 @@ export function computeRunQc(args: {
   const demuxBySample = new Map(demuxSummaries.map((d) => [d.sample, d]));
   const callBySample = new Map(callSummaries.map((c) => [c.sample, c]));
 
-  // Group panel loci by pool
   const poolToLoci = new Map<string, string[]>();
   const panelLoci = Object.keys(locusToPool);
   const panelMissing = panelLoci.length === 0;
@@ -1043,7 +1034,6 @@ export function computeRunQc(args: {
   ];
   const lociTotal = panelMissing ? Math.max(1, locusAlleles.size) : panelLoci.length;
 
-  // Funnel totals
   const funnel: FunnelTotals = {
     input: 0,
     kept: 0,

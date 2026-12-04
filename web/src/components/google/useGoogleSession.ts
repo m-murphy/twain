@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { googleSession, type GoogleProfile } from "../../lib/google/session";
 
-/** The connected Google account (or null), re-rendering on connect and disconnect. */
 export function useGoogleProfile(): GoogleProfile | null {
   return useSyncExternalStore(googleSession.subscribe, googleSession.profile, () => null);
 }

@@ -1,7 +1,3 @@
-/**
- * Node.js helpers for `twain-ts`: true `fs.readSync` chunked FASTQ streaming,
- * disk-backed `FsEvidenceStore` (mirroring browser OPFS), and automatic `.wasm` loading.
- */
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -9,7 +5,6 @@ import path from "node:path";
 import { createDirectRunner, initWasm } from "./direct.js";
 import type { ChunkReader, EvidenceStore, TwainRunner } from "./types.js";
 
-/** Loads `twain_wasm_bg.wasm` from disk and initializes the WASM module in Node.js. */
 export async function initNodeWasm(): Promise<void> {
   const wasmBytes = await fsp.readFile(new URL("../wasm/twain_wasm_bg.wasm", import.meta.url));
   await initWasm(wasmBytes);
@@ -20,10 +15,7 @@ export interface FileChunkStats {
   bytes: number;
 }
 
-/**
- * Opens a local `.fastq` or `.fastq.gz` file as a synchronous streaming `ChunkReader`
- * backed by `fs.readSync` (never loads the entire FASTQ into RAM).
- */
+/** Opens a local `.fastq` or `.fastq.gz` file as a synchronous `fs.readSync`-backed `ChunkReader`. */
 export function openFastqChunkSource(filePath: string, stats?: FileChunkStats): ChunkReader {
   let fd: number | null = fs.openSync(filePath, "r");
   return {
@@ -46,7 +38,6 @@ export function openFastqChunkSource(filePath: string, stats?: FileChunkStats): 
   };
 }
 
-/** Disk-backed `EvidenceStore` for Node.js (mirrors browser OPFS scratch storage). */
 export class FsEvidenceStore implements EvidenceStore {
   private dir: string | null;
   private readonly ownDir: boolean;
@@ -102,11 +93,9 @@ export class FsEvidenceStore implements EvidenceStore {
 }
 
 export interface NodeRunnerOptions {
-  /** Scratch store for Pass-1 blobs. Defaults to a self-cleaning tempdir `FsEvidenceStore`. */
   store?: EvidenceStore;
 }
 
-/** Creates a Node.js `TwainRunner` pre-configured with local `.wasm` loading and disk scratch storage. */
 export async function createNodeRunner(options: NodeRunnerOptions = {}): Promise<TwainRunner> {
   await initNodeWasm();
   return createDirectRunner({ store: options.store ?? new FsEvidenceStore() });

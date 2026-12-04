@@ -1,18 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { createS3Client } from "../src/lib/s3/client";
-import type { S3Object } from "../src/lib/s3/client";
+import { createS3Client, type ListObjectsOptions, type ListObjectsPage, type S3Client, type S3Object } from "../src/lib/s3/client";
 import { connectionIdFor } from "../src/lib/s3/connectionProfiles";
+import { breadcrumbsFor, isFastqKey, listPrefix, parsePrefixInput } from "../src/lib/s3/prefixBrowser";
 import type { S3Connection } from "../src/lib/s3/providers";
-import {
-  buildS3StagePairs,
-  filterObjects,
-  listFastqsRecursive,
-  planS3Selection,
-  s3Descriptor,
-  stagePrefixFor,
-  suggestRunName,
-} from "../src/lib/s3/selection";
-import { matchStagePayload } from "../src/sources/staging";
+import { filterObjects, listFastqsRecursive, planS3Selection, s3Descriptor, stagePrefixFor, suggestRunName } from "../src/lib/s3/selection";
+import { fakeS3Fetch, listXml } from "./fixtures/fakeS3";
 
 const obj = (key: string, size = 100): S3Object => ({ key, size });
 const MINIO: S3Connection = { provider: "minio", bucket: "seq-runs", endpoint: "https://minio.lab.example:9000" };
@@ -94,12 +86,8 @@ describe("planS3Selection", () => {
 });
 
 describe("suggestRunName", () => {
-  it("uses the prefix's last segment", () => {
+  it("uses the prefix's last segment, and suggests nothing at the bucket root", () => {
     expect(suggestRunName("deliveries/2026-11-plate-A/")).toBe("2026-11-plate-A");
-    expect(suggestRunName("one")).toBe("one");
-  });
-
-  it("suggests nothing at the bucket root", () => {
     expect(suggestRunName("")).toBeUndefined();
   });
 });
@@ -131,39 +119,116 @@ describe("s3 descriptors", () => {
       sourceAttributes: { prefix: "2026-11/plate-a/" },
     });
   });
-
-  it("stage as explicit pairs that the staging matcher keeps", () => {
-    const plan = planS3Selection([obj("2026-11/plate-a/NTC_R1.fastq.gz"), obj("2026-11/plate-a/NTC_R2.fastq.gz")]);
-    const pairs = buildS3StagePairs(plan, CTX);
-    expect(pairs).toHaveLength(1);
-    expect(pairs[0]!.r1).toMatchObject({ kind: "s3", key: "2026-11/plate-a/NTC_R1.fastq.gz" });
-    const matched = matchStagePayload({ pairs, sourceLabel: "Cloud storage" });
-    expect(matched.pairs.map((p) => p.sample)).toEqual(["NTC"]);
-    expect(matched.pairs[0]!.detectedRole).toBe("neg");
-  });
 });
 
 describe("listFastqsRecursive", () => {
   it("lists every page without a delimiter and keeps only FASTQ objects", async () => {
-    const urls: URL[] = [];
-    const pages = [
-      `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok</NextContinuationToken>
-        <Contents><Key>p/a/S1_R1.fastq.gz</Key><Size>3</Size></Contents>
-        <Contents><Key>p/a/readme.txt</Key><Size>1</Size></Contents></ListBucketResult>`,
-      `<ListBucketResult><IsTruncated>false</IsTruncated>
-        <Contents><Key>p/b/S1_R2.fq</Key><Size>4</Size></Contents></ListBucketResult>`,
-    ];
-    const fetch = (async (input: RequestInfo | URL) => {
-      urls.push(new URL(String(input)));
-      return new Response(pages.shift(), { status: 200 });
-    }) as typeof globalThis.fetch;
+    const { fetch, requests } = fakeS3Fetch([
+      { status: 200, body: listXml([{ key: "p/a/S1_R1.fastq.gz", size: 3 }, "p/a/readme.txt"], { truncated: true, nextToken: "tok" }) },
+      { status: 200, body: listXml([{ key: "p/b/S1_R2.fq", size: 4 }]) },
+    ]);
+    const urls = () => requests.map((r) => r.url);
     const client = createS3Client({ connection: MINIO, credentials: { accessKeyId: "AK", secretAccessKey: "SK" }, fetch, isOriginAllowed: () => true });
     const progress: number[] = [];
     const result = await listFastqsRecursive(client, "p/", { onProgress: (n) => progress.push(n) });
     expect(result.objects.map((o) => o.key)).toEqual(["p/a/S1_R1.fastq.gz", "p/b/S1_R2.fq"]);
     expect(result.complete).toBe(true);
     expect(progress).toEqual([2, 3]);
-    expect(urls.every((u) => !u.searchParams.has("delimiter"))).toBe(true);
-    expect(urls[1]!.searchParams.get("continuation-token")).toBe("tok");
+    expect(urls().every((u) => !u.searchParams.has("delimiter"))).toBe(true);
+    expect(urls()[1]!.searchParams.get("continuation-token")).toBe("tok");
+  });
+});
+
+describe("parsePrefixInput", () => {
+  it("accepts plain prefixes and normalizes them to folder form", () => {
+    expect(parsePrefixInput("runs/2026-11", "seq-runs")).toEqual({ ok: true, prefix: "runs/2026-11/" });
+    expect(parsePrefixInput("/runs/2026-11/", "seq-runs")).toEqual({ ok: true, prefix: "runs/2026-11/" });
+    expect(parsePrefixInput("  ", "seq-runs")).toEqual({ ok: true, prefix: "" });
+    expect(parsePrefixInput("/", "seq-runs")).toEqual({ ok: true, prefix: "" });
+  });
+
+  it("accepts s3:// URIs for the connected bucket", () => {
+    expect(parsePrefixInput("s3://seq-runs/runs/plate 7/", "seq-runs")).toEqual({ ok: true, prefix: "runs/plate 7/" });
+    expect(parsePrefixInput("S3://seq-runs", "seq-runs")).toEqual({ ok: true, prefix: "" });
+    expect(parsePrefixInput("s3://seq-runs/", "seq-runs")).toEqual({ ok: true, prefix: "" });
+  });
+
+  it("rejects an s3:// URI for another bucket", () => {
+    const r = parsePrefixInput("s3://other-bucket/runs/", "seq-runs");
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.error).toMatch(/other-bucket/);
+  });
+
+  it("collapses repeated slashes", () => {
+    expect(parsePrefixInput("runs//2026//", "b")).toEqual({ ok: true, prefix: "runs/2026/" });
+  });
+});
+
+describe("breadcrumbsFor", () => {
+  it("lists the bucket root, then each folder level", () => {
+    expect(breadcrumbsFor("seq-runs", "runs/2026-11/plate-7/")).toEqual([
+      { label: "seq-runs", prefix: "" },
+      { label: "runs", prefix: "runs/" },
+      { label: "2026-11", prefix: "runs/2026-11/" },
+      { label: "plate-7", prefix: "runs/2026-11/plate-7/" },
+    ]);
+    expect(breadcrumbsFor("seq-runs", "")).toEqual([{ label: "seq-runs", prefix: "" }]);
+  });
+});
+
+describe("isFastqKey", () => {
+  it("recognises FASTQ objects by extension", () => {
+    expect(isFastqKey("runs/a_R1.fastq.gz")).toBe(true);
+    expect(isFastqKey("runs/a_R1.FQ")).toBe(true);
+    expect(isFastqKey("runs/samples.tsv")).toBe(false);
+    expect(isFastqKey("runs/fastq.gz/")).toBe(false);
+  });
+});
+
+/** A client whose `listObjects` serves pages from a script keyed by continuation token. */
+function pagedClient(pages: ListObjectsPage[], calls: ListObjectsOptions[] = []): S3Client {
+  return {
+    async listObjects(opts: ListObjectsOptions = {}) {
+      calls.push(opts);
+      const i = opts.continuationToken ? Number(opts.continuationToken) : 0;
+      return pages[i]!;
+    },
+  } as unknown as S3Client;
+}
+
+describe("listPrefix", () => {
+  const pages: ListObjectsPage[] = [
+    { objects: [{ key: "runs/", size: 0 }, { key: "runs/a_R1.fastq.gz", size: 10 }], commonPrefixes: ["runs/p1/"], isTruncated: true, nextContinuationToken: "1" },
+    { objects: [{ key: "runs/a_R2.fastq.gz", size: 12 }], commonPrefixes: ["runs/p2/"], isTruncated: true, nextContinuationToken: "2" },
+    { objects: [{ key: "runs/notes.txt", size: 3 }], commonPrefixes: [], isTruncated: false },
+  ];
+
+  it("follows continuation tokens and reports a running count", async () => {
+    const calls: ListObjectsOptions[] = [];
+    const progress: number[] = [];
+    const listing = await listPrefix(pagedClient(pages, calls), "runs/", { onProgress: (p) => progress.push(p.objects.length + p.folders.length) });
+    expect(calls.map((c) => [c.prefix, c.continuationToken, c.recursive])).toEqual([
+      ["runs/", undefined, false],
+      ["runs/", "1", false],
+      ["runs/", "2", false],
+    ]);
+    expect(listing.folders).toEqual(["runs/p1/", "runs/p2/"]);
+    // The zero-byte folder marker equal to the prefix itself is not an object.
+    expect(listing.objects.map((o) => o.key)).toEqual(["runs/a_R1.fastq.gz", "runs/a_R2.fastq.gz", "runs/notes.txt"]);
+    expect(listing.pages).toBe(3);
+    expect(listing.complete).toBe(true);
+    expect(progress).toEqual([2, 4, 5]);
+  });
+
+  it("stops between pages when aborted", async () => {
+    const ctl = new AbortController();
+    const listing = listPrefix(pagedClient(pages), "runs/", { signal: ctl.signal, onProgress: () => ctl.abort() });
+    await expect(listing).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("stops at the object cap and says the listing is incomplete", async () => {
+    const listing = await listPrefix(pagedClient(pages), "runs/", { maxObjects: 3 });
+    expect(listing.complete).toBe(false);
+    expect(listing.pages).toBe(2);
   });
 });

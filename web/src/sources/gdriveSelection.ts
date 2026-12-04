@@ -1,8 +1,4 @@
-/**
- * The Google Drive tab's selection state, kept pure so it's testable in Node: Picker results become
- * secret-free `gdrive` descriptors, "add more" unions by file id, and staging hands the whole
- * selection to the generic matcher with a run name suggested from the common parent folder.
- */
+/** Pure Drive FASTQ selection helpers producing secret-free `gdrive` descriptors. */
 import type { PickedItem } from "../lib/google/picker";
 import type { GDriveRemoteFastq } from "../types";
 import type { StagePayload } from "./staging";
@@ -28,11 +24,9 @@ function toDescriptor(item: PickedItem): GDriveRemoteFastq {
 
 export interface DrivePickResult {
   selection: GDriveRemoteFastq[];
-  /** Names of picked files that aren't FASTQs. */
   skipped: string[];
 }
 
-/** Appends FASTQ picks to the selection, keeping the first copy of any file picked twice. */
 export function addDrivePicks(current: readonly GDriveRemoteFastq[], picks: readonly PickedItem[]): DrivePickResult {
   const selection = [...current];
   const seen = new Set(current.map((d) => d.fileId));
@@ -49,7 +43,6 @@ export function addDrivePicks(current: readonly GDriveRemoteFastq[], picks: read
   return { selection, skipped };
 }
 
-/** The folder every selected file sits in, or `null` when there's none or they differ. */
 export function commonDriveParent(selection: readonly GDriveRemoteFastq[]): string | null {
   const parents = new Set(selection.map((d) => d.parentId));
   const [only] = parents;
@@ -60,7 +53,6 @@ function sanitizeRunName(name: string): string {
   return name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
 }
 
-/** The staging payload for the whole selection. `folderName` is the common parent's name, when known. */
 export function driveStagePayload(selection: readonly GDriveRemoteFastq[], opts: { folderName?: string }): StagePayload {
   const payload: StagePayload = { files: selection, sourceLabel: GDRIVE_SOURCE_LABEL };
   if (!opts.folderName) return payload;

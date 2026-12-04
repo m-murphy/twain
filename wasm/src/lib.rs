@@ -71,7 +71,7 @@ impl Read for JsChunkReader {
     }
 }
 
-/// `demux_and_merge_stream` / `build_plate_provenance_json` options (§C9). All optional; unknown
+/// `demux_and_merge_stream` / `build_plate_provenance_json` options. All optional; unknown
 /// keys are rejected so stale callers fail loudly.
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -84,7 +84,7 @@ struct DemuxOptsJson {
     keep_phix: Option<bool>,
 }
 
-/// `DemuxOutput.summary_json`, in exactly the §C9 key order.
+/// `DemuxOutput.summary_json`. Field order is the JSON key order.
 #[derive(Serialize)]
 struct DemuxSummaryJson {
     input_pairs: u64,
@@ -172,7 +172,7 @@ impl DemuxOutput {
     }
 }
 
-/// Parses §C9 demux options onto `PreprocessParams::default()`, with the CLI's validation.
+/// Parses demux options onto `PreprocessParams::default()`, with the CLI's validation.
 fn resolve_demux_opts(options_json: Option<&str>) -> Result<demux::PreprocessParams, JsValue> {
     let parsed: DemuxOptsJson = match options_json {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(js_err)?,
@@ -214,7 +214,7 @@ pub fn probe_fastq_meta(read_r1: Function, sample: &str) -> Result<String, JsVal
 /// Streams R1 and R2 FASTQ (or `.fastq.gz`) via synchronous JS chunk callbacks through fused
 /// native preprocessing (joint primer-pair demux, read-through and quality trimming, phiX) +
 /// derep + Pass 1, returning a compact zlib-compressed Pass-1 evidence blob (`TPE2`) ready for
-/// OPFS scratch storage, and the §C9 summary JSON.
+/// OPFS scratch storage, and the summary JSON.
 #[wasm_bindgen]
 pub fn demux_and_merge_stream(
     read_r1: Function,
@@ -1167,7 +1167,8 @@ pub fn compute_trf_mask_fasta(reference_fasta: &str) -> String {
     annotate::trf::compute_trf_mask_fasta(reference_fasta)
 }
 
-/// Streaming single-run allele evidence bundle builder directly from Pass-1 `.tpe1` blobs.
+/// Streaming single-run allele evidence bundle builder directly from Pass-1 `.tpe1` files (TPE2
+/// format).
 /// Produces a canonical, sample-ID-free `db_bundle.tsv` identical to native `twain db-bundle`.
 #[wasm_bindgen]
 pub struct WasmBundleBuilder {

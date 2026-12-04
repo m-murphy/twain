@@ -1,7 +1,3 @@
-/**
- * Run-level QC write-back: finds the Google Sheets tabs a run's sample sheet came from, re-reads
- * them, and plans the write for each spreadsheet. Network goes through injected REST deps.
- */
 import { findMissingTab, readGsheetsSourceRef, type SheetTabRef } from "../../sampleSheet/gsheetsLayers";
 import type { RunRecord } from "../../types";
 import { batchGetValues, getSpreadsheet, sheetRangeForTab, type GoogleRestDeps } from "./rest/sheets";
@@ -18,7 +14,6 @@ interface SheetsSource {
   tabs: SheetTabRef[];
 }
 
-/** The run's `gsheets` sample-sheet sources, one per spreadsheet, tabs de-duplicated by sheet id. */
 export function sheetsSourcesOf(run: RunRecord): SheetsSource[] {
   const bySpreadsheet = new Map<string, SheetsSource>();
   for (const entry of run.sampleSheetSources ?? []) {
@@ -46,7 +41,6 @@ export interface SpreadsheetWriteBack {
 
 export interface PrepareWriteBackArgs {
   run: RunRecord;
-  /** The run's QC rows under the active profile. */
   samples: WriteBackSample[];
   now: number;
   signal?: AbortSignal;
@@ -95,7 +89,6 @@ async function prepareOne(
   return result(plan);
 }
 
-/** Re-reads every source spreadsheet and plans its write-back, one plan per spreadsheet. */
 export async function prepareRunWriteBack(deps: GoogleRestDeps, args: PrepareWriteBackArgs): Promise<SpreadsheetWriteBack[]> {
   const out: SpreadsheetWriteBack[] = [];
   for (const source of sheetsSourcesOf(args.run)) out.push(await prepareOne(deps, source, args));

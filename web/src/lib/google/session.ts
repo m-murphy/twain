@@ -1,10 +1,7 @@
 /**
- * The Google session: one OAuth token-model grant (Identity Services) shared by every Google
- * feature. The token and profile live in memory plus `sessionStorage` only, never in IndexedDB,
- * OPFS, run records, manifests or provenance.
- *
- * Import-safe in Node: nothing here touches `window`, `sessionStorage` or `import.meta.env` until a
- * method is called.
+ * Shared Google OAuth session (GIS token model). Tokens and profile live only in memory and
+ * `sessionStorage`, never in IndexedDB, OPFS, run records, manifests, or provenance.
+ * Import-safe in Node: nothing touches browser globals until called.
  */
 import { DRIVE_FILE_SCOPE } from "./config";
 import { GoogleConnectError, IdentityGatewayError, needsGestureError, toConnectError } from "./errors";
@@ -26,29 +23,19 @@ export interface GoogleProfile {
 /** `consent` shows the consent screen; `""` reuses a prior grant (a popup may still flash). */
 export interface TokenRequest {
   prompt: "" | "consent";
-  /** Account email to preselect, so a silent request picks the connected account. */
   hint?: string;
-  /**
-   * True when a click started the request (`connect()`), even with `prompt: ""`. A background
-   * refresh (false) never cancels an interactive request in flight.
-   */
+  /** True for click-initiated `connect()`, even with `prompt: ""`; background refreshes never cancel it. */
   interactive: boolean;
 }
 
 export interface GoogleTokenResponse {
   access_token: string;
-  /** Seconds. */
   expires_in: number;
-  /** Space-separated granted scopes. */
   scope: string;
 }
 
-/**
- * The Identity Services boundary. The real one wraps `google.accounts.oauth2`; tests use a fake.
- * Failures reject with `IdentityGatewayError`.
- */
 export interface IdentityGateway {
-  /** Loads the Identity Services script ahead of a click, so the popup opens inside the gesture. */
+  /** Preloads GIS ahead of a click so the popup opens inside the user gesture. */
   prepare(): Promise<void>;
   requestToken(req: TokenRequest): Promise<GoogleTokenResponse>;
   revoke(token: string): Promise<void>;
@@ -57,22 +44,12 @@ export interface IdentityGateway {
 export interface GoogleSession {
   /** Interactive sign-in; call from a click handler. Rejects with `GoogleConnectError`. */
   connect(): Promise<GoogleProfile>;
-  /**
-   * A token valid for at least `minValiditySeconds`: the cached one, a silently re-requested one,
-   * or a rejection with `CredentialError("gdrive", "needs-user-gesture")`.
-   */
   getAccessToken(opts: { minValiditySeconds: number }): Promise<string>;
-  /**
-   * Marks `token` unusable after Google refused it (401), so the next `getAccessToken` gets a new
-   * one (silently, or by asking for a click) instead of returning it again. A no-op once the
-   * session holds a different token.
-   */
+  /** Marks a 401-refused token expired so the next `getAccessToken` replaces it; no-op if already replaced. */
   invalidateAccessToken(token: string): void;
-  /** The connected account, or null. Returns the same object until the session changes. */
+  /** Referentially stable between changes (used with `useSyncExternalStore`). */
   profile(): GoogleProfile | null;
-  /** Preloads Identity Services (call when a Google feature opens). Never throws. */
   prepare(): Promise<void>;
-  /** Revokes the token and clears memory and `sessionStorage`. */
   disconnect(): Promise<void>;
   subscribe(listener: () => void): () => void;
 }
@@ -89,7 +66,6 @@ export interface GoogleSessionDeps {
 
 interface StoredSession {
   accessToken: string;
-  /** Epoch ms. */
   expiresAt: number;
   scope: string;
   profile: GoogleProfile;
@@ -282,5 +258,4 @@ export function createGoogleSession(deps: GoogleSessionDeps): GoogleSession {
   };
 }
 
-/** The app-wide session. Creating it touches nothing; the GIS script loads on first use. */
 export const googleSession: GoogleSession = createGoogleSession({ gateway: createGisGateway() });

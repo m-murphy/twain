@@ -77,8 +77,8 @@ export class BatchEtaTracker {
     annotate: number;
   } {
     const evMB = Math.max(0.1, totalEvBytes / (1024 * 1024));
-    // Measured: ~1.5 MB evidence -> calibrate ~0.24s (~6.5 MB/s), call ~0.35s (~4.3 MB/s/1w),
-    // contam ~0.055s (~27 MB/s), annotate ~0.35s (~0.085s/sample).
+    // Slightly conservative versions of measured rates on ~1.5 MB evidence: calibrate ~6.5 MB/s,
+    // call ~4.3 MB/s per worker, contam ~27 MB/s, annotate ~0.085 s/sample.
     const calibrate = Math.max(0.15, evMB / 6.0);
     const dbInit = this.hasPriorDb ? 0.25 : 0.02;
     const call = dbInit + Math.max(0.15, evMB / (4.2 * this.workerCount));
@@ -101,7 +101,7 @@ export class BatchEtaTracker {
 
   private smoothEta(rawSeconds: number, nowMs: number): number | null {
     const clamped = Math.max(0, rawSeconds);
-    // Avoid flashing a noisy number in the very first 600ms
+    // Don't show a noisy number in the first 600 ms
     if (nowMs - this.startMs < 600 && this.sessionBytes() < 2 * 1024 * 1024) {
       return null;
     }

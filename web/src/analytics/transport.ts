@@ -41,7 +41,7 @@ export async function sendViaFetch(options: {
       cache: "no-store",
     });
     if (res.ok) return "sent";
-    // 400/403/405/413 are permanent client/payload mismatches — don't loop forever.
+    // Other 4xx (400/403/405/413, ...) are permanent client/payload mismatches; 408/429 are retried.
     if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
       return "drop";
     }

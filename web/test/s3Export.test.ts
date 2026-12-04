@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ExportTransferRequest } from "../src/lib/cloud/exportTransfer";
 import type { TransferItemState } from "../src/lib/cloud/transferSession";
-import { listExportDestinations, runExportDestination } from "../src/lib/export/destinationRegistry";
+import { runExportDestination } from "../src/lib/export/destinationRegistry";
 import type { QcProfile } from "../src/lib/qcThresholds";
 import { connectionIdFor } from "../src/lib/s3/connectionProfiles";
 import { createS3CredentialSession } from "../src/lib/s3/credentialSession";
@@ -9,6 +9,7 @@ import { createS3ExportDestination, defaultExportPrefix, normalizeExportPrefix, 
 import type { S3Connection } from "../src/lib/s3/providers";
 import type { InputSourceRecord, RunRecord } from "../src/types";
 import { fixtureQc, fixtureRun, memoryReader } from "./fixtures/exportRun";
+import { fakeS3Fetch, listXml } from "./fixtures/fakeS3";
 import { memoryStorage } from "./fixtures/memoryStorage";
 
 const TARGET = { bucket: "seq-runs", endpointHost: "minio.lab.example:9000" };
@@ -83,8 +84,6 @@ describe("normalizeExportPrefix", () => {
   });
 });
 
-// ---- destination ----
-
 const MINIO: S3Connection = { provider: "minio", bucket: "seq-runs", endpoint: "https://minio.lab.example:9000" };
 const CREDS = { accessKeyId: "AKIDEXAMPLE0001", secretAccessKey: "s3cr3t/SECRET+value" };
 const NOW = Date.UTC(2026, 11, 3, 10, 30);
@@ -99,33 +98,23 @@ interface Call {
   body: string | null;
 }
 
-function listXml(keys: string[]) {
-  const contents = keys.map((k) => `<Contents><Key>${k}</Key><Size>1</Size></Contents>`).join("");
-  return `<ListBucketResult><Name>seq-runs</Name><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`;
-}
-
 /** Fake MinIO: answers ListObjectsV2 with `existing`, PUTs with `put` (default 200). */
 function fakeStore(opts: { existing?: string[]; put?: (call: Call, n: number) => Response | Promise<Response>; list?: () => Response } = {}) {
   const calls: Call[] = [];
   let puts = 0;
-  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const headers = new Headers(init?.headers);
-    const body = init?.body instanceof Blob ? await init.body.text() : null;
+  const { fetch } = fakeS3Fetch(async (req) => {
     const call: Call = {
-      method: init?.method ?? "GET",
-      path: decodeURIComponent(url.pathname),
-      query: url.searchParams,
-      contentType: headers.get("Content-Type"),
-      body,
+      method: req.method,
+      path: decodeURIComponent(req.url.pathname),
+      query: req.url.searchParams,
+      contentType: req.headers.get("Content-Type"),
+      body: req.body instanceof Blob ? await req.body.text() : null,
     };
     calls.push(call);
-    if (call.method === "GET" && url.searchParams.get("list-type") === "2") {
-      return opts.list?.() ?? new Response(listXml(opts.existing ?? []), { status: 200 });
-    }
-    if (call.method === "PUT") return (opts.put ?? (() => new Response(null, { status: 200 })))(call, ++puts);
-    return new Response(null, { status: 200 });
-  }) as typeof globalThis.fetch;
+    if (call.method === "GET" && call.query.get("list-type") === "2") return opts.list?.() ?? { status: 200, body: listXml(opts.existing) };
+    if (call.method === "PUT") return (opts.put ?? (() => ({ status: 200 })))(call, ++puts);
+    return { status: 200 };
+  });
   return { fetch, calls, puts: () => calls.filter((c) => c.method === "PUT") };
 }
 
@@ -182,7 +171,6 @@ describe("S3 export destination", () => {
     expect(dest.id).toBe("s3");
     expect(dest.order).toBeGreaterThan(0);
     expect(dest.available(fixtureRun({ inputSources: undefined }))).toBe(true);
-    expect(listExportDestinations().map((d) => d.id)).toContain("s3");
   });
 
   it("pre-selects the compact outputs and the manifest, and PUTs each to <prefix><path> with its content type", async () => {

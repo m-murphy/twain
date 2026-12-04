@@ -68,7 +68,7 @@ function safeAttributes(v: unknown): Record<string, string> | undefined {
   return out;
 }
 
-/** Copies the optional `key` when it's a string (keeps declared fields only). */
+/** Copies each of the optional `keys` that is a string (keeps declared fields only). */
 function pickStr<K extends string>(src: Record<string, unknown>, ...keys: K[]): Partial<Record<K, string>> {
   const out: Partial<Record<K, string>> = {};
   for (const k of keys) if (typeof src[k] === "string") out[k] = src[k] as string;

@@ -1,25 +1,18 @@
-/**
- * The authenticated fetch every Google REST call goes through: stamps the bearer token, retries
- * 429/5xx/network failures with the shared bounded backoff, and maps failures to `GoogleApiError`.
- * Dependencies are injected so REST modules are testable in Node.
- */
+/** Authenticated Google REST fetch: bearer token, bounded transient retries, and `GoogleApiError` mapping. */
 import { abortError, isAbortError } from "../../abort";
 import { RemoteFetchError, retryTransient, type RetryDeps } from "../../remote/fetchPipeline";
 import { GoogleApiError, googleNetworkError, mapGoogleHttpError } from "../errors";
 
-/** What every REST function takes: an injected `fetch` and token getter. */
 export interface GoogleRestDeps {
   fetch: typeof fetch;
-  /** In the app, from `googleRestDeps` in `../restDeps.ts`. */
   getToken(): Promise<string>;
-  /** Backoff hooks; tests pass a no-op sleep. */
   retry?: Omit<RetryDeps, "signal">;
 }
 
 export interface GoogleRequestInit extends RequestInit {
   /** Short verb phrase for error messages, e.g. "read the spreadsheet". */
   what: string;
-  /** Don't retry 5xx or network failures (429 still retries): for non-idempotent calls that recover themselves. */
+  /** Skip 5xx/network retries (429 still retries) for non-idempotent calls that recover themselves. */
   noRetry?: boolean;
 }
 
@@ -30,10 +23,9 @@ export const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 export const SHEETS_API = "https://sheets.googleapis.com/v4";
 
 const RATE_LIMIT_403 = "HTTP 403 (rate limit)";
-/** The 403 reasons that mean "slow down", not "no access" (Drive and Sheets). */
+// Drive and Sheets report some rate limits as 403 with one of these `error.errors[].reason` values.
 const RATE_LIMIT_REASONS = new Set(["userRateLimitExceeded", "rateLimitExceeded"]);
 
-/** Whether a 403's JSON error body names a rate limit (`error.errors[].reason`). Never throws. */
 async function isRateLimit403(res: Response): Promise<boolean> {
   try {
     const body: unknown = await res.clone().json();
@@ -66,7 +58,6 @@ export function createGoogleFetch(deps: GoogleRestDeps): GoogleFetch {
             throw new RemoteFetchError({ plan, failure: "network", detail: "network error", retryable: !noRetry });
           }
           if (!res.ok) {
-            // Google reports some rate limits as 403: read the reason before dropping the body.
             const rateLimited = res.status === 403 ? await isRateLimit403(res) : false;
             await res.body?.cancel().catch(() => {});
             const retryable = res.status === 429 || rateLimited || (res.status >= 500 && !noRetry);
@@ -92,7 +83,6 @@ export function createGoogleFetch(deps: GoogleRestDeps): GoogleFetch {
   };
 }
 
-/** Parses a JSON body, mapping a malformed one to a `server` error. */
 export async function readGoogleJson(res: Response, what: string): Promise<unknown> {
   try {
     return await res.json();

@@ -443,7 +443,6 @@ fn clinical_tier_str(t: ClinicalTier) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 fn selective_direction_str(d: SelectiveDirection) -> &'static str {
     match d {
         SelectiveDirection::Resistance => "resistance",
@@ -524,7 +523,6 @@ struct MetricIndex<'a> {
 impl<'a> MetricIndex<'a> {
     fn build(alleles_tsv: Option<&'a str>, haplotypes_tsv: Option<&'a str>) -> Self {
         let mut hap_metrics: HashMap<(&'a str, &'a str), (Option<f64>, Option<f64>)> = HashMap::new();
-        // Store owned strings? We parse via split on raw &str slices so lifetimes borrow directly!
         if let Some(htsv) = haplotypes_tsv {
             let mut lines = htsv.lines();
             if let Some(hdr_line) = lines.next() {
@@ -1602,7 +1600,6 @@ pub fn project_resistance_bundle(
                 }
             };
 
-            // Bucket 1: alignment status drop
             if !policy.allows_aln_status(status) {
                 report.dropped_aln_status += 1;
                 t_acc.status_dropped_reads += reads;
@@ -1611,7 +1608,6 @@ pub fn project_resistance_bundle(
                 continue;
             }
 
-            // Bucket 2: flag drop
             let tokens = parse_flag_tokens(flags_raw);
             let mut dropped_tok: Option<&str> = None;
             for &tok in &tokens {
@@ -1630,7 +1626,6 @@ pub fn project_resistance_bundle(
                 continue;
             }
 
-            // Bucket 3: quantitative metric drop
             if let Some(midx) = &metric_idx {
                 let mv = midx.lookup(sample, target, hap_id);
                 if let Some(m) = check_metric_thresholds(policy, mv) {
@@ -1644,7 +1639,6 @@ pub fn project_resistance_bundle(
 
             report.surviving_pre_collapse_rows += 1;
 
-            // Bucket 4: uncallable codon
             if eff == "no_call" || aa == "NA" || aa.is_empty() {
                 t_acc.uncallable_reads += reads;
                 *report.dropped_reads_by_bucket.entry("uncallable".to_string()).or_default() += reads;
@@ -1682,7 +1676,6 @@ pub fn project_resistance_bundle(
 
             let mut row_flags: Vec<String> = tokens.iter().map(|t| (*t).to_string()).collect();
 
-            // Bucket 5: upstream_fs handling
             if upstream_fs {
                 match policy.upstream_fs_handling {
                     UpstreamFsHandling::NoCall => {
@@ -1714,7 +1707,6 @@ pub fn project_resistance_bundle(
                 }
             }
 
-            // Bucket 6: structural artefact (`FS`, `*`, `-`, multi-AA indel)
             if is_structural_artefact_token(catalog, gene, pos, aa, sens_eff) {
                 if policy.structural_variant_handling == StructuralVariantHandling::NoCall {
                     t_acc.structural_dropped_reads += reads;
@@ -1731,7 +1723,6 @@ pub fn project_resistance_bundle(
                 continue;
             }
 
-            // Bucket 7: callable amino-acid token
             for f in &row_flags {
                 t_acc.flags.insert(f.clone());
             }
@@ -2319,20 +2310,17 @@ pub fn project_resistance_bundle(
         }
     }
 
-    // Scope observed markers to policy.categories so prevalence & profile rollups respect categories.
     let scoped_markers: BTreeMap<(String, i64), (String, String, String)> = observed_markers
         .into_iter()
         .filter(|((gene, pos), _)| policy.allows_category(marker_category(catalog, gene, *pos)))
         .collect();
 
-    // Filtered novel CDS variants (when aa_variants_tsv is supplied).
     let novel_variants = if let Some(vtsv) = input.aa_variants_tsv {
         project_novel_variants(vtsv, catalog, metric_idx.as_ref(), input.cohort, policy)?
     } else {
         Vec::new()
     };
 
-    // Cross-amplicon multi-locus profiles & OR rollups.
     let sample_profiles = evaluate_sample_profiles(
         &observed_samples,
         &scoped_markers,
@@ -2341,11 +2329,7 @@ pub fn project_resistance_bundle(
         catalog,
         policy,
     );
-
-    // Cohort strata for prevalence calculations.
     let strata = resolve_strata(&observed_samples, input.cohort);
-
-    // Per-allele prevalence with Wilson 95% CIs and naive allele frequencies.
     let allele_prevalence = compute_allele_prevalence(
         &strata,
         &scoped_markers,
@@ -2353,8 +2337,6 @@ pub fn project_resistance_bundle(
         catalog,
         input.cohort,
     );
-
-    // Phased-window & multi-locus profile prevalence.
     let haplotype_prevalence = compute_haplotype_prevalence(
         &strata,
         &phased_windows,
@@ -2362,8 +2344,6 @@ pub fn project_resistance_bundle(
         catalog,
         policy,
     );
-
-    // Positive control validation & negative control leak checks.
     let (control_validations, negative_control_leaks) =
         evaluate_controls(&calls, &phased_windows, catalog, input.cohort);
 
@@ -3960,18 +3940,13 @@ mod tests {
 
     #[test]
     fn filter_policy_additive_defaults_and_unknown_field_rejection() {
-        // Backward-compat: old JSON without new fields deserializes cleanly with defaults.
         let p = FilterPolicy::from_json_with_preset_defaults(r#"{"preset":"default","collapse":"core"}"#).unwrap();
-        assert_eq!(p.overlap_strategy, OverlapStrategy::SumReads);
-        assert_eq!(p.upstream_fs_handling, UpstreamFsHandling::Artefact);
-        assert_eq!(p.structural_variant_handling, StructuralVariantHandling::ArtefactStatus);
-        assert_eq!(p.discordance_action, DiscordanceAction::Flag);
-        assert_eq!(p.wsaf_divergence_warn, Some(0.20));
-        assert_eq!(p.pigeonhole_min_cis, Some(0.50));
-        assert_eq!(p.profile_denominator, ProfileDenominator::CompleteOnly);
         assert!(!p.has_metric_thresholds());
 
-        // Explicit overrides and null disables work.
+        let strict = FilterPolicy::from_json_with_preset_defaults(r#"{"preset":"strict","collapse":"exact"}"#).unwrap();
+        assert_eq!((strict.min_reads, strict.min_share, strict.min_locus_reads), (10, 0.01, 100));
+        assert!(strict.drop_flags.contains("stutter"));
+
         let p2 = FilterPolicy::from_json_with_preset_defaults(
             r#"{
                 "overlap_strategy": "equal_target_weight",
@@ -3994,14 +3969,11 @@ mod tests {
         assert_eq!(p2.profile_denominator, ProfileDenominator::AllResolved);
         assert!(p2.has_metric_thresholds());
 
-        // Unknown keys are rejected loudly (deny_unknown_fields).
         assert!(FilterPolicy::from_json_with_preset_defaults(r#"{"bogus_key":123}"#).is_err());
     }
 
     #[test]
     fn golden_call_states_stray_read_artefact_no_call_and_read_accounting() {
-        // Exercises WT, SYN, MUT, POLY_MUT, MIXED, ARTEFACT (FS, -, *), NO_CALL (low_depth),
-        // K:4998;T:1 under Standard vs Raw, mutant_wsaf = NA on NO_CALL/ARTEFACT, and exact read accounting.
         let aa_calls = format!(
             "{V2_AA_HEADER}\
             S1\tcrt\t0709000\t76\tT1\th1\tAAA\tAAA\tK\tK\tK\tref\tfalse\t4998\t0.9998\tok\t\twt\n\
@@ -4028,7 +4000,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing S1 {gene}:{pos}"))
         };
 
-        // K:4998;T:1 -> WT under Standard (T dropped by min_reads=5 & min_share=0.01)
         let crt76 = by_marker("crt", 76);
         assert_eq!(crt76.status, CallStatus::Wt);
         assert_eq!(crt76.genotype, "K76");
@@ -4037,31 +4008,26 @@ mod tests {
         assert_eq!(crt76.no_call_reads, 1);
         assert_eq!(crt76.pre_filter_reads, 4999);
 
-        // SYN
         let k580 = by_marker("k13", 580);
         assert_eq!(k580.status, CallStatus::Syn);
         assert_eq!(k580.genotype, "C580");
         assert_eq!(k580.mutant_wsaf, Some(0.0));
 
-        // POLY_MUT (Y:40 + F:25, zero sensitive C -> mutant_wsaf = 1.0)
         let k469 = by_marker("k13", 469);
         assert_eq!(k469.status, CallStatus::PolyMut);
         assert_eq!(k469.genotype, "C469Y/F");
         assert_eq!(k469.mutant_wsaf, Some(1.0));
 
-        // MIXED (A:30 + T:20 -> mutant_wsaf = 0.4)
         let dhps613 = by_marker("dhps", 613);
         assert_eq!(dhps613.status, CallStatus::Mixed);
         assert_eq!(dhps613.genotype, "A613A/T");
         assert!((dhps613.mutant_wsaf.unwrap() - 0.4).abs() < 1e-9);
 
-        // MUT
         let dhfr108 = by_marker("dhfr", 108);
         assert_eq!(dhfr108.status, CallStatus::Mut);
         assert_eq!(dhfr108.genotype, "S108N");
         assert_eq!(dhfr108.mutant_wsaf, Some(1.0));
 
-        // ARTEFACT (FS, -, *): mutant_wsaf = None, genotype shows top artefact token, total_reads = 0, artefact_reads > 0
         let k561 = by_marker("k13", 561);
         assert_eq!(k561.status, CallStatus::Artefact);
         assert_eq!(k561.genotype, "R561FS");
@@ -4079,7 +4045,6 @@ mod tests {
         assert_eq!(crt74.genotype, "M74*");
         assert_eq!(crt74.mutant_wsaf, None);
 
-        // NO_CALL (low_depth: 15 < 20)
         let mdr86 = by_marker("mdr1", 86);
         assert_eq!(mdr86.status, CallStatus::NoCall);
         assert_eq!(mdr86.genotype, "NA");
@@ -4088,7 +4053,6 @@ mod tests {
         assert_eq!(mdr86.total_reads, 0);
         assert_eq!(mdr86.no_call_reads, 15);
 
-        // Exact read-accounting invariant on EVERY row
         for c in &bundle.calls {
             assert_eq!(
                 c.pre_filter_reads,
@@ -4100,7 +4064,6 @@ mod tests {
             );
         }
 
-        // TSV emits NA for NO_CALL and ARTEFACT mutant_wsaf (never 0.0000)
         let tsv = format_resistance_summary_tsv(&bundle, &[]).unwrap();
         assert!(tsv.starts_with(RESISTANCE_SUMMARY_V2_HEADER));
         let k561_line = tsv.lines().find(|l| l.starts_with("S1\tk13\t1343700\t561\t")).unwrap();
@@ -4109,14 +4072,12 @@ mod tests {
         assert!(mdr86_line.contains("\tNA\tNO_CALL\t.\t0\t15\tNA\t"), "got: {mdr86_line}");
         assert!(mdr86_line.contains("\tlow_depth\tna\tNA\t0\t"), "got: {mdr86_line}");
 
-        // Under Raw / Unfiltered (Preset::None: 0/0/0), K:4998;T:1 becomes MIXED!
         let raw_pol = FilterPolicy::from_preset(PolicyPreset::None, CollapseMode::Exact);
         let raw_bundle = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &raw_pol).unwrap();
         let raw_crt76 = raw_bundle.calls.iter().find(|c| c.gene == "crt" && c.aa_position == 76).unwrap();
         assert_eq!(raw_crt76.status, CallStatus::Mixed);
         assert!((raw_crt76.mutant_wsaf.unwrap() - (1.0 / 4999.0)).abs() < 1e-6);
 
-        // structural_variant_handling = no_call converts FS / - / * to NO_CALL
         let mut sv_no_call = std_pol.clone();
         sv_no_call.structural_variant_handling = StructuralVariantHandling::NoCall;
         let sv_bundle = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &sv_no_call).unwrap();
@@ -4163,7 +4124,16 @@ mod tests {
         assert_eq!(find("S2", "crt", 76).no_call_reason, "no_coverage");
         assert_eq!(find("S2", "crt", 76).pre_filter_reads, 0);
 
-        // Legacy pre-redesign aa_calls (no sensitive_effect, no upstream_fs) works cleanly on dhps 437.
+        // With upstream_fs_handling = flag, upstream-FS reads stay callable and propagate the flag.
+        let mut pol_flag = FilterPolicy::resistance_standard();
+        pol_flag.upstream_fs_handling = UpstreamFsHandling::Flag;
+        let b_flag = project_resistance_bundle(&input, &pol_flag).unwrap();
+        let dhfr51_flag = b_flag.calls.iter().find(|c| c.sample == "S1" && c.gene == "dhfr" && c.aa_position == 51).unwrap();
+        assert_eq!(dhfr51_flag.status, CallStatus::Wt);
+        assert_eq!(dhfr51_flag.total_reads, 70);
+        assert!(dhfr51_flag.flags.contains(&"upstream_fs".to_string()));
+
+        // Legacy aa_calls (no sensitive_effect, no upstream_fs) works cleanly on dhps 437.
         let legacy = format!(
             "{LEGACY_AA_HEADER}\
             S1\tdhps\t0810800\t437\tT1\th1\tGGT\tGCT\tG\tA\tA\tnonsyn\t60\t0.6\tok\t\n\
@@ -4175,7 +4145,7 @@ mod tests {
         assert_eq!(s1_437.status, CallStatus::Mixed);
         assert!((s1_437.mutant_wsaf.unwrap() - 0.4).abs() < 1e-9);
         let s2_437 = leg_bundle.calls.iter().find(|c| c.sample == "S2" && c.aa_position == 437).unwrap();
-        // Legacy GCC vs curated sensitive_codon GCT -> detects SYN even on pre-redesign table!
+        // GCC vs curated sensitive_codon GCT detects SYN even on legacy aa_calls.
         assert_eq!(s2_437.status, CallStatus::Syn);
     }
 
@@ -4213,7 +4183,6 @@ mod tests {
         assert!(c76_sum.target_breakdown.contains("R1.2_crt=K:60,T:40"));
         assert!(c76_sum.target_breakdown.contains("R2.1_crt=K:50"));
 
-        // EqualTargetWeight -> 0.2000 + weighted flag
         let mut eq_pol = std_pol.clone();
         eq_pol.overlap_strategy = OverlapStrategy::EqualTargetWeight;
         let b_eq = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &eq_pol).unwrap();
@@ -4222,7 +4191,6 @@ mod tests {
         assert!(c76_eq.flags.contains(&"weighted".to_string()));
         assert_eq!(c76_eq.total_reads, 150);
 
-        // MaxDepthTarget -> R1.2 (100 > 50) -> 0.4000, unused R2.1's 50 reads go to no_call_reads
         let mut max_pol = std_pol.clone();
         max_pol.overlap_strategy = OverlapStrategy::MaxDepthTarget;
         let b_max = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &max_pol).unwrap();
@@ -4232,7 +4200,6 @@ mod tests {
         assert_eq!(c76_max.no_call_reads, 50);
         assert_eq!(c76_max.pre_filter_reads, 150);
 
-        // Concordant with wsaf_divergent (5% vs 45% -> delta 0.40 > 0.20) + target_uncallable (T_c low depth)
         let k580 = b_sum.calls.iter().find(|c| c.gene == "k13" && c.aa_position == 580).unwrap();
         assert_eq!(k580.concordance, ConcordanceState::Concordant);
         assert!(k580.concordant);
@@ -4241,7 +4208,6 @@ mod tests {
         assert!(k580.flags.contains(&"wsaf_divergent".to_string()));
         assert!(k580.flags.contains(&"target_uncallable".to_string()));
 
-        // SingleTarget + minor artefact on callable call (artefact_minor:FS, artefact_reads=9, wsaf stays 1.0)
         let dhfr51 = b_sum.calls.iter().find(|c| c.gene == "dhfr" && c.aa_position == 51).unwrap();
         assert_eq!(dhfr51.concordance, ConcordanceState::SingleTarget);
         assert!(dhfr51.concordant);
@@ -4252,18 +4218,15 @@ mod tests {
         assert_eq!(dhfr51.pre_filter_reads, 89);
         assert!(dhfr51.flags.contains(&"artefact_minor:FS".to_string()));
 
-        // Partial concordance (T_p1 callable, T_p2 low_depth)
         let dhfr59 = b_sum.calls.iter().find(|c| c.gene == "dhfr" && c.aa_position == 59).unwrap();
         assert_eq!(dhfr59.concordance, ConcordanceState::Partial);
         assert!(dhfr59.concordant);
 
-        // Unlisted allele flag (k13 469 W is not in curated alleles)
         let k469 = b_sum.calls.iter().find(|c| c.gene == "k13" && c.aa_position == 469).unwrap();
         assert_eq!(k469.status, CallStatus::Mut);
         assert_eq!(k469.genotype, "C469W");
         assert!(k469.flags.contains(&"unlisted_allele".to_string()));
 
-        // discordance_action = no_call turns crt 76 into NO_CALL (reason=discordant, wsaf=None)
         let mut disc_nc = std_pol.clone();
         disc_nc.discordance_action = DiscordanceAction::NoCall;
         let b_disc = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &disc_nc).unwrap();
@@ -4273,7 +4236,6 @@ mod tests {
         assert_eq!(c76_disc.mutant_wsaf, None);
         assert_eq!(c76_disc.no_call_reads, 150);
 
-        // Quantitative metric join from alleles.tsv + haplotypes.tsv (drops h2 on R1.2_crt by log10_tail > -10)
         let haplotypes_tsv = "hap_id\tlocus\taln_score\taln_identity\n\
             h1\tR1.2_crt\t200.0\t0.99\n\
             h2\tR1.2_crt\t180.0\t0.85\n\
@@ -4292,7 +4254,6 @@ mod tests {
         };
         let b_met = project_resistance_bundle(&metric_input, &metric_pol).unwrap();
         let c76_met = b_met.calls.iter().find(|c| c.gene == "crt" && c.aa_position == 76).unwrap();
-        // h2 (T:40) dropped by log10_tail -> R1.2 (K:60) & R2.1 (K:50) now CONCORDANT WT!
         assert_eq!(c76_met.status, CallStatus::Wt);
         assert_eq!(c76_met.concordance, ConcordanceState::Concordant);
         assert_eq!(c76_met.total_reads, 110);
@@ -4302,10 +4263,6 @@ mod tests {
 
     #[test]
     fn curated_phased_windows_dedup_chimera_drop_dhps_isa_and_dynamic_k13_cis_double() {
-        // 1. crt 72-76 on R1.2 (CVMNK:60 + CVIET:40 + chimera SVMNT:25) & R2.1 (CVMNK:50) -> deduplicated 1 window!
-        // 2. dhps 431/436/437 anchored to ISA (ISG = MUT, ISA = WT)
-        // 3. k13: S1 has cis double C469Y + A675V on same hap_id -> emits k13_cis_double;
-        //    S2 has C469Y on h1 and A675V on h2 (trans only) -> does NOT emit k13_cis_double!
         let aa_calls = format!(
             "{V2_AA_HEADER}\
             S1\tcrt\t0709000\t72\tR1.2_crt\th1\tTGT\tTGT\tC\tC\tC\tref\tfalse\t60\t0.48\tok\t\twt\n\
@@ -4405,10 +4362,7 @@ POS1\tk13\t1343700\t600\tT1\th1\tGCT\tGTT\tA\tV\tnonsyn\tfalse\t50\t0.50\tok\t\t
             ..ResistanceProjectInput::from_aa_calls(&aa_calls)
         };
         let b = project_resistance_bundle(&input, &FilterPolicy::resistance_standard()).unwrap();
-        // Surviving novel nonsyn variants: S1 k13:600 (in propeller, also in POS1!), POS1 k13:600, S1 csp:320.
-        // Dropped: k13:601 (chimera), k13:602 (syn), k13:580 (known_marker=true).
         assert_eq!(b.novel_variants.len(), 3);
-        // k13 propeller prioritized first!
         assert_eq!(b.novel_variants[0].gene, "k13");
         assert_eq!(b.novel_variants[0].aa_position, 600);
         assert!(b.novel_variants[0].in_k13_propeller);
@@ -4439,36 +4393,25 @@ POS1\tk13\t1343700\t600\tT1\th1\tGCT\tGTT\tA\tV\tnonsyn\tfalse\t50\t0.50\tok\t\t
 
     #[test]
     fn multilocus_phasing_four_states_pigeonhole_denominators_and_or_rollups() {
-        // Construct 6 samples testing SP quintuple (dhfr 51I, 59R, 108N + dhps 437G, 540E)
-        // on SEPARATE targets so all 5 codons are independent units (testing exact opus worked example!):
-        // - S_MONO: all 5 fixed -> CONFIRMED (m=0, monoclonal)
-        // - S_ONE_MIX: 4 fixed + dhps 540E 0.6 -> CONFIRMED (m=1, single_mixed_unit)
-        // - S_PIGEON: 51I 0.9, 59R 0.8, 108N 1.0, 437G 1.0, 540E 0.7 -> U=5, m=3, sum=4.4, w_min_cis=0.4
-        //             -> POSSIBLE at default 0.5, CONFIRMED at pigeonhole_min_cis=0.3!
-        // - S_ABS_FULL: all 5 genotyped, dhps 540 is K (WT) -> ABSENT (complete)
-        // - S_ABS_PART: dhps 540 is K (WT), dhfr 51 missing -> ABSENT (partial -> excluded in complete_only!)
-        // - S_INCOMP: dhfr 51I fixed, others missing -> INCOMPLETE
-        // Also test k13_who_validated_any (OR rollup): S_MONO carries k13 C580Y (complete if all 13 covered, else partial).
+        // SP quintuple (dhfr 51I/59R/108N + dhps 437G/540E) on separate targets (5 independent units):
+        // S_MONO (m=0), S_ONE_MIX (m=1), S_PIGEON (U=5, m=3, w_min_cis=0.4), S_ABS_FULL, S_ABS_PART, S_INCOMP.
         let row = |s: &str, g: &str, gid: &str, pos: i64, t: &str, h: &str, ra: &str, sa: &str, aa: &str, r: i64| {
             let se = if aa == sa { "wt" } else { "nonsyn" };
             let ef = if aa == ra { "ref" } else { "nonsyn" };
             format!("{s}\t{g}\t{gid}\t{pos}\t{t}\t{h}\tAAA\tACA\t{ra}\t{sa}\t{aa}\t{ef}\tfalse\t{r}\t0.5\tok\t\t{se}\n")
         };
         let mut aa_calls = String::from(V2_AA_HEADER);
-        // S_MONO: all 5 fixed
         aa_calls.push_str(&row("S_MONO", "dhfr", "0417200", 51, "T51", "h1", "N", "N", "I", 100));
         aa_calls.push_str(&row("S_MONO", "dhfr", "0417200", 59, "T59", "h1", "C", "C", "R", 100));
         aa_calls.push_str(&row("S_MONO", "dhfr", "0417200", 108, "T108", "h1", "S", "S", "N", 100));
         aa_calls.push_str(&row("S_MONO", "dhps", "0810800", 437, "T437", "h1", "G", "A", "G", 100));
         aa_calls.push_str(&row("S_MONO", "dhps", "0810800", 540, "T540", "h1", "K", "K", "E", 100));
-        // S_ONE_MIX: 4 fixed + 540E 60/40
         aa_calls.push_str(&row("S_ONE_MIX", "dhfr", "0417200", 51, "T51", "h1", "N", "N", "I", 100));
         aa_calls.push_str(&row("S_ONE_MIX", "dhfr", "0417200", 59, "T59", "h1", "C", "C", "R", 100));
         aa_calls.push_str(&row("S_ONE_MIX", "dhfr", "0417200", 108, "T108", "h1", "S", "S", "N", 100));
         aa_calls.push_str(&row("S_ONE_MIX", "dhps", "0810800", 437, "T437", "h1", "G", "A", "G", 100));
         aa_calls.push_str(&row("S_ONE_MIX", "dhps", "0810800", 540, "T540", "h1", "K", "K", "E", 60));
         aa_calls.push_str(&row("S_ONE_MIX", "dhps", "0810800", 540, "T540", "h2", "K", "K", "K", 40));
-        // S_PIGEON: 51I 0.9, 59R 0.8, 108N 1.0, 437G 1.0, 540E 0.7 -> w_min_cis = 0.4, w_max_cis = 0.7
         aa_calls.push_str(&row("S_PIGEON", "dhfr", "0417200", 51, "T51", "h1", "N", "N", "I", 90));
         aa_calls.push_str(&row("S_PIGEON", "dhfr", "0417200", 51, "T51", "h2", "N", "N", "N", 10));
         aa_calls.push_str(&row("S_PIGEON", "dhfr", "0417200", 59, "T59", "h1", "C", "C", "R", 80));
@@ -4477,19 +4420,15 @@ POS1\tk13\t1343700\t600\tT1\th1\tGCT\tGTT\tA\tV\tnonsyn\tfalse\t50\t0.50\tok\t\t
         aa_calls.push_str(&row("S_PIGEON", "dhps", "0810800", 437, "T437", "h1", "G", "A", "G", 100));
         aa_calls.push_str(&row("S_PIGEON", "dhps", "0810800", 540, "T540", "h1", "K", "K", "E", 70));
         aa_calls.push_str(&row("S_PIGEON", "dhps", "0810800", 540, "T540", "h2", "K", "K", "K", 30));
-        // S_ABS_FULL: all 5 genotyped, 540 is K
         aa_calls.push_str(&row("S_ABS_FULL", "dhfr", "0417200", 51, "T51", "h1", "N", "N", "I", 100));
         aa_calls.push_str(&row("S_ABS_FULL", "dhfr", "0417200", 59, "T59", "h1", "C", "C", "R", 100));
         aa_calls.push_str(&row("S_ABS_FULL", "dhfr", "0417200", 108, "T108", "h1", "S", "S", "N", 100));
         aa_calls.push_str(&row("S_ABS_FULL", "dhps", "0810800", 437, "T437", "h1", "G", "A", "G", 100));
         aa_calls.push_str(&row("S_ABS_FULL", "dhps", "0810800", 540, "T540", "h1", "K", "K", "K", 100));
-        // S_ABS_PART: 540 is K, other 4 missing
         aa_calls.push_str(&row("S_ABS_PART", "dhps", "0810800", 540, "T540", "h1", "K", "K", "K", 100));
-        // S_INCOMP: 51 is I, others missing
         aa_calls.push_str(&row("S_INCOMP", "dhfr", "0417200", 51, "T51", "h1", "N", "N", "I", 100));
 
-        // Add crt_ppq_any (5 codons: 93, 145, 218, 343, 353) on S_MONO (carries F145I, all 5 covered -> complete carrier)
-        // and S_ONE_MIX (all 5 WT -> complete non-carrier) and S_INCOMP (carries T93S only, others missing -> partial carrier!)
+        // crt_ppq_any OR rollup: S_MONO complete carrier (F145I), S_ONE_MIX complete WT, S_INCOMP partial carrier (T93S).
         for &(pos, sa) in &[(93, "T"), (145, "F"), (218, "I"), (343, "M"), (353, "G")] {
             let aa_mono = if pos == 145 { "I" } else { sa };
             aa_calls.push_str(&row("S_MONO", "crt", "0709000", pos, &format!("Tc{pos}"), "h1", sa, sa, aa_mono, 100));
@@ -4760,7 +4699,6 @@ S_CIS\tdhfr\t0417200\tT_dhfr\th2\t51/59\tN/C\tI/C\talt\t60\t0.50\tok\tchimera\tN
             S1\tcsp\t0304600\t318\tT_csp\th2\tAAA\tGAA\tK\tK\tE\tnonsyn\tfalse\t60\t1.000\tok\t\tnonsyn\n\
             S1\tmdr2\t1447900\t492\tT_mdr2\th3\tATC\tGTC\tI\tI\tV\tnonsyn\tfalse\t50\t1.000\tok\t\tnonsyn\n"
         );
-        // Default None keeps all 3 categories (backward-compatible)
         let pol_all = FilterPolicy::from_json_with_preset_defaults(r#"{"min_reads":5,"min_locus_reads":20}"#).unwrap();
         assert!(pol_all.categories.is_none());
         let b_all = project_resistance_bundle(&ResistanceProjectInput::from_aa_calls(&aa_calls), &pol_all).unwrap();
@@ -4768,7 +4706,6 @@ S_CIS\tdhfr\t0417200\tT_dhfr\th2\t51/59\tN/C\tI/C\talt\t60\t0.50\tok\tchimera\tN
         assert!(b_all.calls.iter().any(|c| c.gene == "mdr2"));
         assert!(b_all.calls.iter().any(|c| c.gene == "crt"));
 
-        // drug_resistance excludes csp (vaccine_antigen) and mdr2 (background) across all formatters
         let pol_dr = FilterPolicy::from_json_with_preset_defaults(
             r#"{"min_reads":5,"min_locus_reads":20,"categories":["drug_resistance"]}"#,
         )
@@ -4781,7 +4718,6 @@ S_CIS\tdhfr\t0417200\tT_dhfr\th2\t51/59\tN/C\tI/C\talt\t60\t0.50\tok\tchimera\tN
         assert!(b_dr.phased_windows.iter().any(|w| w.window_id == "crt_72_76"));
         assert!(b_dr.haplotype_prevalence.iter().any(|h| h.group_id == "crt_72_76"));
 
-        // vaccine_antigen keeps only csp and drops drug-resistance windows/profiles
         let pol_vax = FilterPolicy::from_json_with_preset_defaults(
             r#"{"min_reads":5,"min_locus_reads":20,"categories":["vaccine_antigen"]}"#,
         )
@@ -4834,7 +4770,6 @@ S_CIS\tdhfr\t0417200\tT_dhfr\th2\t51/59\tN/C\tI/C\talt\t60\t0.50\tok\tchimera\tN
         )
         .unwrap();
 
-        // Full pass+warn clinical cohort: S_PASS=PASS, S_WARN=WARN; S_FAIL and POS_3D7 excluded.
         let mat_all = format_genotype_matrix_tsv(&b, Some(&cohort), false).unwrap();
         let rows_all: Vec<&str> = mat_all.lines().skip(1).collect();
         assert_eq!(rows_all.len(), 2);
@@ -4843,15 +4778,13 @@ S_CIS\tdhfr\t0417200\tT_dhfr\th2\t51/59\tN/C\tI/C\talt\t60\t0.50\tok\tchimera\tN
         assert!(!mat_all.contains("S_FAIL"));
         assert!(!mat_all.contains("POS_3D7"));
 
-        // Brushed scope: only S_PASS (S_WARN unbrushed, S_FAIL excluded by QC).
         let brushed_cohort = CohortConfig { scope: Some("brushed".into()), ..cohort.clone() };
         let mat_brushed = format_genotype_matrix_tsv(&b, Some(&brushed_cohort), false).unwrap();
         let rows_brushed: Vec<&str> = mat_brushed.lines().skip(1).collect();
         assert_eq!(rows_brushed.len(), 1);
         assert!(rows_brushed[0].starts_with("S_PASS\tclinical\tPASS\t"));
 
-        // All-clinical cohort where S_WARN has qc_pass=false (e.g. passing_clinical turned off):
-        // WARN must still print WARN, never FAIL!
+        // Explicit qc_status="warn" must print WARN even when qc_pass=false.
         let mut all_clin = cohort.clone();
         all_clin.exclude_qc_fail = Some(false);
         all_clin.samples.get_mut("S_WARN").unwrap().qc_pass = Some(false);

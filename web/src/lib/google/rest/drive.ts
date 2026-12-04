@@ -1,13 +1,6 @@
 /**
- * Google Drive v3 REST client. Every function takes `GoogleRestDeps` (injected `fetch` and token
- * getter) and goes through `createGoogleFetch`, except `driveMediaRequest`: by design it hands the
- * `gdrive` resolver a `Bearer` header to put in a FASTQ fetch plan. Tokens live only in memory and
- * the session's `sessionStorage`; nothing here persists one.
- *
- * Call groups, appended by later tickets:
- * - metadata + media request for the `gdrive` FASTQ resolver (05)
- * - create folder + multipart upload (09), resumable upload (10)
- * - list children of a twain-created folder + download (11)
+ * Google Drive v3 REST client. Tokens live only in memory and the session's `sessionStorage`;
+ * nothing here persists one.
  */
 import { abortableSleep, abortError, isAbortError } from "../../abort";
 import { backoffMs, MAX_ATTEMPTS } from "../../remote/fetchPipeline";
@@ -20,25 +13,22 @@ export { DRIVE_API, DRIVE_UPLOAD_API } from "./http";
 export const FOLDER_MIME_TYPE = "application/vnd.google-apps.folder";
 export const SPREADSHEET_MIME_TYPE = "application/vnd.google-apps.spreadsheet";
 
-/** Multipart uploads are for files under this size; larger ones use resumable sessions. */
 export const MULTIPART_MAX_BYTES = 5 * 1024 * 1024;
-/** Resumable chunks must be multiples of 256 KiB; twain uses 8 MiB. */
+/** Drive requires resumable chunks to be multiples of 256 KiB; twain uses 8 MiB. */
 export const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024;
 
-/** The `files.get` / `files.list` fields twain reads. Drive returns `size` as a decimal string. */
 export interface DriveFile {
   id: string;
   name: string;
   mimeType: string;
+  /** Decimal string as returned by Drive. */
   size?: string;
   md5Checksum?: string;
   resourceKey?: string;
   parents?: string[];
   driveId?: string;
-  capabilities?: { canAddChildren?: boolean; canEdit?: boolean };
 }
 
-/** A main-thread fetch instruction for `alt=media` (the resolver turns it into a `FetchPlan`). */
 export interface DriveMediaRequest {
   url: string;
   headers: Record<string, string>;
@@ -60,20 +50,13 @@ export interface DriveUploadArgs {
   contentType: string;
   bytes: Uint8Array;
   signal?: AbortSignal;
-  /** Bytes sent so far for this file. */
   onProgress?(bytesDone: number): void;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------------------------
-
-/** `alt=media` URL for one file, in My Drive or a shared drive. */
 function driveMediaUrl(fileId: string): string {
   return `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
 }
 
-/** The `files.list` query clause for the children of `folderId`, quoted for Drive's query syntax. */
 function inParentsClause(folderId: string): string {
   return `'${folderId.replace(/['\\]/g, "\\$&")}' in parents`;
 }
@@ -84,11 +67,6 @@ function randomHex(byteCount: number): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ---------------------------------------------------------------------------------------------
-// 05: file metadata + media request for the `gdrive` FASTQ resolver
-// ---------------------------------------------------------------------------------------------
-
-/** Fields `getDriveFile` asks for. */
 const DRIVE_FILE_FIELDS = "id,name,mimeType,size,md5Checksum,resourceKey,parents,driveId";
 
 export interface DriveFileRef {
@@ -101,7 +79,6 @@ function resourceKeyHeader({ fileId, resourceKey }: DriveFileRef): Record<string
   return resourceKey ? { "X-Goog-Drive-Resource-Keys": `${fileId}/${resourceKey}` } : {};
 }
 
-/** The `alt=media` download request for one file. The caller owns the token. */
 export function driveMediaRequest(args: DriveFileRef & { token: string }): DriveMediaRequest {
   return {
     url: driveMediaUrl(args.fileId),
@@ -113,7 +90,6 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-/** Validates a Drive file resource (`files.get`, `files.list` entry, create reply); `null` when it isn't one. */
 function parseDriveFile(value: unknown): DriveFile | null {
   if (typeof value !== "object" || value === null) return null;
   const get = (key: string): unknown => Reflect.get(value, key);
@@ -136,7 +112,6 @@ function parseDriveFile(value: unknown): DriveFile | null {
   return file;
 }
 
-/** `files.get` metadata (size, MD5, parents) for a picked file, in My Drive or a shared drive. */
 export async function getDriveFile(deps: GoogleRestDeps, ref: DriveFileRef & { signal?: AbortSignal }): Promise<DriveFile> {
   const what = "read the Drive file details";
   const params = new URLSearchParams({ fields: DRIVE_FILE_FIELDS, supportsAllDrives: "true" });
@@ -148,7 +123,6 @@ export async function getDriveFile(deps: GoogleRestDeps, ref: DriveFileRef & { s
   return requireDriveFile(await readGoogleJson(res, what), what, res.status);
 }
 
-/** `parseDriveFile`, throwing a `server` error when Google's reply isn't a file. */
 function requireDriveFile(json: unknown, what: string, status: number): DriveFile {
   const file = parseDriveFile(json);
   if (!file) {
@@ -157,17 +131,9 @@ function requireDriveFile(json: unknown, what: string, status: number): DriveFil
   return file;
 }
 
-// ---------------------------------------------------------------------------------------------
-// 09: create folder + multipart upload (run export destination)
-// ---------------------------------------------------------------------------------------------
-
-/** The fields twain asks for on files it creates. */
 const CREATED_FIELDS = "id,name,mimeType,size,parents,driveId";
-
-/** `appProperties` key that tags a folder with the create call that made it. */
 const CREATE_ID_KEY = "twainCreateId";
 
-/** Finds the folder a create call tagged with `createId`, if that call reached Drive. */
 async function findCreatedFolder(
   deps: GoogleRestDeps,
   args: DriveCreateFolderArgs,
@@ -189,10 +155,8 @@ async function findCreatedFolder(
 }
 
 /**
- * Creates a folder inside `parentId` (My Drive or a shared drive). A read-only parent fails with
- * `forbidden`. A folder-create POST isn't idempotent: after a 5xx or network failure the folder may
- * exist anyway, so the POST carries a random create id in `appProperties` and, before trying again,
- * twain looks for a folder with that id. That avoids empty duplicate folders.
+ * Folder-create POSTs are not idempotent: tags each POST with a random `appProperties.twainCreateId`
+ * and checks for it before retrying a 5xx/network failure, avoiding empty duplicate folders.
  */
 export async function createFolder(
   deps: GoogleRestDeps,
@@ -229,7 +193,6 @@ export async function createFolder(
   }
 }
 
-/** Builds a `multipart/related` body: JSON metadata part, then the media part. */
 export function buildMultipartBody(
   metadata: Record<string, unknown>,
   contentType: string,
@@ -253,10 +216,6 @@ function randomBoundary(): string {
   return `twain_${randomHex(12)}`;
 }
 
-/**
- * Uploads one small file (under `MULTIPART_MAX_BYTES`) in a single multipart request. `fetch`
- * reports no upload progress, so `onProgress` fires at 0 and at the full size.
- */
 export async function uploadMultipart(deps: GoogleRestDeps, args: DriveUploadArgs): Promise<DriveFile> {
   const what = `upload ${args.name}`;
   const boundary = randomBoundary();
@@ -280,28 +239,19 @@ export async function uploadMultipart(deps: GoogleRestDeps, args: DriveUploadArg
   return file;
 }
 
-// ---------------------------------------------------------------------------------------------
-// 10: resumable upload (files of MULTIPART_MAX_BYTES and up)
-// ---------------------------------------------------------------------------------------------
-
-/** Drive requires resumable chunks to be multiples of this. */
 const RESUMABLE_CHUNK_UNIT = 256 * 1024;
-/** Failed requests in a row (with no new bytes reaching Drive) before a resumable upload gives up. */
 export const RESUMABLE_MAX_STALLS = 6;
 
 export interface DriveResumableArgs extends DriveUploadArgs {
-  /** Chunk size; a multiple of 256 KiB. Defaults to `RESUMABLE_CHUNK_BYTES`. */
   chunkBytes?: number;
 }
 
-/** What one PUT to a session URI told us. */
 type SessionAnswer =
   | { kind: "done"; file: DriveFile }
   | { kind: "incomplete"; received: number }
   | { kind: "transient"; status: number | null }
   | { kind: "expired" };
 
-/** `Range: bytes=0-N` → N+1; absent → 0. */
 function receivedFromRange(range: string | null): number {
   const match = /^bytes=0-(\d+)$/.exec(range?.trim() ?? "");
   return match ? Number(match[1]) + 1 : 0;
@@ -361,10 +311,8 @@ async function openResumableSession(deps: GoogleRestDeps, args: DriveUploadArgs,
 }
 
 /**
- * Uploads one file through a Drive resumable session in `chunkBytes` pieces. After a network
- * failure, 429 or 5xx it asks the session how much arrived (`Content-Range: bytes *` + `/total`)
- * and carries on from there instead of starting over; an expired session starts a new one.
- * Chunks are views into `bytes`, so nothing is copied.
+ * Resumable upload in `chunkBytes` views (no copying). On transient failure probes `bytes *` +
+ * `/total` to resume from what Drive received; on 404/410 opens a fresh session.
  */
 export async function uploadResumable(deps: GoogleRestDeps, args: DriveResumableArgs): Promise<DriveFile> {
   const chunk = args.chunkBytes ?? RESUMABLE_CHUNK_BYTES;
@@ -421,17 +369,9 @@ export async function uploadResumable(deps: GoogleRestDeps, args: DriveResumable
   }
 }
 
-// ---------------------------------------------------------------------------------------------
-// 11: list children of a twain-created folder + download (run import)
-// ---------------------------------------------------------------------------------------------
-
-/** Drive's `files.list` page-size ceiling. */
 const LIST_PAGE_SIZE = 1000;
 
-/**
- * Every non-trashed child of a folder (all pages), in My Drive or a shared drive. Under the
- * `drive.file` scope this sees folders twain created or the user picked, and files twain created.
- */
+/** Under `drive.file`, sees only folders twain created or the user picked, and files twain created. */
 export async function listFolderChildren(
   deps: GoogleRestDeps,
   args: { folderId: string; signal?: AbortSignal }
@@ -464,7 +404,6 @@ export async function listFolderChildren(
   return files;
 }
 
-/** Downloads a file's bytes (`alt=media`), retrying transient failures. */
 export async function downloadDriveFile(
   deps: GoogleRestDeps,
   ref: DriveFileRef & { name?: string; signal?: AbortSignal }

@@ -50,11 +50,10 @@ use std::sync::Arc;
 pub use crate::call::PASS1_VERSION;
 
 /// Rows decoded per Arrow `RecordBatch` when streaming Level-1 Parquet tables.
-/// Smaller batches bound transient Arrow `StringArray` decode buffers (~8x lower than 65,536).
 pub(crate) const READ_BATCH_SIZE: usize = 8_192;
 
-/// Rows per Parquet row group when writing Level-1 tables (8x finer sample min/max pruning
-/// than the 1M default, with negligible compression overhead).
+/// Rows per Parquet row group when writing Level-1 tables; small groups let readers prune by
+/// sample min/max.
 const WRITE_ROW_GROUP_SIZE: usize = 128 * 1024;
 
 pub(crate) fn partition_dir(dir: &Path, run: &str) -> Result<PathBuf> {
@@ -888,8 +887,8 @@ where
     Ok(())
 }
 
-/// Streams `(sample, locus, seq, pairs)` from `haplotype.parquet` with zero per-row allocations
-/// (pruning row groups when `wanted` is given). Used by streaming contamination Pass 2.
+/// Streams `(sample, locus, seq, pairs)` from `haplotype.parquet`, pruning row groups when
+/// `wanted` is given. Used by streaming contamination Pass 2.
 pub fn for_each_haplotype_reads<F>(
     dir: &Path,
     run: &str,
@@ -1085,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_parquet_matches_c6_with_and_without_demux() {
+    fn sample_parquet_schema_with_and_without_demux_counters() {
         use arrow_array::BooleanArray;
         let dir = std::env::temp_dir().join(format!("twain_l1_sample_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

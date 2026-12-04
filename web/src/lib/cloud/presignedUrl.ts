@@ -1,10 +1,10 @@
 /**
- * Presigned URL inspector. Pure and UI-free: extracts the expiry encoded in AWS SigV4/SigV2, GCS
+ * Presigned URL inspector: extracts the expiry encoded in AWS SigV4/SigV2, GCS
  * V4/V2 and CloudFront signed URLs, derives a file name, guesses the storage provider from the
  * host, and redacts signature-bearing query strings for display and error text.
  *
  * A presigned URL is a bearer credential while it is valid. Anything shown to the user, logged or
- * recorded goes through the foundation sanitisers first: `redactUrlForDisplay` for a URL,
+ * recorded goes through the shared sanitisers first: `redactUrlForDisplay` for a URL,
  * `scrubUrls` for free text.
  */
 import { redactUrlForDisplay } from "../remote/presignedLinkStore";

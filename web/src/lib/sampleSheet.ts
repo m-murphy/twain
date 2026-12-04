@@ -108,10 +108,6 @@ export function splitSampleSheetText(text: string): string[][] {
   return lines.map((l) => (l.length === 0 ? [] : splitRow(l, delim)));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Grid (plate-map) detection
-// ---------------------------------------------------------------------------------------------
-
 interface GridBlock {
   headerRow: number;
   labelCol: number;
@@ -180,10 +176,6 @@ function parseGridBlocks(cells: string[][], blocks: GridBlock[], fallbackPlateNa
   });
   return out;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Long-format (one row per sample) parsing
-// ---------------------------------------------------------------------------------------------
 
 const normHeader = (c: string) => c.toLowerCase().replace(/[^a-z0-9_]/g, "");
 

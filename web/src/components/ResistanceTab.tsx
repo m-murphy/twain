@@ -393,7 +393,6 @@ export function ResistanceTab(props: ResistanceTabProps) {
     ) : null;
   const togglePopover = (at: "chip" | "toolbar" | "cohort") => setPopover((p) => (p?.at === at ? null : { at }));
 
-  // ---- Trust bar -----------------------------------------------------------
   // Share `buildControlsView` as the single source of truth with Novel & Controls so unknown-strain
   // or all-no-call controls never report `1/1 OK` in the Trust bar.
   const controls = useMemo(
@@ -505,7 +504,6 @@ export function ResistanceTab(props: ResistanceTabProps) {
     </div>
   );
 
-  // ---- Alerts strip ---------------------------------------------------------
   const shownAlerts = alertsExpanded ? alerts : alerts.slice(0, 3);
   const alertsStrip = !emptyState && bundle.status === "ready" && alerts.length > 0 && (
     <div className="res-alerts" role="region" aria-label="Alerts">
@@ -541,7 +539,6 @@ export function ResistanceTab(props: ResistanceTabProps) {
     </div>
   );
 
-  // ---- Toolbar --------------------------------------------------------------
   const view = viewState.resView;
   const viewPrefItems = EMPTY_PREFS_VIEW[view];
   const toolbar = !replacesRegion && (
@@ -743,7 +740,6 @@ export function ResistanceTab(props: ResistanceTabProps) {
     </div>
   );
 
-  // ---- Data region ----------------------------------------------------------
   let content: ReactNode;
   if (emptyState) {
     content = <EmptyState state={emptyState} props={props} onAction={runAction} />;

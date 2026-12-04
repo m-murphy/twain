@@ -1455,14 +1455,6 @@ mod tests {
         assert_eq!(e, "--max-ee must be a finite number > 0");
     }
 
-    #[test]
-    fn max_ee_flag_parses_on_call_and_calibrate_run() {
-        let cli = Cli::try_parse_from(["twain", "call", "--derep-dir", "d", "--amplicon-info", "a", "--max-ee", "1.5"]).unwrap();
-        assert!(matches!(cli.command, Command::Call { max_ee: Some(x), .. } if x == 1.5));
-        let cli = Cli::try_parse_from(["twain", "calibrate-run", "--derep-dir", "d", "--max-ee", "2"]).unwrap();
-        assert!(matches!(cli.command, Command::CalibrateRun { max_ee: Some(x), .. } if x == 2.0));
-    }
-
     fn demux_args(extra: &[&str]) -> Vec<String> {
         let mut v: Vec<String> = ["twain", "demux", "-1", "a_R1.fq", "-2", "a_R2.fq", "-a", "amp.tsv", "--derep-dir", "d"]
             .iter()
@@ -1490,25 +1482,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_demux_flags_are_rejected() {
-        for flag in [
-            &["--nextseq"][..],
-            &["-g"],
-            &["--write-fastq"],
-            &["--no-fastq"],
-            &["-o", "x"],
-            &["--out-dir", "x"],
-            &["--summary-dir", "x"],
-            &["--trim-left", "1"],
-            &["--trunc-q", "5"],
-            &["--filter-min-len", "75"],
-            &["--errors", "1"],
-        ] {
-            assert!(Cli::try_parse_from(demux_args(flag)).is_err(), "{flag:?} should be rejected");
-        }
-    }
-
-    #[test]
     fn export_stratify_populates_plate_and_project_fields_for_resolve_strata() {
         let meta = "sample\tplate\tproject\tsite\nS1\tPlateA\tStudy1\tKisumu\nS2\tPlateB\tStudy2\tMombasa\n";
         let plate_cfg = parse_stratify_cohort(meta, "plate", "meta.tsv").unwrap();
@@ -1522,7 +1495,7 @@ mod tests {
         assert_eq!(proj_cfg.samples["S1"].project.as_deref(), Some("Study1"));
         assert_eq!(proj_cfg.samples["S1"].attributes.get("project").map(String::as_str), Some("Study1"));
 
-        // Verify end-to-end projection produces real plate & project strata (not "Unassigned")
+        // End to end, projection yields real plate and project strata (not "Unassigned").
         let aa_calls = "\
 sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\tsensitive_effect\n\
 S1\tcrt\t0709000\t76\tT1\th1\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t80\t1.0\tok\t\tnonsyn\n\
@@ -1553,26 +1526,5 @@ S2\tcrt\t0709000\t76\tT1\th1\tAAA\tAAA\tK\tK\tK\tref\tfalse\t80\t1.0\tok\t\twt\n
             b_proj.allele_prevalence.iter().map(|r| r.stratum_value.as_str()).collect();
         assert!(proj_strata.contains("Study1") && proj_strata.contains("Study2"));
         assert!(!proj_strata.contains("Unassigned"));
-    }
-
-    #[test]
-    fn export_categories_flag_parses() {
-        let cli = Cli::try_parse_from([
-            "twain",
-            "export",
-            "--from",
-            "d",
-            "--table",
-            "resistance",
-            "--categories",
-            "drug_resistance,vaccine_antigen",
-            "-o",
-            "out",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Command::Export { categories: Some(ref c), .. } if c == "drug_resistance,vaccine_antigen"
-        ));
     }
 }

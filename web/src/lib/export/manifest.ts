@@ -11,17 +11,12 @@ export const RUN_MANIFEST_FILE = "twain_run.json";
 export const RUN_MANIFEST_SCHEMA_VERSION = 1;
 
 export interface RunManifestFile {
-  /** Path relative to the export root. */
   path: string;
   bytes: number;
-  /** Lowercase hex SHA-256 of the file's bytes. */
   sha256: string;
 }
 
-/**
- * The run record as exported: everything except volatile, UI-only and device-local fields
- * (live telemetry, OPFS output index, local run ID, evidence-cache state, export receipts).
- */
+/** Exported run record without volatile, UI-only or device-local fields. */
 export type ManifestRun = Omit<
   RunRecord,
   "id" | "telemetry" | "outputs" | "exports" | "hasEvidenceCache" | "evidenceBytes"
@@ -30,15 +25,11 @@ export type ManifestRun = Omit<
 export interface RunManifest {
   schemaVersion: number;
   app: { appVersion: string; engineVersion: string; commit: string };
-  /** ISO 8601 timestamp. */
   exportedAt: string;
   includesEvidence: boolean;
-  /** Run ID on the exporting device. */
   sourceRunId: string;
-  /** QC profile `qc_summary.tsv` was evaluated under. */
   qcProfile: Pick<QcProfile, "id" | "name" | "thresholds">;
   run: ManifestRun;
-  /** Every other file in the export, in export order. */
   files: RunManifestFile[];
 }
 

@@ -136,7 +136,6 @@ export function MatrixView(props: ResistanceViewProps) {
   );
   const qcBySample = useMemo(() => new Map(qcSamples.map((q) => [q.sample, q])), [qcSamples]);
 
-  // ---- Flatten sections into lines ------------------------------------------
   const { items, navRows, navBrushable } = useMemo(() => {
     const items: FlatItem[] = [];
     const navRows: MatrixRow[] = [];
@@ -173,7 +172,6 @@ export function MatrixView(props: ResistanceViewProps) {
     return { items, navRows, navBrushable };
   }, [model, controlsCollapsed, groupBy]);
 
-  // ---- Report visible selections (inspector prev/next, ↑/↓) ------------------
   const { onVisibleSelectionsChange } = props;
   const selCol = parsedSelection?.kind === "cell" ? columns.find((c) => c.kind === "marker" && c.gene === parsedSelection.gene && c.aaPosition === parsedSelection.aaPosition) : undefined;
   useEffect(() => {
@@ -183,10 +181,8 @@ export function MatrixView(props: ResistanceViewProps) {
     );
   }, [navRows, selCol, onVisibleSelectionsChange]);
 
-  // ---- Cell cursor ------------------------------------------------------------
   const [cursor, setCursor] = useState<{ row: number; col: number } | null>(null);
   useEffect(() => {
-    // Follow the selection (e.g. inspector prev/next, deep links).
     if (parsedSelection?.kind === "cell") {
       const row = navRows.findIndex((r) => r.sample === parsedSelection.sample);
       const col = columns.findIndex((c) => c.kind === "marker" && c.gene === parsedSelection.gene && c.aaPosition === parsedSelection.aaPosition);
@@ -197,7 +193,6 @@ export function MatrixView(props: ResistanceViewProps) {
     }
   }, [parsedSelection, navRows, columns]);
 
-  // ---- Scroll / virtualization -------------------------------------------------
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({ top: 0, left: 0, height: 600, width: 1000 });
   useLayoutEffect(() => {
@@ -272,7 +267,6 @@ export function MatrixView(props: ResistanceViewProps) {
     }
   };
 
-  // ---- Row-header brushing --------------------------------------------------------
   const [drag, setDrag] = useState<{ anchor: number; current: number } | null>(null);
   const dragRef = useRef(drag);
   dragRef.current = drag;
@@ -313,14 +307,12 @@ export function MatrixView(props: ResistanceViewProps) {
     else onSelect(formatResSelection(item.row.role === "sample" ? { kind: "sample", sample: item.row.sample } : { kind: "control", sample: item.row.sample }));
   };
 
-  // ---- Sorting ----------------------------------------------------------------------
   const onColumnHeader = (col: MatrixColumn) => {
     const key: MatrixSortKey = `col:${col.key}`;
     setSort((s) => (s.key === key ? { key, desc: !s.desc } : { key, desc: false }));
     onSelect(columnSelection(col));
   };
 
-  // ---- Render ------------------------------------------------------------------------
   const selectedSample = parsedSelection?.kind === "sample" || parsedSelection?.kind === "cell" ? parsedSelection.sample : null;
   const nCohortRows = model.sections.filter((s) => s.kind !== "controls").reduce((n, s) => n + s.rows.length, 0);
 

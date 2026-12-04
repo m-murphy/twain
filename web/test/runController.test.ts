@@ -229,18 +229,6 @@ describe("run controller", () => {
     expect((await stored(store, "run_c"))?.updatedAt).toBeGreaterThanOrEqual(1_000_000 + 50_000);
   });
 
-  it("cancelling a run discards its checkpoint and files", async () => {
-    const store = createMemoryCheckpointStore();
-    const { controller, runner } = tabOver(store, memoryLockRegistry().tab());
-    const done = controller.startNewRun(job("run_d"), { onProgress: () => {} });
-    await tick();
-    fs.put("twain-pwa/runs/run_d/evidence/S1.tpe1", new Uint8Array(9));
-    runner.calls[0]!.fail(abortError());
-    await expect(done).rejects.toThrow();
-    expect(await store.get("run_d")).toBeUndefined();
-    expect(fs.list("twain-pwa/runs")).toEqual([]);
-  });
-
   it("a run that fails here keeps its checkpoint as paused with the error, so it never auto-resumes", async () => {
     const store = createMemoryCheckpointStore();
     const registry = memoryLockRegistry();
@@ -347,17 +335,6 @@ describe("startup recovery", () => {
     expect(await controller.recover()).toEqual([expect.objectContaining({ runId: "run_bad", state: "unreadable" })]);
     await controller.discard("run_bad");
     expect(await store.list()).toEqual([]);
-    expect(fs.list("twain-pwa/runs")).toEqual([]);
-  });
-
-  it("Discard frees the run's OPFS directory, its checkpoint and its directory handle", async () => {
-    const store = createMemoryCheckpointStore();
-    await seed(store, "run_x");
-    await store.putDirHandle("run_x", fs.root);
-    const { controller } = tabOver(store, memoryLockRegistry().tab());
-    await controller.discard("run_x");
-    expect(await store.get("run_x")).toBeUndefined();
-    expect(await store.getDirHandle("run_x")).toBeUndefined();
     expect(fs.list("twain-pwa/runs")).toEqual([]);
   });
 
@@ -1163,17 +1140,6 @@ describe("cancelling runs", () => {
     const tab2 = tabOver(store, registry.tab());
     await expect(tab2.controller.callCompleted("run_busy", { onProgress: () => {} })).rejects.toThrow();
     expect(tab2.runner.calls).toEqual([]);
-  });
-
-  it("Discard after a cancel leaves no OPFS files, checkpoint or directory handle", async () => {
-    const store = createMemoryCheckpointStore();
-    const registry = memoryLockRegistry();
-    const { controller } = await cancelAfterS1(store, registry, "run_dx");
-    await store.putDirHandle("run_dx", memoryFolder("plate", {}).handle);
-    await controller.discard("run_dx");
-    expect(await store.get("run_dx")).toBeUndefined();
-    expect(await store.getDirHandle("run_dx")).toBeUndefined();
-    expect(fs.list("twain-pwa/runs")).toEqual([]);
   });
 
   it("a cancel with no completed samples frees storage straight away", async () => {

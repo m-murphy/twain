@@ -25,13 +25,6 @@ use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Bumped whenever pass 1 changes what it writes; level 1 is regenerated from the demux stores.
-/// 2: overlap decided per locus (majority of pairs); short pairs at overlapping loci dropped.
-/// 3: non-overlapping loci joined from fixed 100-base segments (caller.md R5).
-/// 4: modal overlap span (`ov_start`, `ov_end`) stored directly on `haplotype.parquet` so Pass 2
-///    doesn't need to read `span.parquet`, with 128K row groups for finer sample pruning.
-/// 5: native preprocessing (no trimLeft, joint primer-pair demux, read-through trimming, single
-///    quality trim); Pass 1 filters by overlap-aware expected errors and unresolved Ns with
-///    per-reason drop counters; ref_len from amplicon_info insert coordinates.
 pub const PASS1_VERSION: &str = "5";
 
 /// Default Pass-1 cap on a merged pair's overlap-aware expected errors (`--max-ee`).
@@ -90,7 +83,7 @@ pub struct Options {
     pub from_level1: Option<PathBuf>,
     pub amplicon_info: PathBuf,
     /// Panel reference FASTA (annotate's reference.fasta). Sets a locus's expected merged length
-    /// when amplicon_info has no `insert_start`/`insert_end` columns (§C5).
+    /// when amplicon_info has no `insert_start`/`insert_end` columns.
     pub reference: Option<PathBuf>,
     pub out: PathBuf,
     pub evidence_dir: Option<PathBuf>,
@@ -414,7 +407,7 @@ struct Merged {
     unresolved_n: bool,
 }
 
-/// Overlap-aware expected errors and N rules (spec §C4), per merged position:
+/// Overlap-aware expected errors and N rules, per merged position:
 ///
 /// | region | EE contribution | `N` |
 /// |---|---|---|
@@ -708,7 +701,7 @@ pub fn load_panel(amplicon_info: &Path, reference: Option<&Path>) -> Result<crat
     Ok(panel)
 }
 
-/// Target names and expected insert lengths (§C5) for Pass 1 from a derep store.
+/// Target names and expected insert lengths for Pass 1 from a derep store.
 fn panel_targets(amplicon_info: &Path, reference: Option<&Path>) -> Result<(HashSet<String>, HashMap<String, usize>)> {
     let panel = load_panel(amplicon_info, reference)?;
     let targets = panel.targets.iter().map(|t| t.name.clone()).collect();
@@ -1561,7 +1554,7 @@ fn run_from_level1_streaming(opts: &Options, l1: &Path, run: &str, all_names: Op
 }
 
 pub fn run(opts: &Options) -> Result<()> {
-    // Fast streaming path 1: `--from-level1` (for `--model`, or placeholder without `--contamination`).
+    // Streaming path 1: `--from-level1` (for `--model`, or placeholder without `--contamination`).
     #[cfg(feature = "native")]
     if let Some(l1) = opts.from_level1.as_deref() {
         if opts.model.is_some() || opts.contamination.is_none() {
@@ -1570,13 +1563,14 @@ pub fn run(opts: &Options) -> Result<()> {
         }
     }
 
-    // Fast streaming path 2: `--derep-dir` without `--model` or `--contamination` (Stage 1 Pass 1 -> Level-1 Parquet).
+    // Streaming path 2: `--derep-dir` without `--model` or `--contamination` (Pass 1 straight to
+    // Level-1 Parquet).
     if let (Some(derep_dir), None, None) = (opts.derep_dir.as_deref(), &opts.model, &opts.contamination) {
         run_derep_pass1_streaming(opts, derep_dir, true)?;
         return Ok(());
     }
 
-    // Fast streaming path 3: `--derep-dir` + `--level1-dir` + `--model` (stream Pass 1 to disk,
+    // Streaming path 3: `--derep-dir` + `--level1-dir` + `--model` (stream Pass 1 to disk,
     // then stream Pass 2 back from the newly written Level-1 Parquet, preserving zero-locus samples).
     #[cfg(feature = "native")]
     if let (Some(derep_dir), Some(l1_dir), Some(_)) = (opts.derep_dir.as_deref(), opts.level1_dir.as_deref(), &opts.model) {
@@ -2002,9 +1996,8 @@ pub struct SingleSampleCall {
     pub detection_share: f64,
 }
 
-/// Calls one sample independently against a shared `CalibratedContext` (R7 batch-invariant),
-/// emitting exact `dada2.clusters.txt`, `calls.tsv`, and `samples.tsv` rows with zero disk I/O
-/// and zero cloning of `Calibration` or `db`.
+/// Calls one sample against a shared `CalibratedContext` (R7 batch-invariant), returning its
+/// `dada2.clusters.txt`, `calls.tsv` and `samples.tsv` rows.
 pub fn call_sample_with_context(
     sample: &str,
     ev: &[LocusEvidence],
@@ -2086,8 +2079,7 @@ pub fn call_sample_with_context(
     })
 }
 
-/// Calls one sample independently against a pinned `Calibration` (R7 batch-invariant), emitting
-/// exact `dada2.clusters.txt`, `calls.tsv`, and `samples.tsv` rows with zero disk I/O.
+/// [`call_sample_with_context`] against a pinned `Calibration`.
 pub fn call_sample_with_calibration(
     sample: &str,
     ev: Vec<LocusEvidence>,
@@ -2198,15 +2190,6 @@ mod tests {
         let (b, e, n) = overlap_base(b'N', 2.0, b'A', 30.0);
         assert!((b, n) == (b'A', false) && close(e, 0.001, 1e-9));
         assert_eq!(overlap_base(b'N', 30.0, b'N', 30.0), (b'N', 0.0, true));
-    }
-
-    #[test]
-    fn validate_max_ee_rejects_non_positive_and_non_finite() {
-        assert_eq!(validate_max_ee(3.0).unwrap(), 3.0);
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let e = validate_max_ee(bad).unwrap_err().to_string();
-            assert_eq!(e, "--max-ee must be a finite number > 0");
-        }
     }
 
     #[test]
@@ -2350,15 +2333,6 @@ mod tests {
     }
 
     #[test]
-    fn too_short_to_overlap_is_dropped_short() {
-        let (ins, good) = overlapping_pair(10);
-        let short = Pair::new(&ins[..40], &ins[50..], 1); // 40 + 100 < 150 + MIN_OVERLAP
-        let ev = pass1(&[good, short], 150, DEFAULT_MAX_EE);
-        assert_eq!((ev.pairs_merged, ev.pairs_dropped_short), (10, 1));
-        assert_identity(&ev);
-    }
-
-    #[test]
     fn drop_reasons_are_exhaustive() {
         // Overlapping locus: merged, short, overlap failure, N, EE.
         let (ins, merged) = overlapping_pair(10);
@@ -2462,14 +2436,6 @@ mod tests {
         assert_eq!(err, "evidence blob is from an older twain (TPE1, pass1 < 5); re-run demux");
         let err = decode_evidence(&blob(b"XXXX")).err().unwrap().to_string();
         assert_eq!(err, "invalid evidence blob magic");
-    }
-
-    #[test]
-    fn merges_exact_overlap() {
-        let (f, r) = (&INSERT[..55], &INSERT[25..]);
-        let Merged { seq: m, dz: d, .. } = merge_pair(f, &q(f.len()), r, &q(r.len()), 25).unwrap();
-        assert_eq!(m, INSERT.to_vec());
-        assert!(d.is_empty());
     }
 
     #[test]

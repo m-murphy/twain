@@ -303,7 +303,6 @@ export function LociTable({
     [loci, expandedLocus]
   );
 
-  // Scroll selected locus row into view
   useEffect(() => {
     if (!expandedLocus || !tableBodyRef.current) return;
     const row = tableBodyRef.current.querySelector<HTMLTableRowElement>(
@@ -312,7 +311,7 @@ export function LociTable({
     row?.scrollIntoView({ block: "nearest" });
   }, [expandedLocus]);
 
-  // Keyboard ↑/↓ (or j/k) stepping when inspector is open, Esc to close
+  // Keyboard ↑/↓ (or j/k) stepping when the inspector is open, Esc to close
   useEffect(() => {
     if (!expandedLocus) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -343,7 +342,7 @@ export function LociTable({
 
   return (
     <div className="table-workspace">
-      {/* Compact Toolbar with inline pool filter chips */}
+      {/* Toolbar with inline pool filter chips */}
       <div className="table-toolbar">
         <div className="toolbar-group">
           <input

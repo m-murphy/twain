@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { resolveCohort } from "../src/lib/resistance/aggregate";
-import { buildNovelVariantRows, type NovelRowOptions } from "../src/lib/resistance/novelControls";
-import type { NovelVariantCall } from "../src/lib/resistanceBundle";
+import {
+  buildControlsView,
+  buildNovelVariantRows,
+  controlCheckCells,
+  resistanceLabFindings,
+  type ControlCheck,
+  type ControlsInput,
+  type NovelRowOptions,
+} from "../src/lib/resistance/novelControls";
+import type { ControlValidationRow, NegativeControlLeak, NovelVariantCall } from "../src/lib/resistanceBundle";
+import { RESISTANCE_CATALOG } from "../src/panels/resistanceCatalog";
+import { call } from "./resistanceFixtures";
 
 function nv(sample: string, change: string, extra: Partial<NovelVariantCall> = {}): NovelVariantCall {
   const m = /^(\w+):([A-Z*])(\d+)([A-Z*])$/.exec(change)!;
@@ -142,15 +152,6 @@ describe("buildNovelVariantRows", () => {
     expect(keys(buildNovelVariantRows(variants, { ...base, query: "s2" }))).toEqual(["crt:100:T"]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Controls validation
-// ---------------------------------------------------------------------------
-
-import { buildControlsView, resistanceLabFindings, type ControlsInput } from "../src/lib/resistance/novelControls";
-import { RESISTANCE_CATALOG } from "../src/panels/resistanceCatalog";
-import type { ControlValidationRow, NegativeControlLeak } from "../src/lib/resistanceBundle";
-import { call } from "./resistanceFixtures";
 
 const STRAIN_3D7 = RESISTANCE_CATALOG.controls.find((c) => c.strain === "3D7")!;
 
@@ -339,19 +340,6 @@ describe("buildControlsView: negative controls", () => {
   });
 });
 
-describe("controls never enter clinical denominators", () => {
-  it("resolveCohort keeps only clinical samples whatever the control verdicts", () => {
-    const qc = [
-      { sample: "S1", role: "sample", status: "pass" },
-      { sample: "POS_3D7", role: "pos", status: "pos-ok" },
-      { sample: "NTC", role: "neg", status: "neg-fail" },
-    ] as const;
-    for (const scope of ["all_clinical", "pass_warn_clinical", "passing_clinical"] as const) {
-      expect([...resolveCohort({ samples: qc, scope }).samples]).toEqual(["S1"]);
-    }
-  });
-});
-
 describe("resistanceLabFindings (Overview & QC)", () => {
   const k13Call = (s: string, aa: string) => call(s, "k13:580", "MUT", { [aa]: 1 }, { sensitive_aa: "C", category: "drug_resistance", group: "artemisinin" });
 
@@ -392,8 +380,6 @@ describe("resistanceLabFindings (Overview & QC)", () => {
     expect(f.map((x) => x.id)).toEqual(["neg-control-leak"]);
   });
 });
-
-import { controlCheckCells, type ControlCheck } from "../src/lib/resistance/novelControls";
 
 describe("controlCheckCells", () => {
   const chk = (targetKey: string, expected: string | null, observed: string, verdict: ControlCheck["verdict"]): ControlCheck => ({

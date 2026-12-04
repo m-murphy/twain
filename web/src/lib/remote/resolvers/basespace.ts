@@ -164,10 +164,10 @@ export const MAX_SCOPES_PER_CONSENT = 25;
 /** Thrown when one consent covered only some projects: another click approves the next batch. */
 export class BaseSpaceMoreProjectsError extends Error {
   readonly remaining: number;
-  constructor(approved: number, remaining: number) {
+  constructor(approved: number, remaining: number, perPopup: number) {
     super(
       `BaseSpace approved ${approved} project${approved === 1 ? "" : "s"}; ` +
-        `${remaining} more need${remaining === 1 ? "s" : ""} approval (one popup can ask for ${MAX_SCOPES_PER_CONSENT - 1} at a time). ` +
+        `${remaining} more need${remaining === 1 ? "s" : ""} approval (one popup can ask for ${perPopup} at a time). ` +
         "Click Reconnect BaseSpace again to continue."
     );
     this.name = "BaseSpaceMoreProjectsError";
@@ -213,7 +213,7 @@ export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): Reconnec
           projectTokens: Object.fromEntries(batch.map((id) => [id, auth.accessToken])),
           runTokens: {},
         });
-        if (batch.length < projectIds.length) throw new BaseSpaceMoreProjectsError(batch.length, projectIds.length - batch.length);
+        if (batch.length < projectIds.length) throw new BaseSpaceMoreProjectsError(batch.length, projectIds.length - batch.length, MAX_SCOPES_PER_CONSENT - 1);
         return;
       }
 
@@ -226,7 +226,7 @@ export function createBaseSpaceReconnect(deps: BaseSpaceReconnectDeps): Reconnec
         ...latest,
         projectTokens: { ...latest.projectTokens, ...Object.fromEntries(batch.map((id) => [id, auth.accessToken])) },
       });
-      if (batch.length < missing.length) throw new BaseSpaceMoreProjectsError(batch.length, missing.length - batch.length);
+      if (batch.length < missing.length) throw new BaseSpaceMoreProjectsError(batch.length, missing.length - batch.length, MAX_SCOPES_PER_CONSENT);
     },
   };
 }

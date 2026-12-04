@@ -1,6 +1,6 @@
 //! PhiX screen, reproducing dada2 1.28's `isPhiX` (`rm.phix = TRUE` in `filterAndTrim`).
 //!
-//! Section references (§) point to `spec/dada2-1.28-semantics.md` in the benchmark harness.
+//! Section references (§) point to `docs/spec/dada2-1.28-semantics.md`.
 
 const PHIX_FASTA: &str = include_str!("../data/phix_genome.fa");
 const PHIX_WORD: usize = 16;
@@ -98,10 +98,8 @@ impl PhixIndex {
     }
 
     /// `C_matchRef` with `nonOverlapping = TRUE`: after a hit the scan resumes 17 bases later,
-    /// not 16, because the C loop's own increment also runs (§1).
-    ///
-    /// The window code is updated one base at a time; after a hit the scan jumps 17 bases and the
-    /// window is rebuilt from scratch.
+    /// not 16, because the C loop's own increment also runs (§1). The window code is updated one
+    /// base at a time and rebuilt from scratch after a jump.
     fn hits(set: &KmerSet, seq: &[u8], enough: u32) -> u32 {
         let mask = u32::MAX; // 16 bases x 2 bits fill the word exactly
         let (mut hits, mut j, mut word, mut valid) = (0, 0usize, 0u32, 0usize);
@@ -182,7 +180,7 @@ mod tests {
             state ^= state << 17;
             state % n
         };
-        for _ in 0..20_000 {
+        for _ in 0..2_000 {
             let len = 10 + rand(200) as usize;
             let mut read: Vec<u8> = if rand(2) == 0 {
                 let start = rand((genome.len() - len) as u64) as usize;

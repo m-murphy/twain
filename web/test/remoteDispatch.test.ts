@@ -6,6 +6,10 @@ import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { defineResolver } from "../src/lib/remote/resolver";
 import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
 import type { EnaRemoteFastq, FastqInput, GDriveRemoteFastq } from "../src/types";
+import { DOWNLOAD_ORIGIN_LIMITS, cappedConcurrency } from "../src/engine/originLimiter";
+
+/** Node's macrotask scheduler (the DOM lib this project types against doesn't declare it). */
+declare function setImmediate(callback: () => void): unknown;
 
 const d = (name: string): GDriveRemoteFastq => ({ kind: "gdrive", fileId: name, name, size: 1 });
 type Item = { sample: string; inputs: FastqInput[] };
@@ -17,7 +21,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const tick = () => new Promise<void>((r) => setImmediate(r));
 
 /** Fake resolver with a scriptable credential state and a log of hook/resolve calls. */
 function fakeResolver() {
@@ -621,5 +625,25 @@ describe("dispatchWithResolvers: per-origin concurrency cap", () => {
     expect(started).toHaveLength(3);
     expect(results.filter((r) => r.ok)).toHaveLength(3);
     expect(results.filter((r) => !r.ok && r.notRun)).toHaveLength(5);
+  });
+});
+
+const ENA_ORIGIN = "https://ftp.sra.ebi.ac.uk";
+
+describe("cappedConcurrency", () => {
+  it("caps an all-ENA_ORIGIN run at one sample", () => {
+    expect(cappedConcurrency([[ENA_ORIGIN, ENA_ORIGIN], [ENA_ORIGIN, ENA_ORIGIN]], 8, DOWNLOAD_ORIGIN_LIMITS)).toBe(1);
+    expect(cappedConcurrency([[ENA_ORIGIN, ENA_ORIGIN]], 1, DOWNLOAD_ORIGIN_LIMITS)).toBe(1);
+  });
+
+  it("leaves local, unknown-origin and mixed runs at the full pool", () => {
+    expect(cappedConcurrency([[null, null]], 8, DOWNLOAD_ORIGIN_LIMITS)).toBe(8);
+    expect(cappedConcurrency([[ENA_ORIGIN, ENA_ORIGIN], [null, null]], 8, DOWNLOAD_ORIGIN_LIMITS)).toBe(8);
+    expect(cappedConcurrency([["https://other.example", null]], 8, DOWNLOAD_ORIGIN_LIMITS)).toBe(8);
+  });
+
+  it("adds the limits of every capped origin a run uses", () => {
+    const limits = { [ENA_ORIGIN]: 3, "https://slow.example": 2 };
+    expect(cappedConcurrency([[ENA_ORIGIN, ENA_ORIGIN], ["https://slow.example", null]], 8, limits)).toBe(5);
   });
 });

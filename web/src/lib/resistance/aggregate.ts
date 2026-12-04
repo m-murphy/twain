@@ -38,23 +38,15 @@ export function wilsonCi95(k: number, n: number): readonly [number, number] | nu
   return [Math.max(0, center - half), Math.min(1, center + half)];
 }
 
-// ---------------------------------------------------------------------------
-// Cohort
-// ---------------------------------------------------------------------------
-
 export type CohortSampleInput = Pick<SampleQcRow, "sample" | "role" | "status">;
 
 export interface ResistanceCohort {
   scope: CohortScope;
-  /** Final cohort: clinical samples in scope, intersected with the brush when one is active. */
+  /** Clinical samples in scope, intersected with the brush when active. */
   samples: ReadonlySet<string>;
-  /** Clinical samples in scope before the brush. */
   scoped: ReadonlySet<string>;
-  /** Every clinical (`role === "sample"`) sample. */
   clinicalTotal: number;
-  /** Clinical samples the QC scope drops, by verdict. */
   excluded: { warn: number; fail: number };
-  /** Brushed sample count (0 = no brush). */
   brushSize: number;
 }
 
@@ -88,10 +80,6 @@ export function resolveCohort(input: {
   return { scope: input.scope, samples, scoped, clinicalTotal, excluded, brushSize };
 }
 
-// ---------------------------------------------------------------------------
-// Per-allele prevalence
-// ---------------------------------------------------------------------------
-
 const GENOTYPED: ReadonlySet<CallStatus> = new Set<CallStatus>(["WT", "SYN", "MUT", "POLY_MUT", "MIXED"]);
 
 /** `WT`, `SYN`, `MUT`, `POLY_MUT` and `MIXED` count as genotyped; `ARTEFACT` and `NO_CALL` do not. */
@@ -99,7 +87,6 @@ export function isGenotyped(status: CallStatus): boolean {
   return GENOTYPED.has(status);
 }
 
-/** Drug-class display order (vocabulary, not gene lists). */
 export const DRUG_GROUP_ORDER = [
   "artemisinin",
   "cq_aq",
@@ -127,12 +114,10 @@ export function drugGroupRank(group: string): number {
   return i >= 0 ? i : DRUG_GROUP_ORDER.length;
 }
 
-/** `gene:pos`, e.g. `crt:76`. */
 export function markerKeyOf(gene: string, aaPosition: number): string {
   return `${gene}:${aaPosition}`;
 }
 
-/** `gene:pos:allele`, e.g. `crt:76:T`. */
 export function alleleKeyOf(gene: string, aaPosition: number, allele: string): string {
   return `${gene}:${aaPosition}:${allele}`;
 }
@@ -140,9 +125,7 @@ export function alleleKeyOf(gene: string, aaPosition: number, allele: string): s
 export type AlleleRole = "sensitive" | "listed" | "unlisted";
 
 export interface AllelePrevalence {
-  /** `gene:pos:allele`. */
   key: string;
-  /** `gene:pos`. */
   markerKey: string;
   gene: string;
   geneId: string;
@@ -153,7 +136,6 @@ export interface AllelePrevalence {
   alleleRole: AlleleRole;
   category: string;
   drugGroup: string;
-  /** Curated clinical tier, `null` when the allele is not in the catalog. */
   tier: ClinicalTier | null;
   direction: SelectiveDirection | null;
   keyMarker: boolean;
@@ -166,11 +148,8 @@ export interface AllelePrevalence {
   mixed: number;
   other: number;
   wt: number;
-  /** Genotyped samples with exactly one surviving allele. */
   nSingle: number;
-  /** Single-allele samples carrying this allele. */
   pureSingle: number;
-  /** Numerator / denominator under the active convention. */
   k: number;
   n: number;
   prevalence: number | null;
@@ -183,11 +162,8 @@ export interface AllelePrevalence {
   monoclonalRule: "panel_proxy";
   medianDepth: number | null;
   discordant: number;
-  /** Union of targets that called this codon in the cohort. */
   targets: string[];
-  /** Cohort samples carrying the allele (pure or mixed), for brushing. */
   carriers: string[];
-  /** Every genotyped cohort sample at this codon is WT / SYN. */
   positionAllWt: boolean;
 }
 
@@ -351,11 +327,6 @@ export function comparePrevalenceRows(a: AllelePrevalence, b: AllelePrevalence):
   );
 }
 
-// ---------------------------------------------------------------------------
-// Group by
-// ---------------------------------------------------------------------------
-
-/** Stratum for cohort samples with no value for the active `Group by` field. */
 export const UNASSIGNED_STRATUM = "Unassigned";
 
 export interface CohortStratum {
@@ -390,14 +361,12 @@ export function stratifyCohort(
 
 export interface PrevalenceGroup {
   value: string;
-  /** Cohort samples in the stratum. */
   n: number;
   byKey: ReadonlyMap<string, AllelePrevalence>;
 }
 
 export interface GroupedPrevalence {
   overall: AllelePrevalence[];
-  /** Empty without a `Group by` field. */
   groups: PrevalenceGroup[];
 }
 
@@ -416,10 +385,6 @@ export function computeGroupedPrevalence(
   });
   return { overall, groups };
 }
-
-// ---------------------------------------------------------------------------
-// Alerts
-// ---------------------------------------------------------------------------
 
 /** QC tones use ok/warn/err tokens; `bio` tones use the genotype palette (findings, not failures). */
 export type AlertTone = "qc-err" | "qc-warn" | "bio" | "bio-outline";
@@ -441,7 +406,6 @@ export interface ResistanceAlert {
 
 export interface AlertInput {
   calls: readonly ResistanceCall[];
-  /** Overall cohort prevalence rows (`computeAllelePrevalence`). */
   prevalence: readonly AllelePrevalence[];
   cohort: ReadonlySet<string>;
   controlValidations: readonly ControlValidationRow[];
@@ -450,7 +414,6 @@ export interface AlertInput {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** Allele label such as `C580Y`. */
 export function alleleLabel(r: Pick<AllelePrevalence, "sensitiveAa" | "aaPosition" | "allele">): string {
   return `${r.sensitiveAa}${r.aaPosition}${r.allele}`;
 }
@@ -547,11 +510,6 @@ export function computeAlerts(input: AlertInput): ResistanceAlert[] {
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Empty states & run capability
-// ---------------------------------------------------------------------------
-
-/** Bundled pools whose amplicons cover curated resistance codons. */
 export const RESISTANCE_POOLS: ReadonlySet<string> = new Set([
   "R1.2",
   "R2.1",
@@ -616,10 +574,6 @@ export function classifyEmptyState(i: EmptyStateInput): ResistanceEmptyState | n
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Multi-locus profile prevalence
-// ---------------------------------------------------------------------------
-
 export interface ProfilePrevalence {
   profileId: string;
   label: string;
@@ -629,7 +583,6 @@ export interface ProfilePrevalence {
   possible: number;
   absent: number;
   incomplete: number;
-  /** Denominator under `profileDenominator`. */
   n: number;
   /** Confirmed / n. */
   lower: number | null;
@@ -637,13 +590,15 @@ export interface ProfilePrevalence {
   upper: number | null;
   lowerCi: readonly [number, number] | null;
   upperCi: readonly [number, number] | null;
-  /** Cohort samples with CONFIRMED or POSSIBLE state. */
   carriers: string[];
 }
 
 /**
- * Per-profile prevalence range over the cohort. `complete_only` (default) counts CONFIRMED,
- * POSSIBLE and completely genotyped ABSENT samples; `all_resolved` also counts partial ABSENT.
+ * Per-profile prevalence range over the cohort for Overview drug-class cards. All CONFIRMED
+ * (including partial carriers on `kind === "any"` OR rollups) and POSSIBLE samples enter `n`;
+ * under `complete_only` only completely genotyped ABSENT samples enter `n`, whereas `all_resolved`
+ * also counts partial ABSENT. (For strict Rust `complete_only` parity on OR rollups, see
+ * `computeMultiLocusProfiles` in `haplotypes.ts`.)
  */
 export function computeProfilePrevalence(
   profiles: readonly SampleProfileCall[],
@@ -699,19 +654,14 @@ export function computeProfilePrevalence(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Drug-class summary cards
-// ---------------------------------------------------------------------------
-
 export interface DrugClassCardLine {
   kind: "allele" | "profile" | "window";
-  /** Allele key (`gene:pos:aa`), profile id, or phased window id (`crt_72_76`). */
   key: string;
   label: string;
   /** Point prevalence (profiles: Confirmed %). */
   value: number | null;
   ci: readonly [number, number] | null;
-  /** Profiles only: (Confirmed + Possible) %, the upper end of the phasing range. */
+  /** Profiles only: (Confirmed + Possible) %, upper end of phasing range. */
   upper?: number | null;
   n: number;
 }
@@ -890,22 +840,15 @@ export function buildDrugClassCards(
     });
 }
 
-// ---------------------------------------------------------------------------
-// Prevalence table display model
-// ---------------------------------------------------------------------------
-
 export type PrevalenceTableItem =
   | { type: "gene"; gene: string; drugGroup: string; codons: number }
   | { type: "allele"; row: AllelePrevalence }
   | { type: "wt-summary"; gene: string; codons: number; n: number; markerKeys: string[] };
 
 export interface PrevalenceTableOptions {
-  /** Gene chip (`"all"` = every gene). */
   gene: string;
   query: string;
-  /** Show all-WT codons and zero-carrier alleles instead of collapsing them. */
   expandWt: boolean;
-  /** Keep only codons with ≥1 discordant overlapping-target call. */
   discordantOnly?: boolean;
 }
 
@@ -979,15 +922,9 @@ export function buildPrevalenceTable(rows: readonly AllelePrevalence[], opts: Pr
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Per-target evidence (MarkerInspector)
-// ---------------------------------------------------------------------------
-
 export interface TargetEvidence {
   target: string;
-  /** Samples with surviving reads at this target. */
   samples: number;
-  /** Surviving reads per amino acid, summed over samples. */
   reads: Record<string, number>;
   totalReads: number;
 }

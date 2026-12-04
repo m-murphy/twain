@@ -223,7 +223,6 @@ export function SamplesTable({
   const [callsMapTick, setCallsMapTick] = useState(0);
   const [loadingCalls, setLoadingCalls] = useState(false);
 
-  // Reset rerun bucket when leaving review mode
   useEffect(() => {
     if (filter !== "review" && filter !== "pool-dropout") {
       setRerunBucket("all");
@@ -350,7 +349,6 @@ export function SamplesTable({
     [qc.systemicPoolDropouts]
   );
 
-  // Load calls for selected sample (instant once calls.tsv is cached)
   useEffect(() => {
     let cancelled = false;
     if (!expandedSample) {
@@ -483,7 +481,6 @@ export function SamplesTable({
     });
   }, [qc.samples, brushedSamples, plateFilter, query, filter, rerunBucket, thresholds, displayMap, sortKey, desc]);
 
-  // Keyboard ↑/↓ (or j/k) stepping when inspector is open, Esc to close
   const selectedIdx = useMemo(
     () => (expandedSample ? filtered.findIndex((s) => s.sample === expandedSample) : -1),
     [filtered, expandedSample]
@@ -502,7 +499,7 @@ export function SamplesTable({
     [run.inputSources, expandedSample]
   );
 
-  // Scroll selected row into view when selected from plot or keyboard
+  // Scroll the selected row into view when it's chosen from the plot or keyboard
   useEffect(() => {
     if (!expandedSample || !tableBodyRef.current) return;
     const row = tableBodyRef.current.querySelector<HTMLTableRowElement>(
@@ -511,6 +508,7 @@ export function SamplesTable({
     row?.scrollIntoView({ block: "nearest" });
   }, [expandedSample]);
 
+  // Keyboard ↑/↓ (or j/k) stepping when the inspector is open, Esc to close
   useEffect(() => {
     if (!expandedSample) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -549,7 +547,6 @@ export function SamplesTable({
 
   return (
     <div className="table-workspace">
-      {/* Compact Toolbar */}
       <div className="table-toolbar">
         <div className="toolbar-group">
           <input

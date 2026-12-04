@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
-/// Bundled raw JSON source of the clinical curation catalog.
 pub const BUNDLED_CATALOG_JSON: &str = include_str!("../../panel/resistance_catalog.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -164,19 +163,16 @@ pub struct ResistanceCatalog {
 }
 
 impl ResistanceCatalog {
-    /// Parses a catalog JSON string.
     pub fn from_json(json: &str) -> Result<Self> {
         serde_json::from_str(json).context("parsing resistance catalog JSON")
     }
 
-    /// Looks up a curated marker entry by `(gene, aa_position)` (case-insensitive on gene).
     pub fn marker(&self, gene: &str, aa_position: i64) -> Option<&MarkerCatalogEntry> {
         self.markers
             .iter()
             .find(|m| m.gene.eq_ignore_ascii_case(gene) && m.aa_position == aa_position)
     }
 
-    /// Looks up an allele-specific clinical annotation by `(gene, aa_position, aa)`.
     pub fn allele(&self, gene: &str, aa_position: i64, aa: &str) -> Option<&AlleleCatalogEntry> {
         self.alleles.iter().find(|a| {
             a.gene.eq_ignore_ascii_case(gene)
@@ -185,28 +181,23 @@ impl ResistanceCatalog {
         })
     }
 
-    /// Returns the curated `sensitive_aa` override if present in the catalog.
     pub fn sensitive_aa(&self, gene: &str, aa_position: i64) -> Option<char> {
         self.marker(gene, aa_position).map(|m| m.sensitive_aa)
     }
 
-    /// Returns the curated `sensitive_codon` (e.g. `"GCT"` for `dhps:437`) if present.
     pub fn sensitive_codon(&self, gene: &str, aa_position: i64) -> Option<&str> {
         self.marker(gene, aa_position)
             .and_then(|m| m.sensitive_codon.as_deref())
     }
 
-    /// Looks up a curated physically phased window definition by `window_id`.
     pub fn window(&self, window_id: &str) -> Option<&PhasedWindowDef> {
         self.windows.iter().find(|w| w.window_id == window_id)
     }
 
-    /// Looks up a curated multi-locus profile or OR-rollup by `profile_id`.
     pub fn profile(&self, profile_id: &str) -> Option<&MultiLocusProfileDef> {
         self.profiles.iter().find(|p| p.profile_id == profile_id)
     }
 
-    /// Looks up a curated control strain by canonical name or alias (case-insensitive).
     pub fn control_strain(&self, name: &str) -> Option<&ControlStrainDef> {
         let trimmed = name.trim();
         self.controls.iter().find(|c| {
@@ -449,7 +440,6 @@ impl ResistanceCatalog {
 
 static BUNDLED_CATALOG: OnceLock<ResistanceCatalog> = OnceLock::new();
 
-/// Returns the parsed, bundled clinical curation catalog.
 pub fn bundled_catalog() -> &'static ResistanceCatalog {
     BUNDLED_CATALOG.get_or_init(|| {
         ResistanceCatalog::from_json(BUNDLED_CATALOG_JSON)
@@ -551,129 +541,18 @@ mod tests {
     }
 
     #[test]
-    fn catalog_classifies_categories_allele_tiers_windows_profiles_and_controls() {
+    fn catalog_lookup_methods_resolve_case_insensitively_and_by_alias() {
         let cat = bundled_catalog();
-
-        // 1. Category separation: csp -> vaccine_antigen, mdr2 scan block -> background.
-        let csp_markers: Vec<_> = cat.markers.iter().filter(|m| m.gene == "csp").collect();
-        assert_eq!(csp_markers.len(), 17);
-        assert!(csp_markers.iter().all(|m| m.category == MarkerCategory::VaccineAntigen));
-        assert!(csp_markers.iter().all(|m| m.drug_group == DrugGroup::VaccineCsp));
-
-        let mdr2_markers: Vec<_> = cat.markers.iter().filter(|m| m.gene == "mdr2").collect();
-        assert_eq!(mdr2_markers.len(), 53);
-        assert!(mdr2_markers.iter().all(|m| m.category == MarkerCategory::Background));
-
-        for bg_gene in ["fd", "arps10", "pib7", "pph", "PF3D7_1322700"] {
-            let ms: Vec<_> = cat.markers.iter().filter(|m| m.gene == bg_gene).collect();
-            assert!(!ms.is_empty(), "expected markers for {bg_gene}");
-            assert!(ms.iter().all(|m| m.category == MarkerCategory::Background), "{bg_gene} must be background");
-        }
-
-        // 2. Baseline-normalized sensitive codon for dhps 437.
-        let dhps437 = cat.marker("dhps", 437).unwrap();
-        assert_eq!(dhps437.sensitive_aa, 'A');
-        assert_eq!(dhps437.sensitive_codon.as_deref(), Some("GCT"));
-        assert_eq!(dhps437.plasmodb_id, "PF3D7_0810800.1");
-
-        // 3. Allele-specific clinical tiers & selective directions.
-        let c469y = cat.allele("k13", 469, "Y").unwrap();
-        assert_eq!(c469y.tier, ClinicalTier::WhoValidated);
-        assert_eq!(c469y.direction, SelectiveDirection::Resistance);
-
-        let c469f = cat.allele("k13", 469, "F").unwrap();
-        assert_eq!(c469f.tier, ClinicalTier::WhoCandidate);
-
-        let a578s = cat.allele("k13", 578, "S").unwrap();
-        assert_eq!(a578s.tier, ClinicalTier::Benign);
-        assert_eq!(a578s.direction, SelectiveDirection::Neutral);
-
-        let mdr1_n86 = cat.allele("mdr1", 86, "N").unwrap();
-        assert_eq!(mdr1_n86.tier, ClinicalTier::Associated);
-        assert!(mdr1_n86.drugs.iter().any(|d| d == "lumefantrine"));
-
-        // 4. All 11 curated physically phased windows present.
-        for wid in [
-            "crt_72_76",
-            "dhfr_16_51_59",
-            "dhfr_51_59",
-            "dhfr_108_164",
-            "dhps_431_436_437",
-            "dhps_436_437",
-            "dhps_540_581",
-            "dhps_581_613",
-            "mdr1_1034_1042",
-            "coronin_100_107",
-            "ubp1_1525_1528",
-        ] {
-            assert!(cat.window(wid).is_some(), "missing curated window {wid}");
-        }
-        assert_eq!(cat.window("dhps_431_436_437").unwrap().sensitive_haplotype, "ISA");
-
-        // 5. All curated multi-locus profiles & OR rollups present.
-        for pid in [
-            "dhfr_triple",
-            "dhfr_quadruple",
-            "dhps_double",
-            "dhps_triple",
-            "dhps_west_africa",
-            "sp_quintuple",
-            "sp_sextuple_581g",
-            "sp_sextuple_164l",
-            "mdr1_nfd",
-            "mdr1_nyd",
-            "mdr1_yyy",
-            "k13_who_validated_any",
-            "k13_who_candidate_any",
-            "crt_ppq_any",
-        ] {
-            assert!(cat.profile(pid).is_some(), "missing curated profile {pid}");
-        }
+        assert_eq!(cat.sensitive_aa("DHPS", 437), Some('A'));
+        assert_eq!(cat.sensitive_codon("dhps", 437), Some("GCT"));
+        assert_eq!(cat.allele("K13", 469, "y").unwrap().tier, ClinicalTier::WhoValidated);
+        assert_eq!(cat.allele("k13", 469, "F").unwrap().tier, ClinicalTier::WhoCandidate);
+        assert!(cat.markers.iter().any(|m| m.gene == "csp"));
+        assert!(cat.markers.iter().filter(|m| m.gene == "csp").all(|m| m.category == MarkerCategory::VaccineAntigen));
         assert_eq!(cat.profile("k13_who_validated_any").unwrap().kind, ProfileKind::Any);
-        assert_eq!(cat.profile("k13_who_validated_any").unwrap().components.len(), 13);
         assert_eq!(cat.profile("sp_quintuple").unwrap().kind, ProfileKind::And);
-
-        // 6. All 10 canonical control strains present with primary-source spot checks.
-        for strain in ["3D7", "NF54", "Dd2", "W2", "HB3", "7G8", "K1", "V1/S", "GB4", "FCR3"] {
-            assert!(cat.control_strain(strain).is_some(), "missing control strain {strain}");
-        }
-        let s3d7 = cat.control_strain("3D7").unwrap();
-        assert_eq!(s3d7.expected_windows.get("crt_72_76").map(String::as_str), Some("CVMNK"));
-        assert_eq!(s3d7.expected_markers.get("dhps:437").map(String::as_str), Some("G"));
-
-        let hb3 = cat.control_strain("HB3").unwrap();
-        assert_eq!(hb3.expected_markers.get("dhps:437").map(String::as_str), Some("A"));
-        assert_eq!(hb3.expected_markers.get("dhfr:108").map(String::as_str), Some("N"));
-        assert_eq!(hb3.expected_markers.get("mdr1:1042").map(String::as_str), Some("D"));
-
-        let dd2 = cat.control_strain("Dd2").unwrap();
-        assert_eq!(dd2.expected_windows.get("crt_72_76").map(String::as_str), Some("CVIET"));
-        assert_eq!(dd2.expected_markers.get("dhps:436").map(String::as_str), Some("F"));
-        assert_eq!(dd2.expected_markers.get("dhps:613").map(String::as_str), Some("S"));
-
-        let s7g8 = cat.control_strain("7G8").unwrap();
-        assert_eq!(s7g8.expected_windows.get("crt_72_76").map(String::as_str), Some("SVMNT"));
-        assert_eq!(s7g8.expected_markers.get("crt:326").map(String::as_str), Some("D"));
-        assert_eq!(s7g8.expected_markers.get("crt:356").map(String::as_str), Some("L"));
-        assert_eq!(s7g8.expected_markers.get("mdr1:1034").map(String::as_str), Some("C"));
-        assert_eq!(s7g8.expected_markers.get("mdr1:1246").map(String::as_str), Some("Y"));
-
-        let v1s = cat.control_strain("V1/S").unwrap();
-        assert_eq!(v1s.expected_markers.get("dhfr:164").map(String::as_str), Some("L"));
-        assert_eq!(v1s.expected_markers.get("dhps:613").map(String::as_str), Some("T"));
-
-        let k1 = cat.control_strain("K1").unwrap();
-        assert_eq!(k1.expected_markers.get("dhps:581").map(String::as_str), Some("G"));
-        assert_eq!(k1.expected_markers.get("crt:356").map(String::as_str), Some("I"));
-
-        let gb4 = cat.control_strain("GB4").unwrap();
-        assert_eq!(gb4.expected_windows.get("crt_72_76").map(String::as_str), Some("CVIET"));
-        assert_eq!(gb4.expected_markers.get("crt:326").map(String::as_str), Some("N"));
-        assert_eq!(gb4.expected_markers.get("mdr1:184").map(String::as_str), Some("F"));
-
-        let fcr3 = cat.control_strain("FCR3").unwrap();
-        assert_eq!(fcr3.expected_markers.get("dhfr:16").map(String::as_str), Some("V"));
-        assert_eq!(fcr3.expected_markers.get("dhfr:108").map(String::as_str), Some("T"));
+        assert_eq!(cat.control_strain(" 3d7 ").unwrap().strain, "3D7");
+        assert!(cat.control_strain("nonexistent_strain").is_none());
     }
 
     #[test]

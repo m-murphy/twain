@@ -14,8 +14,8 @@ const RESOLVED_ID = `\0${VIRTUAL_ID}`;
 
 /**
  * Generates the CSP from the remote origin registry. In production builds it
- * emits `_headers` and injects the `<meta>` CSP as the first child of
- * `<head>`. The dev server gets no meta CSP (HMR needs inline scripts and
+ * emits `_headers` and injects the `<meta>` CSP at the top of `<head>` (after
+ * `<meta charset>`, before any script). The dev server gets no meta CSP (HMR needs inline scripts and
  * `ws:`). In every mode it serves `virtual:twain-csp` with the deployed
  * `connect-src` for `isOriginAllowed`. Invalid `VITE_EXTRA_CONNECT_ORIGINS`
  * or `VITE_ANALYTICS_URL` values throw here, which fails the build.

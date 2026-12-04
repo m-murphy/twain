@@ -24,7 +24,7 @@ export function normalizeFunnelTotals(raw: unknown): FunnelTotals {
 }
 
 /**
- * Normalizes a persisted `DemuxSummary` so runs saved before the native-demux §C9 schema
+ * Normalizes a persisted `DemuxSummary` so runs saved before the native-demux summary schema
  * or before `dropped_primer_dimer` continue to render, export, and re-call without
  * `undefined` / `NaN` errors.
  */
@@ -72,7 +72,7 @@ type CounterKey = {
 }[keyof DemuxSummary];
 type NullableStringKey = "instrument_id" | "platform" | "flowcell_id" | "sequencing_run";
 
-/** §C9 counter keys, in WASM emission order. */
+/** Demux summary counter keys, in WASM emission order. */
 const COUNTER_KEYS = [
   "input_pairs",
   "dropped_no_fwd_primer",
@@ -105,7 +105,7 @@ const NULLABLE_STRING_KEYS = [
 ] as const satisfies readonly NullableStringKey[];
 
 /**
- * Parse and validate the WASM demux summary JSON (§C9) for one sample.
+ * Parse and validate the WASM demux summary JSON for one sample.
  * Local copy of the twain-ts logic (twain-web imports the WASM directly, not twain-ts).
  * Throws naming the sample and key when any field is missing or has the wrong type.
  */

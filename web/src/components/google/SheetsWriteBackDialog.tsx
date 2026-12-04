@@ -1,7 +1,3 @@
-/**
- * "Write QC status to Google Sheet…": re-reads the run's source tabs, previews the write-back
- * plan (rows, new columns, unmatched samples), and applies it only after the user confirms.
- */
 import { useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import type { RunActionProps } from "../../lib/export/runActionRegistry";

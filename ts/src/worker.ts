@@ -1,9 +1,4 @@
-/**
- * Dedicated module Web Worker for `twain-ts`.
- *
- * Uses `FileReaderSync` for constant-memory chunked streaming of `.fastq.gz` files and
- * `OpfsEvidenceStore` (`createSyncAccessHandle`) for compact per-sample Pass-1 scratch storage.
- */
+/** Dedicated module Web Worker using `FileReaderSync` streaming and `OpfsEvidenceStore`. */
 import init, {
   annotate_clusters,
   build_plate_provenance_json,

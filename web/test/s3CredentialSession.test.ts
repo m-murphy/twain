@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { connectionIdFor } from "../src/lib/s3/connectionProfiles";
+import {
+  connectionIdFor,
+  createConnectionProfileStore,
+  describeConnection,
+  PROFILES_STORAGE_KEY,
+} from "../src/lib/s3/connectionProfiles";
 import { createS3CredentialSession, CREDENTIAL_SESSION_KEY, type S3CredentialSessionDeps } from "../src/lib/s3/credentialSession";
 import type { S3Connection } from "../src/lib/s3/providers";
+import { fakeS3Fetch } from "./fixtures/fakeS3";
 import { memoryStorage } from "./fixtures/memoryStorage";
 
 const MINIO: S3Connection = { provider: "minio", bucket: "seq-runs", endpoint: "https://minio.lab.example:9000" };
@@ -11,11 +17,7 @@ const HOUR = 3_600_000;
 
 function setup(over: Partial<S3CredentialSessionDeps> = {}) {
   const session = memoryStorage();
-  const requests: string[] = [];
-  const fetch = (async (input: RequestInfo | URL) => {
-    requests.push(String(input));
-    return new Response(null, { status: 200 });
-  }) as typeof globalThis.fetch;
+  const { fetch, requests } = fakeS3Fetch([], { status: 200 });
   let now = T0;
   const deps: S3CredentialSessionDeps = {
     sessionStorage: () => session,
@@ -145,7 +147,7 @@ describe("S3 credential session", () => {
     const client = store.getClient(connectionId)!;
     expect(store.getClient(connectionId)).toBe(client);
     await client.headBucket();
-    expect(requests[0]).toMatch(/^https:\/\/minio\.lab\.example:9000\/seq-runs\?/);
+    expect(requests[0]!.url.href).toMatch(/^https:\/\/minio\.lab\.example:9000\/seq-runs\?/);
     store.connect({ connection: MINIO, credentials: CREDS });
     expect(store.getClient(connectionId)).not.toBe(client);
   });
@@ -160,5 +162,98 @@ describe("S3 credential session", () => {
     off();
     store.connect({ connection: MINIO, credentials: CREDS });
     expect(calls).toBe(3);
+  });
+});
+
+const PROFILE_MINIO: S3Connection = { ...MINIO, region: "us-east-1" };
+const PROFILE_AWS: S3Connection = { provider: "aws", bucket: "lab-deliveries", region: "eu-west-1" };
+
+describe("connectionIdFor", () => {
+  it("is stable for the same connection and differs between buckets", () => {
+    expect(connectionIdFor(PROFILE_MINIO)).toBe(connectionIdFor({ ...PROFILE_MINIO }));
+    expect(connectionIdFor(PROFILE_MINIO)).toMatch(/^s3c_[0-9a-f]{8,}$/);
+    expect(connectionIdFor(PROFILE_MINIO)).not.toBe(connectionIdFor({ ...PROFILE_MINIO, bucket: "other" }));
+  });
+
+  it("ignores fields the provider does not use and surrounding whitespace", () => {
+    expect(connectionIdFor({ provider: "gcs", bucket: "b1", region: "eu" })).toBe(connectionIdFor({ provider: "gcs", bucket: "b1" }));
+    expect(connectionIdFor({ ...PROFILE_MINIO, endpoint: " https://minio.lab.example:9000/ " })).toBe(connectionIdFor(PROFILE_MINIO));
+  });
+});
+
+describe("describeConnection", () => {
+  it("reports endpoint host and addressing per provider", () => {
+    expect(describeConnection(PROFILE_AWS)).toEqual({ endpointHost: "s3.eu-west-1.amazonaws.com", addressing: "virtual", region: "eu-west-1" });
+    expect(describeConnection({ ...PROFILE_AWS, bucket: "dotted.bucket" }).addressing).toBe("path");
+    expect(describeConnection(PROFILE_MINIO)).toEqual({ endpointHost: "minio.lab.example:9000", addressing: "path", region: "us-east-1" });
+    expect(describeConnection({ provider: "r2", bucket: "bk1", accountId: "abc123" })).toEqual({
+      endpointHost: "abc123.r2.cloudflarestorage.com",
+      addressing: "path",
+      region: "auto",
+    });
+  });
+});
+
+describe("connection profile store", () => {
+  it("saves and restores the non-secret profile, most recent first", () => {
+    const storage = memoryStorage();
+    let t = 1000;
+    const store = createConnectionProfileStore({ storage: () => storage, now: () => t });
+    store.save(PROFILE_MINIO);
+    t = 2000;
+    const aws = store.save(PROFILE_AWS, { lastPrefix: "runs/2026-11/" });
+    expect(aws).toMatchObject({ id: connectionIdFor(PROFILE_AWS), connection: PROFILE_AWS, addressing: "virtual", lastPrefix: "runs/2026-11/" });
+
+    const reopened = createConnectionProfileStore({ storage: () => storage });
+    expect(reopened.list().map((p) => p.connection.bucket)).toEqual(["lab-deliveries", "seq-runs"]);
+    expect(reopened.lastUsed()?.id).toBe(aws.id);
+  });
+
+  it("updates the last prefix without losing the connection", () => {
+    const storage = memoryStorage();
+    const store = createConnectionProfileStore({ storage: () => storage });
+    const p = store.save(PROFILE_MINIO);
+    store.setLastPrefix(p.id, "plate-7/");
+    expect(createConnectionProfileStore({ storage: () => storage }).get(p.id)).toMatchObject({ connection: PROFILE_MINIO, lastPrefix: "plate-7/" });
+  });
+
+  it("persists only whitelisted connection fields", () => {
+    const storage = memoryStorage();
+    const store = createConnectionProfileStore({ storage: () => storage });
+    const leaky = { ...PROFILE_MINIO, secretAccessKey: "SECRET", accessKeyId: "AKIA", sessionToken: "TOKEN" } as S3Connection;
+    store.save(leaky);
+    const raw = storage.dump()[PROFILES_STORAGE_KEY]!;
+    expect(raw).not.toMatch(/SECRET|AKIA|TOKEN/);
+  });
+
+  it("drops corrupt or secret-bearing entries on load", () => {
+    const storage = memoryStorage();
+    storage.setItem(
+      PROFILES_STORAGE_KEY,
+      JSON.stringify([
+        { id: "x", connection: { provider: "nope", bucket: "b" } },
+        { connection: { ...PROFILE_MINIO, endpoint: "https://minio.lab.example:9000/?X-Amz-Signature=abc" }, lastPrefix: "", updatedAt: 1 },
+        { connection: PROFILE_MINIO, lastPrefix: "ok/", updatedAt: 2 },
+      ])
+    );
+    const store = createConnectionProfileStore({ storage: () => storage });
+    expect(store.list()).toHaveLength(1);
+    expect(store.list()[0]).toMatchObject({ lastPrefix: "ok/", id: connectionIdFor(PROFILE_MINIO) });
+  });
+
+  it("removes a profile and works without storage", () => {
+    const storage = memoryStorage();
+    const store = createConnectionProfileStore({ storage: () => storage });
+    const p = store.save(PROFILE_MINIO);
+    store.remove(p.id);
+    expect(store.list()).toEqual([]);
+
+    const none = createConnectionProfileStore({
+      storage: () => {
+        throw new Error("SecurityError");
+      },
+    });
+    expect(none.save(PROFILE_AWS).id).toBe(connectionIdFor(PROFILE_AWS));
+    expect(none.list()).toEqual([]);
   });
 });

@@ -1,7 +1,8 @@
 /**
  * App run controller: owns the lifecycle of runs this tab executes, so it can be tested without
- * React. A new run goes submit -> checkpoint (`active`) -> lease -> run -> record saved ->
- * checkpoint removed (by the runner, before evidence is dropped) -> lease released.
+ * React. A new run goes lease -> checkpoint (`active`) -> run -> record saved -> checkpoint removed
+ * (by the runner, before evidence is dropped) -> lease released. A queued run's checkpoint is written
+ * as `queued` first and only becomes `active` once its lease is held.
  *
  * On startup `recover()` finishes post-save leftovers silently, deletes temp FASTQs for runs no tab
  * holds, and classifies the rest. `autoResumable()` names the interrupted checkpoints that can
@@ -152,7 +153,7 @@ export interface RunFiles {
   verifyRunEvidence(runId: string, expected: Record<string, number>): Promise<string[]>;
 }
 
-/** The merged panel and prior a checkpoint's run needs (resolved, not stored). Throws when gone. */
+/** The merged panel and prior a checkpoint's run needs (resolved, not stored). */
 export interface ResolvedRunInputs {
   panel: MergedPanelPayload;
   prior: PriorDbRecord | null;
@@ -189,7 +190,10 @@ export interface QueueEntry {
 export interface QueuedRun {
   runId: string;
   runName: string;
-  /** `new-run`: a queued run with no progress yet; `resume`: one that continues earlier progress. */
+  /**
+   * `new-run`: a queued run with no progress yet; `resume`: one that continues earlier progress;
+   * `call-completed`: Pass 2 over a stopped run's finished samples; `recall`: a re-call of a saved run.
+   */
   kind: "new-run" | "resume" | "call-completed" | "recall";
   run(hooks: RunHooks): Promise<QueueOutcome>;
 }
@@ -814,8 +818,8 @@ export function createRunController(deps: RunControllerDeps): RunController {
     },
 
     async inUseRunIds() {
-      // Leases before checkpoints: a run holds its lease from before its checkpoint is written until
-      // after it's removed (and its record saved), so a run between states shows in one of them.
+      // Leases before checkpoints: a run holds its lease from before its checkpoint becomes `active`
+      // until after it's removed (and its record saved), so a run between states shows in one of them.
       const held = [...((await leases.heldAnywhere()) ?? []), ...leases.heldHere()];
       const checkpointed = (await store.list()).map((e) => e.runId);
       return [...new Set([...held, ...checkpointed])];

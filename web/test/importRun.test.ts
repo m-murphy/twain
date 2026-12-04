@@ -1,10 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { canRunBeUsedAsPrior } from "../src/engine/runner";
 import { buildRunExportBundle } from "../src/lib/export/bundle";
 import type { QcProfile } from "../src/lib/qcThresholds";
 import {
   findDuplicateImport,
-  importProviderLabel,
   importRun,
   recallUnavailableReason,
   RunImportError,
@@ -21,8 +20,10 @@ const SOURCE_RUN_ID = "run_1700000000000_abcde";
 const dec = new TextDecoder();
 const enc = new TextEncoder();
 
-/** The fixture run's export as `path → bytes`, the way it would sit in a Drive folder. */
-async function exportFiles(includeEvidence = true): Promise<Map<string, Uint8Array>> {
+let cachedWithEvidence!: Map<string, Uint8Array>;
+let cachedWithoutEvidence!: Map<string, Uint8Array>;
+
+async function buildExportFiles(includeEvidence: boolean): Promise<Map<string, Uint8Array>> {
   const run = fixtureRun();
   const entries = buildRunExportBundle(
     { run, qc: fixtureQc(), profile },
@@ -34,6 +35,17 @@ async function exportFiles(includeEvidence = true): Promise<Map<string, Uint8Arr
   for (const e of entries) files.set(e.relativePath, await e.read());
   return files;
 }
+
+function exportFiles(includeEvidence = true): Map<string, Uint8Array> {
+  return new Map(includeEvidence ? cachedWithEvidence : cachedWithoutEvidence);
+}
+
+beforeAll(async () => {
+  [cachedWithEvidence, cachedWithoutEvidence] = await Promise.all([
+    buildExportFiles(true),
+    buildExportFiles(false),
+  ]);
+});
 
 function memorySource(files: Map<string, Uint8Array>) {
   const reads: string[] = [];
@@ -51,7 +63,6 @@ function memorySource(files: Map<string, Uint8Array>) {
   return { source, reads };
 }
 
-/** In-memory OPFS + IndexedDB: `files` is `runId → (key → bytes)`. */
 function memoryStore(opts: { failSave?: boolean; failDelete?: boolean } = {}) {
   const files = new Map<string, Map<string, Uint8Array>>();
   const saved: RunRecord[] = [];
@@ -99,7 +110,7 @@ async function rejection(p: Promise<unknown>): Promise<RunImportError> {
 describe("importing a run export", () => {
   it("saves a re-callable run with outputs and evidence in local storage", async () => {
     const mem = memoryStore();
-    const res = await importRun(memorySource(await exportFiles(true)).source, options(mem.store));
+    const res = await importRun(memorySource(exportFiles(true)).source, options(mem.store));
 
     expect(res.kind).toBe("imported");
     const run = mem.saved[0]!;
@@ -114,7 +125,6 @@ describe("importing a run export", () => {
       sourceRunId: SOURCE_RUN_ID,
     });
     expect(run.hasEvidenceCache).toBe(true);
-    // The imported record is normalised like a stored one (funnel totals, empty loci list).
     expect(run.qc).toMatchObject(JSON.parse(JSON.stringify(fixtureQc())));
     expect(run.qc.loci).toEqual([]);
     expect(run.outputs.map((o) => o.fileName).sort()).toEqual(
@@ -133,7 +143,7 @@ describe("importing a run export", () => {
 
   it("imports an export without evidence as a run that can't re-call", async () => {
     const mem = memoryStore();
-    await importRun(memorySource(await exportFiles(false)).source, options(mem.store));
+    await importRun(memorySource(exportFiles(false)).source, options(mem.store));
     const run = mem.saved[0]!;
     expect(run.hasEvidenceCache).toBe(false);
     expect([...mem.files.get("run_new")!.keys()].some((k) => k.startsWith("evidence/"))).toBe(false);
@@ -144,17 +154,16 @@ describe("importing a run export", () => {
     const mem = memoryStore();
     const seen: string[] = [];
     await importRun(
-      memorySource(await exportFiles(false)).source,
+      memorySource(exportFiles(false)).source,
       options(mem.store, { onProgress: (p) => seen.push(`${p.done}/${p.total}`) })
     );
-    // Six compact files; the manifest itself isn't counted.
     expect(seen).toEqual(["0/6", "1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]);
   });
 });
 
 describe("rejected imports leave nothing behind", () => {
   it("rejects a folder without twain_run.json", async () => {
-    const files = await exportFiles(false);
+    const files = exportFiles(false);
     files.delete("twain_run.json");
     const mem = memoryStore();
     const err = await rejection(importRun(memorySource(files).source, options(mem.store)));
@@ -163,7 +172,7 @@ describe("rejected imports leave nothing behind", () => {
   });
 
   it("rejects an unknown schema version before downloading anything else", async () => {
-    const files = await exportFiles(false);
+    const files = exportFiles(false);
     const manifest = JSON.parse(dec.decode(files.get("twain_run.json"))) as Record<string, unknown>;
     files.set("twain_run.json", enc.encode(JSON.stringify({ ...manifest, schemaVersion: 2 })));
     const mem = memoryStore();
@@ -175,7 +184,7 @@ describe("rejected imports leave nothing behind", () => {
   });
 
   it("rejects a missing required file before downloading anything else", async () => {
-    const files = await exportFiles(true);
+    const files = exportFiles(true);
     files.delete("evidence/S1.tpe1");
     const mem = memoryStore();
     const src = memorySource(files);
@@ -186,7 +195,7 @@ describe("rejected imports leave nothing behind", () => {
   });
 
   it("rejects a hash mismatch and deletes what it already wrote", async () => {
-    const files = await exportFiles(true);
+    const files = exportFiles(true);
     files.set("calls.tsv", enc.encode("CALLS.TSV"));
     const mem = memoryStore();
     const err = await rejection(importRun(memorySource(files).source, options(mem.store)));
@@ -196,7 +205,7 @@ describe("rejected imports leave nothing behind", () => {
   });
 
   it("deletes written files when a download fails midway", async () => {
-    const files = await exportFiles(true);
+    const files = exportFiles(true);
     const src = memorySource(files);
     const failing: RunImportSource = {
       ...src.source,
@@ -209,13 +218,19 @@ describe("rejected imports leave nothing behind", () => {
 
   it("deletes written files when saving the record fails", async () => {
     const mem = memoryStore({ failSave: true });
-    await expect(importRun(memorySource(await exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
+    await expect(importRun(memorySource(exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
     expect(mem.files.size).toBe(0);
   });
 
   it("surfaces the original failure when cleaning up also fails", async () => {
-    const mem = memoryStore({ failSave: true, failDelete: true });
-    await expect(importRun(memorySource(await exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mem = memoryStore({ failSave: true, failDelete: true });
+      await expect(importRun(memorySource(exportFiles(true)).source, options(mem.store))).rejects.toThrow(/IndexedDB/);
+      expect(warnSpy).toHaveBeenCalledOnce();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 
@@ -231,11 +246,6 @@ describe("re-call availability", () => {
   it("keeps the pruned-cache reason for local runs, and nothing when evidence is there", () => {
     expect(recallUnavailableReason(fixtureRun({ hasEvidenceCache: false }))).toBe("Pass-1 cache was pruned for this run");
     expect(recallUnavailableReason(fixtureRun({ importedFrom: origin }))).toBeNull();
-  });
-
-  it("names the provider an import came from", () => {
-    expect(importProviderLabel("gdrive")).toBe("Google Drive");
-    expect(importProviderLabel("s3")).toBe("S3");
   });
 });
 
@@ -260,7 +270,7 @@ describe("duplicate imports", () => {
     expect(findDuplicateImport([original], { sourceRunId: SOURCE_RUN_ID, exportedAt: EXPORTED_AT })).toBe(original);
     const asked: RunRecord[] = [];
     const res = await importRun(
-      memorySource(await exportFiles(true)).source,
+      memorySource(exportFiles(true)).source,
       options(memoryStore().store, { existingRuns: [original], onDuplicate: async (r) => (asked.push(r), "open") })
     );
     expect(asked).toEqual([original]);
@@ -270,7 +280,7 @@ describe("duplicate imports", () => {
   it("opens the existing run without downloading the export", async () => {
     const existing = imported();
     const mem = memoryStore();
-    const src = memorySource(await exportFiles(true));
+    const src = memorySource(exportFiles(true));
     const asked: RunRecord[] = [];
     const res = await importRun(
       src.source,
@@ -285,7 +295,7 @@ describe("duplicate imports", () => {
   it("imports as a distinct copy when asked", async () => {
     const mem = memoryStore();
     const res = await importRun(
-      memorySource(await exportFiles(true)).source,
+      memorySource(exportFiles(true)).source,
       options(mem.store, { existingRuns: [imported()], onDuplicate: async () => "copy" })
     );
     expect(res.kind).toBe("imported");
@@ -296,7 +306,7 @@ describe("duplicate imports", () => {
   it("does nothing when the prompt is dismissed", async () => {
     const mem = memoryStore();
     const res = await importRun(
-      memorySource(await exportFiles(true)).source,
+      memorySource(exportFiles(true)).source,
       options(mem.store, { existingRuns: [imported()], onDuplicate: async () => "cancel" })
     );
     expect(res).toEqual({ kind: "cancelled" });
@@ -305,17 +315,8 @@ describe("duplicate imports", () => {
 });
 
 describe("importing a shared export whose evidence files aren't reachable", () => {
-  it("without evidenceOptional, a missing evidence file still fails the import", async () => {
-    const files = await exportFiles(true);
-    files.delete("evidence/S1.tpe1");
-    const mem = memoryStore();
-    const err = await rejection(importRun(memorySource(files).source, options(mem.store)));
-    expect(err.errors.join("\n")).toMatch(/evidence\/S1\.tpe1/);
-    expect(mem.saved).toEqual([]);
-  });
-
   it("imports the compact run read-only when the only missing files are evidence, and says which", async () => {
-    const files = await exportFiles(true);
+    const files = exportFiles(true);
     files.delete("evidence/S1.tpe1");
     files.delete("evidence/NTC1.tpe1");
     const mem = memoryStore();
@@ -330,7 +331,7 @@ describe("importing a shared export whose evidence files aren't reachable", () =
   });
 
   it("keeps the compact run, without any evidence, when an evidence file is listed but can't be downloaded", async () => {
-    const files = await exportFiles(true);
+    const files = exportFiles(true);
     const mem = memoryStore();
     const deletedEvidence: string[] = [];
     mem.store.deleteRunEvidence = async (runId) => {
@@ -351,7 +352,7 @@ describe("importing a shared export whose evidence files aren't reachable", () =
   });
 
   it("still fails when a non-evidence file is missing, even with evidenceOptional", async () => {
-    const files = await exportFiles(true);
+    const files = exportFiles(true);
     files.delete("calls.tsv");
     files.delete("evidence/S1.tpe1");
     const mem = memoryStore();
@@ -359,16 +360,11 @@ describe("importing a shared export whose evidence files aren't reachable", () =
     expect(err.errors.join("\n")).toMatch(/calls\.tsv/);
     expect(mem.saved).toEqual([]);
   });
-
-  it("the dialog's notice says how to get re-call back", async () => {
-    const { missingEvidenceNote } = await import("../src/components/google/DriveImportDialog");
-    expect(missingEvidenceNote(2)).toMatch(/2 Pass-1 evidence files weren't readable.*read-only.*\.tpe1.*evidence folder/);
-  });
 });
 
-describe("importing a crafted twain_run.json (H-new)", () => {
-  async function withRun(patch: (run: Record<string, unknown>) => Record<string, unknown>) {
-    const files = await exportFiles();
+describe("importing a crafted twain_run.json", () => {
+  function withRun(patch: (run: Record<string, unknown>) => Record<string, unknown>) {
+    const files = exportFiles();
     const manifest = JSON.parse(dec.decode(files.get("twain_run.json")!)) as { run: Record<string, unknown> };
     files.set("twain_run.json", enc.encode(JSON.stringify({ ...manifest, run: patch(manifest.run) })));
     return files;
@@ -379,7 +375,7 @@ describe("importing a crafted twain_run.json (H-new)", () => {
     ["a run without options.negativePatterns", (run: Record<string, unknown>) => ({ ...run, options: { chemistry: "auto" } })],
     ["a run without sampleNames", ({ sampleNames: _s, ...run }: Record<string, unknown>) => run],
   ])("refuses %s and writes nothing", async (_label, patch) => {
-    const { source, reads } = memorySource(await withRun(patch));
+    const { source, reads } = memorySource(withRun(patch));
     const mem = memoryStore();
     const err = await rejection(importRun(source, options(mem.store)));
     expect(err.errors.every((e) => /^twain_run\.json: run\..+ is missing or malformed\.$/.test(e))).toBe(true);
@@ -389,7 +385,7 @@ describe("importing a crafted twain_run.json (H-new)", () => {
   });
 
   it("drops a smuggled id, export receipts and telemetry from the saved record", async () => {
-    const files = await withRun((run) => ({
+    const files = withRun((run) => ({
       ...run,
       id: "run_victim",
       exports: [{ provider: "gdrive", destinationId: "d", exportedAt: EXPORTED_AT, webUrl: "javascript:alert(1)", files: [] }],

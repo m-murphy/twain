@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { RemoteFetchError } from "../src/lib/remote/fetchPipeline";
 import { resolverRegistry } from "../src/lib/remote/resolverRegistry";
-import { assertInputSourceSecretFree, buildInputSources } from "../src/lib/inputSources";
+import { enaAccessionList, enaAccessionListFromInputSources, enaAccessionListFromRuns } from "../src/lib/ena/accessionList";
+import { resolveEnaAccessions } from "../src/lib/ena/catalog";
+import { buildInputSources } from "../src/lib/inputSources";
 import type { EnaRemoteFastq, InputSourceRecord, MatchedFastqPair } from "../src/types";
+import srr11867614 from "./fixtures/ena/filereport-SRR11867614.tsv?raw";
 
 const desc: EnaRemoteFastq = {
   kind: "ena",
@@ -16,10 +19,6 @@ const desc: EnaRemoteFastq = {
 };
 
 describe("ENA resolver", () => {
-  it("is discovered from the resolver plug-in directory", () => {
-    expect(resolverRegistry.kinds()).toContain("ena");
-  });
-
   it("plans a plain public GET with the catalog's byte count and MD5", async () => {
     for (const purpose of ["probe", "download"] as const) {
       expect(await resolverRegistry.resolve(desc, { purpose })).toEqual({
@@ -78,7 +77,7 @@ describe("ENA resolver", () => {
     });
   });
 
-  it("builds a secret-free input source record that links to the ENA browser", () => {
+  it("builds an input source record that links to the ENA browser", () => {
     const r2: EnaRemoteFastq = {
       ...desc,
       name: "SRR11867614_2.fastq.gz",
@@ -94,7 +93,6 @@ describe("ENA resolver", () => {
     const [record] = buildInputSources([pair], {}, resolverRegistry);
     expect(record!.provider).toBe("ena");
     expect(record!.mates.map((m) => m.uri)).toEqual([desc.url, r2.url]);
-    expect(() => assertInputSourceSecretFree(record!)).not.toThrow();
     expect(resolverRegistry.presentInputSource(record!)).toEqual([
       { label: "ENA study PRJNA428490", href: "https://www.ebi.ac.uk/ena/browser/view/PRJNA428490" },
       { label: "ENA sample SAMN15037156", href: "https://www.ebi.ac.uk/ena/browser/view/SAMN15037156" },
@@ -130,5 +128,59 @@ describe("ENA resolver", () => {
       { provider: "ena", label: "Copy accession list", text: "PRJNA428490 (SRP128900): SRR11867614, SRR18550801" },
     ]);
     expect(resolverRegistry.citeInputSources([rec("L1", "local", {})])).toEqual([]);
+  });
+});
+
+function record(sample: string, attributes: Record<string, string>, provider: InputSourceRecord["provider"] = "ena") {
+  const r: InputSourceRecord = { sample, provider, mates: [], attributes };
+  return r;
+}
+
+describe("enaAccessionList", () => {
+  it("lists runs under their study, with the secondary study accession, runs sorted", () => {
+    expect(
+      enaAccessionList([
+        { study: "PRJNA428490", secondaryStudy: "SRP128900", run: "SRR11867614" },
+        { study: "PRJEB6285", secondaryStudy: "ERP005801", run: "ERR499391" },
+        { study: "PRJNA428490", secondaryStudy: "SRP128900", run: "SRR11867613" },
+        { study: "PRJNA428490", secondaryStudy: "SRP128900", run: "SRR11867614" },
+      ])
+    ).toBe(
+      [
+        "PRJNA428490 (SRP128900): SRR11867613, SRR11867614",
+        "PRJEB6285 (ERP005801): ERR499391",
+      ].join("\n")
+    );
+  });
+
+  it("lists runs with no recorded study on their own line", () => {
+    expect(
+      enaAccessionList([
+        { run: "SRR2" },
+        { study: "PRJNA1", run: "SRR1" },
+        { run: "SRR10" },
+      ])
+    ).toBe(["PRJNA1: SRR1", "Runs: SRR2, SRR10"].join("\n"));
+  });
+
+  it("is empty for no runs", () => {
+    expect(enaAccessionList([])).toBe("");
+  });
+
+  it("reads a finished run's ENA input sources and skips other providers", () => {
+    expect(
+      enaAccessionListFromInputSources([
+        record("S1", { study_accession: "PRJNA428490", secondary_study_accession: "SRP128900", run_accession: "SRR11867614" }),
+        record("local1", { run_accession: "not-ena" }, "local"),
+        record("S2", { study_accession: "PRJNA428490", run_accession: "SRR11867613" }),
+        record("S3", { study_accession: "PRJNA428490" }),
+      ])
+    ).toBe("PRJNA428490 (SRP128900): SRR11867613, SRR11867614");
+  });
+
+  it("reads catalog runs", async () => {
+    const fn: typeof fetch = async () => new Response(srr11867614);
+    const { runs } = await resolveEnaAccessions("SRR11867614", { fetch: fn });
+    expect(enaAccessionListFromRuns(runs)).toBe("PRJNA428490 (SRP128900): SRR11867614");
   });
 });

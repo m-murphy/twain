@@ -1,8 +1,7 @@
 /**
- * Applies a ready write-back plan: one structural `batchUpdate` when the `twain_qc` tab must be
- * created or a grid grown, then one RAW values `batchUpdate` with exactly the plan's ranges.
- * Sheets rejects a values batch as a whole when any range is protected, so on such a rejection
- * each range is retried alone to report which ones failed.
+ * Applies a write-back plan: structural `batchUpdate` first, then one RAW `values:batchUpdate`.
+ * Because Sheets rejects a values batch atomically if any range is protected, a rejection falls
+ * back to per-range writes so individual failures can be reported.
  */
 import { GoogleApiError } from "./errors";
 import {
@@ -15,13 +14,11 @@ import { TWAIN_QC_TAB, type CellUpdate, type ReadyWriteBackPlan } from "./writeB
 
 export interface WriteBackFailure {
   range: string;
-  /** The run sample the range describes; absent for header rows. */
   sample?: string;
   message: string;
 }
 
 export interface WriteBackResult {
-  /** Ranges Sheets confirmed writing. */
   updatedRanges: number;
   failed: WriteBackFailure[];
 }

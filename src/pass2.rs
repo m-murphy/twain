@@ -1,6 +1,6 @@
 //! Pass 2: which haplotypes are real (docs/design/caller.md).
 //!
-//! Current model (port of `bench/caller_proto/pass2_l1.py`, the M1 prototype v2):
+//! Model:
 //!
 //! - Alleles at a locus are the haplotypes that are the most abundant at that locus in some
 //!   sample with at least `min_parent` read pairs. Alleles are never errors.
@@ -28,7 +28,8 @@
 //!   1 / (2T) of its parent, so damage is a cycle-0 jackpot, at a per-sample rate delta per C/G
 //!   site and strand, fitted from the sample's own C>T/G>A error tail given its N.
 //!
-//! Not yet: the allele database.
+//! - Allele database (optional): a known (locus, haplotype) adds its log10 odds (x `db_weight`)
+//!   to the calling threshold: called when its null tail is below 10^-(log10p - odds).
 
 use crate::call::LocusEvidence;
 use crate::provenance::{fnv1a64, fnv1a64_hex, CalibrationRef};
@@ -190,8 +191,8 @@ fn normalize_ins(parent: &[u8], mut p: usize, x: &[u8]) -> Edit {
     Edit::Ins { pos: p as u32, seq: x }
 }
 
-/// Fast exact check: returns false if unit-cost Levenshtein distance between `a` and `b`
-/// exceeds `max_dist` (zero heap allocation, banded + row-min early exit).
+/// False if the unit-cost Levenshtein distance between `a` and `b` exceeds `max_dist` (banded,
+/// with a row-minimum early exit).
 fn within_edit_dist(a: &[u8], b: &[u8], max_dist: usize) -> bool {
     let (n, m) = (a.len(), b.len());
     if n.abs_diff(m) > max_dist {
@@ -1229,7 +1230,7 @@ impl CalibrationBuilder {
     }
 
     /// Pass 2 (parallel chunk): accumulate a bounded batch of samples in parallel across
-    /// `threads`, merging in batch order for exact bit-for-bit reproducibility.
+    /// `threads`, merging in batch order so the result does not depend on `threads`.
     pub fn observe_counts_batch(&mut self, batch: &[Vec<LocusEvidence>], threads: usize) {
         if batch.is_empty() {
             return;
@@ -1384,8 +1385,7 @@ fn is_damage(from: u8, to: u8) -> bool {
 
 /// Shared read-only context for streaming per-sample calling against a pinned `Calibration` (R7).
 ///
-/// Built once per run/worker and shared immutably across threads without cloning `Calibration` or
-/// mutating global per-sample count tables.
+/// Built once per run/worker and shared immutably across threads.
 pub struct CalibratedContext {
     pub cal: Calibration,
     pub leave_one_out: bool,
@@ -1480,8 +1480,8 @@ impl<'a> RateModel for SampleView<'a> {
     }
 }
 
-/// Calls one sample independently against a shared `CalibratedContext` (bit-for-bit identical to
-/// `from_calibration` + `call_locus`, with O(1 sample) memory and zero cloning of `Calibration`).
+/// Calls one sample against a shared `CalibratedContext`; identical to `from_calibration` +
+/// `call_locus`, holding one sample's evidence in memory.
 pub fn call_sample_calibrated(
     ctx: &CalibratedContext,
     ev: &[LocusEvidence],
@@ -2175,7 +2175,7 @@ mod tests {
         assert!((nb_upper(0, 2.0, 1.0) - 1.0).abs() < 1e-12);
         assert!((nb_upper(1, 2.0, 1.0) - 2.0 / 3.0).abs() < 1e-12);
         assert!((nb_upper(4, 2.0, 1.0) - (2.0f64 / 3.0).powi(4)).abs() < 1e-12);
-        // Deep upper tail: (2/3)^100 ~ 2.46e-18 (previously lost precision in 1 - cdf)
+        // Deep upper tail: (2/3)^100 ~ 2.46e-18, below what 1 - cdf can resolve
         let exact_100 = (2.0f64 / 3.0).powi(100);
         assert!((nb_upper(100, 2.0, 1.0) - exact_100).abs() / exact_100 < 1e-12);
 
@@ -2346,7 +2346,7 @@ mod tests {
         };
         let full = fit(&ev, &names, &params, 1);
         let cal = Calibration::fit(&ev, &names, "test_run", params.min_parent, 1);
-        let tmp = std::env::temp_dir().join("twain_test_cal.tsv");
+        let tmp = std::env::temp_dir().join(format!("twain_test_cal_{}.tsv", std::process::id()));
         cal.write(&tmp).unwrap();
         let cal2 = Calibration::read(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);

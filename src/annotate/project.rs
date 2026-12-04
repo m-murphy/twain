@@ -6,8 +6,8 @@
 //! - **Allele tables** (`project_alleles` / `project_alleles_with_mask`): supports `core`
 //!   (HP/STR indel-reverted, unmasked DNA), `exact` (raw ASV), and `masked` (optional MAD4HatTeR
 //!   TRF + homopolymer N-masking) with customizable columns and header aliases.
-//! - **Resistance summary** (`project_resistance_summary`): per-`(sample, gene, aa_position)`
-//!   rollup across overlapping targets with WSAF, `no_call_reads`, and multi-target concordance.
+//! - **Resistance summary** (`project_resistance_summary`): thin wrapper delegating to
+//!   [`crate::annotate::resistance::project_resistance_bundle`] to emit `resistance_summary.tsv` v2.
 
 use crate::annotate::rich::rich_pseudocigar;
 use crate::annotate::trf::mask_tandem_repeats_default;
@@ -202,8 +202,6 @@ where
 pub struct FilterPolicy {
     pub preset: PolicyPreset,
     pub collapse: CollapseMode,
-    /// Alignment statuses permitted to pass into projection (e.g. `{"ok"}`, `{"ok", "junction"}`,
-    /// or all statuses for `PolicyPreset::None`).
     pub allowed_aln_status: BTreeSet<String>,
     pub drop_flags: BTreeSet<String>,
     pub keep_flags: BTreeSet<String>,
@@ -213,7 +211,6 @@ pub struct FilterPolicy {
     pub min_reads: i64,
     pub min_share: f64,
     pub min_locus_reads: i64,
-    /// Optional quantitative pre-collapse thresholds (when present in `alleles.tsv` / `haplotypes.tsv`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_aln_identity: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,39 +229,29 @@ pub struct FilterPolicy {
     pub max_single_read_ratio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_stutter_rate: Option<f64>,
-    /// Optional ordered column projection (with optional custom header aliases). Empty = default layout.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<ColumnSpec>,
-    /// Optional MAD4HatTeR N-masking parameters (used when `collapse == Masked`).
     pub mask_tandem_repeats: bool,
     /// Strict homopolymer length cutoff (`> threshold` bp masked, plus 1 flanking base on each side;
-    /// e.g. `Some(5)` masks runs of length `6+`, whereas Core reverts `≥ 5` bp HP indels).
-    /// `None` (or `<= 0`) disables homopolymer masking.
+    /// `Some(5)` masks runs of length `6+`, whereas Core reverts `≥ 5` bp HP indels). `None` disables.
     pub homopolymer_threshold: Option<i64>,
-    /// Resistance overlap combination strategy across multiple callable targets.
     #[serde(default)]
     pub overlap_strategy: OverlapStrategy,
-    /// How haplotypes with an upstream in-exon frameshift are handled during resistance calling.
     #[serde(default)]
     pub upstream_fs_handling: UpstreamFsHandling,
-    /// How structural variants (`FS`, `*`, `-`, multi-AA indels) are handled during resistance calling.
     #[serde(default)]
     pub structural_variant_handling: StructuralVariantHandling,
-    /// Whether discordant overlapping-target calls are flagged or turned into `NO_CALL`.
     #[serde(default)]
     pub discordance_action: DiscordanceAction,
-    /// Warning threshold for max pairwise `|Δwsaf|` between callable overlapping targets (`None` disables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsaf_divergence_warn: Option<f64>,
     /// Minimum Fréchet/pigeonhole cis frequency required to confirm a multi-locus profile when `m >= 2`
     /// units are mixed (`None` disables pigeonhole inference and requires `m <= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigeonhole_min_cis: Option<f64>,
-    /// Denominator rule for multi-locus profile & OR-rollup prevalence.
     #[serde(default)]
     pub profile_denominator: ProfileDenominator,
-    /// Optional resistance marker category filter (e.g. `["drug_resistance"]`).
-    /// `None` includes all categories (backward-compatible default).
+    /// Optional resistance marker category filter (e.g. `["drug_resistance"]`); `None` permits all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub categories: Option<Vec<String>>,
 }
@@ -802,7 +789,6 @@ fn resolve_key<'a>(
     }
 }
 
-/// Projects `alleles.tsv` + `haplotypes.tsv` into collapsed and uncollapsed tables.
 pub fn project_alleles(
     alleles_tsv: &str,
     haplotypes_tsv: &str,
@@ -812,8 +798,8 @@ pub fn project_alleles(
 }
 
 /// Projects `alleles.tsv` + `haplotypes.tsv`, applying MAD4HatTeR TRF + homopolymer N-masking
-/// when `policy.collapse == CollapseMode::Masked` directly to the saved `(aligned_ref, aligned_hap)`
-/// alignments in `haplotypes.tsv`.
+/// when `policy.collapse == CollapseMode::Masked` (re-aligning clipped non-junction bodies with
+/// `v1::align_asv` for Biostrings-exact gap placement, and masking saved alignments for junctions).
 pub fn project_alleles_with_mask(
     alleles_tsv: &str,
     haplotypes_tsv: &str,
@@ -985,7 +971,6 @@ pub fn project_alleles_with_mask(
     let mut report = ExportReport { input_rows: arows.len(), ..Default::default() };
     let mut surviving: Vec<SurvivingRow<'_>> = Vec::with_capacity(arows.len());
 
-    // Step 1 & 2: Structural filter + pre-collapse flag & quantitative metric filters.
     for row in &arows {
         let status = cell(row, a_status);
         if !policy.allows_aln_status(status) {
@@ -1061,7 +1046,6 @@ pub fn project_alleles_with_mask(
     }
     report.surviving_pre_collapse_rows = surviving.len();
 
-    // Step 3: Collapse by `(sample, locus, key_id)`.
     let mut groups: BTreeMap<(&str, &str, &str), CollapsedGroup<'_>> = BTreeMap::new();
     for r in &surviving {
         let key_id = resolve_key(policy.collapse, r, &hap_by_key);
@@ -1127,7 +1111,6 @@ pub fn project_alleles_with_mask(
     }
     report.collapsed_rows = collapsed.len();
 
-    // Step 4: Compute post-collapse shares per `(sample, locus)`, then apply min_reads & min_share.
     let mut locus_totals: HashMap<(&str, &str), i64> = HashMap::new();
     for g in &collapsed {
         *locus_totals.entry((g.sample, g.locus)).or_default() += g.reads;
@@ -1174,7 +1157,6 @@ pub fn project_alleles_with_mask(
         g.share = if tot > 0 { g.reads as f64 / tot as f64 } else { 0.0 };
     }
 
-    // Deterministic output sort: (sample, locus, reads desc, key_id).
     collapsed.sort_by(|a, b| {
         a.sample
             .cmp(b.sample)
@@ -1184,8 +1166,6 @@ pub fn project_alleles_with_mask(
     });
     report.output_rows = collapsed.len();
 
-    // Single column-driven rendering path for both collapsed (`primary_tsv`) and uncollapsed
-    // (`uncollapsed_tsv`). When `policy.columns` is empty, use `default_allele_columns`.
     let primary_cols = if policy.columns.is_empty() {
         default_allele_columns(policy.collapse, true)
     } else {
@@ -1323,7 +1303,6 @@ pub fn project_resistance_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotate::aa::annotate_aa_in_memory;
     use crate::annotate::rich::{annotate_rich_in_memory, RichOptions};
     use crate::call::CALLS_HEADER;
     use std::fs;
@@ -1359,7 +1338,6 @@ mod tests {
         );
         let rich = annotate_rich_in_memory(&calls, &ref_fasta, amp, &RichOptions::default()).unwrap();
 
-        // Core + default: drops cross_talk & chimera; collapses ref (100) + str_ins (20) -> 120 reads!
         let proj = project_alleles(
             &rich.alleles_tsv,
             &rich.haplotypes_tsv,
@@ -1374,7 +1352,6 @@ mod tests {
         let row = proj.primary_tsv.lines().nth(1).unwrap();
         assert!(row.contains(&format!("\t{refseq}\t.\t120\tD1.1")));
 
-        // Exact + PolicyPreset::None preserves every read (100 + 20 + 15 + 5 = 140).
         let none_proj = project_alleles(
             &rich.alleles_tsv,
             &rich.haplotypes_tsv,
@@ -1390,106 +1367,9 @@ mod tests {
             .sum();
         assert_eq!(total_reads, 140);
 
-        // Requesting masked columns outside CollapseMode::Masked must fail explicitly (no hidden masking).
         let mut bad_policy = FilterPolicy::from_preset(PolicyPreset::Default, CollapseMode::Core);
         bad_policy.columns = vec![ColumnSpec::plain("sample"), ColumnSpec::plain("asv_masked")];
         assert!(project_alleles(&rich.alleles_tsv, &rich.haplotypes_tsv, &bad_policy).is_err());
-    }
-
-    #[test]
-    fn resistance_summary_computes_mixed_wsaf_and_multi_target_concordance() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("panel");
-        let markers_tsv = fs::read_to_string(root.join("principal_resistance_marker_info_table.tsv")).unwrap();
-        let r12_ref = fs::read_to_string(root.join("R1.2/R1.2_reference.fasta")).unwrap();
-        let r21_ref = fs::read_to_string(root.join("R2.1/R2.1_reference.fasta")).unwrap();
-        let r12_amp = fs::read_to_string(root.join("R1.2/R1.2_amplicon_info.tsv")).unwrap();
-        let r21_amp = fs::read_to_string(root.join("R2.1/R2.1_amplicon_info.tsv")).unwrap();
-
-        let ref_fasta = format!("{r12_ref}\n{r21_ref}");
-        // Merge amplicon_info with pool column
-        let mut amp_lines = vec!["chrom\tinsert_start\tinsert_end\ttarget_name\tfwd_primer\trev_primer\tpool".to_string()];
-        for l in r12_amp.lines().skip(1).filter(|l| !l.is_empty()) {
-            amp_lines.push(format!("{l}\tR1.2"));
-        }
-        for l in r21_amp.lines().skip(1).filter(|l| !l.is_empty()) {
-            amp_lines.push(format!("{l}\tR2.1"));
-        }
-        let amp_tsv = amp_lines.join("\n") + "\n";
-
-        let refs: HashMap<String, String> = crate::annotate::v1::read_fasta_str(&ref_fasta).into_iter().collect();
-        // Both R1.2 and R2.1 cover crt 76! Give R1.2 mixed K(60)/T(40) and R2.1 WT-only K(50) -> concordant=false!
-        let l1 = "Pf3D7_07_v3-0403499-0403683";
-        let l2 = "Pf3D7_07_v3-0403507-0403717";
-        let wt1 = &refs[l1];
-        let mut1 = format!("{}TGTGTAATTGAAACA{}", &wt1[..111], &wt1[126..]);
-        let wt2 = &refs[l2];
-
-        let calls = format!(
-            "{CALLS_HEADER}{}{}{}",
-            call_row("S1", l1, wt1, 60, ""),
-            call_row("S1", l1, &mut1, 40, ""),
-            call_row("S1", l2, wt2, 50, "")
-        );
-        let rich = annotate_rich_in_memory(&calls, &ref_fasta, &amp_tsv, &RichOptions::default()).unwrap();
-        let aa = annotate_aa_in_memory(
-            &rich.haplotypes_tsv,
-            &rich.alleles_tsv,
-            &ref_fasta,
-            &amp_tsv,
-            Some(&markers_tsv),
-            None,
-        )
-        .unwrap();
-        let (summary_tsv, _rep) =
-            project_resistance_summary(&aa.aa_calls_tsv, &FilterPolicy::default()).unwrap();
-        let k76 = summary_tsv
-            .lines()
-            .find(|l| l.starts_with("S1\tcrt\t0709000\t76\t"))
-            .expect("crt:76 row");
-        // K=110 (60+50), T=40 -> total=150, mutant_wsaf = 40/150 = 0.2667, MIXED, n_targets=2, concordant=false
-        assert!(k76.contains("\tK76K/T\tMIXED\tK:110;T:40\t150\t0\t0.2667\t2\t"), "got: {k76}");
-        assert!(k76.contains("\tfalse\t"), "expected concordant=false: {k76}");
-    }
-
-    #[test]
-    fn resistance_summary_propagates_upstream_fs_computes_post_threshold_concordance_and_emits_no_call() {
-        // 1. Per-target min_locus_reads=100 applies before overlap combination.
-        // 2. Under default upstream_fs_handling=artefact, T1's upstream_fs reads are excluded from WT
-        //    support so only T2 (110 reads) is callable (concordance=partial).
-        // 3. Under upstream_fs_handling=flag, T1's 2-read minor Y gets dropped (min_reads=10) so T1 & T2
-        //    become concordant=true with upstream_fs propagated in flags.
-        // 4. A marker below min_locus_reads (50 < 100) emits NO_CALL with mutant_wsaf=NA & reason=low_depth.
-        let aa_calls = "\
-sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\r\n\
-S1\tk13\t1343700\t580\tT1\th1\tTGT\tTGT\tC\tC\tC\tref\ttrue\t120\t0.98\tok\t\r\n\
-S1\tk13\t1343700\t580\tT1\th2\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t2\t0.02\tok\t\r\n\
-S1\tk13\t1343700\t580\tT2\th3\tTGT\tTGT\tC\tC\tC\tref\tfalse\t110\t1.00\tok\t\r\n\
-S1\tcrt\t0709000\t76\tT3\th4\tAAA\tAAA\tK\tK\tK\tref\tfalse\t50\t1.00\tok\t\r\n";
-
-        let strict = FilterPolicy::from_json_with_preset_defaults(r#"{"preset":"strict","collapse":"exact"}"#).unwrap();
-        assert_eq!((strict.min_reads, strict.min_share, strict.min_locus_reads), (10, 0.01, 100));
-        assert!(strict.drop_flags.contains("stutter"));
-
-        let (tsv, _rep) = project_resistance_summary(aa_calls, &strict).unwrap();
-        let k580 = tsv.lines().find(|l| l.starts_with("S1\tk13\t1343700\t580\t")).expect("k13:580");
-        // Default upstream_fs_handling=artefact excludes T1 from WT; only T2 is callable -> partial concordance.
-        assert!(k580.contains("\tC580\tWT\tC:110\t110\t122\t0.0000\t1\tT2\ttrue\t\t.\tpartial\t"), "got: {k580}");
-
-        let crt76 = tsv.lines().find(|l| l.starts_with("S1\tcrt\t0709000\t76\t")).expect("crt:76 NO_CALL");
-        assert!(crt76.contains("\tNA\tNO_CALL\t.\t0\t50\tNA\t"), "got: {crt76}");
-        assert!(crt76.contains("\tlow_depth\tna\t"), "got: {crt76}");
-
-        // With upstream_fs_handling=flag, T1 & T2 are both callable WT (2-read Y dropped) -> concordant + upstream_fs flag!
-        let strict_flag = FilterPolicy::from_json_with_preset_defaults(
-            r#"{"preset":"strict","collapse":"exact","upstream_fs_handling":"flag"}"#,
-        )
-        .unwrap();
-        let (tsv_flag, _) = project_resistance_summary(aa_calls, &strict_flag).unwrap();
-        let k580_flag = tsv_flag.lines().find(|l| l.starts_with("S1\tk13\t1343700\t580\t")).expect("k13:580 flag");
-        assert!(
-            k580_flag.contains("\tC580\tWT\tC:230\t230\t2\t0.0000\t2\tT1;T2\ttrue\tupstream_fs\t.\tconcordant\t"),
-            "got: {k580_flag}"
-        );
     }
 
     #[test]
@@ -1499,7 +1379,6 @@ S1\tcrt\t0709000\t76\tT3\th4\tAAA\tAAA\tK\tK\tK\tref\tfalse\t50\t1.00\tok\t\r\n"
         let amp = "target_name\tfwd_primer\trev_primer\tpool\nL1\tACGT\tTGCA\tD1.1\n";
         let snp1 = format!("{}T{}", &refseq[..3], &refseq[4..]);
         let snp2 = format!("{}G{}", &refseq[..5], &refseq[6..]);
-        // Construct calls with distinct log10_tail, crosstalk_p, damage_delta values (no binary flags).
         let calls = format!(
             "{CALLS_HEADER}\
              S1\tL1\t{refseq}\t100\t0.70\t-40.0\t5.0\tfalse\t10.0\t0.0\t0.0\t0.0\t0.0\tNA\tNA\t\n\
@@ -1535,7 +1414,6 @@ S1\tcrt\t0709000\t76\tT3\th4\tAAA\tAAA\tK\tK\tK\tref\tfalse\t50\t1.00\tok\t\r\n"
         assert!(lines[1].starts_with("S1\tL1\t"));
         assert!(lines[1].ends_with("\t100\t-40.00"));
 
-        // Resistance summary custom column projection
         let aa_calls = "\
 sample\tgene\tgene_id\taa_position\ttarget\thap_id\tref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\n\
 S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n";
@@ -1554,7 +1432,6 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
         let refseq = "GCTACGCTAGAAAAAAATGCTAGATGATGATGATGATCCGTAATCGGCTAG";
         let ref_fasta = format!(">L1\n{refseq}\n");
         let amp = "target_name\tfwd_primer\trev_primer\tpool\nL1\tACGT\tTGCA\tD1.1\n";
-        // Repeat SNP inside the 15-bp (GAT)5 TRF repeat + a chimera row
         let repeat_snp = refseq.replacen("GATGATGATGATGAT", "GATGATCCTGATGAT", 1);
         let calls = format!(
             "{CALLS_HEADER}{}{}{}",
@@ -1586,53 +1463,42 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
             &rich.alleles_tsv,
             &rich.haplotypes_tsv,
             Some(&ref_fasta),
-            None, // auto-computes TRF mask in pure Rust!
+            None,
             &policy,
         )
         .unwrap();
-        // Chimera dropped (30 reads); refseq (100) + repeat_snp (40) collapse under TRF+HP masking to 140 reads!
         assert_eq!(proj.report.dropped_by_flag.get("chimera").copied(), Some(1));
         assert_eq!(proj.report.output_rows, 1);
         let lines: Vec<&str> = proj.primary_tsv.lines().collect();
         assert_eq!(lines[0], "sample_name\ttarget_name\tasv_masked\tpseudocigar_masked\treads\tpool");
         assert!(lines[1].contains("nnnnnnn"), "expected literal n-masking: {}", lines[1]);
         assert!(lines[1].contains("\t140\tD1.1"), "expected collapsed 140 reads: {}", lines[1]);
-    }
 
-    #[test]
-    fn homopolymer_threshold_null_in_json_disables_hp_masking() {
-        let p = FilterPolicy::from_json_with_preset_defaults(
+        // Explicit null homopolymer_threshold + mask_tandem_repeats=false disables all N-masking.
+        let no_mask = FilterPolicy::from_json_with_preset_defaults(
             r#"{"collapse":"masked","mask_tandem_repeats":false,"homopolymer_threshold":null}"#,
         )
         .unwrap();
-        assert_eq!(p.homopolymer_threshold, None);
-        assert!(!p.mask_tandem_repeats);
-
-        let refseq = "GCTACGCTAGAAAAAAATGCTAGCCGTAATCGGCTAG";
-        let ref_fasta = format!(">L1\n{refseq}\n");
-        let amp = "target_name\tfwd_primer\trev_primer\tpool\nL1\tACGT\tTGCA\tD1.1\n";
-        let calls = format!("{CALLS_HEADER}{}", call_row("S1", "L1", refseq, 50, ""));
-        let rich = annotate_rich_in_memory(&calls, &ref_fasta, amp, &RichOptions::default()).unwrap();
-        let proj = project_alleles_with_mask(
+        assert_eq!((no_mask.homopolymer_threshold, no_mask.mask_tandem_repeats), (None, false));
+        let unmasked = project_alleles_with_mask(
             &rich.alleles_tsv,
             &rich.haplotypes_tsv,
             Some(&ref_fasta),
             None,
-            &p,
+            &no_mask,
         )
         .unwrap();
-        let row = proj.primary_tsv.lines().nth(1).unwrap();
-        assert!(!row.contains('n'), "HP masking should be disabled: {row}");
+        assert!(unmasked.primary_tsv.lines().skip(1).all(|r| !r.contains('n')));
     }
 
     #[test]
     fn core_drops_orphan_stutter_while_merging_collapsible_stutter() {
-        // L1 has a 4-bp AAAA (NOT a Core HP tract since Core requires >= 5) AND a (GAT)5 STR tract.
+        // L1 has a 4-bp AAAA (below Core HP threshold >= 5) and a (GAT)5 STR tract.
         let refseq = "GCTACAAAATGCTAGATGATGATGATGATCCGTAATCGGCTAG";
         let ref_fasta = format!(">L1\n{refseq}\n");
         let amp = "target_name\tfwd_primer\trev_primer\tpool\nL1\tACGT\tTGCA\tD1.1\n";
         let str_stutter = refseq.replacen("GATGATGATGATGAT", "GATGATGATGATGATGAT", 1);
-        let hp4_stutter = refseq.replacen("AAAA", "AAAAA", 1); // 4->5 HP: Pass 2 flags stutter, Core doesn't revert!
+        let hp4_stutter = refseq.replacen("AAAA", "AAAAA", 1);
         let calls = format!(
             "{CALLS_HEADER}{}{}{}",
             call_row("S1", "L1", refseq, 100, ""),
@@ -1647,12 +1513,10 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
             &FilterPolicy::from_preset(PolicyPreset::Default, CollapseMode::Core),
         )
         .unwrap();
-        // str_stutter (20) collapses into refseq (100) -> 120; orphan hp4_stutter (10) is dropped!
         assert_eq!(proj.report.output_rows, 1);
         assert_eq!(proj.report.dropped_by_flag.get("stutter").copied(), Some(1));
         assert!(proj.primary_tsv.lines().nth(1).unwrap().contains("\t120\tD1.1"));
 
-        // Explicit PolicyPreset::None keeps the orphan stutter row too.
         let all = project_alleles(
             &rich.alleles_tsv,
             &rich.haplotypes_tsv,
@@ -1668,7 +1532,6 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
         let l2 = "CGTATCGTAGATATATATATATATACGTAATCGGCTAG";
         let ref_fasta = format!(">L1\n{l1}\n>L2\n{l2}\n");
         let amp = "target_name\tfwd_primer\trev_primer\tpool\nL1\tACGT\tTGCA\tD1.1\nL2\tACGT\tTGCA\tCustom\n";
-        // Supply TRF mask ONLY for L1; L2 must be auto-computed per locus!
         let partial_trf = ">L1\nGCTACGCTAGNNNNNNNNNNNNNNNCCGTAATCGGCTAG\n";
         let calls = format!(
             "{CALLS_HEADER}{}{}",
@@ -1700,25 +1563,33 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
         let d11_ref = fs::read_to_string(root.join("D1.1/D1.1_reference.fasta")).unwrap();
         let d11_amp_raw = fs::read_to_string(root.join("D1.1/D1.1_amplicon_info.tsv")).unwrap();
         let d11_trf = fs::read_to_string(root.join("D1.1/D1.1_trf.mask")).unwrap();
-        let mut amp_lines = vec!["chrom\tinsert_start\tinsert_end\ttarget_name\tfwd_primer\trev_primer\tpool".to_string()];
-        for l in d11_amp_raw.lines().skip(1).filter(|l| !l.is_empty()) {
-            amp_lines.push(format!("{l}\tD1.1"));
-        }
-        let d11_amp = amp_lines.join("\n") + "\n";
 
         let refs: HashMap<String, String> = read_fasta_str(&d11_ref).into_iter().collect();
-        let trf_ids: HashSet<String> = read_fasta_str(&d11_trf).into_iter().map(|(n, _)| n).collect();
-        // Pick one real D1.1 locus WITH a TRF mask plus one repeat-free synthetic locus (empty mask) with indels!
-        let loc_masked = trf_ids.iter().find(|k| refs.contains_key(*k)).unwrap().clone();
+        // Pick the first real D1.1 locus with an actual TRF mask ('N') plus one repeat-free synthetic locus.
+        let (loc_masked, loc_masked_trf) = read_fasta_str(&d11_trf)
+            .into_iter()
+            .find(|(k, v)| refs.contains_key(k) && v.contains('N'))
+            .unwrap();
+        let loc_masked_amp = d11_amp_raw
+            .lines()
+            .skip(1)
+            .find(|l| l.split('\t').nth(3) == Some(loc_masked.as_str()))
+            .unwrap();
         let loc_unmasked = "SYNTH_UNMASKED".to_string();
         let u_wt = "GCTACGCTAGACGTACGTAAAGCTACGCTAGACGTACGTAGCTACGCTAGACGTACGTAGCTACGCTAGACGTACGTAG";
-        let ref_fasta = format!("{d11_ref}\n>{loc_unmasked}\n{u_wt}\n");
-        let amp_tsv = format!("{d11_amp}chr1\t1\t{}\t{loc_unmasked}\tACGT\tTGCA\tD1.1\n", u_wt.len());
+        let ref_fasta = format!(">{loc_masked}\n{}\n>{loc_unmasked}\n{u_wt}\n", refs[&loc_masked]);
+        let trf_fasta = format!(">{loc_masked}\n{loc_masked_trf}\n");
+        let amp_tsv = format!(
+            "chrom\tinsert_start\tinsert_end\ttarget_name\tfwd_primer\trev_primer\tpool\n\
+             {loc_masked_amp}\tD1.1\n\
+             chr1\t1\t{}\t{loc_unmasked}\tACGT\tTGCA\tD1.1\n",
+            u_wt.len()
+        );
 
-        // Real demultiplexed ASVs include the 2-bp panel overhang (1 bp each end) vs trimmed D1.1 FASTA.
+        // Real demultiplexed ASVs carry the 2-bp panel overhang (1 bp each end) vs trimmed D1.1 FASTA.
         let m_wt = format!("A{}T", &refs[&loc_masked]);
-        let m_del = format!("{}{}", &m_wt[..31], &m_wt[33..]); // 2-bp deletion inside TRF repeat
-        // Deletion inside short 3-bp run (AAA -> AA) where left-norm vs Biostrings right-bias differ!
+        let m_del = format!("{}{}", &m_wt[..31], &m_wt[33..]);
+        // Deletion inside short 3-bp run (AAA -> AA) where left-norm vs Biostrings right-bias differ.
         let pos = u_wt.find("AAA").unwrap();
         let u_del = format!("{}{}", &u_wt[..pos], &u_wt[pos + 1..]);
 
@@ -1741,7 +1612,7 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
             &clusters,
             &ref_fasta,
             &amp_tsv,
-            Some(&d11_trf),
+            Some(&trf_fasta),
             &InMemoryOptions::default(),
         )
         .unwrap();
@@ -1755,7 +1626,7 @@ S1\tk13\t1343700\t580\tT1\th1\tTGT\tTAT\tC\tC\tY\tnonsyn\tfalse\t80\t1.0\tok\t\n
             &rich.alleles_tsv,
             &rich.haplotypes_tsv,
             Some(&ref_fasta),
-            Some(&d11_trf),
+            Some(&trf_fasta),
             &policy,
         )
         .unwrap();

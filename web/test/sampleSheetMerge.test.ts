@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
+import type { SampleSheetRow } from "../src/lib/sampleSheet";
 import {
   mergeLayers,
   resolveSheetSampleId,
   SAMPLE_SHEET_PRECEDENCE,
+  sampleSheetSummaryLine,
   sliceSampleSheetForSamples,
   type SampleSheetLayer,
 } from "../src/lib/sampleSheetMerge";
-import type { SampleSheetRow } from "../src/lib/sampleSheet";
+import { attachSampleSheetToRun } from "../src/sampleSheet/attachToRun";
+import { listSampleSheetProducers } from "../src/sampleSheet/registry";
+import { sampleSheetTextToLayer } from "../src/sampleSheet/textLayer";
+import type { SampleSheetSniffer } from "../src/sampleSheet/types";
+import type { RunRecord } from "../src/types";
 
 function layer(
   id: string,
@@ -275,5 +281,116 @@ describe("merging study metadata attributes", () => {
     const res = mergeLayers([layer("a", "manual-upload", [{ sample: "S1", well: "A1" }])], ["S1"]);
     expect(res.metaBySample.S1).toEqual({ sample: "S1", sheetSampleId: "S1", well: "A1", plate: "Plate 1" });
     expect(res.attributeConflicts ?? []).toEqual([]);
+  });
+});
+
+describe("sample-sheet summary line", () => {
+  it("says 96-well for a plate that fits A–H × 1–12 and 384-well past row H or column 12", () => {
+    const m96 = mergeLayers([layer("L1", "manual-upload", [{ sample: "S1", well: "H12", plate: "P1" }])], ["S1"]);
+    expect(sampleSheetSummaryLine(m96)).toBe("96-well layout ready");
+    for (const well of ["I1", "A13", "P24"]) {
+      const m384 = mergeLayers([layer("L1", "manual-upload", [{ sample: "S1", well, plate: "P1" }])], ["S1"]);
+      expect(sampleSheetSummaryLine(m384), well).toBe("384-well layout ready");
+    }
+  });
+});
+
+describe("sample-sheet layer producers & sniffers", () => {
+  it("discovers the manual-upload producer from the plug-in directory", () => {
+    const producers = listSampleSheetProducers();
+    const manual = producers.find((p) => p.kind === "manual-upload");
+    expect(manual).toBeDefined();
+    expect(manual!.available()).toBe(true);
+    expect(manual!.addAction).toBeDefined();
+  });
+
+  it("turns an uploaded grid CSV into a manual layer named after the file", () => {
+    const csv = [",1,2,3,4,5,6,7,8,9,10,11,12", "A,ZNZ_101", "B", "C", "D", "E", "F", "G", "H,,,,,,,,,,,,NTC"].join("\n");
+    const l = sampleSheetTextToLayer(csv, "zanzibar_plate.csv");
+    expect(l).toMatchObject({ kind: "manual-upload", label: "zanzibar_plate.csv", rowOrder: false });
+    expect(l.rows).toEqual([
+      { sample: "ZNZ_101", plate: "zanzibar_plate", well: "A1" },
+      { sample: "NTC", plate: "zanzibar_plate", well: "H12", role: "neg" },
+    ]);
+  });
+
+  it("routes text claimed by a sniffer plug-in to that sniffer", () => {
+    const illumina: SampleSheetSniffer = {
+      id: "illumina-v2",
+      sniff: (text) =>
+        text.startsWith("[Header]") ? { rows: [{ sample: "ZNZ_101", i7: "ACGT" }], rowOrder: true, sheetVersion: "v2" } : null,
+    };
+    const l = sampleSheetTextToLayer("[Header]\nFileFormatVersion,2\n[BCLConvert_Data]\n", "SampleSheet.csv", [illumina]);
+    expect(l).toMatchObject({ rows: [{ sample: "ZNZ_101", i7: "ACGT" }], rowOrder: true, sheetVersion: "v2" });
+
+    const plain = sampleSheetTextToLayer("sample\tdensity\nS1\t5\n", "d.tsv", [illumina]);
+    expect(plain.rows).toEqual([{ sample: "S1", density: 5 }]);
+  });
+});
+
+describe("Run Detail: attach plate map & study metadata", () => {
+  const run = {
+    sampleNames: ["ZNZ_101_S1_L001", "ZNZ_102_S2_L001", "NTC_S3_L001"],
+    sampleMeta: {
+      ZNZ_101_S1_L001: { sample: "ZNZ_101_S1_L001", sheetSampleId: "ZNZ 101", plate: "P1", well: "A1" },
+      NTC_S3_L001: { sample: "NTC_S3_L001", role: "neg" },
+    },
+    sampleSheetSources: [{ kind: "manual-upload", label: "plate.csv", rowsMatched: 2 }],
+  } as unknown as RunRecord;
+
+  it("adds the file as a layer behind the run's existing metadata", () => {
+    const tsv = "sample\twell\tdensity\nZNZ_101\tB2\t1,250\nZNZ_102\tA2\t80\nGHOST\tC1\t5\n";
+    const res = attachSampleSheetToRun(run, tsv, "qpcr.tsv");
+
+    expect(res.sampleMeta["ZNZ_101_S1_L001"]).toEqual({
+      sample: "ZNZ_101_S1_L001",
+      sheetSampleId: "ZNZ 101",
+      plate: "P1",
+      well: "A1",
+      density: 1250,
+    });
+    expect(res.sampleMeta["ZNZ_102_S2_L001"]).toEqual({
+      sample: "ZNZ_102_S2_L001",
+      sheetSampleId: "ZNZ_102",
+      plate: "Plate 1",
+      well: "A2",
+      density: 80,
+    });
+    expect(res.sampleMeta["NTC_S3_L001"]).toEqual({ sample: "NTC_S3_L001", role: "neg" });
+    expect(res.matchedRows).toBe(2);
+    expect(res.conflicts).toBe(1);
+    expect(res.hasDensities).toBe(true);
+    expect(res.sampleSheetSources).toEqual([
+      { kind: "manual-upload", label: "plate.csv", rowsMatched: 2 },
+      expect.objectContaining({ kind: "manual-upload", label: "qpcr.tsv", rowsMatched: 2 }),
+    ]);
+  });
+
+  it("reports zero matches without changing metadata", () => {
+    const res = attachSampleSheetToRun(run, "sample\tdensity\nOTHER\t5\n", "x.tsv");
+    expect(res.matchedRows).toBe(0);
+    expect(res.sampleMeta).toEqual(run.sampleMeta);
+  });
+
+  it("adds custom columns as attributes behind existing values and reports new keys", () => {
+    const withSite = {
+      ...run,
+      sampleMeta: {
+        ...run.sampleMeta,
+        ZNZ_101_S1_L001: { ...run.sampleMeta.ZNZ_101_S1_L001!, attributes: { site: "Pemba" } },
+      },
+    } as unknown as RunRecord;
+    const tsv = "sample\tsite\tarm\tday\tapi_token\nZNZ_101\tUnguja\tAL\t0\tsecret\nZNZ_102\tUnguja\tDP\t28\tsecret\n";
+    const res = attachSampleSheetToRun(withSite, tsv, "metadata.tsv");
+    expect(res.sampleMeta["ZNZ_101_S1_L001"]?.attributes).toEqual({ site: "Pemba", arm: "AL", day: "0" });
+    expect(res.sampleMeta["ZNZ_102_S2_L001"]?.attributes).toEqual({ site: "Unguja", arm: "DP", day: "28" });
+    expect(res.attributeKeys).toEqual(["arm", "day"]);
+    expect(res.conflicts).toBe(1);
+  });
+
+  it("reports no attribute keys for a plain plate map", () => {
+    const res = attachSampleSheetToRun(run, "sample\twell\nZNZ_102\tA2\n", "plate.tsv");
+    expect(res.attributeKeys).toEqual([]);
+    expect(res.sampleMeta["ZNZ_102_S2_L001"]).not.toHaveProperty("attributes");
   });
 });

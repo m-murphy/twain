@@ -205,10 +205,6 @@ function replyError(reply: QueryReply): Error {
   return new Error(message);
 }
 
-// ---------------------------------------------------------------------------
-// Singleton + typed helpers
-// ---------------------------------------------------------------------------
-
 let client: QueryWorkerClient | null = null;
 
 export function getQueryWorkerClient(): QueryWorkerClient {

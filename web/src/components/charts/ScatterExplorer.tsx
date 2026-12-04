@@ -227,7 +227,6 @@ function SingleScatter<T>({
   const baseAlpha = items.length <= 50 ? 0.88 : items.length <= 300 ? 0.76 : 0.62;
   const hasSelection = selectedIds.size > 0;
 
-  // Live preview of brush selection during drag
   const previewSelection = useMemo(() => {
     if (!brushBox) return null;
     const minX = Math.min(brushBox.x0, brushBox.x1);
@@ -379,7 +378,6 @@ function SingleScatter<T>({
     if (!pending && !box) return;
 
     if (!box) {
-      // Click (pointer moved < 5px)
       const pt = pointerToLocal(e);
       const hit = findNearestPoint(pt.x, pt.y);
       if (hit) {
@@ -396,7 +394,6 @@ function SingleScatter<T>({
       return;
     }
 
-    // Commit brush selection once on pointer-up
     const minX = Math.min(box.x0, box.x1);
     const maxX = Math.max(box.x0, box.x1);
     const minY = Math.min(box.y0, box.y1);
@@ -441,7 +438,7 @@ function SingleScatter<T>({
   const fmtXVal = xAxis.formatValue ?? fmtXTick;
   const fmtYVal = yAxis.formatValue ?? fmtYTick;
 
-  // Smart tooltip positioning — only shown when pointer is directly hovering inside the SVG
+  // Tooltip position; shown only while the pointer hovers inside the SVG
   const tooltipMeta =
     localHoveredPoint && !brushBox && getTooltipMeta ? getTooltipMeta(localHoveredPoint.item) : null;
   const tooltipStyle = useMemo(() => {
@@ -474,7 +471,6 @@ function SingleScatter<T>({
         role="img"
         aria-label={`${yAxis.label} versus ${xAxis.label} scatter plot`}
       >
-        {/* Plot frame background */}
         <rect
           x={plotLeft}
           y={plotTop}
@@ -486,7 +482,6 @@ function SingleScatter<T>({
           rx={3}
         />
 
-        {/* Minor log gridlines */}
         {xScale.minorTicks.map((t) => {
           const px = xScale.toPx(t);
           return (
@@ -518,7 +513,6 @@ function SingleScatter<T>({
           );
         })}
 
-        {/* Major gridlines + tick labels */}
         {xScale.majorTicks.map((t) => {
           const px = xScale.toPx(t);
           return (
@@ -598,7 +592,7 @@ function SingleScatter<T>({
           </g>
         )}
 
-        {/* Subtle neutral threshold hairlines & margin labels */}
+        {/* Threshold hairlines & margin labels */}
         {(xAxis.thresholds ?? []).map((th) => {
           const px = xScale.toPx(th.value);
           if (px <= plotLeft + 2 || px >= plotRight - 2) return null;
@@ -655,7 +649,6 @@ function SingleScatter<T>({
           );
         })}
 
-        {/* Axis titles */}
         <text
           x={plotLeft + plotW / 2}
           y={h - 6}
@@ -674,7 +667,6 @@ function SingleScatter<T>({
           {yAxis.label}
         </text>
 
-        {/* Data points */}
         <g>
           {points.map((p) => {
             const isSelected = activeSel.has(p.id);
@@ -759,7 +751,7 @@ function SingleScatter<T>({
               );
             })}
 
-        {/* Persistent focus ring for open Inspector item (no floating text over points) */}
+        {/* Focus ring for the item open in the Inspector */}
         {focusedPoint && (
           <circle
             cx={focusedPoint.x}
@@ -786,7 +778,6 @@ function SingleScatter<T>({
           />
         )}
 
-        {/* Active brush rectangle */}
         {brushBox && (
           <rect
             x={Math.min(brushBox.x0, brushBox.x1)}
@@ -803,7 +794,6 @@ function SingleScatter<T>({
         )}
       </svg>
 
-      {/* Crisp floating hover tooltip (only when hovering directly on the plot) */}
       {localHoveredPoint && tooltipStyle && (
         <div
           className="chart-tooltip"
@@ -1009,7 +999,6 @@ export function ScatterExplorer<T>({
 
   return (
     <div ref={outerRef} className={`scatter-explorer ${variant}`}>
-      {/* Header controls */}
       {variant === "explorer" ? (
         <div className="scatter-header">
           <div className="scatter-presets" role="group" aria-label="Plot presets">
@@ -1169,7 +1158,7 @@ export function ScatterExplorer<T>({
         )}
       </div>
 
-      {/* Reserved 34px footer: clickable legend counts + selection actions (zero layout shift) */}
+      {/* Footer (at least 30px tall): clickable legend counts + selection actions */}
       <div className="scatter-footer">
         <div className="scatter-legend">
           {legendEntries.map((entry) => {
