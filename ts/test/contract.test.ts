@@ -5,12 +5,14 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   demux_and_merge_stream,
+  demux_sra_stream,
+  probe_sra_meta,
   project_resistance_bundle_wasm,
   project_resistance_export_wasm,
   project_resistance_tsv,
   resistance_catalog_json,
 } from "../wasm/twain_wasm.js";
-import { parseDemuxSummary } from "../src/index.js";
+import { parseDemuxSummary, parseSraMeta, sraErrorCode, type SraErrorCode } from "../src/index.js";
 import { initNodeWasm } from "../src/node.js";
 
 const REPO = path.resolve(import.meta.dirname, "../..");
@@ -223,6 +225,159 @@ describe("WASM resistance projection & CLI byte-for-byte parity contract", () =>
       }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- `.sra` random-access bindings ------------------------------------------------------------
+
+const SRA_DATA = path.join(REPO, "tests/data/sra");
+
+type ReadAt = (offset: number, length: number) => Uint8Array;
+
+/** A `(offset, len) => Uint8Array` reader over a byte array that records every call. */
+function bytesReader(bytes: Uint8Array, calls: Array<[number, number]> = []): ReadAt {
+  return (offset, length) => {
+    calls.push([offset, length]);
+    return bytes.subarray(offset, offset + length);
+  };
+}
+
+function caught(f: () => unknown): Error {
+  try {
+    f();
+  } catch (e) {
+    expect(e).toBeInstanceOf(Error);
+    return e as Error;
+  }
+  throw new Error("expected a throw");
+}
+
+function expectSraError(e: Error, code: SraErrorCode): void {
+  expect(e.name).toBe("SraUnsupportedError");
+  expect(e.message.startsWith(`${code}: `), e.message).toBe(true);
+  expect(sraErrorCode(e)).toBe(code);
+}
+
+/** MAD4HatTeR D1 + R1 + R2 pools, the panel the SRR33216516 run was sequenced with. */
+function mad4hatterPanel(): string {
+  return ["D1.1", "R1.2", "R2.1"]
+    .map((pool, i) => {
+      const lines = fs.readFileSync(path.join(REPO, "panel", pool, `${pool}_amplicon_info.tsv`), "utf8").trimEnd();
+      return lines.split("\n").slice(i > 0 ? 1 : 0).join("\n") + "\n";
+    })
+    .join("");
+}
+
+describe("WASM probe_sra_meta / demux_sra_stream contract", () => {
+  const paired = new Uint8Array(fs.readFileSync(path.join(SRA_DATA, "paired.sra")));
+  const singleEnd = new Uint8Array(fs.readFileSync(path.join(SRA_DATA, "single_end.sra")));
+
+  it("probe_sra_meta returns SraMeta JSON for a paired archive", async () => {
+    await initNodeWasm();
+    const meta = parseSraMeta(probe_sra_meta(bytesReader(paired), paired.length));
+    expect(meta).toEqual({
+      layout: "database",
+      schema: "NCBI:SRA:Illumina:tbl:phred:v2#2",
+      spotCount: 3,
+      firstRowId: 1,
+      readLengths: [8, 8],
+      qualityColumn: "ORIGINAL_QUALITY",
+      spotDescriptor: "static",
+      readFilter: "static",
+      blobChecksum: "crc32",
+    });
+  });
+
+  it("both functions throw named, code-prefixed errors for an empty reader and a single-end archive", async () => {
+    await initNodeWasm();
+    expectSraError(caught(() => probe_sra_meta(emptyReader(), 0)), "not-sra");
+    expectSraError(
+      caught(() => demux_sra_stream(emptyReader(), 0, "SRR1", "S1", AMPLICON_INFO, null, null)),
+      "not-sra"
+    );
+    expectSraError(caught(() => probe_sra_meta(bytesReader(singleEnd), singleEnd.length)), "single-end");
+    expectSraError(
+      caught(() => demux_sra_stream(bytesReader(singleEnd), singleEnd.length, "SRR1", "S1", AMPLICON_INFO, null, null)),
+      "single-end"
+    );
+  });
+
+  it("a reader that returns too few bytes is an io error", async () => {
+    await initNodeWasm();
+    // Claims the full length but only serves the KAR header.
+    const short = bytesReader(paired.subarray(0, 24));
+    expectSraError(caught(() => probe_sra_meta(short, paired.length)), "io");
+  });
+
+  it("a reader failure during the spot stream is an io error that keeps the JS error as its cause", async () => {
+    await initNodeWasm();
+    const probeCalls: Array<[number, number]> = [];
+    probe_sra_meta(bytesReader(paired, probeCalls), paired.length);
+    let n = 0;
+    const boom = new Error("disk gone");
+    const failing: ReadAt = (offset, length) => {
+      n += 1;
+      if (n > probeCalls.length) throw boom;
+      return paired.subarray(offset, offset + length);
+    };
+    const e = caught(() => demux_sra_stream(failing, paired.length, "SRR1", "S1", AMPLICON_INFO, null, null));
+    expectSraError(e, "io");
+    expect(e.message).toContain("disk gone");
+    expect(e.cause).toBe(boom);
+  });
+
+  it("rejects a total_bytes that is not a byte count", async () => {
+    await initNodeWasm();
+    for (const bad of [-1, 1.5, Number.NaN, 2 ** 53 + 2]) {
+      const e = caught(() => probe_sra_meta(bytesReader(paired), bad));
+      expect(e).toBeInstanceOf(TypeError);
+      expect(e.message).toMatch(/total_bytes/);
+    }
+  });
+
+  it("demux_sra_stream summarises the archive in an `sra` object, and FASTQ summaries have none", async () => {
+    await initNodeWasm();
+    const out = demux_sra_stream(bytesReader(paired), paired.length, "SRR1", "S1", AMPLICON_INFO, null, null);
+    try {
+      const summary = parseDemuxSummary("S1", out.summary_json);
+      expect(summary.inputPairs).toBe(3);
+      expect(summary.sra).toEqual({
+        spots: 3,
+        schema: "NCBI:SRA:Illumina:tbl:phred:v2#2",
+        qualityColumn: "ORIGINAL_QUALITY",
+        blobChecksum: "crc32",
+        blobsVerified: 3,
+      });
+    } finally {
+      out.free();
+    }
+    expect(runDemux(null).sra).toBeUndefined();
+  });
+
+  it("gives the same evidence bytes as the run's ENA FASTQ records (real blobs cut from SRR33216516)", async () => {
+    await initNodeWasm();
+    const sra = new Uint8Array(fs.readFileSync(path.join(SRA_DATA, "SRR33216516_rows6340-6370.sra")));
+    const fastq = (m: number) =>
+      bytesReader(new Uint8Array(fs.readFileSync(path.join(SRA_DATA, `SRR33216516_rows6340-6370_${m}.fastq.gz`))));
+    const panel = mad4hatterPanel();
+    const opts = '{"chemistry":"auto"}';
+    const fq = demux_and_merge_stream(fastq(1), fastq(2), "S", panel, null, opts);
+    const sr = demux_sra_stream(bytesReader(sra), sra.length, "SRR33216516", "S", panel, null, opts);
+    try {
+      const fqSum = parseDemuxSummary("S", fq.summary_json);
+      const srSum = parseDemuxSummary("S", sr.summary_json);
+      expect(srSum.inputPairs).toBe(31);
+      expect(srSum.lociWithReads).toBeGreaterThan(0);
+      expect(Buffer.from(sr.evidence_bytes).equals(Buffer.from(fq.evidence_bytes))).toBe(true);
+      for (const key of ["inputPairs", "demuxedPairs", "filteredPairs", "pairsMerged", "haplotypes"] as const) {
+        expect(srSum[key], key).toBe(fqSum[key]);
+      }
+      expect(srSum.sra?.blobChecksum).toBe("none");
+      expect(srSum.sra?.blobsVerified).toBe(0);
+    } finally {
+      fq.free();
+      sr.free();
     }
   });
 });
