@@ -83,8 +83,9 @@ import { QcThresholdsPopover } from "./QcThresholdsPopover";
 import { ResistanceTab, type ResistanceExportKind } from "./ResistanceTab";
 import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
 import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
-import { panelHasResistanceMarkers } from "../lib/resistance/aggregate";
+import { panelHasResistanceMarkers, resolveCohort } from "../lib/resistance/aggregate";
 import { buildTargetCodonIndex, summarizeSampleResistance, type SampleResistanceSummary } from "../lib/resistance/matrix";
+import { resistanceLabFindings } from "../lib/resistance/novelControls";
 import { formatResSelection } from "../lib/resistance/selection";
 import {
   getAllResistanceProfiles,
@@ -325,14 +326,14 @@ export function RunDetailView({
     [qc.samples]
   );
 
-  // Lazy: projects through the warm query worker only while the Resistance tab is open, or a
-  // Sample / Locus inspector on a run with resistance calls needs its resistance card / codon links.
+  // Lazy: projects through the warm query worker while the Resistance or Overview & QC tab is open,
+  // or a Sample / Locus inspector on a run with resistance calls needs its resistance card / codon links.
   const runHasResistance = hasAaCalls && panelHasResistanceMarkers(run.panel);
   const resistanceInspectorOpen =
     runHasResistance &&
     ((viewState.tab === "samples" && viewState.expandedSample !== null) || (viewState.tab === "loci" && viewState.expandedLocus !== null));
   const resistanceBundle = useResistanceBundle(run, resistance.settings, {
-    enabled: viewState.tab === "resistance" || resistanceInspectorOpen,
+    enabled: viewState.tab === "resistance" || viewState.tab === "qc" || resistanceInspectorOpen,
     samples: qc.samples,
     sampleMeta: run.sampleMeta,
   });
@@ -352,6 +353,21 @@ export function RunDetailView({
     () => (runHasResistance && resistanceBundle.bundle ? buildTargetCodonIndex(scopedResistanceCalls) : undefined),
     [runHasResistance, resistanceBundle.bundle, scopedResistanceCalls]
   );
+
+  // Critical resistance signals for Actionable Lab Findings (WHO-validated k13, control failures).
+  const resistanceFindings = useMemo(() => {
+    const b = resistanceBundle.bundle;
+    if (!b) return [];
+    const cohort = resolveCohort({ samples: qc.samples, scope: resistance.settings.cohortScope });
+    return resistanceLabFindings({
+      calls: b.calls,
+      cohort: cohort.samples,
+      controlValidations: b.control_validations,
+      negativeLeaks: b.negative_control_leaks,
+      categories: resistance.settings.categories,
+      convention: resistance.settings.mixedConvention,
+    });
+  }, [resistanceBundle.bundle, qc.samples, resistance.settings.cohortScope, resistance.settings.categories, resistance.settings.mixedConvention]);
 
   const rerunSummary = useMemo(() => {
     const rows: SampleQcRow[] = [];
@@ -1566,8 +1582,24 @@ export function RunDetailView({
             contamNegs.length > 0 ||
             (qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0) ||
             (depthSkew && depthSkew.ratio >= 25) ||
-            (qc.speciesHits && qc.speciesHits.length > 0)) && (
+            (qc.speciesHits && qc.speciesHits.length > 0) ||
+            resistanceFindings.length > 0) && (
             <div className="card action-findings-card">
+              {resistanceFindings.map((f) => (
+                <div key={f.id} className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className={`reason-dot ${f.tone === "bio" ? "bio" : "fail"}`} />
+                    <span>
+                      <strong>{f.id === "k13-validated" ? "Resistance:" : "Resistance controls:"}</strong> {f.message}
+                    </span>
+                  </div>
+                  <div className="action-finding-btns">
+                    <button type="button" className="btn ghost sm" onClick={() => patchView({ ...tabSwitchPatch(viewState, "resistance"), ...f.link }, "push")}>
+                      View in Resistance ›
+                    </button>
+                  </div>
+                </div>
+              ))}
               {qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0 && (
                 <div className="action-finding-row">
                   <div className="action-finding-text">

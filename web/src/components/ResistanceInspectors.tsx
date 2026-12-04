@@ -2,10 +2,10 @@
  * Docked Resistance inspectors (`.inspector-pane`), dispatched by the `rsel` selection kind.
  *
  * - `marker:` → `MarkerInspector` (this ticket).
- * - `cell:` → `CellInspector`, `sample:` → `SampleResistanceInspector` (both in
- *   `resistance/CellSampleInspectors.tsx`), `hap:` → HaplotypeInspector (Ticket 07),
- *   `control:` → ControlInspector (Ticket 08). Until then they render `PendingInspector`.
- *   Add a case to `ResistanceInspector` and keep each inspector in this file.
+ * - `cell:` → `CellInspector`, `sample:` → `SampleResistanceInspector`
+ *   (`resistance/CellSampleInspectors.tsx`), `hap:` → HaplotypeInspector (Ticket 07),
+ *   `control:` → `ControlInspector` and `novel:` → `NovelVariantInspector`
+ *   (`resistance/NovelControlInspectors.tsx`). Pending ones render `PendingInspector`.
  */
 import { useMemo, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, Users, X } from "lucide-react";
@@ -20,6 +20,7 @@ import { fmtCi, fmtPct, fmtWsaf, NAIVE_FREQ_NOTE } from "../lib/resistance/forma
 import { formatResSelection, type ResSelection } from "../lib/resistance/selection";
 import { shortSampleName } from "../lib/sampleNames";
 import { CellInspector, SampleResistanceInspector } from "./resistance/CellSampleInspectors";
+import { ControlInspector, NovelVariantInspector } from "./resistance/NovelControlInspectors";
 import { TierBadge } from "./resistance/OverviewView";
 import type { ResistanceInspectorProps } from "./resistance/types";
 
@@ -286,6 +287,8 @@ export function ResistanceInspector(props: ResistanceInspectorProps) {
     case "hap":
       return <PendingInspector title={sel.id} onClose={props.onClose} />;
     case "control":
-      return <PendingInspector title={sel.sample} onClose={props.onClose} />;
+      return <ControlInspector {...props} selection={sel} />;
+    case "novel":
+      return <NovelVariantInspector {...props} selection={sel} />;
   }
 }

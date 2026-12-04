@@ -1,14 +1,15 @@
 /**
  * Resistance inspector selection (`rsel` URL param):
  * `marker:gene:pos[:allele]`, `cell:SAMPLE|gene:pos`, `sample:SAMPLE`, `hap:<window or profile id>`,
- * `control:SAMPLE`.
+ * `control:SAMPLE`, `novel:gene:pos:aa`.
  */
 export type ResSelection =
   | { kind: "marker"; gene: string; aaPosition: number; allele: string | null }
   | { kind: "cell"; sample: string; gene: string; aaPosition: number }
   | { kind: "sample"; sample: string }
   | { kind: "hap"; id: string }
-  | { kind: "control"; sample: string };
+  | { kind: "control"; sample: string }
+  | { kind: "novel"; gene: string; aaPosition: number; aa: string };
 
 function parseMarker(rest: string): { gene: string; aaPosition: number; allele: string | null } | null {
   const [gene, pos, allele, ...extra] = rest.split(":");
@@ -40,6 +41,10 @@ export function parseResSelection(raw: string | null | undefined): ResSelection 
       return { kind: "hap", id: rest };
     case "control":
       return { kind: "control", sample: rest };
+    case "novel": {
+      const m = parseMarker(rest);
+      return m && m.allele ? { kind: "novel", gene: m.gene, aaPosition: m.aaPosition, aa: m.allele } : null;
+    }
     default:
       return null;
   }
@@ -57,5 +62,7 @@ export function formatResSelection(sel: ResSelection): string {
       return `hap:${sel.id}`;
     case "control":
       return `control:${sel.sample}`;
+    case "novel":
+      return `novel:${sel.gene}:${sel.aaPosition}:${sel.aa}`;
   }
 }

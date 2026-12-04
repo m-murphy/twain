@@ -50,3 +50,12 @@ describe("resistance number formatting", () => {
     expect(fmtCi(null)).toBe("");
   });
 });
+
+describe("novel variant selection", () => {
+  it("parses and round-trips novel:gene:pos:aa (stop allowed), rejecting a missing allele", () => {
+    expect(parseResSelection("novel:k13:553:L")).toEqual({ kind: "novel", gene: "k13", aaPosition: 553, aa: "L" });
+    expect(parseResSelection("novel:mdr1:189:*")).toEqual({ kind: "novel", gene: "mdr1", aaPosition: 189, aa: "*" });
+    expect(parseResSelection("novel:k13:553")).toBeNull();
+    for (const s of ["novel:k13:553:L", "novel:mdr1:189:*"]) expect(formatResSelection(parseResSelection(s)!)).toBe(s);
+  });
+});

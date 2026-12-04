@@ -792,6 +792,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
               prevalence={prevalence}
               profilePrevalence={profilePrevalence}
               displayMap={displayMap}
+              qcSamples={qc.samples}
               selection={parsedSelection}
               positionLabel={selIdx >= 0 ? `${selIdx + 1} / ${visibleSelections.length}` : undefined}
               onPrev={selIdx > 0 ? () => onPatchView({ resSelection: visibleSelections[selIdx - 1]! }, "replace") : undefined}

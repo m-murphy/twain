@@ -68,6 +68,8 @@ export interface ResistanceInspectorProps {
   prevalence: readonly AllelePrevalence[];
   profilePrevalence: readonly ProfilePrevalence[];
   displayMap: SampleDisplayMap;
+  /** QC rows under the active QC profile (control roles and strains). */
+  qcSamples?: readonly SampleQcRow[];
   selection: ResSelection;
   /** `"3 / 41"` within the visible rows. */
   positionLabel?: string;
