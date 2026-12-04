@@ -239,3 +239,41 @@ describe("split-by-run slicing", () => {
     ]);
   });
 });
+
+describe("merging study metadata attributes", () => {
+  it("merges attributes key-wise by placement precedence and reports conflicts separately", () => {
+    const res = mergeLayers(
+      [
+        layer("ena", "ena", [{ sample: "S1", attributes: { site: "Busia", year: "2024" } }]),
+        layer("bs", "basespace", [{ sample: "S1", attributes: { site: "Kisumu", arm: "DP" } }]),
+        layer("sheet", "manual-upload", [{ sample: "S1", attributes: { site: "Siaya", day: "0" } }]),
+      ],
+      ["S1"]
+    );
+    expect(res.metaBySample.S1).toEqual({
+      sample: "S1",
+      sheetSampleId: "S1",
+      attributes: { site: "Siaya", year: "2024", arm: "DP", day: "0" },
+    });
+    expect(res.attributeProvenance).toEqual({ S1: { site: "sheet", year: "ena", arm: "bs", day: "sheet" } });
+    expect(res.attributeConflicts).toEqual([
+      {
+        sample: "S1",
+        key: "site",
+        values: [
+          { layerId: "sheet", value: "Siaya" },
+          { layerId: "bs", value: "Kisumu" },
+          { layerId: "ena", value: "Busia" },
+        ],
+        winner: { layerId: "sheet", value: "Siaya" },
+      },
+    ]);
+    expect(res.conflicts).toEqual([]);
+  });
+
+  it("leaves metadata without attributes untouched", () => {
+    const res = mergeLayers([layer("a", "manual-upload", [{ sample: "S1", well: "A1" }])], ["S1"]);
+    expect(res.metaBySample.S1).toEqual({ sample: "S1", sheetSampleId: "S1", well: "A1", plate: "Plate 1" });
+    expect(res.attributeConflicts ?? []).toEqual([]);
+  });
+});

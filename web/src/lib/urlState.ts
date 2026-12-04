@@ -4,6 +4,9 @@ import type { SampleFilterPreset } from "../types";
 export type RunSubTab = "qc" | "samples" | "loci" | "resistance" | "processing";
 export type LocusStatusFilter = "all" | "warn" | "low" | "species";
 export type PlotDomainMode = "fit" | "full";
+export type ResistanceView = "overview" | "matrix" | "haplotypes" | "novel";
+export type ResistanceHapMode = "within" | "multi";
+export type ResistanceNovelMode = "novel" | "controls";
 
 export interface PlotViewConfig {
   x?: string;
@@ -25,6 +28,22 @@ export interface RunViewState {
   expandedLocus: string | null;
   brushedLoci: string[];
   locusPlot?: PlotViewConfig;
+  /** Resistance sub-view (`rv`). */
+  resView: ResistanceView;
+  /** Resistance gene filter (`rg`), `"all"` for no filter. */
+  resGene: string;
+  /** Resistance search text (`rq`). */
+  resQuery: string;
+  /** Resistance inspector selection (`rsel`), e.g. `marker:crt:76:T`, `cell:S01|crt:76`, `sample:S01`, `hap:sp_quintuple`. */
+  resSelection: string | null;
+  /** Resistance `Group by` metadata field (`rgb`). */
+  resGroupBy: string | null;
+  /** Expand wild-type rows (`rwt=1`). */
+  resExpandWt: boolean;
+  /** Haplotypes sub-mode (`rh`). */
+  resHapMode: ResistanceHapMode;
+  /** Novel & Controls sub-mode (`rn`). */
+  resNovelMode: ResistanceNovelMode;
 }
 
 export interface AppUrlState {
@@ -43,6 +62,14 @@ export const DEFAULT_RUN_VIEW: RunViewState = {
   locusStatus: "all",
   expandedLocus: null,
   brushedLoci: [],
+  resView: "overview",
+  resGene: "all",
+  resQuery: "",
+  resSelection: null,
+  resGroupBy: null,
+  resExpandWt: false,
+  resHapMode: "within",
+  resNovelMode: "novel",
 };
 
 const VALID_TABS = new Set<RunSubTab>(["qc", "samples", "loci", "resistance", "processing"]);
@@ -80,6 +107,26 @@ const VALID_SAMPLE_FILTERS = new Set<SampleFilterPreset>([
   "unmapped",
 ]);
 const VALID_LOCUS_STATUS = new Set<LocusStatusFilter>(["all", "warn", "low", "species"]);
+const VALID_RES_VIEWS: ReadonlySet<string> = new Set<ResistanceView>(["overview", "matrix", "haplotypes", "novel"]);
+const VALID_RES_HAP_MODES: ReadonlySet<string> = new Set<ResistanceHapMode>(["within", "multi"]);
+const VALID_RES_NOVEL_MODES: ReadonlySet<string> = new Set<ResistanceNovelMode>(["novel", "controls"]);
+
+function parseEnum<T extends string>(raw: string | null, valid: ReadonlySet<string>, fallback: T): T {
+  return raw !== null && valid.has(raw) ? (raw as T) : fallback;
+}
+
+/**
+ * The view patch for switching run tabs. Resistance filters persist across tabs so returning
+ * restores the view; inspector selections (sample, locus, resistance) clear when their tab is left.
+ */
+export function tabSwitchPatch(view: RunViewState, nextTab: RunSubTab): Partial<RunViewState> {
+  return {
+    tab: nextTab,
+    expandedSample: nextTab === "samples" ? view.expandedSample : null,
+    expandedLocus: nextTab === "loci" ? view.expandedLocus : null,
+    resSelection: nextTab === "resistance" ? view.resSelection : null,
+  };
+}
 
 function normalizeStringList(val: unknown): string[] {
   if (!Array.isArray(val)) return [];
@@ -113,7 +160,15 @@ export function runViewEquals(a: RunViewState, b: RunViewState): boolean {
     sameStringArray(a.brushedSamples, b.brushedSamples) &&
     sameStringArray(a.brushedLoci, b.brushedLoci) &&
     plotConfigEquals(a.samplePlot, b.samplePlot) &&
-    plotConfigEquals(a.locusPlot, b.locusPlot)
+    plotConfigEquals(a.locusPlot, b.locusPlot) &&
+    a.resView === b.resView &&
+    a.resGene === b.resGene &&
+    a.resQuery === b.resQuery &&
+    a.resSelection === b.resSelection &&
+    a.resGroupBy === b.resGroupBy &&
+    a.resExpandWt === b.resExpandWt &&
+    a.resHapMode === b.resHapMode &&
+    a.resNovelMode === b.resNovelMode
   );
 }
 
@@ -147,6 +202,14 @@ export function serializeAppHash(state: AppUrlState): string {
   if (runView.locusPlot?.y) params.set("lpy", runView.locusPlot.y);
   if (runView.locusPlot?.colorBy) params.set("lpc", runView.locusPlot.colorBy);
   if (runView.locusPlot?.domainMode === "full") params.set("lpd", "full");
+  if (runView.resView !== DEFAULT_RUN_VIEW.resView) params.set("rv", runView.resView);
+  if (runView.resGene && runView.resGene !== DEFAULT_RUN_VIEW.resGene) params.set("rg", runView.resGene);
+  if (runView.resQuery.trim()) params.set("rq", runView.resQuery);
+  if (runView.resSelection) params.set("rsel", runView.resSelection);
+  if (runView.resGroupBy) params.set("rgb", runView.resGroupBy);
+  if (runView.resExpandWt) params.set("rwt", "1");
+  if (runView.resHapMode !== DEFAULT_RUN_VIEW.resHapMode) params.set("rh", runView.resHapMode);
+  if (runView.resNovelMode !== DEFAULT_RUN_VIEW.resNovelMode) params.set("rn", runView.resNovelMode);
   const qs = params.toString();
   return qs ? `${base}?${qs}` : base;
 }
@@ -243,6 +306,14 @@ export function parseAppLocation(
       expandedLocus: params.get("locus") || null,
       brushedLoci: normalizeStringList(payload.brushedLoci),
       ...(locusPlot ? { locusPlot } : {}),
+      resView: parseEnum(params.get("rv"), VALID_RES_VIEWS, DEFAULT_RUN_VIEW.resView),
+      resGene: params.get("rg") || DEFAULT_RUN_VIEW.resGene,
+      resQuery: params.get("rq") ?? "",
+      resSelection: params.get("rsel") || null,
+      resGroupBy: params.get("rgb") || null,
+      resExpandWt: params.get("rwt") === "1",
+      resHapMode: parseEnum(params.get("rh"), VALID_RES_HAP_MODES, DEFAULT_RUN_VIEW.resHapMode),
+      resNovelMode: parseEnum(params.get("rn"), VALID_RES_NOVEL_MODES, DEFAULT_RUN_VIEW.resNovelMode),
     };
 
     return {

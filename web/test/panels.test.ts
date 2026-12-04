@@ -8,6 +8,7 @@ import {
   compute_trf_mask_fasta,
   initSync,
   project_alleles_tsv,
+  project_resistance_bundle_wasm,
   project_resistance_tsv,
 } from "../../ts/wasm/twain_wasm.js";
 import { buildEmbeddedPanel, normalizeCustomAmpliconInfo, resolvePresetPanel } from "../src/panels/catalog";
@@ -181,7 +182,35 @@ describe("embedded panel catalog", () => {
       const res = project_resistance_tsv(rich.aa_calls_tsv, null);
       try {
         expect(proj.primary_tsv).toContain("sample\tlocus\tcore_asv\tcore_pseudocigar\treads\tpool");
+        const resHeader = res.primary_tsv.split("\n")[0]!;
+        expect(resHeader).toBe(
+          "sample\tgene\tgene_id\taa_position\tref_aa\tsensitive_aa\tgenotype\tstatus\taa_counts\t" +
+            "total_reads\tno_call_reads\tmutant_wsaf\tn_targets\ttargets\tconcordant\tflags\t" +
+            "no_call_reason\tconcordance\tmax_delta_wsaf\tartefact_reads\ttarget_breakdown\tcategory\tgroup\ttier"
+        );
         expect(res.primary_tsv).toContain("K76K/T\tMIXED\tK:60;T:40\t100\t0\t0.4000");
+
+        const bundleJson = project_resistance_bundle_wasm(
+          rich.aa_calls_tsv,
+          rich.aa_variants_tsv,
+          rich.alleles_tsv,
+          rich.haplotypes_tsv,
+          JSON.stringify({ min_reads: 5, min_share: 0.01, min_locus_reads: 20 }),
+          null,
+          null
+        );
+        const bundle = JSON.parse(bundleJson) as {
+          schema_version: number;
+          phased_windows: Array<{ window_id: string; status: string; haplotypes: Record<string, number> }>;
+        };
+        expect(bundle.schema_version).toBe(2);
+        const crtWin = bundle.phased_windows.find((w) => w.window_id === "crt_72_76");
+        expect(crtWin).toBeDefined();
+        expect(crtWin!.status).toBe("MIXED");
+        expect(crtWin!.haplotypes.CVMNK).toBeCloseTo(0.6, 4);
+        expect(crtWin!.haplotypes.CVIET).toBeCloseTo(0.4, 4);
+
+        expect(() => project_resistance_tsv(rich.aa_calls_tsv, '{"unknown_option":1}')).toThrow(/unknown_option/);
       } finally {
         proj.free();
         res.free();
@@ -339,6 +368,7 @@ describe("embedded panel catalog", () => {
         cds: { name: string; fnv1a64: string } | null;
         hp_min_run: number;
         default_projection: string;
+        markers_schema_version?: number;
       } | null;
     };
     expect(prov.inputs.trf_mask).toBeNull();
@@ -350,6 +380,46 @@ describe("embedded panel catalog", () => {
     expect(prov.rich_annotate?.cds?.fnv1a64).toMatch(/^[0-9a-f]{16}$/);
     expect(prov.rich_annotate?.hp_min_run).toBe(5);
     expect(prov.rich_annotate?.default_projection).toBe("on_demand");
+    expect(prov.rich_annotate?.markers_schema_version).toBe(2);
+  });
+
+  it("emits newly curated markers and baseline-normalized dhps 437 columns via WASM annotate_rich_calls", () => {
+    const p = resolvePresetPanel("preset:d1.1+r1.2");
+    const refs = parseFastaIds(p.referenceFasta);
+    const dhpsLoc = "Pf3D7_08_v3-0549609-0549776";
+    const corLoc = "Pf3D7_12_v3-2092558-2092765";
+    const ubpLoc = "Pf3D7_01_v3-0194763-0194942";
+    const dhps3d7 = refs.get(dhpsLoc)!;
+    const dhpsSens = dhps3d7.slice(0, 73) + "GCT" + dhps3d7.slice(76);
+    const callsTsv =
+      calls_header() +
+      `S3D7\t${dhpsLoc}\t${dhps3d7}\t100\t1.0000\t0.0\t50.0\tfalse\t10.0\t0.0\t0.0\t0.0\t0.0\t1.0\t0.0\t\n` +
+      `SWT\t${dhpsLoc}\t${dhpsSens}\t100\t1.0000\t0.0\t50.0\tfalse\t10.0\t0.0\t0.0\t0.0\t0.0\t1.0\t0.0\t\n` +
+      `S3D7\t${corLoc}\t${refs.get(corLoc)!}\t100\t1.0000\t0.0\t50.0\tfalse\t10.0\t0.0\t0.0\t0.0\t0.0\t1.0\t0.0\t\n` +
+      `S3D7\t${ubpLoc}\t${refs.get(ubpLoc)!}\t100\t1.0000\t0.0\t50.0\tfalse\t10.0\t0.0\t0.0\t0.0\t0.0\t1.0\t0.0\t\n`;
+
+    const rich = annotate_rich_calls(
+      callsTsv,
+      p.referenceFasta,
+      p.ampliconInfo,
+      p.markersTsv ?? null,
+      p.cdsTsv ?? null,
+      "{}"
+    );
+    try {
+      expect(rich.aa_calls_tsv.split("\n")[0]).toMatch(/\tsensitive_effect$/);
+      expect(rich.aa_haplotypes_tsv.split("\n")[0]).toMatch(/\tsensitive_mhap\tsensitive_effect$/);
+      expect(rich.aa_variants_tsv.split("\n")[0]).toMatch(/\tsensitive_aa\tsensitive_effect$/);
+      expect(rich.aa_calls_tsv).toContain("S3D7\tdhps\t0810800\t437\t");
+      expect(rich.aa_calls_tsv).toMatch(/S3D7\tdhps\t0810800\t437\t.*\tref\tfalse\t100\t.*\tnonsyn/);
+      expect(rich.aa_calls_tsv).toMatch(/SWT\tdhps\t0810800\t437\t.*\tnonsyn\tfalse\t100\t.*\twt/);
+      expect(rich.aa_haplotypes_tsv).toMatch(/S3D7\tdhps\t.*\tI\/S\/G\tI\/S\/G\tref\t.*\tI\/S\/A\talt/);
+      expect(rich.aa_haplotypes_tsv).toMatch(/SWT\tdhps\t.*\tI\/S\/G\tI\/S\/A\talt\t.*\tI\/S\/A\twt/);
+      expect(rich.aa_calls_tsv).toContain("coronin\t1251200\t50\t");
+      expect(rich.aa_calls_tsv).toContain("ubp1\t0104300\t1525\t");
+    } finally {
+      rich.free();
+    }
   });
 
   it("normalizes custom amplicon_info without a pool column", () => {

@@ -4,6 +4,7 @@ import {
   appStateEquals,
   parseAppLocation,
   serializeAppHash,
+  tabSwitchPatch,
   type AppUrlState,
 } from "../src/lib/urlState";
 
@@ -76,5 +77,88 @@ describe("URL hash & history state routing", () => {
     const plotHash = serializeAppHash(withPlot);
     const parsedPlot = parseAppLocation(plotHash, null);
     expect(appStateEquals(parsedPlot.state, withPlot)).toBe(true);
+  });
+});
+
+describe("Resistance view URL state", () => {
+  const run = (runView: Partial<AppUrlState["runView"]>): AppUrlState => ({
+    route: { kind: "run", runId: "r1" },
+    runView: { ...DEFAULT_RUN_VIEW, ...runView },
+  });
+
+  it("defaults all resistance fields and omits them from a clean hash", () => {
+    expect(DEFAULT_RUN_VIEW).toMatchObject({
+      resView: "overview",
+      resGene: "all",
+      resQuery: "",
+      resSelection: null,
+      resGroupBy: null,
+      resExpandWt: false,
+      resHapMode: "within",
+      resNovelMode: "novel",
+    });
+    expect(serializeAppHash(run({ tab: "resistance" }))).toBe("#/run/r1?tab=resistance");
+  });
+
+  it("round-trips every resistance param", () => {
+    const state = run({
+      tab: "resistance",
+      resView: "haplotypes",
+      resGene: "crt",
+      resQuery: "k13 580",
+      resSelection: "marker:crt:76:T",
+      resGroupBy: "site",
+      resExpandWt: true,
+      resHapMode: "multi",
+      resNovelMode: "controls",
+    });
+    const hash = serializeAppHash(state);
+    const params = new URLSearchParams(hash.split("?")[1]);
+    expect(Object.fromEntries(params)).toEqual({
+      tab: "resistance",
+      rv: "haplotypes",
+      rg: "crt",
+      rq: "k13 580",
+      rsel: "marker:crt:76:T",
+      rgb: "site",
+      rwt: "1",
+      rh: "multi",
+      rn: "controls",
+    });
+    const parsed = parseAppLocation(hash, null);
+    expect(parsed.state.runView).toMatchObject(state.runView);
+    expect(appStateEquals(parsed.state, state)).toBe(true);
+  });
+
+  it("treats differing resistance fields as unequal", () => {
+    expect(appStateEquals(run({ resGene: "crt" }), run({}))).toBe(false);
+    expect(appStateEquals(run({ resExpandWt: true }), run({}))).toBe(false);
+    expect(appStateEquals(run({ resSelection: "sample:S01" }), run({}))).toBe(false);
+  });
+
+  it("falls back to defaults on invalid enum values", () => {
+    const parsed = parseAppLocation("#/run/r1?tab=resistance&rv=bogus&rh=xx&rn=yy&rwt=maybe", null);
+    expect(parsed.state.runView).toMatchObject({
+      resView: "overview",
+      resHapMode: "within",
+      resNovelMode: "novel",
+      resExpandWt: false,
+    });
+  });
+
+  it("keeps resistance filters across tab switches but clears the selection on leave", () => {
+    const view = run({
+      tab: "resistance",
+      resView: "matrix",
+      resGene: "dhps",
+      resGroupBy: "arm",
+      resSelection: "cell:S01|crt:76",
+      expandedSample: "S01",
+    }).runView;
+    const away = { ...view, ...tabSwitchPatch(view, "samples") };
+    expect(away).toMatchObject({ tab: "samples", resView: "matrix", resGene: "dhps", resGroupBy: "arm" });
+    expect(away.resSelection).toBeNull();
+    const back = { ...away, ...tabSwitchPatch(away, "resistance") };
+    expect(back).toMatchObject({ tab: "resistance", resView: "matrix", resGene: "dhps", expandedSample: null });
   });
 });

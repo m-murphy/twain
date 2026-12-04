@@ -11,6 +11,8 @@ export interface AttachedSampleSheet {
   /** Fields where the file disagreed with the run's existing metadata (existing values kept). */
   conflicts: number;
   hasDensities: boolean;
+  /** Study-metadata attribute keys the file added that the run had on no sample before (sorted). */
+  attributeKeys: string[];
 }
 
 /**
@@ -44,6 +46,7 @@ export function attachSampleSheetToRun(
       matchedRows: 0,
       conflicts: 0,
       hasDensities: false,
+      attributeKeys: [],
     };
   }
 
@@ -59,11 +62,20 @@ export function attachSampleSheetToRun(
     sampleMeta[sample] = next;
   }
   const addedSamples = new Set(merge.rowTargets[added.id]?.flat() ?? []);
+  const priorKeys = new Set(Object.values(run.sampleMeta ?? {}).flatMap((m) => Object.keys(m.attributes ?? {})));
+  const attributeKeys = new Set<string>();
+  for (const prov of Object.values(merge.attributeProvenance)) {
+    for (const [key, layerId] of Object.entries(prov)) {
+      if (layerId === added.id && !priorKeys.has(key)) attributeKeys.add(key);
+    }
+  }
+  const touchesAdded = (c: { values: Array<{ layerId: string }> }) => c.values.some((v) => v.layerId === added.id);
   return {
     sampleMeta,
     sampleSheetSources: [...(run.sampleSheetSources ?? []), ...layersToSourceRefs([added], merge)],
     matchedRows,
-    conflicts: merge.conflicts.filter((c) => c.values.some((v) => v.layerId === added.id)).length,
+    conflicts: merge.conflicts.filter(touchesAdded).length + merge.attributeConflicts.filter(touchesAdded).length,
     hasDensities: [...addedSamples].some((s) => merge.provenance[s]?.density === added.id),
+    attributeKeys: [...attributeKeys].sort(),
   };
 }

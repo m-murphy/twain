@@ -32,11 +32,31 @@ import type {
   RunOutputIndex,
   RunRecord,
   SampleMeta,
+  SampleQcRow,
   SampleSheetSourceRef,
 } from "../types";
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
 import { CredentialError } from "../lib/remote/fetchPlan";
+import { isSampleMetaColumn, spliceSampleMetaColumns } from "../lib/exportProfiles";
+import type {
+  ResistanceCohortConfig,
+  ResistanceExportFormat,
+  ResistanceSampleContext,
+  ResistanceUniverse,
+} from "../lib/resistanceBundle";
+import {
+  DEFAULT_RESISTANCE_SETTINGS,
+  resistanceSettingsToFilterPolicyJson,
+  type CohortScope,
+  type DiscordanceAction,
+  type MarkerCategory,
+  type OverlapResolution,
+  type ProfileDenominator,
+  type StructuralVariantHandling,
+  type UpstreamFsHandling,
+} from "../lib/resistanceProfiles";
+import { invalidateQueryCache, queryProjectAlleles, queryProjectResistance } from "./queryWorker";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
 import type {
   DemuxMateResult,
@@ -48,6 +68,9 @@ import type {
 } from "./worker";
 
 export type { PausedState } from "./remoteDispatch";
+
+/** Policy for the persisted default `resistance_summary.tsv`: the Standard calling profile. */
+const STANDARD_RESISTANCE_POLICY_JSON = resistanceSettingsToFilterPolicyJson(DEFAULT_RESISTANCE_SETTINGS);
 
 const WORKER_RECYCLE_BYTES = 160 * 1024 * 1024; // recycle worker if WASM memory > 160 MB
 
@@ -1010,6 +1033,7 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
     };
 
     await saveRun(updated);
+    await invalidateQueryCache(run.id);
     emit("saving", 1, 1, 100, "Re-call complete", 0);
     return updated;
   } finally {
@@ -1217,7 +1241,7 @@ async function runPass2Stages(args: {
       const resReply = await pool.runOn(0, {
         type: "project_resistance",
         aaCallsTsv,
-        policyJson: null,
+        policyJson: STANDARD_RESISTANCE_POLICY_JSON,
       });
       outputFiles.push({ fileName: "resistance_summary.tsv", text: String(resReply.primaryTsv) });
     }
@@ -1232,6 +1256,7 @@ async function runPass2Stages(args: {
         markers_tsv: panel.markersTsv ?? null,
         cds_tsv: panel.cdsTsv ?? null,
         default_projection: "on_demand",
+        markers_schema_version: 2,
       })
     : null;
   const provReply = await pool.runOn(0, {
@@ -1365,8 +1390,26 @@ export interface ProjectRunOptions {
   /** Optional N-masking parameters (used when `collapse === "masked"`). */
   maskTandemRepeats?: boolean;
   homopolymerThreshold?: number | null;
-  /** Optional custom ordered columns (with optional header aliases). */
+  /** Optional custom ordered columns (with optional header aliases). May include `meta:<key>`. */
   columns?: ExportColumnSpec[];
+  /** Resistance output format (default `"summary"`). */
+  resistanceFormat?: ResistanceExportFormat;
+  /** Resistance calling policy fields (forwarded when `dataset === "resistance"`). */
+  overlapResolution?: OverlapResolution;
+  upstreamFsHandling?: UpstreamFsHandling;
+  structuralVariantHandling?: StructuralVariantHandling;
+  discordanceAction?: DiscordanceAction;
+  wsafDivergenceWarn?: number | null;
+  pigeonholeMinCis?: number | null;
+  profileDenominator?: ProfileDenominator;
+  /** Optional marker category filter applied to resistance `summary` and `allele_prev` outputs. */
+  categories?: MarkerCategory[];
+  /** Optional universe & cohort metadata forwarded to `queryProjectResistance`. */
+  universe?: ResistanceUniverse | null;
+  cohort?: ResistanceCohortConfig | null;
+  /** Optional warm-worker request cancellation / latest-wins channel. */
+  signal?: AbortSignal;
+  channel?: string;
 }
 
 export interface ProjectRunResult {
@@ -1375,7 +1418,7 @@ export interface ProjectRunResult {
   report: ExportReportJson | null;
 }
 
-function buildFilterPolicyJson(opts: ProjectRunOptions): string {
+function buildFilterPolicyJson(opts: ProjectRunOptions, rustColumns?: ExportColumnSpec[]): string {
   // Send explicit filter fields whenever provided; omitted fields fall back to Rust's
   // `FilterPolicy::from_json_with_preset_defaults`.
   const payload: Record<string, unknown> = {
@@ -1420,13 +1463,92 @@ function buildFilterPolicyJson(opts: ProjectRunOptions): string {
         ? Math.floor(opts.homopolymerThreshold)
         : null;
   }
-  if (opts.columns && opts.columns.length > 0) {
-    payload.columns = opts.columns.map((c) => ({
+  if (opts.dataset === "resistance") {
+    if (opts.overlapResolution !== undefined) payload.overlap_strategy = opts.overlapResolution;
+    if (opts.upstreamFsHandling !== undefined) payload.upstream_fs_handling = opts.upstreamFsHandling;
+    if (opts.structuralVariantHandling !== undefined) {
+      payload.structural_variant_handling = opts.structuralVariantHandling;
+    }
+    if (opts.discordanceAction !== undefined) payload.discordance_action = opts.discordanceAction;
+    if (opts.wsafDivergenceWarn !== undefined) payload.wsaf_divergence_warn = opts.wsafDivergenceWarn;
+    if (opts.pigeonholeMinCis !== undefined) payload.pigeonhole_min_cis = opts.pigeonholeMinCis;
+    if (opts.profileDenominator !== undefined) payload.profile_denominator = opts.profileDenominator;
+    if (Array.isArray(opts.categories) && opts.categories.length > 0) {
+      payload.categories = [...opts.categories];
+    }
+  }
+  const cols = rustColumns ?? opts.columns;
+  if (cols && cols.length > 0) {
+    payload.columns = cols.map((c) => ({
       source: c.source,
       header: c.header?.trim() ? c.header.trim() : null,
     }));
   }
   return JSON.stringify(payload);
+}
+
+const EXPORT_ROLE_MAP: Record<SampleQcRow["role"], ResistanceSampleContext["role"]> = {
+  sample: "clinical",
+  pos: "positive",
+  neg: "negative",
+};
+
+/**
+ * Builds the `ResistanceUniverse` and `ResistanceCohortConfig` for resistance exports,
+ * honoring `cohortScope`, active `brushedSamples`, and `Group by` stratification.
+ */
+export function buildResistanceExportCohort(params: {
+  samples: readonly (Pick<SampleQcRow, "sample" | "role" | "status"> & { strain?: string })[];
+  sampleMeta: Readonly<Record<string, SampleMeta | undefined>>;
+  cohortScope: CohortScope;
+  brushedSamples?: ReadonlySet<string> | null;
+  groupBy?: string | null;
+}): { universe: ResistanceUniverse; cohort: ResistanceCohortConfig } {
+  const hasBrush = Boolean(params.brushedSamples && params.brushedSamples.size > 0);
+  const ctx: Record<string, ResistanceSampleContext> = {};
+  for (const s of params.samples) {
+    const meta = params.sampleMeta[s.sample];
+    const qcPass =
+      params.cohortScope === "pass_warn_clinical"
+        ? s.status === "pass" || s.status === "warn"
+        : s.status === "pass";
+    const qcStatus: ResistanceSampleContext["qc_status"] =
+      s.status === "pass" || s.status === "pos-ok" || s.status === "neg-ok"
+        ? "pass"
+        : s.status === "warn" || s.status === "pos-warn"
+          ? "warn"
+          : "fail";
+    const entry: ResistanceSampleContext = {
+      role: EXPORT_ROLE_MAP[s.role],
+      qc_pass: qcPass,
+      qc_status: qcStatus,
+    };
+    if (hasBrush) entry.brushed = params.brushedSamples!.has(s.sample);
+    const strain = s.strain || meta?.strain || (s.role === "pos" ? detectRoleFromName(s.sample).strain : undefined);
+    if (strain) entry.strain = strain;
+    if (meta?.plate) entry.plate = meta.plate;
+    if (meta?.well) entry.well = meta.well;
+    if (meta?.project) entry.project = meta.project;
+    if (meta?.attributes && Object.keys(meta.attributes).length > 0) {
+      entry.attributes = { ...meta.attributes };
+    }
+    ctx[s.sample] = entry;
+  }
+  const stratifyBy = params.groupBy
+    ? params.groupBy.startsWith("attributes.")
+      ? params.groupBy.slice("attributes.".length)
+      : params.groupBy
+    : null;
+  return {
+    universe: { samples: params.samples.map((s) => s.sample), markers: [] },
+    cohort: {
+      samples: ctx,
+      stratify_by: stratifyBy,
+      exclude_qc_fail: params.cohortScope !== "all_clinical",
+      controls: "separate",
+      scope: hasBrush ? "brushed" : "all",
+    },
+  };
 }
 
 /**
@@ -1477,7 +1599,7 @@ export async function executeReannotateRun(
       const resReply = await pool.runOn(0, {
         type: "project_resistance",
         aaCallsTsv,
-        policyJson: null,
+        policyJson: STANDARD_RESISTANCE_POLICY_JSON,
       });
       filesToSave.push({ fileName: "resistance_summary.tsv", text: String(resReply.primaryTsv) });
     }
@@ -1497,6 +1619,7 @@ export async function executeReannotateRun(
             default_projection: "on_demand",
             has_markers: Boolean(panel.markersTsv),
             has_cds: Boolean(panel.cdsTsv),
+            markers_schema_version: 2,
           };
           filesToSave.push({ fileName: "provenance.json", text: JSON.stringify(rawProv, null, 2) + "\n" });
         }
@@ -1540,6 +1663,7 @@ export async function executeReannotateRun(
       },
     };
     await saveRun(updated);
+    await invalidateQueryCache(run.id);
     return updated;
   } finally {
     pool.terminate();
@@ -1559,48 +1683,52 @@ export async function projectRunExport(
   if (opts.dataset === "alleles" && opts.collapse === "masked" && !panel) {
     throw new Error("Panel reference FASTA is required for Masked allele export.");
   }
-  const pool = new Pool(1);
-  try {
-    const policyJson = buildFilterPolicyJson(opts);
-    if (opts.dataset === "resistance") {
-      const aaEntry = run.outputs.find((o) => o.fileName === "aa_calls.tsv");
-      if (!aaEntry) throw new Error("aa_calls.tsv not found — run Re-annotate first.");
-      const aaCallsTsv = await readRunOutputText(run.id, aaEntry.opfsKey);
-      const reply = await pool.runOn(0, {
-        type: "project_resistance",
-        aaCallsTsv,
-        policyJson,
-      });
-      return {
-        primaryTsv: String(reply.primaryTsv),
-        uncollapsedTsv: "",
-        report: JSON.parse(String(reply.reportJson)) as ExportReportJson,
-      };
-    }
 
-    const allelesEntry = run.outputs.find((o) => o.fileName === "alleles.tsv");
-    const hapsEntry = run.outputs.find((o) => o.fileName === "haplotypes.tsv");
-    if (!allelesEntry || !hapsEntry) {
-      throw new Error("Canonical outputs (alleles.tsv / haplotypes.tsv) not found — run Re-annotate first.");
+  const format: ResistanceExportFormat = opts.resistanceFormat ?? "summary";
+  const supportsCustomCols = opts.dataset === "alleles" || format === "summary";
+  const requestedCols = supportsCustomCols ? opts.columns : undefined;
+  const hasMetaCols = Boolean(requestedCols?.some((c) => isSampleMetaColumn(c.source)));
+
+  let rustCols: ExportColumnSpec[] | undefined = requestedCols;
+  let injectedSample = false;
+
+  if (supportsCustomCols && requestedCols && requestedCols.length > 0 && hasMetaCols) {
+    rustCols = requestedCols.filter((c) => !isSampleMetaColumn(c.source));
+    if (!rustCols.some((c) => c.source === "sample")) {
+      rustCols.unshift({ source: "sample" });
+      injectedSample = true;
     }
-    const [allelesTsv, haplotypesTsv] = await Promise.all([
-      readRunOutputText(run.id, allelesEntry.opfsKey),
-      readRunOutputText(run.id, hapsEntry.opfsKey),
-    ]);
-    const reply = await pool.runOn(0, {
-      type: "project_alleles",
-      allelesTsv,
-      haplotypesTsv,
-      policyJson,
-      referenceFasta: panel?.referenceFasta ?? null,
-      trfMaskFasta: panel?.trfMaskFasta ?? null,
-    });
-    return {
-      primaryTsv: String(reply.primaryTsv),
-      uncollapsedTsv: String(reply.uncollapsedTsv),
-      report: JSON.parse(String(reply.reportJson)) as ExportReportJson,
-    };
-  } finally {
-    pool.terminate();
   }
+
+  const policyJson = buildFilterPolicyJson(opts, supportsCustomCols ? rustCols : []);
+  const reqOpts = { signal: opts.signal, channel: opts.channel };
+
+  let res: ProjectRunResult;
+  if (opts.dataset === "resistance") {
+    res = await queryProjectResistance(run, { policyJson }, format, {
+      ...reqOpts,
+      universe: opts.universe,
+      cohort: opts.cohort,
+    });
+  } else {
+    res = await queryProjectAlleles(
+      run,
+      { policyJson, referenceFasta: panel?.referenceFasta ?? null, trfMaskFasta: panel?.trfMaskFasta ?? null },
+      reqOpts
+    );
+  }
+
+  let primaryTsv = res.primaryTsv;
+  let uncollapsedTsv = res.uncollapsedTsv;
+  const report = res.report;
+
+  if (hasMetaCols && requestedCols) {
+    const injectedIdx = injectedSample ? 0 : undefined;
+    primaryTsv = spliceSampleMetaColumns(primaryTsv, requestedCols, run.sampleMeta ?? {}, injectedIdx);
+    if (uncollapsedTsv) {
+      uncollapsedTsv = spliceSampleMetaColumns(uncollapsedTsv, requestedCols, run.sampleMeta ?? {}, injectedIdx);
+    }
+  }
+
+  return { primaryTsv, uncollapsedTsv, report };
 }

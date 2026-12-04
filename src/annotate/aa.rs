@@ -20,13 +20,13 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const AA_CALLS_HEADER: &str = "sample\tgene\tgene_id\taa_position\ttarget\thap_id\t\
-    ref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\n";
+    ref_codon\tcodon\tref_aa\tsensitive_aa\taa\teffect\tupstream_fs\treads\tshare\taln_status\tflags\tsensitive_effect\n";
 
 pub const AA_HAPLOTYPES_HEADER: &str = "sample\tgene\tgene_id\ttarget\thap_id\tpositions\t\
-    ref_mhap\tmhap\teffect\treads\tshare\taln_status\tflags\n";
+    ref_mhap\tmhap\teffect\treads\tshare\taln_status\tflags\tsensitive_mhap\tsensitive_effect\n";
 
 pub const AA_VARIANTS_HEADER: &str = "sample\tgene\tgene_id\taa_position\ttarget\thap_id\t\
-    ref_codon\tcodon\tref_aa\taa\teffect\tknown_marker\treads\tshare\taln_status\tflags\n";
+    ref_codon\tcodon\tref_aa\taa\teffect\tknown_marker\treads\tshare\taln_status\tflags\tsensitive_aa\tsensitive_effect\n";
 
 /// Output of [`annotate_aa_in_memory`].
 pub struct AaAnnotateOutput {
@@ -132,10 +132,52 @@ fn revcomp(seq: &[u8]) -> Vec<u8> {
 
 /// Known drug-sensitive wild-type overrides where 3D7 carries a mutant allele.
 pub fn default_sensitive_aa(gene: &str, aa_position: i64, ref_aa: char) -> char {
+    if let Some(sens) = crate::annotate::catalog::bundled_catalog().sensitive_aa(gene, aa_position) {
+        return sens;
+    }
     match (gene.to_ascii_lowercase().as_str(), aa_position) {
         // 3D7 carries dhps G437 (GGT); drug-sensitive wild type is A437 (GCT).
         ("dhps", 437) => 'A',
         _ => ref_aa,
+    }
+}
+
+/// Optional curated drug-sensitive baseline codon when `ref_aa != sensitive_aa` (e.g. `dhps:437` = `"GCT"`).
+pub fn default_sensitive_codon(gene: &str, aa_position: i64) -> Option<&'static str> {
+    crate::annotate::catalog::bundled_catalog().sensitive_codon(gene, aa_position)
+}
+
+/// Computes baseline-normalized `sensitive_effect` relative to `(sensitive_aa, sensitive_codon)`
+/// instead of the 3D7 reference allele.
+pub fn compute_sensitive_effect(
+    effect_3d7: &str,
+    ref_aa: char,
+    ref_codon: &str,
+    sensitive_aa: char,
+    sensitive_codon: Option<&str>,
+    aa: &str,
+    codon: &str,
+) -> &'static str {
+    match effect_3d7 {
+        "no_call" => "no_call",
+        "frameshift" => "frameshift",
+        "codon_indel" => "codon_indel",
+        "stop" => "stop",
+        _ => {
+            if aa.len() == 1 && aa.as_bytes()[0] as char == sensitive_aa {
+                let baseline_codon = if ref_aa == sensitive_aa {
+                    Some(ref_codon)
+                } else {
+                    sensitive_codon
+                };
+                match baseline_codon {
+                    Some(bc) if codon != bc => "syn",
+                    _ => "wt",
+                }
+            } else {
+                "nonsyn"
+            }
+        }
     }
 }
 
@@ -659,7 +701,8 @@ pub fn annotate_aa_in_memory(
 
     // Pre-compute marker calls and novel CDS variants ONCE per unique `(locus, hap_id)`!
     let mut marker_calls_by_hap: HashMap<(String, String), Vec<(&TargetMarker, CodonCall)>> = HashMap::new();
-    let mut cds_vars_by_hap: HashMap<(String, String), Vec<(&TargetCdsCodon, CodonCall)>> = HashMap::new();
+    let mut cds_vars_by_hap: HashMap<(String, String), Vec<(&TargetCdsCodon, CodonCall, char, &'static str)>> =
+        HashMap::new();
 
     for row in &hrows {
         let locus = row.get(h_loc).map(String::as_str).unwrap_or("");
@@ -683,14 +726,30 @@ pub fn annotate_aa_in_memory(
         }
         if let Some(tcodons) = cds_codons_by_target.get(locus) {
             if aln_status == "ok" || aln_status == "junction" {
-                let vars: Vec<(&TargetCdsCodon, CodonCall)> = tcodons
+                let vars: Vec<(&TargetCdsCodon, CodonCall, char, &'static str)> = tcodons
                     .iter()
                     .filter_map(|tc| {
                         let call = idx_aln.extract_codon(tc.rec_offset, tc.strand, Some(tc.exon_rec_bounds));
-                        if matches!(call.effect, "ref" | "no_call") {
+                        if call.effect == "no_call" {
+                            return None;
+                        }
+                        let sens_aa = default_sensitive_aa(&tc.gene, tc.aa_position, call.ref_aa);
+                        let sens_codon = default_sensitive_codon(&tc.gene, tc.aa_position);
+                        let sens_eff = compute_sensitive_effect(
+                            call.effect,
+                            call.ref_aa,
+                            &call.ref_codon,
+                            sens_aa,
+                            sens_codon,
+                            &call.aa,
+                            &call.codon,
+                        );
+                        // Emit whenever 3D7-different OR non-sensitive (so 3D7-identical resistant codons
+                        // such as dhps G437 are emitted with sensitive_effect = nonsyn).
+                        if call.effect == "ref" && sens_eff == "wt" {
                             None
                         } else {
-                            Some((tc, call))
+                            Some((tc, call, sens_aa, sens_eff))
                         }
                     })
                     .collect();
@@ -729,13 +788,24 @@ pub fn annotate_aa_in_memory(
         let key = (locus.to_string(), hap_id.to_string());
         if let Some(mcalls) = marker_calls_by_hap.get(&key) {
             // Group by gene on this amplicon for within-ASV phased microhaplotypes.
-            let mut by_gene: BTreeMap<(&str, &str), Vec<(&TargetMarker, &CodonCall)>> = BTreeMap::new();
+            let mut by_gene: BTreeMap<(&str, &str), Vec<(&TargetMarker, &CodonCall, char, &'static str)>> =
+                BTreeMap::new();
             for (tm, cc) in mcalls {
                 let sens = tm
                     .sensitive_aa
                     .unwrap_or_else(|| default_sensitive_aa(&tm.gene, tm.aa_position, cc.ref_aa));
+                let sens_codon = default_sensitive_codon(&tm.gene, tm.aa_position);
+                let sens_eff = compute_sensitive_effect(
+                    cc.effect,
+                    cc.ref_aa,
+                    &cc.ref_codon,
+                    sens,
+                    sens_codon,
+                    &cc.aa,
+                    &cc.codon,
+                );
                 let line = format!(
-                    "{sample}\t{}\t{}\t{}\t{locus}\t{hap_id}\t{}\t{}\t{}\t{sens}\t{}\t{}\t{}\t{reads_str}\t{share}\t{aln_status}\t{flags}",
+                    "{sample}\t{}\t{}\t{}\t{locus}\t{hap_id}\t{}\t{}\t{}\t{sens}\t{}\t{}\t{}\t{reads_str}\t{share}\t{aln_status}\t{flags}\t{sens_eff}",
                     tm.gene, tm.gene_id, tm.aa_position, cc.ref_codon, cc.codon, cc.ref_aa, cc.aa, cc.effect, cc.upstream_fs
                 );
                 aa_call_records.push((
@@ -747,25 +817,40 @@ pub fn annotate_aa_in_memory(
                     hap_id.to_string(),
                     line,
                 ));
-                by_gene.entry((tm.gene.as_str(), tm.gene_id.as_str())).or_default().push((tm, cc));
+                by_gene
+                    .entry((tm.gene.as_str(), tm.gene_id.as_str()))
+                    .or_default()
+                    .push((tm, cc, sens, sens_eff));
             }
             for ((gene, gene_id), items) in by_gene {
-                let positions = items.iter().map(|(tm, _)| tm.aa_position.to_string()).collect::<Vec<_>>().join("/");
-                let ref_mhap = items.iter().map(|(_, cc)| cc.ref_aa.to_string()).collect::<Vec<_>>().join("/");
-                let mhap = items.iter().map(|(_, cc)| cc.aa.as_str()).collect::<Vec<_>>().join("/");
-                let effect = if items.iter().any(|(_, cc)| cc.effect == "no_call") {
+                let positions = items.iter().map(|(tm, _, _, _)| tm.aa_position.to_string()).collect::<Vec<_>>().join("/");
+                let ref_mhap = items.iter().map(|(_, cc, _, _)| cc.ref_aa.to_string()).collect::<Vec<_>>().join("/");
+                let mhap = items.iter().map(|(_, cc, _, _)| cc.aa.as_str()).collect::<Vec<_>>().join("/");
+                let sensitive_mhap = items.iter().map(|(_, _, sens, _)| sens.to_string()).collect::<Vec<_>>().join("/");
+                let effect = if items.iter().any(|(_, cc, _, _)| cc.effect == "no_call") {
                     "partial"
-                } else if items.iter().any(|(_, cc)| cc.effect == "frameshift") {
+                } else if items.iter().any(|(_, cc, _, _)| cc.effect == "frameshift") {
                     "frameshift"
-                } else if items.iter().any(|(_, cc)| matches!(cc.effect, "nonsyn" | "stop" | "codon_indel")) {
+                } else if items.iter().any(|(_, cc, _, _)| matches!(cc.effect, "nonsyn" | "stop" | "codon_indel")) {
                     "alt"
-                } else if items.iter().any(|(_, cc)| cc.effect == "syn") {
+                } else if items.iter().any(|(_, cc, _, _)| cc.effect == "syn") {
                     "syn"
                 } else {
                     "ref"
                 };
+                let sensitive_effect = if items.iter().any(|(_, _, _, se)| *se == "no_call") {
+                    "partial"
+                } else if items.iter().any(|(_, _, _, se)| *se == "frameshift") {
+                    "frameshift"
+                } else if items.iter().any(|(_, _, _, se)| matches!(*se, "nonsyn" | "stop" | "codon_indel")) {
+                    "alt"
+                } else if items.iter().any(|(_, _, _, se)| *se == "syn") {
+                    "syn"
+                } else {
+                    "wt"
+                };
                 let line = format!(
-                    "{sample}\t{gene}\t{gene_id}\t{locus}\t{hap_id}\t{positions}\t{ref_mhap}\t{mhap}\t{effect}\t{reads_str}\t{share}\t{aln_status}\t{flags}"
+                    "{sample}\t{gene}\t{gene_id}\t{locus}\t{hap_id}\t{positions}\t{ref_mhap}\t{mhap}\t{effect}\t{reads_str}\t{share}\t{aln_status}\t{flags}\t{sensitive_mhap}\t{sensitive_effect}"
                 );
                 aa_hap_records.push((
                     sample.to_string(),
@@ -779,12 +864,12 @@ pub fn annotate_aa_in_memory(
         }
 
         if let Some(cvars) = cds_vars_by_hap.get(&key) {
-            for (tc, cc) in cvars {
-                if !tc.known_marker && matches!(cc.effect, "nonsyn" | "stop" | "codon_indel" | "frameshift") {
+            for (tc, cc, sens_aa, sens_eff) in cvars {
+                if !tc.known_marker && matches!(*sens_eff, "nonsyn" | "stop" | "codon_indel" | "frameshift") {
                     novel_nonsyn_rows += 1;
                 }
                 let line = format!(
-                    "{sample}\t{}\t{}\t{}\t{locus}\t{hap_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{reads_str}\t{share}\t{aln_status}\t{flags}",
+                    "{sample}\t{}\t{}\t{}\t{locus}\t{hap_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{reads_str}\t{share}\t{aln_status}\t{flags}\t{sens_aa}\t{sens_eff}",
                     tc.gene,
                     tc.gene_id,
                     tc.aa_position,
@@ -871,12 +956,22 @@ mod tests {
     }
 
     #[test]
-    fn bundled_markers_translate_consistently_across_r12_and_r21_without_stops() {
+    fn bundled_markers_translate_consistently_across_all_bundled_pools_without_stops() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("panel");
         let markers_tsv = fs::read_to_string(root.join("principal_resistance_marker_info_table.tsv")).unwrap();
+        let cds_tsv = fs::read_to_string(root.join("cds.tsv")).unwrap();
+        let parsed_markers = parse_markers_tsv(&markers_tsv).unwrap();
+        let parsed_cds = parse_cds_tsv(&cds_tsv).unwrap();
+        // Verify aat1 258/313 are present in the marker table and coronin/ubp1/aat1 in cds.tsv.
+        assert!(parsed_markers.iter().any(|m| m.gene == "aat1" && m.aa_position == 258));
+        assert!(parsed_markers.iter().any(|m| m.gene == "aat1" && m.aa_position == 313));
+        assert!(parsed_cds.iter().any(|e| e.gene == "coronin"));
+        assert!(parsed_cds.iter().any(|e| e.gene == "ubp1"));
+        assert!(parsed_cds.iter().any(|e| e.gene == "aat1"));
+
         let mut seen: HashMap<(String, i64), (String, String)> = HashMap::new();
 
-        for pool in ["R1.2", "R2.1", "M1.1", "M2.1"] {
+        for pool in ["R1.2", "R2.1", "R1.1", "M1.1", "M2.1", "spotmalaria_grc1", "spotmalaria_grc2"] {
             let ref_fasta = fs::read_to_string(root.join(format!("{pool}/{pool}_reference.fasta"))).unwrap();
             let amp_tsv = fs::read_to_string(root.join(format!("{pool}/{pool}_amplicon_info.tsv"))).unwrap();
             let refs = read_fasta_str(&ref_fasta);
@@ -891,7 +986,7 @@ mod tests {
                 &ref_fasta,
                 &amp_tsv,
                 Some(&markers_tsv),
-                None,
+                Some(&cds_tsv),
             )
             .unwrap();
             assert!(aa.summary.covered_markers > 0, "{pool} had 0 covered markers");
@@ -907,6 +1002,65 @@ mod tests {
                     seen.insert(key, val);
                 }
             }
+            // Verify every covered CDS exon codon on 3D7 translates with zero internal stops
+            // (the final 3 bp of a gene's last exon may be its true terminal stop codon).
+            let ref_map: HashMap<&str, &str> = refs.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+            let spans = resolve_target_spans(&amp_tsv, &ref_map);
+            let mut max_exon_by_gene: HashMap<&str, usize> = HashMap::new();
+            for ex in &parsed_cds {
+                let entry = max_exon_by_gene.entry(ex.gene.as_str()).or_insert(0);
+                *entry = (*entry).max(ex.exon_number);
+            }
+            for ex in &parsed_cds {
+                let is_last_exon = max_exon_by_gene[ex.gene.as_str()] == ex.exon_number;
+                for (target, span) in &spans {
+                    if span.chrom != ex.chrom {
+                        continue;
+                    }
+                    let ov_s = ex.start.max(span.rec_start);
+                    let ov_e = ex.stop.min(span.rec_end);
+                    if ov_e - ov_s < 3 {
+                        continue;
+                    }
+                    let seq = ref_map[target.as_str()].as_bytes();
+                    if ex.strand == '+' {
+                        let first_cds = ex.cds_offset + (ov_s - ex.start) as usize;
+                        let pad = (3 - first_cds % 3) % 3;
+                        let mut g = ov_s + pad as i64;
+                        while g + 3 <= ov_e {
+                            let is_terminal_stop = is_last_exon && g + 3 == ex.stop;
+                            let off = (g - span.rec_start) as usize;
+                            let aa_ch = translate_codon(&seq[off..off + 3]).unwrap();
+                            if !is_terminal_stop {
+                                assert_ne!(
+                                    aa_ch, '*',
+                                    "internal stop codon in {pool}/{target} {} exon {} at {g}",
+                                    ex.gene, ex.exon_number
+                                );
+                            }
+                            g += 3;
+                        }
+                    } else {
+                        let first_cds = ex.cds_offset + (ex.stop - ov_e) as usize;
+                        let pad = (3 - first_cds % 3) % 3;
+                        let mut g_end = ov_e - pad as i64;
+                        while g_end - 3 >= ov_s {
+                            let is_terminal_stop = is_last_exon && g_end - 3 == ex.start;
+                            let off = (g_end - 3 - span.rec_start) as usize;
+                            let rc = revcomp(&seq[off..off + 3]);
+                            let aa_ch = translate_codon(&rc).unwrap();
+                            if !is_terminal_stop {
+                                assert_ne!(
+                                    aa_ch, '*',
+                                    "internal stop codon in {pool}/{target} {} exon {} at {}",
+                                    ex.gene, ex.exon_number, g_end - 3
+                                );
+                            }
+                            g_end -= 3;
+                        }
+                    }
+                }
+            }
         }
         // Spot-check canonical codons + dhps 437 sensitive_aa override.
         assert_eq!(seen.get(&("crt".into(), 76)), Some(&("AAA".into(), "K".into())));
@@ -915,6 +1069,64 @@ mod tests {
         assert_eq!(seen.get(&("k13".into(), 580)), Some(&("TGT".into(), "C".into())));
         assert_eq!(seen.get(&("dhps".into(), 437)), Some(&("GGT".into(), "G".into())));
         assert_eq!(default_sensitive_aa("dhps", 437, 'G'), 'A');
+        // Newly added covered markers: crt PPQ, arps10:128, coronin, ubp1.
+        assert_eq!(seen.get(&("crt".into(), 93)), Some(&("ACA".into(), "T".into())));
+        assert_eq!(seen.get(&("crt".into(), 145)), Some(&("TTC".into(), "F".into())));
+        assert_eq!(seen.get(&("crt".into(), 218)), Some(&("ATT".into(), "I".into())));
+        assert_eq!(seen.get(&("crt".into(), 343)), Some(&("ATG".into(), "M".into())));
+        assert_eq!(seen.get(&("crt".into(), 353)), Some(&("GGT".into(), "G".into())));
+        assert_eq!(seen.get(&("arps10".into(), 128)), Some(&("GAT".into(), "D".into())));
+        assert_eq!(seen.get(&("coronin".into(), 50)), Some(&("GGA".into(), "G".into())));
+        assert_eq!(seen.get(&("coronin".into(), 76)), Some(&("CCC".into(), "P".into())));
+        assert_eq!(seen.get(&("coronin".into(), 100)), Some(&("AGA".into(), "R".into())));
+        assert_eq!(seen.get(&("coronin".into(), 107)), Some(&("GAG".into(), "E".into())));
+        assert_eq!(seen.get(&("ubp1".into(), 1525)), Some(&("GAC".into(), "D".into())));
+        assert_eq!(seen.get(&("ubp1".into(), 1528)), Some(&("GAA".into(), "E".into())));
+    }
+
+    #[test]
+    fn coronin_ubp1_and_aat1_exons_scan_for_novel_cds_variants() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("panel");
+        let markers_tsv = fs::read_to_string(root.join("principal_resistance_marker_info_table.tsv")).unwrap();
+        let cds_tsv = fs::read_to_string(root.join("cds.tsv")).unwrap();
+        let ref_fasta = fs::read_to_string(root.join("R1.1/R1.1_reference.fasta")).unwrap();
+        let amp_tsv = fs::read_to_string(root.join("R1.1/R1.1_amplicon_info.tsv")).unwrap();
+        let refs: HashMap<String, String> = read_fasta_str(&ref_fasta).into_iter().collect();
+
+        let mutate_middle = |locus: &str, offset: usize| -> String {
+            let mut b = refs[locus].as_bytes().to_vec();
+            b[offset] = match b[offset] {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            };
+            String::from_utf8(b).unwrap()
+        };
+
+        // Mutate a non-marker coding base in coronin, ubp1, and aat1 amplicons on R1.1.
+        let cor_loc = "Pf3D7_12_v3-2092558-2092765";
+        let ubp_loc = "Pf3D7_01_v3-0194763-0194942";
+        let aat_loc = "Pf3D7_06_v3-1215267-1215479";
+        let calls = format!(
+            "{CALLS_HEADER}{}{}{}",
+            call_row("S1", cor_loc, &mutate_middle(cor_loc, 31), 80, ""),
+            call_row("S1", ubp_loc, &mutate_middle(ubp_loc, 31), 80, ""),
+            call_row("S1", aat_loc, &mutate_middle(aat_loc, 31), 80, ""),
+        );
+        let rich = annotate_rich_in_memory(&calls, &ref_fasta, &amp_tsv, &RichOptions::default()).unwrap();
+        let aa = annotate_aa_in_memory(
+            &rich.haplotypes_tsv,
+            &rich.alleles_tsv,
+            &ref_fasta,
+            &amp_tsv,
+            Some(&markers_tsv),
+            Some(&cds_tsv),
+        )
+        .unwrap();
+        assert!(aa.aa_variants_tsv.lines().any(|l| l.contains("\tcoronin\t1251200\t") && l.contains("\tfalse\t")));
+        assert!(aa.aa_variants_tsv.lines().any(|l| l.contains("\tubp1\t0104300\t") && l.contains("\tfalse\t")));
+        assert!(aa.aa_variants_tsv.lines().any(|l| l.contains("\taat1\t0629500\t") && l.contains("\tfalse\t")));
     }
 
     #[test]
@@ -944,8 +1156,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(aa.aa_haplotypes_tsv.contains("72/73/74/75/76\tC/V/M/N/K\tC/V/M/N/K\tref\t60"));
-        assert!(aa.aa_haplotypes_tsv.contains("72/73/74/75/76\tC/V/M/N/K\tC/V/I/E/T\talt\t40"));
+        assert!(aa.aa_haplotypes_tsv.contains("72/73/74/75/76/93\tC/V/M/N/K/T\tC/V/M/N/K/T\tref\t60"));
+        assert!(aa.aa_haplotypes_tsv.contains("72/73/74/75/76/93\tC/V/M/N/K/T\tC/V/I/E/T/T\talt\t40"));
         // Verify N75E multi-SNP codon (AAT -> GAA) and K76T (AAA -> ACA).
         assert!(aa.aa_calls_tsv.contains("crt\t0709000\t75\t") && aa.aa_calls_tsv.contains("\tAAT\tGAA\tN\tN\tE\tnonsyn\tfalse\t40"));
         assert!(aa.aa_calls_tsv.contains("crt\t0709000\t76\t") && aa.aa_calls_tsv.contains("\tAAA\tACA\tK\tK\tT\tnonsyn\tfalse\t40"));
@@ -1005,5 +1217,140 @@ mod tests {
             "crt:356 should remain ref (upstream_fs=false) despite intron indel:\n{}",
             aa.aa_calls_tsv
         );
+    }
+
+    #[test]
+    fn baseline_normalized_columns_anchor_dhps_437_to_sensitive_a_and_preserve_3d7_columns() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("panel");
+        let markers_tsv = fs::read_to_string(root.join("principal_resistance_marker_info_table.tsv")).unwrap();
+        let cds_tsv = fs::read_to_string(root.join("cds.tsv")).unwrap();
+        let ref_fasta = fs::read_to_string(root.join("R1.2/R1.2_reference.fasta")).unwrap();
+        let amp_tsv = fs::read_to_string(root.join("R1.2/R1.2_amplicon_info.tsv")).unwrap();
+        let refs: HashMap<String, String> = read_fasta_str(&ref_fasta).into_iter().collect();
+
+        // R1.2 dhps 431/436/437 amplicon: insert_start=549609, trim_left=1 -> rec_start=549610.
+        // dhps:437 genomic [549683, 549686) -> record offset 73..76, 3D7 codon is GGT (G).
+        let dhps_loc = "Pf3D7_08_v3-0549609-0549776";
+        let dhps_3d7 = &refs[dhps_loc];
+        assert_eq!(&dhps_3d7[73..76], "GGT");
+        let dhps_sens_wt = format!("{}GCT{}", &dhps_3d7[..73], &dhps_3d7[76..]); // A437 (GCT)
+        let dhps_sens_syn = format!("{}GCC{}", &dhps_3d7[..73], &dhps_3d7[76..]); // A437 (GCC, syn to GCT)
+
+        // Also include crt:76 synonymous (AAA -> AAG) to verify standard sensitive_effect = syn.
+        let crt_loc = "Pf3D7_07_v3-0403499-0403683";
+        let crt_wt = &refs[crt_loc];
+        assert_eq!(&crt_wt[123..126], "AAA");
+        let crt_syn = format!("{}AAG{}", &crt_wt[..123], &crt_wt[126..]);
+
+        let calls = format!(
+            "{CALLS_HEADER}{}{}{}{}",
+            call_row("S_3D7", dhps_loc, dhps_3d7, 100, ""),
+            call_row("S_WT", dhps_loc, &dhps_sens_wt, 100, ""),
+            call_row("S_SYN", dhps_loc, &dhps_sens_syn, 100, ""),
+            call_row("S_CRT_SYN", crt_loc, &crt_syn, 100, ""),
+        );
+        let rich = annotate_rich_in_memory(&calls, &ref_fasta, &amp_tsv, &RichOptions::default()).unwrap();
+        let aa = annotate_aa_in_memory(
+            &rich.haplotypes_tsv,
+            &rich.alleles_tsv,
+            &ref_fasta,
+            &amp_tsv,
+            Some(&markers_tsv),
+            Some(&cds_tsv),
+        )
+        .unwrap();
+
+        // 1. Headers append new columns without removing or reordering existing ones.
+        let calls_hdr: Vec<&str> = aa.aa_calls_tsv.lines().next().unwrap().split('\t').collect();
+        assert_eq!(calls_hdr.len(), 18);
+        assert_eq!(calls_hdr[11], "effect");
+        assert_eq!(calls_hdr[16], "flags");
+        assert_eq!(calls_hdr[17], "sensitive_effect");
+
+        let haps_hdr: Vec<&str> = aa.aa_haplotypes_tsv.lines().next().unwrap().split('\t').collect();
+        assert_eq!(haps_hdr.len(), 15);
+        assert_eq!(haps_hdr[8], "effect");
+        assert_eq!(haps_hdr[12], "flags");
+        assert_eq!(haps_hdr[13], "sensitive_mhap");
+        assert_eq!(haps_hdr[14], "sensitive_effect");
+
+        let vars_hdr: Vec<&str> = aa.aa_variants_tsv.lines().next().unwrap().split('\t').collect();
+        assert_eq!(vars_hdr.len(), 18);
+        assert_eq!(vars_hdr[10], "effect");
+        assert_eq!(vars_hdr[11], "known_marker");
+        assert_eq!(vars_hdr[15], "flags");
+        assert_eq!(vars_hdr[16], "sensitive_aa");
+        assert_eq!(vars_hdr[17], "sensitive_effect");
+
+        // 2. aa_calls sensitive_effect assertions for dhps:437 and crt:76.
+        let find_call = |sample: &str, gene: &str, pos: &str| -> Vec<&str> {
+            aa.aa_calls_tsv
+                .lines()
+                .skip(1)
+                .map(|l| l.split('\t').collect::<Vec<_>>())
+                .find(|f| f[0] == sample && f[1] == gene && f[3] == pos)
+                .unwrap_or_else(|| panic!("missing call {sample} {gene}:{pos}"))
+        };
+        let c_3d7 = find_call("S_3D7", "dhps", "437");
+        assert_eq!(c_3d7[9], "A"); // sensitive_aa
+        assert_eq!(c_3d7[10], "G"); // aa
+        assert_eq!(c_3d7[11], "ref"); // 3D7-relative effect preserved
+        assert_eq!(c_3d7[17], "nonsyn"); // sensitive_effect!
+
+        let c_wt = find_call("S_WT", "dhps", "437");
+        assert_eq!(c_wt[7], "GCT");
+        assert_eq!(c_wt[10], "A");
+        assert_eq!(c_wt[11], "nonsyn");
+        assert_eq!(c_wt[17], "wt");
+
+        let c_syn = find_call("S_SYN", "dhps", "437");
+        assert_eq!(c_syn[7], "GCC");
+        assert_eq!(c_syn[10], "A");
+        assert_eq!(c_syn[11], "nonsyn");
+        assert_eq!(c_syn[17], "syn");
+
+        let c_crt_syn = find_call("S_CRT_SYN", "crt", "76");
+        assert_eq!(c_crt_syn[11], "syn");
+        assert_eq!(c_crt_syn[17], "syn");
+
+        // 3. aa_haplotypes sensitive_mhap + sensitive_effect assertions.
+        let find_hap = |sample: &str, gene: &str| -> Vec<&str> {
+            aa.aa_haplotypes_tsv
+                .lines()
+                .skip(1)
+                .map(|l| l.split('\t').collect::<Vec<_>>())
+                .find(|f| f[0] == sample && f[1] == gene)
+                .unwrap_or_else(|| panic!("missing hap {sample} {gene}"))
+        };
+        let h_3d7 = find_hap("S_3D7", "dhps");
+        assert_eq!(h_3d7[6], "I/S/G"); // ref_mhap
+        assert_eq!(h_3d7[7], "I/S/G"); // mhap
+        assert_eq!(h_3d7[8], "ref");
+        assert_eq!(h_3d7[13], "I/S/A"); // sensitive_mhap
+        assert_eq!(h_3d7[14], "alt"); // sensitive_effect
+
+        let h_wt = find_hap("S_WT", "dhps");
+        assert_eq!(h_wt[7], "I/S/A");
+        assert_eq!(h_wt[8], "alt");
+        assert_eq!(h_wt[13], "I/S/A");
+        assert_eq!(h_wt[14], "wt");
+
+        let h_syn = find_hap("S_SYN", "dhps");
+        assert_eq!(h_syn[13], "I/S/A");
+        assert_eq!(h_syn[14], "syn");
+
+        // 4. aa_variants emits 3D7-identical non-sensitive dhps G437 with sensitive_aa=A, sensitive_effect=nonsyn.
+        let v_3d7: Vec<&str> = aa
+            .aa_variants_tsv
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|f| f[0] == "S_3D7" && f[1] == "dhps" && f[3] == "437")
+            .unwrap_or_else(|| panic!("expected 3D7 dhps:437 in aa_variants:\n{}", aa.aa_variants_tsv));
+        assert_eq!(v_3d7[10], "ref");
+        assert_eq!(v_3d7[11], "true"); // known_marker
+        assert_eq!(v_3d7[16], "A"); // sensitive_aa
+        assert_eq!(v_3d7[17], "nonsyn"); // sensitive_effect
+        assert_eq!(aa.summary.novel_nonsyn_rows, 0);
     }
 }

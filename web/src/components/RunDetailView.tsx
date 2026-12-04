@@ -19,6 +19,7 @@ import {
 } from "../analytics";
 import {
   buildCompletedProgressFromRun,
+  buildResistanceExportCohort,
   canRunBeUsedAsPrior,
   type ProjectRunOptions,
   type ProjectRunResult,
@@ -27,9 +28,13 @@ import {
   BUILTIN_EXPORT_PROFILES,
   buildExportProfileFilename,
   exportSettingsToProjectOptions,
+  normalizeExportSettings,
+  resolveLinkedExportSettings,
   summarizeExportSettings,
   type ExportProfile,
   type ExportProfileSettings,
+  type ResistanceExportOutputFormat,
+  type ResistanceExportSeed,
 } from "../lib/exportProfiles";
 import { formatBytes, formatDuration, formatRelativeTime, triggerDownload } from "../lib/format";
 import {
@@ -45,15 +50,28 @@ import {
   type QcThresholds,
 } from "../lib/qcThresholds";
 import { buildSampleDisplayMap } from "../lib/sampleNames";
+import { getStratifiableFields } from "../lib/sampleAttributes";
 import { INDEX_EXPORT_COLUMNS, buildIndexContext, indexExportCells } from "../lib/indexContext";
 import { runIndexNote } from "../lib/qcIndexContext";
 import type { LocusStatusFilter, RunSubTab, RunViewState } from "../lib/urlState";
+import { tabSwitchPatch } from "../lib/urlState";
 import {
   latestReceiptsByProvider,
   listExportDestinations,
   runExportDestination,
   type ExportDestinationPlugin,
 } from "../lib/export/destinationRegistry";
+import {
+  buildPlasmodiumDrugResBundle,
+  plasmodiumDrugResDisabledReason,
+  resolvePlasmodiumDrugResOverride,
+  type PlasmodiumDrugResExportOverride,
+} from "../lib/export/plasmodiumdrugres";
+import {
+  buildEmbeddedPanel,
+  resolvePresetPanel,
+  type MergedPanelPayload,
+} from "../panels/catalog";
 import { opfsRunBundleReader, readRunOutputBytes, readRunOutputText } from "../storage/opfs";
 import type {
   ExportReceipt,
@@ -74,7 +92,23 @@ import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { LociTable } from "./LociTable";
 import { PlateQcCard } from "./PlateQcCard";
 import { QcThresholdsPopover } from "./QcThresholdsPopover";
-import { ResistanceTab } from "./ResistanceTab";
+import {
+  ResistanceTab,
+  type ExtraResistanceExportItem,
+  type ResistanceExportKind,
+} from "./ResistanceTab";
+import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
+import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
+import { panelHasResistanceMarkers, resolveCohort } from "../lib/resistance/aggregate";
+import { buildTargetCodonIndex, summarizeSampleResistance, type SampleResistanceSummary } from "../lib/resistance/matrix";
+import { resistanceLabFindings } from "../lib/resistance/novelControls";
+import { formatResSelection } from "../lib/resistance/selection";
+import {
+  getAllResistanceProfiles,
+  resistanceSettingsToExportSettings,
+  type ResistanceProfileStore,
+  type ResolvedResistance,
+} from "../lib/resistanceProfiles";
 import { RunProgressView } from "./RunProgressView";
 import { SamplesTable } from "./SamplesTable";
 
@@ -100,6 +134,7 @@ interface RunDetailViewProps {
   reannotating?: boolean;
   onReannotate?: () => void;
   onRunProjection?: (opts: ProjectRunOptions) => Promise<ProjectRunResult>;
+  resolvePanel?: () => MergedPanelPayload;
   exportProfiles?: ExportProfile[];
   activeExportProfileId?: string;
   onSelectExportProfile?: (id: string) => void;
@@ -115,6 +150,10 @@ interface RunDetailViewProps {
   onDeleteRun: (runId: string) => void;
   onRecordExport: (runId: string, receipt: ExportReceipt) => void;
   onNotify: (msg: string) => void;
+  /** Effective resistance calling profile for this run (`resolveRunResistance`). */
+  resistance: ResolvedResistance;
+  resistanceStore: ResistanceProfileStore;
+  resistanceActions: ResistanceProfileActions;
 }
 
 function describeOutputFile(fileName: string): string {
@@ -185,6 +224,7 @@ export function RunDetailView({
   reannotating = false,
   onReannotate,
   onRunProjection,
+  resolvePanel,
   exportProfiles = BUILTIN_EXPORT_PROFILES,
   activeExportProfileId = BUILTIN_EXPORT_PROFILES[0]!.id,
   onSelectExportProfile,
@@ -197,6 +237,9 @@ export function RunDetailView({
   onDeleteRun,
   onRecordExport,
   onNotify,
+  resistance,
+  resistanceStore,
+  resistanceActions,
 }: RunDetailViewProps) {
   const [openPop, setOpenPop] = useState<"recall" | "export" | "rules" | "issues" | null>(null);
   const [hoveredExport, setHoveredExport] = useState<string | null>(null);
@@ -210,6 +253,7 @@ export function RunDetailView({
   const [recallDbWeight, setRecallDbWeight] = useState<number>(run.options.dbWeight);
   const [exporting, setExporting] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportModalSeed, setExportModalSeed] = useState<ResistanceExportSeed | null>(null);
   const hasRichOutputs = useMemo(
     () => run.outputs.some((o) => o.fileName === "haplotypes.tsv" && run.outputs.some((a) => a.fileName === "alleles.tsv")),
     [run.outputs]
@@ -218,6 +262,11 @@ export function RunDetailView({
     () => run.outputs.some((o) => o.fileName === "aa_calls.tsv"),
     [run.outputs]
   );
+  const canOpenExportStudio = Boolean(onRunProjection) && (hasRichOutputs || hasAaCalls);
+  const allResistanceProfiles = useMemo(
+    () => getAllResistanceProfiles(resistanceStore),
+    [resistanceStore]
+  );
   const customExportProfiles = useMemo(
     () => exportProfiles.filter((p) => !p.builtIn),
     [exportProfiles]
@@ -225,6 +274,10 @@ export function RunDetailView({
 
   async function handleQuickExportProfile(profile: ExportProfile) {
     if (!onRunProjection) return;
+    if (profile.settings.dataset === "alleles" && !hasRichOutputs) {
+      onNotify(`"${profile.name}" requires canonical allele tables, which are not present on this run.`);
+      return;
+    }
     if (profile.settings.dataset === "resistance" && !hasAaCalls) {
       onNotify(`"${profile.name}" requires resistance marker calls, which are not covered by this panel.`);
       return;
@@ -232,12 +285,28 @@ export function RunDetailView({
     setExporting(true);
     setOpenPop(null);
     try {
-      const res = await onRunProjection(exportSettingsToProjectOptions(profile.settings));
+      const resolved = resolveLinkedExportSettings(profile.settings, allResistanceProfiles);
+      const settings = resolved.settings;
+      const baseOpts = exportSettingsToProjectOptions(settings);
+      const opts: ProjectRunOptions =
+        settings.dataset === "resistance"
+          ? {
+              ...baseOpts,
+              ...buildResistanceExportCohort({
+                samples: qc.samples,
+                sampleMeta: run.sampleMeta,
+                cohortScope: settings.cohortScope,
+                brushedSamples,
+                groupBy: effectiveGroupBy,
+              }),
+            }
+          : baseOpts;
+      const res = await onRunProjection(opts);
       const text =
-        profile.settings.dataset === "alleles" && profile.settings.granularity === "uncollapsed"
+        settings.dataset === "alleles" && settings.granularity === "uncollapsed"
           ? res.uncollapsedTsv
           : res.primaryTsv;
-      const fileName = buildExportProfileFilename(run.name, profile.name, profile.settings, true);
+      const fileName = buildExportProfileFilename(run.name, profile.name, settings, !profile.builtIn);
       const blob = new Blob([text], { type: "text/tab-separated-values;charset=utf-8" });
       triggerDownload(blob, fileName);
       usageAnalytics.recordExport(classifyExportProfile(profile.id, profile.builtIn), "download");
@@ -274,6 +343,49 @@ export function RunDetailView({
     () => buildSampleDisplayMap(qc.samples.map((s) => s.sample)),
     [qc.samples]
   );
+
+  // Lazy: projects through the warm query worker while the Resistance or Overview & QC tab is open,
+  // or a Sample / Locus inspector on a run with resistance calls needs its resistance card / codon links.
+  const runHasResistance = hasAaCalls && panelHasResistanceMarkers(run.panel);
+  const resistanceInspectorOpen =
+    runHasResistance &&
+    ((viewState.tab === "samples" && viewState.expandedSample !== null) || (viewState.tab === "loci" && viewState.expandedLocus !== null));
+  const resistanceBundle = useResistanceBundle(run, resistance.settings, {
+    enabled: viewState.tab === "resistance" || viewState.tab === "qc" || resistanceInspectorOpen,
+    samples: qc.samples,
+    sampleMeta: run.sampleMeta,
+  });
+  const scopedResistanceCalls = useMemo(() => {
+    const cats = new Set<string>(resistance.settings.categories);
+    return resistanceBundle.calls.filter((c) => cats.has(c.category));
+  }, [resistanceBundle.calls, resistance.settings.categories]);
+  const expandedSampleResistance = useMemo((): SampleResistanceSummary | "loading" | undefined => {
+    const sample = viewState.expandedSample;
+    if (!runHasResistance || !sample) return undefined;
+    if (!resistanceBundle.bundle) return resistanceBundle.status === "error" ? undefined : "loading";
+    return (
+      summarizeSampleResistance({ calls: scopedResistanceCalls, profiles: resistanceBundle.bundle.sample_profiles, sample }) ?? undefined
+    );
+  }, [runHasResistance, viewState.expandedSample, resistanceBundle.bundle, resistanceBundle.status, scopedResistanceCalls]);
+  const resistanceCodonIndex = useMemo(
+    () => (runHasResistance && resistanceBundle.bundle ? buildTargetCodonIndex(scopedResistanceCalls) : undefined),
+    [runHasResistance, resistanceBundle.bundle, scopedResistanceCalls]
+  );
+
+  // Critical resistance signals for Actionable Lab Findings (WHO-validated k13, control failures).
+  const resistanceFindings = useMemo(() => {
+    const b = resistanceBundle.bundle;
+    if (!b) return [];
+    const cohort = resolveCohort({ samples: qc.samples, scope: resistance.settings.cohortScope });
+    return resistanceLabFindings({
+      calls: b.calls,
+      cohort: cohort.samples,
+      controlValidations: b.control_validations,
+      negativeLeaks: b.negative_control_leaks,
+      categories: resistance.settings.categories,
+      convention: resistance.settings.mixedConvention,
+    });
+  }, [resistanceBundle.bundle, qc.samples, resistance.settings.cohortScope, resistance.settings.categories, resistance.settings.mixedConvention]);
 
   const rerunSummary = useMemo(() => {
     const rows: SampleQcRow[] = [];
@@ -420,6 +532,20 @@ export function RunDetailView({
         brushedSamples: [...ids],
         expandedSample: null,
       },
+      "push"
+    );
+  };
+
+  const openSampleInResistance = (sample: string) => {
+    patchView(
+      { ...tabSwitchPatch(viewStateRef.current, "resistance"), resView: "matrix", resSelection: formatResSelection({ kind: "sample", sample }) },
+      "push"
+    );
+  };
+
+  const openMarkerInResistance = (gene: string, aaPosition: number) => {
+    patchView(
+      { ...tabSwitchPatch(viewStateRef.current, "resistance"), resSelection: formatResSelection({ kind: "marker", gene, aaPosition, allele: null }) },
       "push"
     );
   };
@@ -703,7 +829,7 @@ export function RunDetailView({
     (qc.negTotal === 0 || qc.negClean === qc.negTotal) &&
     (qc.posTotal === 0 || qc.posOk === qc.posTotal);
   const controlsFail = qc.negTotal > 0 && qc.negClean < qc.negTotal;
-  const isTableTab = sub === "samples" || sub === "loci";
+  const isTableTab = sub === "samples" || sub === "loci" || sub === "resistance";
   const completedProgress = useMemo(() => buildCompletedProgressFromRun(run), [run]);
   const issueReasons = useMemo(
     () => reasons.filter((r) => r.severity === "fail" || r.severity === "warn"),
@@ -719,15 +845,162 @@ export function RunDetailView({
   const majorContamNegs = contamNegs.filter((s) => s.lociCalled >= 10 || s.mergedPairs >= 500).length;
   const traceContamNegs = contamNegs.length - majorContamNegs;
 
-  const switchTab = (nextTab: RunSubTab) => {
-    patchView(
-      {
-        tab: nextTab,
-        expandedSample: nextTab === "samples" ? viewState.expandedSample : null,
-        expandedLocus: nextTab === "loci" ? viewState.expandedLocus : null,
-      },
-      "push"
+  const resistanceClinicalCohort = useMemo(
+    () =>
+      resolveCohort({
+        samples: qc.samples,
+        scope: resistance.settings.cohortScope,
+        brushed: brushedSamples,
+      }),
+    [qc.samples, resistance.settings.cohortScope, brushedSamples]
+  );
+
+  // Validate `resGroupBy` once against stratifiable cohort fields so ResistanceTab, quick exports,
+  // Export Studio, and the nf-core/plasmodiumdrugres ZIP bundle always share one `effectiveGroupBy`.
+  const resistanceGroupFields = useMemo(
+    () =>
+      getStratifiableFields(
+        [...resistanceClinicalCohort.scoped].map((s) => run.sampleMeta[s] ?? { sample: s })
+      ),
+    [resistanceClinicalCohort.scoped, run.sampleMeta]
+  );
+  const effectiveGroupBy =
+    viewState.resGroupBy && resistanceGroupFields.some((f) => f.id === viewState.resGroupBy)
+      ? viewState.resGroupBy
+      : null;
+
+  // Resistance toolbar `Export ▾`: synced 1:1 quick exports + Linked Export Studio handoff.
+  const resistanceExportKinds: ResistanceExportKind[] =
+    onRunProjection && hasAaCalls
+      ? ["summary", "prevalence", "haplotypes", "matrix", "resmarker", "resmarker_mhap", "studio"]
+      : [];
+
+  const handleResistanceExport = (kind: ResistanceExportKind) => {
+    if (!onRunProjection || !hasAaCalls) return;
+    if (kind === "studio") {
+      setExportModalSeed({
+        source: "resistance-tab",
+        settings: resistance.settings,
+        profileId: resistance.profile.id,
+        profileName: resistance.profile.name,
+        modified: resistance.modified,
+        scope: resistance.scope,
+        fingerprint: resistance.fingerprint,
+        groupBy: effectiveGroupBy,
+      });
+      setExportModalOpen(true);
+      return;
+    }
+    const formatByKind: Record<Exclude<ResistanceExportKind, "studio">, ResistanceExportOutputFormat> = {
+      summary: "summary",
+      prevalence: "allele_prev",
+      haplotypes: "haplotype_prev",
+      matrix: "matrix",
+      resmarker: "resmarker",
+      resmarker_mhap: "resmarker_mhap",
+    };
+    const resistanceFormat = formatByKind[kind];
+    const exportSettings = normalizeExportSettings({
+      ...resistanceSettingsToExportSettings(resistance.settings),
+      resistanceFormat,
+      resistanceLink: { profileId: resistance.profile.id, profileName: resistance.profile.name },
+    });
+    const { universe, cohort } = buildResistanceExportCohort({
+      samples: qc.samples,
+      sampleMeta: run.sampleMeta,
+      cohortScope: resistance.settings.cohortScope,
+      brushedSamples,
+      groupBy: effectiveGroupBy,
+    });
+    const fileName = buildExportProfileFilename(
+      run.name,
+      resistance.profile.name,
+      exportSettings,
+      resistance.modified || !resistance.profile.builtIn,
+      resistance.modified ? resistance.fingerprint : null
     );
+    setExporting(true);
+    void onRunProjection({
+      ...exportSettingsToProjectOptions(exportSettings),
+      universe,
+      cohort,
+    })
+      .then((res) => {
+        const blob = new Blob([res.primaryTsv], { type: "text/tab-separated-values;charset=utf-8" });
+        triggerDownload(blob, fileName);
+        usageAnalytics.recordExport("resistance-output", "download");
+        const rows = Math.max(0, res.primaryTsv.split(/\r?\n/).filter(Boolean).length - 1);
+        onNotify(`Downloaded ${fileName} (${rows.toLocaleString()} rows)`);
+      })
+      .catch((err) => {
+        usageAnalytics.recordError("export-failed");
+        onNotify(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => setExporting(false));
+  };
+
+  const pdrDisabledReason = plasmodiumDrugResDisabledReason({
+    hasRichOutputs,
+    eligibleClinicalCount: resistanceClinicalCohort.samples.size,
+    hasProjection: Boolean(onRunProjection),
+  });
+
+  const handleExportPlasmodiumDrugRes = async (override?: PlasmodiumDrugResExportOverride) => {
+    if (!onRunProjection || !hasRichOutputs) {
+      onNotify(
+        plasmodiumDrugResDisabledReason({
+          hasRichOutputs,
+          eligibleClinicalCount: resistanceClinicalCohort.samples.size,
+          hasProjection: Boolean(onRunProjection),
+        }) ?? "Cannot export nf-core/plasmodiumdrugres bundle."
+      );
+      return;
+    }
+    const effectiveRes = resolvePlasmodiumDrugResOverride(resistance, override);
+    setExporting(true);
+    try {
+      const panel: MergedPanelPayload = resolvePanel
+        ? resolvePanel()
+        : run.panel.pools && run.panel.pools.length > 0
+          ? buildEmbeddedPanel(run.panel.pools, run.panel.id, run.panel.label)
+          : resolvePresetPanel(run.panel.id);
+      const bundle = await buildPlasmodiumDrugResBundle({
+        run,
+        panel,
+        resistance: effectiveRes,
+        qcSamples: qc.samples,
+        qcProfileName: activeQcProfile.name,
+        brushedSamples,
+        groupBy: effectiveGroupBy,
+        projectAlleles: (opts) => onRunProjection({ ...opts, channel: "plasmodiumdrugres" }),
+      });
+      triggerDownload(bundle.blob, bundle.filename);
+      usageAnalytics.recordExport("resistance-output", "download");
+      onNotify(
+        `Downloaded ${bundle.filename} (${bundle.counts.specimens} specimens, ${bundle.counts.loci} loci, ${bundle.counts.groups} groups)`
+      );
+    } catch (err) {
+      usageAnalytics.recordError("export-failed");
+      onNotify(`Bundle export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const resistanceExtraExportItems: ExtraResistanceExportItem[] = [
+    {
+      id: "plasmodiumdrugres",
+      label: "nf-core/plasmodiumdrugres Bundle (.zip)",
+      disabled: exporting || pdrDisabledReason !== null,
+      title:
+        pdrDisabledReason ??
+        `Download ready-to-run nf-core/plasmodiumdrugres ZIP bundle (${resistanceClinicalCohort.samples.size} clinical specimens)`,
+      onClick: () => void handleExportPlasmodiumDrugRes(),
+    },
+  ];
+
+  const switchTab = (nextTab: RunSubTab) => {
+    patchView(tabSwitchPatch(viewState, nextTab), "push");
   };
 
   return (
@@ -1060,17 +1333,20 @@ export function RunDetailView({
                   </button>
                 ))}
                 <div style={{ height: 1, background: "var(--bd)", margin: "4px 0" }} />
-                {onRunProjection && hasRichOutputs ? (
+                {canOpenExportStudio ? (
                   <>
                     {[
                       ...customExportProfiles,
                       ...exportProfiles.filter(
                         (p) =>
                           p.id === "builtin:mad4hatter-core" ||
-                          p.id === "builtin:mad4hatter-legacy-trf"
+                          p.id === "builtin:mad4hatter-legacy-trf" ||
+                          (hasAaCalls && p.id === "builtin:resistance-summary")
                       ),
                     ].map((p) => {
-                      const disabled = p.settings.dataset === "resistance" && !hasAaCalls;
+                      const disabled =
+                        (p.settings.dataset === "resistance" && !hasAaCalls) ||
+                        (p.settings.dataset === "alleles" && !hasRichOutputs);
                       return (
                         <button
                           key={p.id}
@@ -1100,6 +1376,7 @@ export function RunDetailView({
                       onFocus={() => setHoveredExport("__custom__")}
                       onClick={() => {
                         setOpenPop(null);
+                        setExportModalSeed(null);
                         setExportModalOpen(true);
                       }}
                     >
@@ -1154,7 +1431,7 @@ export function RunDetailView({
                       ? exportDestinations.find((d) => `__dest__:${d.id}` === hoveredExport)?.description
                       : hoveredExport.startsWith("__profile__:")
                         ? (() => {
-                            const p = customExportProfiles.find((x) => `__profile__:${x.id}` === hoveredExport);
+                            const p = exportProfiles.find((x) => `__profile__:${x.id}` === hoveredExport);
                             if (!p) return "";
                             return [p.description, summarizeExportSettings(p.settings)].filter(Boolean).join(" — ");
                           })()
@@ -1285,6 +1562,11 @@ export function RunDetailView({
           onClick={() => switchTab("resistance")}
         >
           Resistance
+          {brushedSamples.size > 0 && (
+            <span className="pill brand" style={{ marginLeft: 6, fontSize: 10.5, padding: "0 6px" }}>
+              {brushedSamples.size}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -1404,8 +1686,24 @@ export function RunDetailView({
             contamNegs.length > 0 ||
             (qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0) ||
             (depthSkew && depthSkew.ratio >= 25) ||
-            (qc.speciesHits && qc.speciesHits.length > 0)) && (
+            (qc.speciesHits && qc.speciesHits.length > 0) ||
+            resistanceFindings.length > 0) && (
             <div className="card action-findings-card">
+              {resistanceFindings.map((f) => (
+                <div key={f.id} className="action-finding-row">
+                  <div className="action-finding-text">
+                    <span className={`reason-dot ${f.tone === "bio" ? "bio" : "fail"}`} />
+                    <span>
+                      <strong>{f.id === "k13-validated" ? "Resistance:" : "Resistance controls:"}</strong> {f.message}
+                    </span>
+                  </div>
+                  <div className="action-finding-btns">
+                    <button type="button" className="btn ghost sm" onClick={() => patchView({ ...tabSwitchPatch(viewState, "resistance"), ...f.link }, "push")}>
+                      View in Resistance ›
+                    </button>
+                  </div>
+                </div>
+              ))}
               {qc.systemicPoolDropouts && qc.systemicPoolDropouts.length > 0 && (
                 <div className="action-finding-row">
                   <div className="action-finding-text">
@@ -1594,11 +1892,25 @@ export function RunDetailView({
         <ResistanceTab
           run={run}
           qc={qc}
+          qcProfileName={activeQcProfile.name}
           displayMap={sampleDisplayMap}
+          viewState={viewState}
+          onPatchView={patchView}
+          resistance={resistance}
+          resistanceStore={resistanceStore}
+          resistanceActions={resistanceActions}
+          bundle={resistanceBundle}
           busy={busy}
           reannotating={reannotating}
           onReannotate={() => onReannotate?.()}
           onInspectSample={jumpToSample}
+          onJumpToLocus={jumpToLocus}
+          onViewPools={() => jumpToLociFilter({})}
+          groupBy={effectiveGroupBy}
+          groupFields={resistanceGroupFields}
+          onExport={handleResistanceExport}
+          exportKinds={resistanceExportKinds}
+          extraExportItems={resistanceExtraExportItems}
         />
       )}
 
@@ -1626,6 +1938,8 @@ export function RunDetailView({
           filter={viewState.sampleFilter}
           onFilterChange={(f) => patchView({ sampleFilter: f, expandedSample: null }, "push")}
           brushedSamples={brushedSamples}
+          sampleResistance={expandedSampleResistance}
+          onOpenResistance={openSampleInResistance}
           onChangeBrush={(next) => patchView({ brushedSamples: [...next] }, "none")}
           onCommitBrush={(final) => patchView({ brushedSamples: [...final] }, "push")}
           plotConfig={viewState.samplePlot}
@@ -1653,6 +1967,8 @@ export function RunDetailView({
           statusFilter={viewState.locusStatus}
           onStatusFilterChange={(st) => patchView({ locusStatus: st }, "push")}
           brushedLoci={brushedLoci}
+          resistanceCodons={resistanceCodonIndex}
+          onOpenResistanceMarker={openMarkerInResistance}
           onChangeBrush={(next) => patchView({ brushedLoci: [...next] }, "none")}
           onCommitBrush={(final) => patchView({ brushedLoci: [...final] }, "push")}
           plotConfig={viewState.locusPlot}
@@ -1665,12 +1981,18 @@ export function RunDetailView({
         />
       )}
 
-      {exportModalOpen && onRunProjection && hasRichOutputs && (
+      {exportModalOpen && canOpenExportStudio && onRunProjection && (
         <ExportModal
           run={run}
+          hasRichOutputs={hasRichOutputs}
           hasAaCalls={hasAaCalls}
           profiles={exportProfiles}
           initialProfileId={activeExportProfileId}
+          seed={exportModalSeed}
+          resistanceProfiles={allResistanceProfiles}
+          qcSamples={qc.samples}
+          brushedSamples={brushedSamples}
+          groupBy={effectiveGroupBy}
           onSelectProfile={onSelectExportProfile ?? (() => {})}
           onSaveNewProfile={
             onSaveNewExportProfile ??
@@ -1683,8 +2005,19 @@ export function RunDetailView({
           }
           onUpdateProfile={onUpdateExportProfile ?? (() => {})}
           onDeleteProfile={onDeleteExportProfile ?? (() => {})}
+          onSaveResistanceProfile={(name, settings) =>
+            resistanceActions.saveAsNew(
+              resistance.scope === "run" ? { scope: "run", runId: run.id } : { scope: "default" },
+              name,
+              settings
+            )
+          }
+          onExportPlasmodiumDrugRes={handleExportPlasmodiumDrugRes}
           onRunProjection={onRunProjection}
-          onClose={() => setExportModalOpen(false)}
+          onClose={() => {
+            setExportModalOpen(false);
+            setExportModalSeed(null);
+          }}
           onNotify={onNotify}
         />
       )}

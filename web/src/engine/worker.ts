@@ -19,6 +19,8 @@ import init, {
   demux_and_merge_stream,
   probe_fastq_meta,
   project_alleles_tsv,
+  project_resistance_bundle_wasm,
+  project_resistance_export_wasm,
   project_resistance_tsv,
   samples_header,
   WasmBundleBuilder,
@@ -27,9 +29,12 @@ import init, {
   WasmContamBuilder,
 } from "@twain-wasm";
 import { abortError, isAbortError } from "../lib/abort";
+import { RunOutputCache } from "./queryCache";
+import { handleQueryMessage, isQueryPayload, type QueryEngine, type QueryWorkerPayload } from "./queryHandlers";
 import {
   readEvidenceBlob,
   readPriorSnapshotText,
+  readRunOutputText,
   tempFastqWriter,
   writeEvidenceBlob,
   writeRunOutputText,
@@ -50,6 +55,14 @@ let wasmReady: Promise<WebAssembly.Memory | null> | null = null;
 let wasmMem: WebAssembly.Memory | null = null;
 let cachedCaller: WasmCaller | null = null;
 let cachedCallerKey: string | null = null;
+
+/** Warm query worker state: decoded run outputs (one run, LRU-capped) and the projection engine. */
+const queryCache = new RunOutputCache(readRunOutputText);
+const queryEngine: QueryEngine = {
+  project_resistance_bundle_wasm,
+  project_resistance_export_wasm,
+  project_alleles_tsv,
+};
 
 async function ensureInit(): Promise<void> {
   if (!wasmReady) {
@@ -156,6 +169,7 @@ function pipelineDeps(signal: AbortSignal, onBytes?: (delta: number) => void) {
 }
 
 export type PwaWorkerPayload =
+  | QueryWorkerPayload
   | {
       type: "probe_fastq";
       sample: string;
@@ -282,6 +296,12 @@ self.onmessage = async (ev: MessageEvent<PwaWorkerRequest | WorkerControlMessage
   try {
     await ensureInit();
     const t0 = performance.now();
+
+    if (isQueryPayload(msg)) {
+      const fields = await handleQueryMessage(msg, queryCache, queryEngine);
+      self.postMessage({ id, ok: true, ...fields, wasmMemoryBytes: wasmBytes(), ms: performance.now() - t0 });
+      return;
+    }
 
     if (msg.type === "probe_fastq") {
       const probeBlob = isFetchPlan(msg.r1)

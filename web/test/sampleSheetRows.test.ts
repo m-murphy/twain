@@ -164,3 +164,105 @@ describe("sample-sheet rows core: long format", () => {
     expect(normalizeWell("A25")).toBeUndefined();
   });
 });
+
+describe("sample-sheet rows core: study metadata attributes", () => {
+  const parse = (lines: string[]) => parseSampleSheetRows(splitSampleSheetText(lines.join("\n")));
+
+  it("keeps extra study columns as attributes with original header case", () => {
+    expect(
+      parse([
+        "sample\twell\tSite\tdistrict\tarm\tday",
+        "S01\tA1\tKisumu\tNyando\tAL\t0",
+        "S02\tA2\tBusia\t\tDP\t28",
+      ])
+    ).toEqual([
+      { sample: "S01", well: "A1", attributes: { Site: "Kisumu", district: "Nyando", arm: "AL", day: "0" } },
+      { sample: "S02", well: "A2", attributes: { Site: "Busia", arm: "DP", day: "28" } },
+    ]);
+  });
+
+  it("omits attributes on rows whose extra cells are all empty", () => {
+    expect(parse(["sample\tsite", "S01\t", "S02\tKisumu"])).toEqual([
+      { sample: "S01" },
+      { sample: "S02", attributes: { site: "Kisumu" } },
+    ]);
+  });
+
+  it("rejects empty, duplicate, prototype and secret-like headers", () => {
+    const [row] = parse([
+      "sample\t\tsite\tSITE\t__proto__\tconstructor\tprototype\tapi_key\tAuthToken\tpassword\tarm",
+      "S01\tx\tKisumu\tother\tp\tc\tpt\tk\tt\tpw\tAL",
+    ]);
+    expect(row).toEqual({ sample: "S01", attributes: { site: "Kisumu", arm: "AL" } });
+    expect(Object.getPrototypeOf(row!.attributes)).toBe(Object.prototype);
+  });
+
+  it("caps attributes at 32 columns and values at 128 characters, collapsing whitespace", () => {
+    const headers = Array.from({ length: 40 }, (_, i) => `col${i + 1}`);
+    const values = headers.map((h) => `${h}v`);
+    values[0] = "a".repeat(200);
+    const [row] = parse(["sample\t" + headers.join("\t"), "S01\t" + values.join("\t")]);
+    const keys = Object.keys(row!.attributes!);
+    expect(keys).toHaveLength(32);
+    expect(keys[31]).toBe("col32");
+    expect(row!.attributes!.col1).toBe("a".repeat(128));
+
+    const csv = parseSampleSheetRows(splitSampleSheetText('sample,site\nS01,"Kisumu   North\u0007"'));
+    expect(csv[0]!.attributes).toEqual({ site: "Kisumu North" });
+  });
+
+  it("never turns built-in alias columns into attributes", () => {
+    expect(parse(["sample\trole\tstrain\tsite", "C1\tpos\tDd2\tKisumu"])).toEqual([
+      { sample: "C1", role: "pos", strain: "Dd2", attributes: { site: "Kisumu" } },
+    ]);
+  });
+});
+
+describe("sample-sheet rows core: control strains", () => {
+  const parse = (lines: string[]) => parseSampleSheetRows(splitSampleSheetText(lines.join("\n")));
+
+  it("recognises extended strains in role columns with canonical names", () => {
+    const rows = parse([
+      "sample\trole",
+      "C1\t7G8",
+      "C2\tV1-S",
+      "C3\tgb4",
+      "C4\tFCR3",
+      "C5\tW2mef",
+      "C6\tK1",
+      "C7\tk1",
+    ]);
+    expect(rows.map((r) => [r.role, r.strain])).toEqual([
+      ["pos", "7G8"],
+      ["pos", "V1/S"],
+      ["pos", "GB4"],
+      ["pos", "FCR3"],
+      ["pos", "W2mef"],
+      ["pos", "K1"],
+      ["pos", "K1"],
+    ]);
+  });
+
+  it("reads K1 from a dedicated strain column next to a role column", () => {
+    expect(parse(["sample\trole\tstrain", "C1\tpos\tK1"])).toEqual([{ sample: "C1", role: "pos", strain: "K1" }]);
+  });
+
+  it("does not read K1 sample names or 384-well K1 positions as controls", () => {
+    const rows = parse(["sample\twell\tsite", "K1_001\tK1\tK1", "K1\tA1\tK1"]);
+    expect(rows).toEqual([
+      { sample: "K1_001", well: "K1", attributes: { site: "K1" } },
+      { sample: "K1", well: "A1", attributes: { site: "K1" } },
+    ]);
+  });
+
+  it("does not read K1-prefixed grid sample names as controls", () => {
+    const header = ["", ...Array.from({ length: 24 }, (_, i) => String(i + 1))];
+    const body = "ABCDEFGHIJKLMNOP".split("").map((r) => [r, ...Array.from({ length: 24 }, () => "")]);
+    body[10]![1] = "K1_001";
+    body[0]![1] = "7G8";
+    expect(parseSampleSheetRows([header, ...body])).toEqual([
+      { sample: "7G8", plate: "Plate 1", well: "A1", role: "pos", strain: "7G8" },
+      { sample: "K1_001", plate: "Plate 1", well: "K1" },
+    ]);
+  });
+});
