@@ -10,6 +10,15 @@ export function formatBytes(bytes: number): string {
   return `${val >= 100 || i === 0 ? Math.round(val) : val.toFixed(1)} ${units[i]}`;
 }
 
+/** A transfer rate in bytes per second, auto-scaled to KB/s or MB/s (1024-based, like `formatBytes`). */
+export function formatRate(bytesPerSec: number): string {
+  const bps = Number.isFinite(bytesPerSec) ? Math.max(0, bytesPerSec) : 0;
+  const mb = bps / (1024 * 1024);
+  if (mb >= 1) return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB/s`;
+  const kb = bps / 1024;
+  return `${kb === 0 ? "0" : kb >= 10 ? Math.round(kb) : kb.toFixed(1)} KB/s`;
+}
+
 export function formatDuration(ms: number): string {
   const s = ms / 1000;
   if (s < 60) return `${s.toFixed(1)}s`;

@@ -361,3 +361,89 @@ describe("evaluateLiveAlerts & classifyLiveSample", () => {
     expect(alerts.some((a) => a.id === "wrong-panel")).toBe(false);
   });
 });
+
+describe("LiveTelemetryCollector download throughput", () => {
+  const MiB = 1024 * 1024;
+  const t0 = 2_000_000;
+  const collector = (samples = ["A", "B"]) =>
+    new LiveTelemetryCollector({
+      samples: samples.map((sample) => ({ sample, totalBytes: 100 * MiB })),
+      sampleMeta: {},
+      negativePatterns: [],
+      targetCount: 10,
+      locusToPool: LOCUS_TO_POOL,
+      workerCount: 2,
+      startedAt: t0,
+    });
+  /** One worker progress message: `downloadBytes` so far for the attempt, at `atMs`. */
+  const download = (c: LiveTelemetryCollector, sample: string, wi: number, downloadBytes: number, atMs: number, downloading = true) =>
+    c.progressDemux(sample, wi, downloadBytes / 2, undefined, { downloadBytes, downloading, atMs });
+  const sampleOf = (c: LiveTelemetryCollector, sample: string, nowMs: number) =>
+    c.snapshot(nowMs).samples.find((s) => s.sample === sample)!;
+
+  it("derives a sample's rate and the run's aggregate from its downloadBytes over the window", () => {
+    const c = collector();
+    c.startDemux("A", 0, { transport: "aws-odp-sra", atMs: t0 });
+    c.startDemux("B", 1, { transport: "ena-fastq", fallbackReason: "not-in-odp", atMs: t0 });
+    for (let s = 1; s <= 4; s++) {
+      download(c, "A", 0, s * 10 * MiB, t0 + s * 1000);
+      download(c, "B", 1, s * 0.5 * MiB, t0 + s * 1000);
+    }
+    const snap = c.snapshot(t0 + 4000);
+    const [a, b] = snap.samples;
+    expect(a).toMatchObject({ transport: "aws-odp-sra", downloadBytes: 40 * MiB });
+    expect(a!.downloadRate).toBeCloseTo(10 * MiB, -3);
+    expect(b).toMatchObject({ transport: "ena-fastq", fallbackReason: "not-in-odp" });
+    expect(b!.downloadRate).toBeCloseTo(0.5 * MiB, -3);
+    expect(snap.downloadRate).toBeCloseTo(10.5 * MiB, -3);
+  });
+
+  it("drops back with a failed attempt instead of counting negative bytes, then measures the new attempt", () => {
+    const c = collector(["A"]);
+    c.startDemux("A", 0, { transport: "aws-odp-sra", atMs: t0 });
+    download(c, "A", 0, 5 * MiB, t0 + 1000);
+    download(c, "A", 0, 10 * MiB, t0 + 2000);
+    // The attempt failed and its bytes were taken back; the retry starts from zero.
+    download(c, "A", 0, 0, t0 + 2500);
+    let a = sampleOf(c, "A", t0 + 2500);
+    expect(a.downloadBytes).toBe(0);
+    expect(a.downloadRate).toBe(0);
+    download(c, "A", 0, 2 * MiB, t0 + 3500);
+    a = sampleOf(c, "A", t0 + 3500);
+    expect(a.downloadRate).toBeCloseTo(2 * MiB, -3);
+  });
+
+  it("decays to zero when no bytes arrive (a stall), and shows no sample rate once the download is done", () => {
+    const c = collector(["A", "B"]);
+    c.startDemux("A", 0, { transport: "ena-fastq", atMs: t0 });
+    c.startDemux("B", 1, { transport: "ena-fastq", atMs: t0 });
+    download(c, "A", 0, 3 * MiB, t0 + 1000);
+    download(c, "A", 0, 6 * MiB, t0 + 2000);
+    const fresh = c.snapshot(t0 + 2000);
+    expect(fresh.samples[0]!.downloadRate).toBeCloseTo(3 * MiB, -3);
+    // A stalls: the rate falls as the window slides past its last bytes, and reaches zero.
+    const stalling = sampleOf(c, "A", t0 + 3500).downloadRate!;
+    expect(stalling).toBeGreaterThan(0);
+    expect(stalling).toBeLessThan(3 * MiB);
+    const stalled = c.snapshot(t0 + 10_000);
+    expect(stalled.samples[0]!.downloadRate).toBe(0);
+    expect(stalled.downloadRate).toBe(0);
+
+    // B finishes downloading and starts reading back: no per-sample rate, but its bytes still count in the aggregate.
+    download(c, "B", 1, 4 * MiB, t0 + 11_000);
+    download(c, "B", 1, 8 * MiB, t0 + 12_000, false);
+    const after = c.snapshot(t0 + 12_000);
+    expect(after.samples[1]!.downloadRate).toBeUndefined();
+    expect(after.downloadRate).toBeGreaterThan(0);
+  });
+
+  it("a finished or failed sample keeps its transport but stops reporting a rate", () => {
+    const c = collector(["A"]);
+    c.startDemux("A", 0, { transport: "aws-odp-sra", atMs: t0 });
+    download(c, "A", 0, 5 * MiB, t0 + 1000);
+    c.failDemux("A", 0);
+    const a = sampleOf(c, "A", t0 + 1000);
+    expect(a.downloadRate).toBeUndefined();
+    expect(a.downloadBytes).toBe(0);
+  });
+});

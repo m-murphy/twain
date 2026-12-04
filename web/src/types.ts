@@ -1,4 +1,5 @@
 import { detectWorkerHardware } from "./lib/workers";
+import type { OdpFailureReason, SampleTransport } from "./lib/sraTransport";
 
 export type ChemistryMode = "auto" | "2colour" | "4colour";
 
@@ -481,6 +482,14 @@ export interface LiveSampleTelemetry {
   medianDepth?: number;
   genomes?: number;
   damage?: number;
+  /** ENA pairs: how this sample's reads are arriving (or arrived). */
+  transport?: SampleTransport;
+  /** Set once the sample fell back to ENA FASTQ: why its AWS Open Data attempt failed. */
+  fallbackReason?: OdpFailureReason;
+  /** Raw bytes received so far by the current download attempt (drops back after a failed one). */
+  downloadBytes?: number;
+  /** Bytes per second over the last few seconds, only while the sample is downloading. */
+  downloadRate?: number;
 }
 
 export interface LiveWorkerSlot {
@@ -521,6 +530,8 @@ export interface LiveRunTelemetry {
   detectedPlatform: string | null;
   lastCompletedSample: string | null;
   isRecall: boolean;
+  /** Bytes per second downloaded across the run over the last few seconds. */
+  downloadRate?: number;
 }
 
 export interface ActiveRunProgress {

@@ -1,4 +1,6 @@
+import { SlidingRate } from "./downloadRate";
 import { detectRoleFromName } from "./fastqMatch";
+import type { OdpFailureReason, SampleTransport } from "./sraTransport";
 import { median, naturalCompare } from "./qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "./qcThresholds";
 import type {
@@ -78,6 +80,24 @@ export function parseSampleCallsStats(
   return { medianDepth: medDepth, poolCovered, poolMedianDepth };
 }
 
+/** How a sample's current attempt is downloading (`startDemux`). */
+export interface DemuxAttemptInfo {
+  transport?: SampleTransport | null;
+  /** The sample already fell back to ENA FASTQ: why. */
+  fallbackReason?: OdpFailureReason;
+  /** When the attempt started (the download rate's zero point). */
+  atMs?: number;
+}
+
+/** A worker progress message's download fields (`progressDemux`). */
+export interface DemuxDownloadProgress {
+  /** Raw bytes received so far by the current attempt. */
+  downloadBytes: number;
+  /** Still downloading (false once the worker reads the file back to demux it). */
+  downloading: boolean;
+  atMs: number;
+}
+
 export interface LiveTelemetryCollectorArgs {
   samples: Array<{ sample: string; totalBytes: number; chemistrySource?: string }>;
   sampleMeta: Record<string, SampleMeta>;
@@ -129,6 +149,11 @@ export class LiveTelemetryCollector {
   private detectedPlatform: string | null = null;
   private lastCompletedSample: string | null = null;
   private lastTraceMs = -Infinity;
+  /** Per in-flight sample: its current attempt's download rate and whether it is still downloading. */
+  private readonly downloads = new Map<string, { rate: SlidingRate; bytes: number; downloading: boolean }>();
+  /** Every byte any attempt received (bytes taken back from failed attempts aren't subtracted). */
+  private readonly runDownload = new SlidingRate();
+  private runDownloadBytes = 0;
 
   constructor(args: LiveTelemetryCollectorArgs) {
     this.targetCount = Math.max(1, args.targetCount);
@@ -216,13 +241,21 @@ export class LiveTelemetryCollector {
     }
   }
 
-  startDemux(sample: string, workerIdx: number): void {
+  startDemux(sample: string, workerIdx: number, attempt: DemuxAttemptInfo = {}): void {
     const entry = this.sampleMap.get(sample);
     if (entry) {
       entry.stage = "demuxing";
       entry.workerIdx = workerIdx;
       entry.bytesRead = 0;
+      entry.downloadBytes = 0;
+      if (attempt.transport) entry.transport = attempt.transport;
+      else delete entry.transport;
+      if (attempt.fallbackReason) entry.fallbackReason = attempt.fallbackReason;
+      else delete entry.fallbackReason;
     }
+    const rate = new SlidingRate();
+    if (attempt.atMs !== undefined) rate.record(0, attempt.atMs);
+    this.downloads.set(sample, { rate, bytes: 0, downloading: true });
     const slot = this.workers[workerIdx % this.workers.length];
     if (slot) {
       slot.sample = sample;
@@ -232,12 +265,19 @@ export class LiveTelemetryCollector {
     }
   }
 
-  progressDemux(sample: string, workerIdx: number, bytesRead: number, wasmBytes?: number): void {
+  progressDemux(
+    sample: string,
+    workerIdx: number,
+    bytesRead: number,
+    wasmBytes?: number,
+    download?: DemuxDownloadProgress
+  ): void {
     const entry = this.sampleMap.get(sample);
     const clamped = entry && entry.totalBytes > 0 ? Math.min(entry.totalBytes, bytesRead) : bytesRead;
     if (entry) {
       entry.bytesRead = clamped;
     }
+    if (download) this.recordDownload(sample, download);
     const slot = this.workers[workerIdx % this.workers.length];
     if (slot) {
       slot.sample = sample;
@@ -251,7 +291,31 @@ export class LiveTelemetryCollector {
     }
   }
 
+  private recordDownload(sample: string, d: DemuxDownloadProgress): void {
+    let state = this.downloads.get(sample);
+    if (!state) {
+      state = { rate: new SlidingRate(), bytes: 0, downloading: true };
+      this.downloads.set(sample, state);
+    }
+    const bytes = Math.max(0, d.downloadBytes);
+    if (bytes > state.bytes) {
+      this.runDownloadBytes += bytes - state.bytes;
+      this.runDownload.record(this.runDownloadBytes, d.atMs);
+    }
+    state.bytes = bytes;
+    state.downloading = d.downloading;
+    state.rate.record(bytes, d.atMs);
+    const entry = this.sampleMap.get(sample);
+    if (entry) entry.downloadBytes = bytes;
+  }
+
+  /** The sample's attempt is over: no rate from here on (its bytes stay in the run's aggregate). */
+  private endDownload(sample: string): void {
+    this.downloads.delete(sample);
+  }
+
   finishDemux(sample: string, workerIdx: number, summary: DemuxSummary, wasmBytes = 0): void {
+    this.endDownload(sample);
     this.applyDemuxSummary(summary);
     this.lastCompletedSample = sample;
     const slot = this.workers[workerIdx % this.workers.length];
@@ -266,10 +330,12 @@ export class LiveTelemetryCollector {
 
   /** A sample that failed to download/demux: back to `queued` (it won't be called) and free the slot. */
   failDemux(sample: string, workerIdx: number): void {
+    this.endDownload(sample);
     const entry = this.sampleMap.get(sample);
     if (entry) {
       entry.stage = "queued";
       entry.bytesRead = 0;
+      entry.downloadBytes = 0;
     }
     const slot = this.workers[workerIdx % this.workers.length];
     if (slot && slot.sample === sample) {
@@ -422,7 +488,12 @@ export class LiveTelemetryCollector {
     return {
       targetCount: this.targetCount,
       poolNames: this.poolNames,
-      samples: this.sampleOrder.map((s) => ({ ...s })),
+      samples: this.sampleOrder.map((s) => {
+        const out: LiveSampleTelemetry = { ...s };
+        const d = this.downloads.get(s.sample);
+        if (d?.downloading && s.stage === "demuxing") out.downloadRate = d.rate.rate(nowMs);
+        return out;
+      }),
       workers: this.workers.map((w) => ({ ...w })),
       funnel: { ...this.funnel },
       trace: this.trace.slice(),
@@ -433,6 +504,7 @@ export class LiveTelemetryCollector {
       detectedPlatform: this.detectedPlatform,
       lastCompletedSample: this.lastCompletedSample,
       isRecall: this.isRecall,
+      downloadRate: this.runDownload.rate(nowMs),
     };
   }
 }
