@@ -3907,7 +3907,103 @@ tr:focus-within .row-copy-btn,
   .export-collapse-grid,
   .export-num-grid,
   .export-flag-grid,
-  .export-selected-cols {
+  .export-selected-cols,
+  .usage-columns {
     grid-template-columns: 1fr;
   }
+}
+
+/* Usage analytics notice bar & privacy modal */
+.usage-notice-bar {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 45;
+  max-width: min(640px, calc(100vw - 32px));
+  background: var(--bg-card);
+  border: 1px solid var(--bd-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lg);
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+.usage-notice-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 280px;
+  line-height: 1.4;
+}
+.usage-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.usage-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--bd);
+  border-radius: var(--r-md);
+  background: var(--bg-sub);
+}
+.usage-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.usage-info-box {
+  border: 1px solid var(--bd);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.usage-info-box ul {
+  margin: 6px 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.usage-info-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--fg);
+}
+.usage-json-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--bd);
+  border-radius: var(--r-sm);
+  background: var(--bg-sub);
+  font-family: var(--f-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 220px;
+  overflow: auto;
+  color: var(--fg);
+}
+.usage-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.usage-log-item {
+  border: 1px solid var(--bd);
+  border-radius: var(--r-sm);
+  padding: 8px;
+  background: var(--bg);
 }

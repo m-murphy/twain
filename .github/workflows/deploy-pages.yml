@@ -65,8 +65,29 @@ jobs:
       - name: Run web tests
         run: pnpm --dir web test
 
+      - name: Deploy usage telemetry worker
+        working-directory: web/usage-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "No CLOUDFLARE_API_TOKEN secret, skipping usage worker deploy."
+            exit 0
+          fi
+          if grep -q "REPLACE_WITH_D1_DATABASE_ID" wrangler.jsonc; then
+            echo "wrangler.jsonc still has placeholder database_id, skipping usage worker deploy."
+            exit 0
+          fi
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm exec wrangler d1 migrations apply twain-usage --remote
+          pnpm exec wrangler deploy
+
       - name: Build twain PWA
         run: pnpm --dir web build
+        env:
+          VITE_ANALYTICS_URL: ${{ vars.VITE_ANALYTICS_URL }}
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

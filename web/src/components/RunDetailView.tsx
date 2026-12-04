@@ -13,6 +13,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  classifyExportDestination,
+  classifyExportProfile,
+  usageAnalytics,
+} from "../analytics";
+import {
   buildCompletedProgressFromRun,
   canRunBeUsedAsPrior,
   type ProjectRunOptions,
@@ -235,12 +240,14 @@ export function RunDetailView({
       const fileName = buildExportProfileFilename(run.name, profile.name, profile.settings, true);
       const blob = new Blob([text], { type: "text/tab-separated-values;charset=utf-8" });
       triggerDownload(blob, fileName);
+      usageAnalytics.recordExport(classifyExportProfile(profile.id, profile.builtIn), "download");
       onNotify(
         res.report
           ? `Downloaded ${fileName} (${res.report.output_rows.toLocaleString()} rows)`
           : `Downloaded ${fileName}`
       );
     } catch (err) {
+      usageAnalytics.recordError("export-failed");
       onNotify(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExporting(false);
@@ -490,6 +497,7 @@ export function RunDetailView({
       new Blob([tsv], { type: "text/tab-separated-values" }),
       `${run.name}_samples_${label}.tsv`
     );
+    usageAnalytics.recordExport("samples-tsv", "download");
     onNotify(`Exported ${rows.length} samples to TSV`);
   };
 
@@ -520,6 +528,7 @@ export function RunDetailView({
       new Blob([tsv], { type: "text/tab-separated-values" }),
       `${run.name}_rerun_list.tsv`
     );
+    usageAnalytics.recordExport("rerun-list", "download");
     onNotify(`Exported ${rows.length} re-run candidate${rows.length === 1 ? "" : "s"} to TSV`);
   };
 
@@ -542,10 +551,12 @@ export function RunDetailView({
         new Blob([res.tsv], { type: "text/tab-separated-values" }),
         `${run.name}_clean_calls.tsv`
       );
+      usageAnalytics.recordExport("clean-calls", "download");
       onNotify(
         `Exported ${res.callCount.toLocaleString()} clean calls across ${res.sampleCount} passing samples`
       );
     } catch (err) {
+      usageAnalytics.recordError("export-failed");
       onNotify(err instanceof Error ? err.message : "Clean calls export failed");
     } finally {
       setExporting(false);
@@ -575,6 +586,7 @@ export function RunDetailView({
       new Blob([tsv], { type: "text/tab-separated-values" }),
       `${run.name}_loci_${label}.tsv`
     );
+    usageAnalytics.recordExport("loci-tsv", "download");
     onNotify(`Exported ${rows.length} loci to TSV`);
   };
 
@@ -590,8 +602,10 @@ export function RunDetailView({
         }),
         `${run.name}_${fileName}`
       );
+      usageAnalytics.recordExport("single-file", "download");
       onNotify(`Exported ${fileName}`);
     } catch (err) {
+      usageAnalytics.recordError("export-failed");
       onNotify(err instanceof Error ? err.message : "Export failed");
     } finally {
       setExporting(false);
@@ -608,7 +622,13 @@ export function RunDetailView({
         notify: onNotify,
         download: triggerDownload,
       });
-      if (receipt) onRecordExport(run.id, receipt);
+      if (receipt) {
+        usageAnalytics.recordExport(
+          receipt.provider === "zip" ? "zip" : "remote",
+          classifyExportDestination(receipt.provider),
+        );
+        onRecordExport(run.id, receipt);
+      }
     } finally {
       setExporting(false);
     }

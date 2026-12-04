@@ -4,6 +4,7 @@ import { REMOTE_ORIGINS } from "../src/lib/csp/registry";
 import {
   buildPolicy,
   injectMetaCsp,
+  parseAnalyticsOrigin,
   parseExtraConnectOrigins,
   renderHeadersFile,
   renderPolicy,
@@ -125,6 +126,24 @@ describe("VITE_EXTRA_CONNECT_ORIGINS", () => {
   ])("rejects %s with a clear message", (value, reason) => {
     expect(() => parseExtraConnectOrigins(value)).toThrow(/VITE_EXTRA_CONNECT_ORIGINS/);
     expect(() => parseExtraConnectOrigins(value)).toThrow(reason);
+  });
+});
+
+describe("VITE_ANALYTICS_URL", () => {
+  it("extracts origin from HTTPS and localhost URLs and allows unset", () => {
+    expect(parseAnalyticsOrigin(undefined)).toBeNull();
+    expect(parseAnalyticsOrigin("  ")).toBeNull();
+    expect(parseAnalyticsOrigin("https://twain-usage.example.workers.dev/collect")).toBe(
+      "https://twain-usage.example.workers.dev",
+    );
+    expect(parseAnalyticsOrigin("http://localhost:8787")).toBe("http://localhost:8787");
+    expect(parseAnalyticsOrigin("http://127.0.0.1:8787/ingest")).toBe("http://127.0.0.1:8787");
+  });
+
+  it("rejects non-HTTPS non-localhost or credentialed URLs", () => {
+    expect(() => parseAnalyticsOrigin("http://twain-usage.example.com")).toThrow(/VITE_ANALYTICS_URL/);
+    expect(() => parseAnalyticsOrigin("https://user:pass@twain-usage.example.com")).toThrow(/credentials/);
+    expect(() => parseAnalyticsOrigin("not-a-url")).toThrow(/valid URL/);
   });
 });
 

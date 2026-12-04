@@ -37,6 +37,30 @@ export function parseExtraConnectOrigins(raw: string | undefined): string[] {
   return values.map((value) => value.toLowerCase());
 }
 
+/**
+ * Validates `VITE_ANALYTICS_URL` and returns its origin for `connect-src`,
+ * or `null` when unset. Throws if non-empty and not an HTTPS URL (plain HTTP
+ * is allowed only for `localhost` / `127.0.0.1` to test a local receiver).
+ */
+export function parseAnalyticsOrigin(raw: string | undefined): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`VITE_ANALYTICS_URL "${trimmed}" is not a valid URL`);
+  }
+  const local = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
+    throw new Error(`VITE_ANALYTICS_URL "${trimmed}" must use HTTPS (plain HTTP is allowed only for localhost)`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`VITE_ANALYTICS_URL "${trimmed}" must not include credentials`);
+  }
+  return parsed.origin.toLowerCase();
+}
+
 /** Builds the full policy from the base directives, the registry and the extras. */
 export function buildPolicy(
   extraConnectOrigins: readonly string[] = [],

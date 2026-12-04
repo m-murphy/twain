@@ -44,6 +44,7 @@ import {
   type ExportProfile,
   type ExportProfileSettings,
 } from "../lib/exportProfiles";
+import { classifyStudioExport, usageAnalytics } from "../analytics";
 import { triggerDownload } from "../lib/format";
 import type { RunRecord } from "../types";
 
@@ -575,9 +576,14 @@ export function ExportModal({
       const rowCount = parsePreviewTsv(text, 0).totalRows;
       const blob = new Blob([text], { type: "text/tab-separated-values;charset=utf-8" });
       triggerDownload(blob, outputFilename);
+      usageAnalytics.recordExport(
+        classifyStudioExport(draftSettings.dataset, draftSettings.collapse),
+        "download",
+      );
       onNotify(`Downloaded ${outputFilename} (${rowCount.toLocaleString()} rows)`);
       onClose();
     } catch (err) {
+      usageAnalytics.recordError("export-failed");
       const msg = err instanceof Error ? err.message : String(err);
       setPreviewError(msg);
       onNotify(`Export failed: ${msg}`);

@@ -3,6 +3,7 @@ import {
   buildPolicy,
   connectSources,
   injectMetaCsp,
+  parseAnalyticsOrigin,
   parseExtraConnectOrigins,
   renderHeadersFile,
   renderPolicy,
@@ -17,10 +18,14 @@ const RESOLVED_ID = `\0${VIRTUAL_ID}`;
  * `<head>`. The dev server gets no meta CSP (HMR needs inline scripts and
  * `ws:`). In every mode it serves `virtual:twain-csp` with the deployed
  * `connect-src` for `isOriginAllowed`. Invalid `VITE_EXTRA_CONNECT_ORIGINS`
- * values throw here, which fails the build.
+ * or `VITE_ANALYTICS_URL` values throw here, which fails the build.
  */
-export function twainCspPlugin(options: { extraConnectOrigins?: string } = {}): Plugin {
-  const policy = buildPolicy(parseExtraConnectOrigins(options.extraConnectOrigins));
+export function twainCspPlugin(
+  options: { extraConnectOrigins?: string; analyticsUrl?: string } = {},
+): Plugin {
+  const extras = parseExtraConnectOrigins(options.extraConnectOrigins);
+  const analyticsOrigin = parseAnalyticsOrigin(options.analyticsUrl);
+  const policy = buildPolicy(analyticsOrigin ? [...extras, analyticsOrigin] : extras);
   return {
     name: "twain-csp",
     resolveId(id) {

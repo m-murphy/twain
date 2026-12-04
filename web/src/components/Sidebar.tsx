@@ -5,6 +5,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  ShieldCheck,
   Sun,
   X,
 } from "lucide-react";
@@ -32,6 +33,7 @@ interface SidebarProps {
   onRemoveQueued: (queueId: string) => void;
   onToggleTheme: () => void;
   onToggleCollapse: () => void;
+  onOpenPrivacy: () => void;
 }
 
 export function Sidebar({
@@ -48,6 +50,7 @@ export function Sidebar({
   onRemoveQueued,
   onToggleTheme,
   onToggleCollapse,
+  onOpenPrivacy,
 }: SidebarProps) {
   return (
     <aside className={`sidebar ${open ? "open" : ""} ${collapsed ? "collapsed" : ""}`}>
@@ -206,15 +209,27 @@ export function Sidebar({
               {updateAvailable && <span className="sidebar-update-pill" style={{ marginLeft: 4 }}>Update</span>}
             </button>
           )}
-          <button
-            className="btn ghost sm"
-            style={{ padding: "3px 6px", flexShrink: 0 }}
-            onClick={onToggleTheme}
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-          >
-            {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              style={{ padding: "3px 6px" }}
+              onClick={onOpenPrivacy}
+              title="Privacy & anonymous usage counts"
+              aria-label="Privacy and anonymous usage counts"
+            >
+              <ShieldCheck size={13} />
+            </button>
+            <button
+              className="btn ghost sm"
+              style={{ padding: "3px 6px", flexShrink: 0 }}
+              onClick={onToggleTheme}
+              title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+            >
+              {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+            </button>
+          </div>
         </div>
       </div>
     </aside>

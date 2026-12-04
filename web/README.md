@@ -99,6 +99,14 @@ VITE_EXTRA_CONNECT_ORIGINS="https://minio.lab.example.org:9000 https://*.s3.exam
 
 Separate values with commas or whitespace. Each value must be `https://host[:port]` (a leading `*.` wildcard is allowed) with no path. Anything else, including `http:` origins, fails the build. A source without a port matches only port 443, so list non-default ports explicitly.
 
+### Anonymous usage counts (optional)
+
+When built with `VITE_ANALYTICS_URL` pointing at [`usage-worker/`](usage-worker/) (a Cloudflare Worker + D1 receiver), `twain-web` automatically adds that receiver's origin to `connect-src` and sends anonymous, schema-allowlisted usage counts (panels, sample & read-pair totals, exports, views, and edge-derived country codes — never FASTQs, sequences, sample names, run names, filenames, cookies, or IPs).
+
+- **Opt-out & privacy controls:** Users see a subtle first-visit notice with one-click **Turn off**, and can inspect exact JSON payloads or toggle reporting anytime from the shield icon in the sidebar or **Panels & Priors**. Global Privacy Control and Do Not Track disable reporting automatically.
+- **Offline PWA support:** Sanitized records generated while offline are queued in `localStorage` (capped at 50) and flushed when back online, or cleared immediately if the user opts out.
+- **Off by default in custom builds:** Leave `VITE_ANALYTICS_URL` unset to keep all usage reporting disabled. See [`usage-worker/README.md`](usage-worker/README.md) for Cloudflare D1 setup and funder SQL queries.
+
 ### GitHub Pages caveat: worker fetches
 
 GitHub Pages ignores `_headers`, so on GitHub Pages the CSP comes only from the `<meta>` tag. A `<meta>` CSP covers the document only. Dedicated Web Workers take their CSP from their script's response headers, which GitHub Pages can't set, so fetches made inside workers (for example, FASTQ downloads) are not CSP-restricted there. A header-capable host such as Cloudflare Pages or Netlify serves `_headers` and enforces the policy for both the page and its workers.
