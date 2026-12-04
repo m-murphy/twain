@@ -554,5 +554,72 @@ describe("dispatchWithResolvers: per-origin concurrency cap", () => {
     gate.resolve();
     await expect(run).rejects.toMatchObject({ name: "AbortError" });
   });
-});
 
+  it("Pause wakes slots parked on a full origin: they start nothing and their items come back notRun", async () => {
+    const stop = new AbortController();
+    const gates = new Map(accs.map((a) => [a, deferred()]));
+    const started: string[] = [];
+    let settled = false;
+    const run = dispatchWithResolvers({
+      items: accs.map(enaItem),
+      concurrency: 8,
+      registry,
+      purpose: "download",
+      originLimits: { [ENA]: 2 },
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        started.push(it.sample);
+        await gates.get(it.sample)!.promise;
+        return it.sample;
+      },
+    }).finally(() => (settled = true));
+    for (let i = 0; i < 5; i++) await tick();
+    // Two in flight, six slots parked in the origin limiter.
+    expect(started).toEqual(accs.slice(0, 2));
+
+    stop.abort();
+    for (let i = 0; i < 5; i++) await tick();
+    // Freeing the origin after Pause doesn't let a parked slot start a download.
+    gates.get(accs[0]!)!.resolve();
+    for (let i = 0; i < 5; i++) await tick();
+    expect(started).toEqual(accs.slice(0, 2));
+    expect(settled).toBe(false); // still waiting on the second in-flight sample
+    gates.get(accs[1]!)!.resolve();
+    const results = await run;
+    expect(started).toEqual(accs.slice(0, 2));
+    expect(results.slice(0, 2)).toEqual([
+      { ok: true, value: accs[0] },
+      { ok: true, value: accs[1] },
+    ]);
+    expect(results.slice(2)).toEqual(Array(6).fill({ ok: false, notRun: true }));
+  });
+
+  it("Pause settles as soon as in-flight work ends, without draining parked slots one by one", async () => {
+    const stop = new AbortController();
+    const gate = deferred();
+    const started: string[] = [];
+    const run = dispatchWithResolvers({
+      items: accs.map(enaItem),
+      concurrency: 8,
+      registry,
+      purpose: "download",
+      originLimits: { [ENA]: 3 },
+      stopSignal: stop.signal,
+      inputsOf: (it) => it.inputs,
+      run: async (it) => {
+        started.push(it.sample);
+        await gate.promise;
+        return it.sample;
+      },
+    });
+    for (let i = 0; i < 5; i++) await tick();
+    expect(started).toHaveLength(3);
+    stop.abort();
+    gate.resolve();
+    const results = await run;
+    expect(started).toHaveLength(3);
+    expect(results.filter((r) => r.ok)).toHaveLength(3);
+    expect(results.filter((r) => !r.ok && r.notRun)).toHaveLength(5);
+  });
+});

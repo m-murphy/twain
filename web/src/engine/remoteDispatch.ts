@@ -13,7 +13,8 @@
  * - Aborting `signal` aborts resolvers and in-flight work and rejects with `AbortError`.
  * - Firing `stopSignal` (soft stop, for Pause) stops new dispatches and lets in-flight items finish;
  *   every item never dispatched comes back as `{ ok: false, notRun: true }`. It also ends a
- *   credential pause: the waiting slots return instead of resuming.
+ *   credential pause: the waiting slots return instead of resuming. Slots waiting on the origin
+ *   limiter, or still resolving, return their item undispatched rather than starting it.
  * - `originLimits` caps items in flight per fetch-plan origin (see `originLimiter.ts`).
  */
 import { abortError, isAbortError } from "../lib/abort";
@@ -121,7 +122,13 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
 
   const stop = opts.stopSignal;
   const stopped = () => stop?.aborted === true;
+  /** Aborts on a hard abort or a soft stop: what a slot parked in the origin limiter waits on. */
+  const parked = new AbortController();
+  const acquireSignal = parked.signal;
+  if (signal.aborted || stopped()) parked.abort();
+  signal.addEventListener("abort", () => parked.abort(), { once: true });
   const onStop = () => {
+    parked.abort();
     if (!pause) return;
     pause.state.resume(); // wakes the waiting slots, which then see the stop and return
   };
@@ -172,11 +179,33 @@ export async function dispatchWithResolvers<T, R>(opts: DispatchOptions<T, R>): 
       try {
         const inputs = await prepare(item);
         resolving = false;
+        // Paused (soft stop) or credential-paused while resolving: put the item back undispatched.
+        if (stopped() || pause) {
+          queue.unshift(idx);
+          continue;
+        }
         const all = opts.inputsOf(item);
-        const release = await limiter.acquire(
-          inputs.flatMap((x) => (x instanceof Blob ? [] : [x.url])),
-          signal
-        );
+        // Parked slots wake on Pause (`acquireSignal` also fires on stop) and return the item.
+        let release: () => void;
+        try {
+          release = await limiter.acquire(
+            inputs.flatMap((x) => (x instanceof Blob ? [] : [x.url])),
+            acquireSignal
+          );
+        } catch (err) {
+          if (!signal.aborted && stopped()) {
+            queue.unshift(idx);
+            return;
+          }
+          throw err;
+        }
+        if (stopped() || pause) {
+          // Pause landed while this slot waited for its origin: start nothing. Credential pauses
+          // re-resolve after Resume (this item's plans may carry the refused token).
+          release();
+          queue.unshift(idx);
+          continue;
+        }
         try {
           const value = await opts.run(item, {
             slot,
