@@ -303,6 +303,13 @@ fn uvl(mut v: u64, out: &mut Vec<u8>) {
 /// A version-0 page map (`PageMapDeserialize_v0`): per-row element counts, and optionally data
 /// runs (consecutive rows sharing one stored record, which must have equal lengths).
 pub(crate) fn page_map(row_lens: &[u64], data_runs: Option<&[u64]>) -> Vec<u8> {
+    page_map_v(row_lens, data_runs, 0)
+}
+
+/// A page map of `version` 0 or 1. Version 1 (what real loads write, `PageMapDeserialize_v1`)
+/// keeps the header fields plain and raw-DEFLATEs the arrays after them; variant 0 has no arrays
+/// and stays plain.
+pub(crate) fn page_map_v(row_lens: &[u64], data_runs: Option<&[u64]>, version: u8) -> Vec<u8> {
     let mut leng: Vec<(u64, u64)> = Vec::new();
     for &l in row_lens {
         match leng.last_mut() {
@@ -313,34 +320,57 @@ pub(crate) fn page_map(row_lens: &[u64], data_runs: Option<&[u64]>) -> Vec<u8> {
     if let Some(runs) = data_runs {
         assert_eq!(runs.iter().sum::<u64>(), row_lens.len() as u64, "data runs must cover every row");
     }
-    let mut out = Vec::new();
-    match (leng.len() == 1, data_runs) {
+    let (mut head, mut arrays) = (Vec::new(), Vec::new());
+    let variant = match (leng.len() == 1, data_runs) {
         (true, None) => {
-            out.push(0);
-            uvl(leng[0].0, &mut out);
+            uvl(leng[0].0, &mut head);
+            0
         }
         (true, Some(runs)) => {
-            out.push(1);
-            uvl(leng[0].0, &mut out);
-            uvl(runs.len() as u64, &mut out);
-            runs.iter().for_each(|&r| uvl(r, &mut out));
+            uvl(leng[0].0, &mut head);
+            uvl(runs.len() as u64, &mut head);
+            runs.iter().for_each(|&r| uvl(r, &mut arrays));
+            1
         }
         (false, None) => {
-            out.push(2);
-            uvl(leng.len() as u64, &mut out);
-            leng.iter().for_each(|&(l, _)| uvl(l, &mut out));
-            leng.iter().for_each(|&(_, r)| uvl(r, &mut out));
+            uvl(leng.len() as u64, &mut head);
+            leng.iter().for_each(|&(l, _)| uvl(l, &mut arrays));
+            leng.iter().for_each(|&(_, r)| uvl(r, &mut arrays));
+            2
         }
         (false, Some(runs)) => {
-            out.push(3);
-            uvl(leng.len() as u64, &mut out);
-            uvl(runs.len() as u64, &mut out);
-            leng.iter().for_each(|&(l, _)| uvl(l, &mut out));
-            leng.iter().for_each(|&(_, r)| uvl(r, &mut out));
-            runs.iter().for_each(|&r| uvl(r, &mut out));
+            uvl(leng.len() as u64, &mut head);
+            uvl(runs.len() as u64, &mut head);
+            leng.iter().for_each(|&(l, _)| uvl(l, &mut arrays));
+            leng.iter().for_each(|&(_, r)| uvl(r, &mut arrays));
+            runs.iter().for_each(|&r| uvl(r, &mut arrays));
+            3
         }
+    };
+    let mut out = vec![version << 2 | variant];
+    out.extend(head);
+    if version == 1 && variant != 0 {
+        out.extend(deflate(&arrays));
+    } else {
+        out.extend(arrays);
     }
     out
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
+    z.write_all(data).unwrap();
+    z.finish().unwrap()
+}
+
+/// Frame bytes for `BlobHeaders` (`serialize1`): flags, version, fmt, osize, ops, args.
+fn header_frame(out: &mut Vec<u8>, version: u8, osize: usize, ops: &[u8], args: &[i64]) {
+    out.extend([0, version]);
+    for v in [0, osize as i64, ops.len() as i64, args.len() as i64] {
+        svl(v, out);
+    }
+    out.extend(ops);
+    args.iter().for_each(|&a| svl(a, out));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +379,9 @@ pub(crate) enum Encoding {
     Raw,
     /// `zip_encoding` (raw DEFLATE, frame version 1).
     Zip,
+    /// `delta_average_zip_encoding`: per-position `avg[k] - byte` over each stored record, then
+    /// zip. Needs the page map, so build these blobs with [`encode_rows`].
+    DeltaAverageZip,
 }
 
 impl Encoding {
@@ -356,6 +389,7 @@ impl Encoding {
         match self {
             Encoding::Raw => None,
             Encoding::Zip => Some(format!("<{ty}>zip_encoding#1")),
+            Encoding::DeltaAverageZip => Some(format!("<{ty}>delta_average_zip_encoding#1")),
         }
     }
 }
@@ -369,14 +403,11 @@ pub(crate) fn frame_blob(map: &[u8], data: &[u8], data_bits: u64, enc: Encoding)
         Encoding::Raw => (Vec::new(), data.to_vec()),
         Encoding::Zip => {
             assert_eq!(data_bits % 8, 0, "zip frame version 1 needs byte-aligned data");
-            let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
-            z.write_all(data).unwrap();
-            let mut h = vec![0u8, 0, 1]; // headers version, frame flags, frame version
-            for v in [0, data.len() as i64, 0, 0] {
-                svl(v, &mut h); // fmt, osize, op_count, arg_count
-            }
-            (h, z.finish().unwrap())
+            let mut h = vec![0u8]; // headers version
+            header_frame(&mut h, 1, data.len(), &[], &[]);
+            (h, deflate(data))
         }
+        Encoding::DeltaAverageZip => panic!("use encode_rows for delta_average_zip_encoding"),
     };
     let trailing = if enc == Encoding::Raw { (data_bits % 8) as u8 } else { 0 };
     let (hs, ms) = (headers.len(), map.len());
@@ -423,11 +454,59 @@ pub(crate) fn rows_blob(rows: &[Vec<u8>], enc: Encoding) -> Vec<u8> {
     frame_blob(&page_map(&lens, None), &data, data.len() as u64 * 8, enc)
 }
 
-/// A 2na `READ` blob from base strings (one per spot).
-pub(crate) fn read_blob(spots: &[Vec<u8>]) -> Vec<u8> {
-    let lens: Vec<u64> = spots.iter().map(|s| s.len() as u64).collect();
-    let all: Vec<u8> = spots.concat();
-    frame_blob(&page_map(&lens, None), &pack_2na(&all), all.len() as u64 * 2, Encoding::Raw)
+/// How [`encode_rows`] lays out a blob.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BlobStyle {
+    /// Store identical neighbouring rows once (page-map data runs), as real loads do.
+    pub(crate) dedup: bool,
+    /// Page map version (0, or 1 as real loads write).
+    pub(crate) page_map_version: u8,
+}
+
+/// One blob of `rows` (bases for `INSDC:2na:packed`, else elements of `elem_bytes` bytes).
+pub(crate) fn encode_rows(rows: &[Vec<u8>], two_na: bool, elem_bytes: usize, enc: Encoding, style: BlobStyle) -> Vec<u8> {
+    let lens: Vec<u64> = rows.iter().map(|r| (r.len() / if two_na { 1 } else { elem_bytes }) as u64).collect();
+    let mut records: Vec<&Vec<u8>> = Vec::new();
+    let mut runs: Vec<u64> = Vec::new();
+    for r in rows {
+        match (records.last(), runs.last_mut()) {
+            (Some(&last), Some(run)) if style.dedup && last == r => *run += 1,
+            _ => {
+                records.push(r);
+                runs.push(1);
+            }
+        }
+    }
+    let map = page_map_v(&lens, style.dedup.then_some(&runs[..]), style.page_map_version);
+    let data: Vec<u8> = records.iter().flat_map(|r| r.iter().copied()).collect();
+    if two_na {
+        return frame_blob(&map, &pack_2na(&data), data.len() as u64 * 2, enc);
+    }
+    if enc != Encoding::DeltaAverageZip {
+        return frame_blob(&map, &data, data.len() as u64 * 8, enc);
+    }
+    // Averages: any per-position bytes decode back; use the most common byte, as NCBI does.
+    let max_rl = records.iter().map(|r| r.len()).max().unwrap_or(0);
+    let avg: Vec<u8> = (0..max_rl)
+        .map(|k| {
+            let mut counts = [0u32; 256];
+            records.iter().filter_map(|r| r.get(k)).for_each(|&b| counts[b as usize] += 1);
+            (0..=255u8).max_by_key(|&b| (counts[b as usize], std::cmp::Reverse(b))).unwrap()
+        })
+        .collect();
+    let delta: Vec<u8> = records.iter().flat_map(|r| r.iter().zip(&avg).map(|(&b, &a)| a.wrapping_sub(b))).collect();
+    // Frame 0 belongs to the last encoder (zip), the first decoder.
+    let mut h = vec![0u8];
+    header_frame(&mut h, 1, delta.len(), &[], &[]);
+    header_frame(&mut h, 1, delta.len(), &avg, &[max_rl as i64, elem_bytes as i64]);
+    let body = deflate(&delta);
+    let mut out = vec![0xB0, 0, 0, 0, 0, 0, 0, 0, 0];
+    out[1..5].copy_from_slice(&(h.len() as u32).to_le_bytes());
+    out[5..9].copy_from_slice(&(map.len() as u32).to_le_bytes());
+    out.extend(h);
+    out.extend(map);
+    out.extend(body);
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -643,6 +722,10 @@ pub(crate) struct RunSpec {
     pub(crate) extra_columns: Vec<String>,
     pub(crate) static_read_filter: bool,
     pub(crate) swap: bool,
+    /// Page-map layout of every blob.
+    pub(crate) style: BlobStyle,
+    /// Encoding of the quality column (`zip_encoding` by default).
+    pub(crate) quality_encoding: Encoding,
 }
 
 impl RunSpec {
@@ -696,7 +779,7 @@ impl RunSpec {
         column("ALTREAD", "INSDC:4na:bin", Encoding::Zip, None, alt);
         if let Some(q) = &self.quality_column {
             let quals = self.spots.iter().map(|s| s.iter().flat_map(|g| g.quals.iter().copied()).collect()).collect();
-            column(q, "INSDC:quality:phred", Encoding::Zip, fixed_len, quals);
+            column(q, "INSDC:quality:phred", self.quality_encoding, fixed_len, quals);
         }
 
         let lens = |s: &Vec<Segment>| s.iter().map(|g| g.bases.len() as u32).collect::<Vec<_>>();
@@ -733,15 +816,13 @@ impl RunSpec {
             }
             let per = *self.blob_rows_by_column.get(&name).unwrap_or(&self.rows_per_blob);
             for chunk in rows.chunks(per.max(1)) {
-                let payload = if name == "READ" {
-                    read_blob(chunk)
-                } else {
-                    let elem_bytes = if name == "READ_LEN" || name == "READ_START" { 4 } else { 1 };
-                    let rows_elems: Vec<u64> = chunk.iter().map(|r| (r.len() / elem_bytes) as u64).collect();
-                    let data = chunk.concat();
-                    let enc = if spec.expr.is_some() { Encoding::Zip } else { Encoding::Raw };
-                    frame_blob(&page_map(&rows_elems, None), &data, data.len() as u64 * 8, enc)
+                let elem_bytes = if name == "READ_LEN" || name == "READ_START" { 4 } else { 1 };
+                let enc = match &spec.expr {
+                    None => Encoding::Raw,
+                    Some(e) if e.contains("delta_average") => Encoding::DeltaAverageZip,
+                    Some(_) => Encoding::Zip,
                 };
+                let payload = encode_rows(chunk, name == "READ", elem_bytes, enc, self.style);
                 spec.blobs.push((chunk.len() as u64, payload));
             }
             for (file, bytes) in spec.files(swap) {
@@ -789,6 +870,8 @@ impl Default for RunSpec {
             extra_columns: Vec::new(),
             static_read_filter: true,
             swap: false,
+            style: BlobStyle::default(),
+            quality_encoding: Encoding::Zip,
         }
     }
 }

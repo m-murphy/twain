@@ -591,3 +591,189 @@ fn golden_stream(acc: &str) {
 fn fixture_2025_stream_equals_ena_fastq() {
     golden_stream("SRR33216516");
 }
+
+// ---- pairs: the read stream -------------------------------------------------------------------
+
+type Pair = (String, String, String, String, String, String);
+
+/// What the pair source should yield for `spec`, straight from its segments: the biological
+/// segments in order, bases as given (`N` stays `N`), qualities + 33.
+fn expected_pairs(spec: &RunSpec, acc: &str) -> Vec<Pair> {
+    let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let q = |b: &[u8]| String::from_utf8(b.iter().map(|x| x + 33).collect()).unwrap();
+    spec.spots
+        .iter()
+        .enumerate()
+        .map(|(i, segs)| {
+            let bio: Vec<&Segment> = segs.iter().filter(|g| g.read_type & 1 == 1).collect();
+            let n = i + 1;
+            (
+                format!("{acc}.{n} {n}/1"),
+                s(&bio[0].bases),
+                q(&bio[0].quals),
+                format!("{acc}.{n} {n}/2"),
+                s(&bio[1].bases),
+                q(&bio[1].quals),
+            )
+        })
+        .collect()
+}
+
+fn read_pairs(bytes: Vec<u8>, acc: &str) -> Result<Vec<Pair>, SraError> {
+    let mut src = open(bytes)?.pairs(acc)?;
+    let (mut a, mut b) = Default::default();
+    let mut out = Vec::new();
+    let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    while src.next_spot(&mut a, &mut b)? {
+        out.push((s(&a.head), s(&a.seq), s(&a.qual), s(&b.head), s(&b.seq), s(&b.qual)));
+    }
+    Ok(out)
+}
+
+fn assert_pairs(spec: &RunSpec) {
+    assert_eq!(read_pairs(spec.build(), "SRR1").unwrap(), expected_pairs(spec, "SRR1"));
+}
+
+#[test]
+fn pairs_follow_the_spots() {
+    assert_pairs(&RunSpec::paired(10, 7));
+    let got = read_pairs(RunSpec::paired(2, 3).build(), "ERR9").unwrap();
+    assert_eq!((got[1].0.as_str(), got[1].3.as_str()), ("ERR9.2 2/1", "ERR9.2 2/2"));
+}
+
+#[test]
+fn technical_segments_are_skipped() {
+    let mut spec = RunSpec::paired(9, 6);
+    for (i, spot) in spec.spots.iter_mut().enumerate() {
+        let tech = |len: usize, b: u8| Segment { bases: vec![b; len], quals: vec![11; len], read_type: TECHNICAL };
+        // Index read first, a barcode between the mates (READ_TYPE 2/4 bits are forward/reverse).
+        spot.insert(0, tech(8, b'G'));
+        spot.insert(2, tech(4, b'T'));
+        spot[1].read_type = BIOLOGICAL | 2;
+        spot[3].read_type = BIOLOGICAL | 4;
+        spot[3].bases.push(b"ACGT"[i % 4]);
+        spot[3].quals.push(40);
+    }
+    assert_pairs(&spec);
+    spec.per_row_lengths = true;
+    assert_pairs(&spec);
+}
+
+/// Puts `N`s at `positions` of the spot's concatenated segments.
+fn with_ns(spec: &mut RunSpec, spot: usize, positions: &[usize]) {
+    for &p in positions {
+        let mut at = p;
+        for seg in spec.spots[spot].iter_mut() {
+            if at < seg.bases.len() {
+                seg.bases[at] = b'N';
+                break;
+            }
+            at -= seg.bases.len();
+        }
+    }
+}
+
+#[test]
+fn altread_overlays_ns_from_the_end_of_the_spot() {
+    let mut spec = RunSpec::paired(8, 9);
+    with_ns(&mut spec, 0, &[0]); // first base: ALTREAD row as long as the spot
+    with_ns(&mut spec, 2, &[17]); // last base: a one-element ALTREAD row
+    with_ns(&mut spec, 3, &[8, 9]); // both sides of the mate boundary
+    with_ns(&mut spec, 5, &[4, 6, 12]);
+    let got = read_pairs(spec.build(), "SRR1").unwrap();
+    assert_eq!(got, expected_pairs(&spec, "SRR1"));
+    assert!(got[0].1.starts_with('N') && got[2].4.ends_with('N'));
+    assert!(got[3].1.ends_with('N') && got[3].4.starts_with('N'));
+}
+
+#[test]
+fn columns_with_different_blob_boundaries_pair_up() {
+    let mut spec = RunSpec::paired(23, 5);
+    for spot in [0, 4, 5, 11, 22] {
+        with_ns(&mut spec, spot, &[spot % 10]);
+    }
+    spec.per_row_lengths = true;
+    spec.rows_per_blob = 4;
+    for (col, rows) in [("READ", 3), ("ALTREAD", 5), ("ORIGINAL_QUALITY", 7), ("READ_LEN", 2), ("READ_START", 23)] {
+        spec.blob_rows_by_column.insert(col.into(), rows);
+    }
+    assert_pairs(&spec);
+}
+
+/// Real loads store identical neighbouring rows once and write version-1 page maps.
+fn deduped(mut spec: RunSpec) -> RunSpec {
+    for i in [3, 4, 5, 9] {
+        spec.spots[i] = spec.spots[2].clone();
+    }
+    with_ns(&mut spec, 2, &[1]);
+    for i in [3, 4, 5, 9] {
+        spec.spots[i] = spec.spots[2].clone();
+    }
+    spec.style = BlobStyle { dedup: true, page_map_version: 1 };
+    spec
+}
+
+#[test]
+fn deduplicated_rows_and_v1_page_maps() {
+    let spec = deduped(RunSpec { rows_per_blob: 5, ..RunSpec::paired(12, 6) });
+    assert_pairs(&spec);
+    let mut varied = spec.clone();
+    varied.spots[7][0].bases.truncate(3);
+    varied.spots[7][0].quals.truncate(3);
+    varied.per_row_lengths = true;
+    assert_pairs(&varied);
+}
+
+#[test]
+fn delta_average_quality() {
+    let mut spec = RunSpec::paired(300, 12);
+    spec.rows_per_blob = 300;
+    spec.quality_encoding = Encoding::DeltaAverageZip;
+    assert_pairs(&spec);
+    let mut spec = deduped(RunSpec { quality_encoding: Encoding::DeltaAverageZip, ..spec });
+    spec.spots[20][1].bases.truncate(5);
+    spec.spots[20][1].quals.truncate(5);
+    spec.per_row_lengths = true;
+    assert_pairs(&spec);
+}
+
+#[test]
+fn reader_buffers_stay_bounded_over_many_blobs() {
+    // 4,000 spots of 2x60 in 8-row blobs: 500 blobs per column, ~1 MB of bases and qualities.
+    let mut spec = RunSpec::paired(4000, 60);
+    spec.rows_per_blob = 8;
+    spec.blob_rows_by_column.insert("ALTREAD".into(), 13);
+    for i in (0..4000).step_by(7) {
+        with_ns(&mut spec, i, &[i % 120]);
+    }
+    let bytes = spec.build();
+    let archive_len = bytes.len();
+    let mut src = open(bytes).unwrap().pairs("SRR1").unwrap();
+    let (mut a, mut b) = Default::default();
+    let (mut spots, mut peak) = (0, 0);
+    while src.next_spot(&mut a, &mut b).unwrap() {
+        spots += 1;
+        peak = peak.max(src.retained_bytes());
+    }
+    assert_eq!(spots, 4000);
+    // One blob per column: 8 rows x 120 bytes of quality, 30 bytes of bases per row, row maps.
+    assert!(peak < 16 * 1024, "reader buffers peaked at {peak} bytes for a {archive_len}-byte archive");
+    assert_eq!(src.blobs_verified(), 500 + 308 + 500);
+}
+
+#[test]
+fn page_map_that_disagrees_with_the_data_is_corrupt() {
+    let spec = RunSpec::paired(4, 6);
+    let mut ar = spec.archive();
+    // READ blob 0 claims 13-base rows: its page map no longer matches its 2na data.
+    let mut col = ColumnSpec::new("INSDC:2na:packed", Encoding::Raw);
+    col.row_len = Some(12);
+    col.blobs = vec![(4, encode_rows(&vec![vec![b'A'; 13]; 4], true, 1, Encoding::Raw, BlobStyle::default()))];
+    let n = col.blobs[0].1.len() - 1;
+    col.blobs[0].1.truncate(n);
+    for (f, b) in col.files(false) {
+        ar.file(&format!("tbl/SEQUENCE/col/READ/{f}"), b);
+    }
+    let err = read_pairs(ar.build(), "SRR1").unwrap_err();
+    assert!(matches!(&err, SraError::Corrupt { column, .. } if column == "READ"), "{err:?}");
+}
