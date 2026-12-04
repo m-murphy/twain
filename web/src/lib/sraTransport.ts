@@ -4,12 +4,19 @@
  * (`aws-odp-sra`) instead of as two `.fastq.gz` from ENA (`ena-fastq`). Staging is unchanged; the
  * choice is made per dispatch, so a later fallback can flip one sample back to ENA.
  */
-import type { FetchPlan } from "./remote/fetchPlan";
+import type { ContainerVerification, FetchPlan } from "./remote/fetchPlan";
 import { sraProxyRunUrl } from "./sraProxy";
-import { isRemoteFastq, type FastqInput } from "../types";
+import { isRemoteFastq } from "../types";
 
 /** How a sample's reads reach the worker. Pairs that aren't ENA runs have none (`null`). */
 export type SampleTransport = "aws-odp-sra" | "ena-fastq";
+
+/** How a sample's reads arrived, kept on its completed checkpoint entry and recorded in provenance. */
+export interface SampleTransportResult {
+  transport: SampleTransport;
+  /** Set for `aws-odp-sra`: the `.sra` file's verification. */
+  container?: ContainerVerification;
+}
 
 /** Run accessions the proxy serves (it refuses anything else with 400). */
 const ODP_RUN_ACCESSION = /^[SED]RR\d{1,12}$/;
@@ -29,18 +36,19 @@ export interface TransportContext {
 }
 
 /** The run accession both mates share when the pair is two `ena` descriptors, else `null`. */
-export function enaPairRunAccession(pair: { r1: FastqInput; r2: FastqInput }): string | null {
+export function enaPairRunAccession(pair: { r1: unknown; r2: unknown }): string | null {
   const { r1, r2 } = pair;
   if (!isRemoteFastq(r1) || !isRemoteFastq(r2) || r1.kind !== "ena" || r2.kind !== "ena") return null;
   return r1.runAccession === r2.runAccession ? r1.runAccession : null;
 }
 
-function isEnaPair(pair: { r1: FastqInput; r2: FastqInput }): boolean {
-  return isRemoteFastq(pair.r1) && isRemoteFastq(pair.r2) && pair.r1.kind === "ena" && pair.r2.kind === "ena";
+function isEnaPair(pair: { r1: unknown; r2: unknown }): boolean {
+  const { r1, r2 } = pair;
+  return isRemoteFastq(r1) && isRemoteFastq(r2) && r1.kind === "ena" && r2.kind === "ena";
 }
 
 /** `aws-odp-sra` when the pair is eligible for the fast path, `ena-fastq` for other ENA pairs, `null` otherwise. */
-export function planTransport(pair: { r1: FastqInput; r2: FastqInput }, ctx: TransportContext): SampleTransport | null {
+export function planTransport(pair: { r1: unknown; r2: unknown }, ctx: TransportContext): SampleTransport | null {
   if (!isEnaPair(pair)) return null;
   const acc = enaPairRunAccession(pair);
   const eligible =

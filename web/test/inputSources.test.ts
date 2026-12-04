@@ -9,9 +9,10 @@ import {
 } from "../src/lib/inputSources";
 import { buildResolverRegistry } from "../src/lib/remote/resolverRegistry";
 import { createBaseSpaceResolver } from "../src/lib/remote/resolvers/basespace";
+import { createEnaResolver } from "../src/lib/remote/resolvers/ena";
 import { defineResolver } from "../src/lib/remote/resolver";
 import type { DemuxMateResult } from "../src/engine/worker";
-import type { BaseSpaceRemoteFastq, InputSourceRecord, MatchedFastqPair } from "../src/types";
+import type { BaseSpaceRemoteFastq, EnaRemoteFastq, InputSourceRecord, MatchedFastqPair } from "../src/types";
 
 const bs = (fileId: string, name: string, size: number): BaseSpaceRemoteFastq => ({
   kind: "basespace",
@@ -257,5 +258,107 @@ describe("presentInputSource", () => {
       { label: "A", href: "https://drive.example/file/A" },
       { label: "B", href: "https://drive.example/file/B" },
     ]);
+  });
+});
+
+describe("ODP .sra input sources", () => {
+  const ena = (acc: string, mate: 1 | 2): EnaRemoteFastq => ({
+    kind: "ena",
+    name: `${acc}_${mate}.fastq.gz`,
+    url: `https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR332/016/${acc}/${acc}_${mate}.fastq.gz`,
+    runAccession: acc,
+    mate,
+    size: 14_000_000,
+    sourceAttributes: { run_accession: acc, study_accession: "PRJNA1" },
+  });
+  const enaRegistry = buildResolverRegistry([createEnaResolver()]);
+  const odpPair = { ...pair("S1", ena("SRR33216516", 1), ena("SRR33216516", 2)), inputSourceHints: { read_count: "6340" } };
+  const container = {
+    bytes: 26_608_227,
+    md5: "0123456789abcdef0123456789abcdef",
+    bytesVerified: true,
+    md5Verified: false,
+    crcVerified: false,
+    blobChecksum: "none" as const,
+    spots: 6340,
+    schema: "NCBI:SRA:Illumina:tbl:phred:v2",
+    qualityColumn: "ORIGINAL_QUALITY",
+  };
+
+  it("records the .sra as the container with no mates, and the transport attributes", () => {
+    const [record] = buildInputSources([odpPair], {}, enaRegistry, { S1: { transport: "aws-odp-sra", container } });
+    expect(record).toEqual({
+      sample: "S1",
+      provider: "ena",
+      mates: [],
+      container: {
+        name: "SRR33216516.sra",
+        bytes: 26_608_227,
+        uri: "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216516/SRR33216516",
+        md5: "0123456789abcdef0123456789abcdef",
+        bytesVerified: true,
+        md5Verified: false,
+        crcVerified: false,
+        format: "sra",
+      },
+      attributes: {
+        read_count: "6340",
+        run_accession: "SRR33216516",
+        study_accession: "PRJNA1",
+        transport: "aws-odp-sra",
+        sra_url: "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216516/SRR33216516",
+        sra_spots: "6340",
+        sra_schema: "NCBI:SRA:Illumina:tbl:phred:v2",
+        sra_quality_column: "ORIGINAL_QUALITY",
+        sra_blob_checksum: "none",
+      },
+    });
+  });
+
+  it("records transport=ena-fastq on an ENA pair that took the FASTQ path, with its mates unchanged", () => {
+    const [record] = buildInputSources([odpPair], {}, enaRegistry, { S1: { transport: "ena-fastq" } });
+    expect(record!.attributes.transport).toBe("ena-fastq");
+    expect(record!.mates.map((m) => m.name)).toEqual(["SRR33216516_1.fastq.gz", "SRR33216516_2.fastq.gz"]);
+    expect(record).not.toHaveProperty("container");
+    expect(buildInputSources([odpPair], {}, enaRegistry)[0]!.attributes).not.toHaveProperty("transport");
+  });
+
+  it("writes the container in snake_case for provenance.json and reads it back from storage", () => {
+    const records = buildInputSources([odpPair], {}, enaRegistry, { S1: { transport: "aws-odp-sra", container } });
+    const [json] = JSON.parse(inputSourcesProvenanceJson(records)!) as Array<Record<string, unknown>>;
+    expect(json!.mates).toEqual([]);
+    expect(json!.container).toEqual({
+      name: "SRR33216516.sra",
+      bytes: 26_608_227,
+      uri: "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216516/SRR33216516",
+      md5: "0123456789abcdef0123456789abcdef",
+      bytes_verified: true,
+      md5_verified: false,
+      crc_verified: false,
+      format: "sra",
+    });
+    expect(normalizeInputSources(JSON.parse(JSON.stringify(records)))).toEqual(records);
+  });
+
+  it("drops a stored record whose container is malformed", () => {
+    const records = buildInputSources([odpPair], {}, enaRegistry, { S1: { transport: "aws-odp-sra", container } });
+    const bad = JSON.parse(JSON.stringify(records)) as Array<Record<string, Record<string, unknown>>>;
+    bad[0]!.container!.format = "bam";
+    expect(normalizeInputSources(bad)).toEqual([]);
+  });
+
+  it("counts the container's bytes and verification in the provider summary", () => {
+    const records = buildInputSources([odpPair], {}, enaRegistry, { S1: { transport: "aws-odp-sra", container } });
+    expect(summarizeInputSources(records)).toEqual([
+      { provider: "ena", samples: 1, mates: 1, bytes: 26_608_227, unknownBytes: 0, bytesVerified: 1, md5Verified: 0 },
+    ]);
+  });
+
+  it("links the AWS Open Data file next to the ENA pages", () => {
+    const records = buildInputSources([odpPair], {}, enaRegistry, { S1: { transport: "aws-odp-sra", container } });
+    expect(inputSourceLinks(records, enaRegistry)).toContainEqual({
+      label: "AWS Open Data SRR33216516",
+      href: "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216516/SRR33216516",
+    });
   });
 });

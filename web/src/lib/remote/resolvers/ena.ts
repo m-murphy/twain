@@ -9,6 +9,7 @@ import { isEnaFastqUrl } from "../../ena/catalog";
 import { ENA_FASTQ_ORIGIN, INSTRUMENT_MODEL_ATTRIBUTE, enaBrowserUrl } from "../../ena/endpoints";
 import { RemoteFetchError } from "../fetchPipeline";
 import type { FetchPlan } from "../fetchPlan";
+import { odpSraUrl } from "../../sraTransport";
 import { defineResolver, type InputSourceLink, type RemoteFetchResolver } from "../resolver";
 
 /** The descriptor attributes recorded as the input source, in provenance order. */
@@ -36,6 +37,12 @@ function enaBrowserLinks(record: InputSourceRecord): InputSourceLink[] {
     const acc = value === undefined ? null : classifyAccession(value);
     if (acc?.kind !== kind) continue;
     links.push({ label: `ENA ${kind} ${acc.accession}`, href: enaBrowserUrl(acc.accession) });
+  }
+  // The `.sra` the reads came from on the fast path: its canonical bucket URL, never the proxy.
+  const sraUrl = record.container?.uri;
+  const run = record.attributes.run_accession;
+  if (record.attributes.transport === "aws-odp-sra" && run && sraUrl === odpSraUrl(run)) {
+    links.push({ label: `AWS Open Data ${run}`, href: sraUrl });
   }
   return links;
 }

@@ -12,10 +12,12 @@ import {
   REMOTE_FASTQ_KINDS,
   type FastqInput,
   type InputProvider,
+  type InputSourceContainer,
   type InputSourceMate,
   type InputSourceRecord,
 } from "../types";
 import type { LocalFileFingerprint, ResumablePair } from "./runCheckpoint";
+import { enaPairRunAccession, odpSraUrl, type SampleTransportResult } from "./sraTransport";
 
 /** A worker's per-mate demux verification result. */
 export type MateResult = MateVerification & { mate: 1 | 2 };
@@ -48,7 +50,20 @@ export function sanitizeInputSource(record: InputSourceRecord): InputSourceRecor
     if (containsSecret(key)) continue;
     attributes[key] = containsSecret(value) ? REDACTED_VALUE : value;
   }
-  return { ...record, mates, attributes };
+  const out: InputSourceRecord = { ...record, mates, attributes };
+  if (record.container) {
+    const c: InputSourceContainer = {
+      ...record.container,
+      name: containsSecret(record.container.name) ? REDACTED_VALUE : record.container.name,
+    };
+    if (c.uri !== undefined) {
+      const scrubbed = scrubUrls(c.uri);
+      if (containsSecret(scrubbed)) delete c.uri;
+      else c.uri = scrubbed;
+    }
+    out.container = c;
+  }
+  return out;
 }
 
 /** Throws if a record's `uri`, names or attribute values carry a credential or signed URL. */
@@ -62,6 +77,8 @@ export function assertInputSourceSecretFree(record: InputSourceRecord): void {
     check(m.uri, `R${m.mate} uri`);
     check(m.name, `R${m.mate} name`);
   }
+  check(record.container?.uri, "container uri");
+  check(record.container?.name, "container name");
   for (const [key, value] of Object.entries(record.attributes)) {
     check(key, `attribute name ${key}`);
     check(value, `attribute ${key}`);
@@ -82,9 +99,15 @@ function providerOf(input: FastqInput | LocalFileFingerprint): InputProvider {
 export function buildInputSources(
   pairs: readonly ResumablePair[],
   verification: Readonly<Record<string, readonly MateResult[]>>,
-  registry: Pick<ResolverRegistry, "toInputSource">
+  registry: Pick<ResolverRegistry, "toInputSource">,
+  transports: Readonly<Record<string, SampleTransportResult>> = {}
 ): InputSourceRecord[] {
   return pairs.map((pair) => {
+    const transport = transports[pair.sample];
+    const acc = enaPairRunAccession(pair);
+    if (transport?.transport === "aws-odp-sra" && transport.container && acc !== null) {
+      return containerInputSource(pair, acc, transport.container, registry);
+    }
     // Source-tab hints first, so a descriptor's own attributes win on a shared key.
     const attributes: Record<string, string> = { ...pair.inputSourceHints };
     const mates = ([pair.r1, pair.r2] as const).map((input, i): InputSourceMate => {
@@ -110,10 +133,46 @@ export function buildInputSources(
       }
       return entry;
     });
+    if (transport) attributes.transport = transport.transport;
     const record = sanitizeInputSource({ sample: pair.sample, provider: providerOf(pair.r1), mates, attributes });
     assertInputSourceSecretFree(record);
     return record;
   });
+}
+
+/** An ODP sample: its `.sra` is the container (canonical bucket URL), with the ENA run's attributes. */
+function containerInputSource(
+  pair: ResumablePair,
+  acc: string,
+  v: NonNullable<SampleTransportResult["container"]>,
+  registry: Pick<ResolverRegistry, "toInputSource">
+): InputSourceRecord {
+  const sraUrl = odpSraUrl(acc);
+  const attributes: Record<string, string> = { ...pair.inputSourceHints };
+  for (const input of [pair.r1, pair.r2]) {
+    if (isRemoteFastq(input)) Object.assign(attributes, registry.toInputSource(input).attributes, input.sourceAttributes ?? {});
+  }
+  Object.assign(attributes, {
+    transport: "aws-odp-sra",
+    sra_url: sraUrl,
+    sra_spots: String(v.spots),
+    sra_schema: v.schema,
+    sra_quality_column: v.qualityColumn,
+    sra_blob_checksum: v.blobChecksum,
+  });
+  const container: InputSourceContainer = {
+    name: `${acc}.sra`,
+    bytes: v.bytes,
+    uri: sraUrl,
+    bytesVerified: v.bytesVerified,
+    md5Verified: v.md5Verified,
+    crcVerified: v.crcVerified,
+    format: "sra",
+  };
+  if (v.md5) container.md5 = v.md5;
+  const record = sanitizeInputSource({ sample: pair.sample, provider: providerOf(pair.r1), mates: [], container, attributes });
+  assertInputSourceSecretFree(record);
+  return record;
 }
 
 /** The snake_case `input_sources_json` argument for `build_plate_provenance_json`, or `null`. */
@@ -132,6 +191,20 @@ export function inputSourcesProvenanceJson(records: readonly InputSourceRecord[]
         bytes_verified: m.bytesVerified,
         md5_verified: m.md5Verified,
       })),
+      ...(r.container
+        ? {
+            container: {
+              name: r.container.name,
+              bytes: r.container.bytes,
+              ...(r.container.uri !== undefined ? { uri: r.container.uri } : {}),
+              ...(r.container.md5 !== undefined ? { md5: r.container.md5 } : {}),
+              bytes_verified: r.container.bytesVerified,
+              md5_verified: r.container.md5Verified,
+              crc_verified: r.container.crcVerified,
+              format: r.container.format,
+            },
+          }
+        : {}),
       attributes: Object.fromEntries(Object.entries(r.attributes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
     }))
   );
@@ -159,7 +232,7 @@ export function summarizeInputSources(records: readonly InputSourceRecord[]): In
       byProvider.set(r.provider, s);
     }
     s.samples += 1;
-    for (const m of r.mates) {
+    for (const m of r.container ? [...r.mates, r.container] : r.mates) {
       s.mates += 1;
       if (m.bytes === null) s.unknownBytes += 1;
       else s.bytes += m.bytes;
@@ -208,6 +281,24 @@ function normalizeMate(raw: unknown): InputSourceMate | null {
   return mate;
 }
 
+/** A stored container entry, or `null` when malformed. */
+function normalizeContainer(raw: unknown): InputSourceContainer | null {
+  if (!raw || typeof raw !== "object") return null;
+  const c = raw as Record<string, unknown>;
+  if (typeof c.name !== "string" || c.format !== "sra") return null;
+  const container: InputSourceContainer = {
+    name: c.name,
+    bytes: typeof c.bytes === "number" && Number.isFinite(c.bytes) ? c.bytes : null,
+    bytesVerified: c.bytesVerified === true,
+    md5Verified: c.md5Verified === true,
+    crcVerified: c.crcVerified === true,
+    format: "sra",
+  };
+  if (typeof c.uri === "string") container.uri = c.uri;
+  if (typeof c.md5 === "string") container.md5 = c.md5;
+  return container;
+}
+
 function normalizeRecord(raw: unknown): InputSourceRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
@@ -225,6 +316,11 @@ function normalizeRecord(raw: unknown): InputSourceRecord | null {
     mates,
     attributes,
   };
+  if (r.container !== undefined) {
+    const container = normalizeContainer(r.container);
+    if (!container) return null;
+    record.container = container;
+  }
   try {
     assertInputSourceSecretFree(record);
   } catch {

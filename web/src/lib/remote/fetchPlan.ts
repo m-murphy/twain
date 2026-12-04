@@ -2,7 +2,7 @@
  * Fetch plans and the errors shared by the main-thread resolvers and the worker pipeline.
  * This module must stay provider-free: the worker imports it.
  */
-import type { RemoteFastqKind } from "../../types";
+import type { RemoteFastqKind, SraBlobChecksum } from "../../types";
 
 /**
  * A short-lived, in-memory instruction for fetching one remote FASTQ. Resolvers build it on the
@@ -28,6 +28,19 @@ export interface MateVerification {
   md5?: string;
   bytesVerified: boolean;
   md5Verified: boolean;
+}
+
+/**
+ * The worker's verification of one downloaded container file (an ODP `.sra`): the download's
+ * checks plus what the SRA reader reported while demuxing it.
+ */
+export interface ContainerVerification extends MateVerification {
+  /** `blobChecksum` isn't `none` and every blob's checksum matched. */
+  crcVerified: boolean;
+  blobChecksum: SraBlobChecksum;
+  spots: number;
+  schema: string;
+  qualityColumn: string;
 }
 
 export type CredentialErrorReason = "needs-user-gesture" | "expired" | "rejected";

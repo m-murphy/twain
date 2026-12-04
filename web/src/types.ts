@@ -400,11 +400,30 @@ export interface InputSourceMate {
   md5Verified: boolean;
 }
 
+/** A single input file holding both mates (an AWS ODP `.sra`), recorded instead of mates. */
+export interface InputSourceContainer {
+  name: string;
+  bytes: number | null;
+  /** The canonical public URL (never a proxy or signed URL). */
+  uri?: string;
+  /** Computed while streaming. */
+  md5?: string;
+  /** Bytes received equal the response's `Content-Length`. */
+  bytesVerified: boolean;
+  /** Always false for ODP: the bucket publishes no MD5. */
+  md5Verified: boolean;
+  /** Every blob carried a checksum and all matched (false when the archive has none). */
+  crcVerified: boolean;
+  format: "sra";
+}
+
 /** One sample's input provenance, recorded on the run and in `provenance.json`. */
 export interface InputSourceRecord {
   sample: string;
   provider: InputProvider;
+  /** Empty when the reads came from a `container` file. */
   mates: InputSourceMate[];
+  container?: InputSourceContainer;
   /** Non-secret provider attributes (e.g. `project_id`, `endpoint_host`). */
   attributes: Record<string, string>;
 }
