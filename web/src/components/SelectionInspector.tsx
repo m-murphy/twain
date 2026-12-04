@@ -393,6 +393,14 @@ export function SampleInspector({
                 {m.md5Verified ? " · MD5 ✓" : ""}
               </div>
             ))}
+            {inputSource.container && (
+              <div className="mono" style={{ fontSize: 11.5, overflowWrap: "anywhere" }}>
+                {inputSource.container.uri ?? inputSource.container.name}
+                {inputSource.container.bytes !== null ? ` · ${formatBytes(inputSource.container.bytes)}` : ""}
+                {inputSource.container.bytesVerified ? " · size ✓" : ""}
+                {inputSource.container.crcVerified ? " · CRC ✓" : ""}
+              </div>
+            )}
             {inputSourceLinks.length > 0 && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: "2px 10px", marginTop: 2 }}>
                 {inputSourceLinks.map((l) => (
