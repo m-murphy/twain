@@ -61,6 +61,9 @@ jobs:
       - name: Typecheck twain-ts
         run: pnpm --dir ts typecheck
 
+      - name: Build native twain CLI for parity tests
+        run: cargo build --locked --bin twain
+
       - name: Run twain-ts tests
         run: pnpm --dir ts test
 
