@@ -320,6 +320,50 @@ describe("downloadRemoteFastq", () => {
   });
 });
 
+describe("downloadRemoteFastq for a container file (MD5 always, size from Content-Length)", () => {
+  const sized = (body: Uint8Array<ArrayBuffer>, length: number) => () =>
+    new Response(body, { status: 200, headers: { "Content-Length": String(length) } });
+  const odp = plan({ url: "https://proxy.example/sra/SRR1", displayName: "SRR1.sra", expected: undefined });
+  const container = { alwaysMd5: true, verifyContentLength: true };
+
+  it("computes the MD5 while streaming even with none expected, and verifies bytes against Content-Length", async () => {
+    const f = fakeFetch([sized(BODY, BODY.byteLength)]);
+    const res = await downloadRemoteFastq(odp, fakeWriter().writer, deps(f, {}, odp), container);
+    expect(res.verification).toEqual({ bytes: BODY.byteLength, md5: md5Hex(BODY), bytesVerified: true, md5Verified: false });
+  });
+
+  it("retries a body shorter than Content-Length, then succeeds", async () => {
+    const f = fakeFetch([sized(BODY.slice(0, 100), BODY.byteLength), sized(BODY, BODY.byteLength)]);
+    const w = fakeWriter();
+    let net = 0;
+    const res = await downloadRemoteFastq(odp, w.writer, deps(f, { onBytes: (d) => (net += d) }, odp), container);
+    expect(f.calls).toHaveLength(2);
+    expect(res.verification.bytesVerified).toBe(true);
+    expect(net).toBe(BODY.byteLength);
+  });
+
+  it("fails with a size error naming Content-Length when it keeps disagreeing", async () => {
+    const f = fakeFetch([sized(BODY.slice(0, 100), BODY.byteLength)]);
+    const err = await downloadRemoteFastq(odp, fakeWriter().writer, deps(f, {}, odp), container).catch((e) => e);
+    expect(err).toBeInstanceOf(RemoteFetchError);
+    expect(err.failure).toBe("size");
+    expect(err.message).toMatch(/Content-Length/);
+  });
+
+  it("leaves bytes unverified when the response has no Content-Length", async () => {
+    const f = fakeFetch([() => new Response(new Blob([BODY]).stream(), { status: 200 })]);
+    const res = await downloadRemoteFastq(odp, fakeWriter().writer, deps(f, {}, odp), container);
+    expect(res.verification.bytesVerified).toBe(false);
+    expect(res.verification.md5).toBe(md5Hex(BODY));
+  });
+
+  it("FASTQ downloads (no options) ignore Content-Length and hash only when an MD5 is expected", async () => {
+    const f = fakeFetch([sized(BODY, BODY.byteLength + 5)]);
+    const res = await downloadRemoteFastq(plan(), fakeWriter().writer, deps(f));
+    expect(res.verification).toEqual({ bytes: BODY.byteLength, bytesVerified: true, md5Verified: false });
+  });
+});
+
 describe("withRemoteTempFastqs", () => {
   const mates = (w1: TempFastqWriter, w2: TempFastqWriter) => [
     { plan: plan(), writer: w1, requestFreshPlan: async () => plan() },

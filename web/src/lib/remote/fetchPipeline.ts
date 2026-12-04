@@ -231,14 +231,34 @@ export async function probeRemoteFastq(plan: FetchPlan, deps: PipelineDeps): Pro
 }
 
 /**
- * Streams a remote FASTQ into its temp file, verifying size (and MD5 when `expected.md5` is set).
+ * Streams a remote file into its temp file, verifying size (and MD5 when `expected.md5` is set;
+ * see `DownloadOptions` for container files, which have neither up front).
  * On failure or abort the temp file is deleted before the error propagates; on success the caller
  * owns the file and must delete it (see `withRemoteTempFastqs`).
  */
+export interface DownloadOptions {
+  /** Hash every download while it streams, not only when the plan expects an MD5 (a container file). */
+  alwaysMd5?: boolean;
+  /**
+   * Check the bytes received against the response's `Content-Length` (when the plan expects no size):
+   * a mismatch is a retryable size failure, and a match makes `bytesVerified` true.
+   */
+  verifyContentLength?: boolean;
+}
+
+/** The response's declared body length, when it states one for the raw (unencoded) bytes. */
+function declaredLength(res: Response): number | null {
+  if (res.headers.get("Content-Encoding")) return null;
+  const raw = res.headers.get("Content-Length");
+  if (raw === null || !/^\d+$/.test(raw.trim())) return null;
+  return Number(raw);
+}
+
 export async function downloadRemoteFastq(
   plan: FetchPlan,
   writer: TempFastqWriter,
-  deps: PipelineDeps
+  deps: PipelineDeps,
+  opts: DownloadOptions = {}
 ): Promise<{ file: Blob; verification: MateVerification }> {
   // A failed attempt's file is deleted before any retry, so a corrupt or partial download never
   // sits in OPFS through the backoff.
@@ -246,12 +266,14 @@ export async function downloadRemoteFastq(
   try {
     return await withRetries(plan, deps, async (p) => {
       const expectedMd5 = p.expected?.md5?.toLowerCase();
-      const md5 = expectedMd5 ? new Md5() : null;
+      const md5 = expectedMd5 || opts.alwaysMd5 ? new Md5() : null;
       let bytes = 0;
+      let contentLength: number | null = null;
       const sink = await writer.open();
       let file: Blob;
       try {
         const res = await openResponse(p, deps);
+        if (opts.verifyContentLength) contentLength = declaredLength(res);
         const write = async (chunk: Uint8Array) => {
           if (chunk.byteLength === 0) return;
           await sink.write(chunk);
@@ -292,6 +314,15 @@ export async function downloadRemoteFastq(
           retryable: true,
         });
       }
+      if (contentLength !== null && bytes !== contentLength) {
+        deps.onBytes?.(-bytes);
+        throw new RemoteFetchError({
+          plan: p,
+          failure: "size",
+          detail: `downloaded ${bytes} bytes, Content-Length ${contentLength} bytes`,
+          retryable: true,
+        });
+      }
       const digest = md5?.digestHex();
       if (expectedMd5 && digest !== expectedMd5) {
         deps.onBytes?.(-bytes);
@@ -304,7 +335,7 @@ export async function downloadRemoteFastq(
       }
       const verification: MateVerification = {
         bytes,
-        bytesVerified: typeof expectedBytes === "number" && expectedBytes > 0,
+        bytesVerified: (typeof expectedBytes === "number" && expectedBytes > 0) || contentLength !== null,
         md5Verified: Boolean(expectedMd5),
       };
       if (digest) verification.md5 = digest;
