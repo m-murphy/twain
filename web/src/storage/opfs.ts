@@ -70,8 +70,17 @@ async function writeFileHandle(handle: FileSystemFileHandle, bytes: Uint8Array):
   await writable.close();
 }
 
-async function readFileHandle(handle: FileSystemFileHandle): Promise<Uint8Array> {
-  if (typeof handle.createSyncAccessHandle === "function") {
+/**
+ * Reads a whole OPFS file. Prefers lock-free `getFile().arrayBuffer()`: `createSyncAccessHandle()`
+ * takes an exclusive lock, so two concurrent reads of one file throw `NoModificationAllowedError`
+ * in Chrome and Safari. Falls back to a sync access handle only when `getFile()` fails.
+ */
+export async function readFileHandle(handle: FileSystemFileHandle): Promise<Uint8Array> {
+  try {
+    const file = await handle.getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  } catch (err) {
+    if (typeof handle.createSyncAccessHandle !== "function") throw err;
     const sync = await handle.createSyncAccessHandle();
     try {
       const buf = new Uint8Array(sync.getSize());
@@ -81,8 +90,6 @@ async function readFileHandle(handle: FileSystemFileHandle): Promise<Uint8Array>
       sync.close();
     }
   }
-  const file = await handle.getFile();
-  return new Uint8Array(await file.arrayBuffer());
 }
 
 export function safeFileKey(name: string): string {

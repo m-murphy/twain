@@ -22,9 +22,11 @@ import {
   type PausedState,
   type ProjectRunOptions,
 } from "./engine/runner";
+import { invalidateQueryCache } from "./engine/queryWorker";
 import { isAbortError } from "./lib/abort";
 import { inspectPriorDb } from "./lib/priorDb";
 import { computeRunQc, reapplyQcThresholds } from "./lib/qc";
+import { pruneStoredRunOverrides } from "./lib/resistanceProfiles";
 import {
   BUILTIN_EXPORT_PROFILES,
   createCustomExportProfile,
@@ -507,6 +509,7 @@ export function App() {
     void (async () => {
       try {
         const [r, p, cp] = await Promise.all([listRuns(), listPriors(), listCustomPanels()]);
+        pruneStoredRunOverrides(r.map((run) => run.id));
         setRuns(r);
         setPriors(p);
         setCustomPanels(cp);
@@ -1162,8 +1165,10 @@ export function App() {
     async (runId: string) => {
       await deleteRunRecord(runId);
       await deleteRunFiles(runId);
+      await invalidateQueryCache(runId);
       setQueue((prev) => prev.filter((j) => j.kind !== "recall" || j.runId !== runId));
       const nextRuns = runsRef.current.filter((r) => r.id !== runId);
+      pruneStoredRunOverrides(nextRuns.map((r) => r.id));
       setRuns(nextRuns);
       if (route.kind === "run" && route.runId === runId) {
         navigateRoute(nextRuns[0] ? { kind: "run", runId: nextRuns[0].id } : { kind: "new-run" }, "replace");
@@ -1235,6 +1240,7 @@ export function App() {
     await clearAllTwainOpfs();
     await clearAllTwainDb();
     usageAnalytics.clearOfflineQueue();
+    await invalidateQueryCache(null);
     setRuns([]);
     setPriors([]);
     setCustomPanels([]);

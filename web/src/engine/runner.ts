@@ -37,6 +37,8 @@ import type {
 import { resolverRegistry, type ResolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildInputSources, inputSourcesProvenanceJson } from "../lib/inputSources";
 import { CredentialError } from "../lib/remote/fetchPlan";
+import { DEFAULT_RESISTANCE_SETTINGS, resistanceSettingsToFilterPolicyJson } from "../lib/resistanceProfiles";
+import { invalidateQueryCache, queryProjectAlleles, queryProjectResistance } from "./queryWorker";
 import { dispatchWithResolvers, type DispatchContext, type PausedState } from "./remoteDispatch";
 import type {
   DemuxMateResult,
@@ -48,6 +50,9 @@ import type {
 } from "./worker";
 
 export type { PausedState } from "./remoteDispatch";
+
+/** Policy for the persisted default `resistance_summary.tsv`: the Standard calling profile. */
+const STANDARD_RESISTANCE_POLICY_JSON = resistanceSettingsToFilterPolicyJson(DEFAULT_RESISTANCE_SETTINGS);
 
 const WORKER_RECYCLE_BYTES = 160 * 1024 * 1024; // recycle worker if WASM memory > 160 MB
 
@@ -1010,6 +1015,7 @@ export async function executeRecallRun(args: RecallRunArgs): Promise<RunRecord> 
     };
 
     await saveRun(updated);
+    await invalidateQueryCache(run.id);
     emit("saving", 1, 1, 100, "Re-call complete", 0);
     return updated;
   } finally {
@@ -1217,7 +1223,7 @@ async function runPass2Stages(args: {
       const resReply = await pool.runOn(0, {
         type: "project_resistance",
         aaCallsTsv,
-        policyJson: null,
+        policyJson: STANDARD_RESISTANCE_POLICY_JSON,
       });
       outputFiles.push({ fileName: "resistance_summary.tsv", text: String(resReply.primaryTsv) });
     }
@@ -1478,7 +1484,7 @@ export async function executeReannotateRun(
       const resReply = await pool.runOn(0, {
         type: "project_resistance",
         aaCallsTsv,
-        policyJson: null,
+        policyJson: STANDARD_RESISTANCE_POLICY_JSON,
       });
       filesToSave.push({ fileName: "resistance_summary.tsv", text: String(resReply.primaryTsv) });
     }
@@ -1542,6 +1548,7 @@ export async function executeReannotateRun(
       },
     };
     await saveRun(updated);
+    await invalidateQueryCache(run.id);
     return updated;
   } finally {
     pool.terminate();
@@ -1561,48 +1568,12 @@ export async function projectRunExport(
   if (opts.dataset === "alleles" && opts.collapse === "masked" && !panel) {
     throw new Error("Panel reference FASTA is required for Masked allele export.");
   }
-  const pool = new Pool(1);
-  try {
-    const policyJson = buildFilterPolicyJson(opts);
-    if (opts.dataset === "resistance") {
-      const aaEntry = run.outputs.find((o) => o.fileName === "aa_calls.tsv");
-      if (!aaEntry) throw new Error("aa_calls.tsv not found — run Re-annotate first.");
-      const aaCallsTsv = await readRunOutputText(run.id, aaEntry.opfsKey);
-      const reply = await pool.runOn(0, {
-        type: "project_resistance",
-        aaCallsTsv,
-        policyJson,
-      });
-      return {
-        primaryTsv: String(reply.primaryTsv),
-        uncollapsedTsv: "",
-        report: JSON.parse(String(reply.reportJson)) as ExportReportJson,
-      };
-    }
-
-    const allelesEntry = run.outputs.find((o) => o.fileName === "alleles.tsv");
-    const hapsEntry = run.outputs.find((o) => o.fileName === "haplotypes.tsv");
-    if (!allelesEntry || !hapsEntry) {
-      throw new Error("Canonical outputs (alleles.tsv / haplotypes.tsv) not found — run Re-annotate first.");
-    }
-    const [allelesTsv, haplotypesTsv] = await Promise.all([
-      readRunOutputText(run.id, allelesEntry.opfsKey),
-      readRunOutputText(run.id, hapsEntry.opfsKey),
-    ]);
-    const reply = await pool.runOn(0, {
-      type: "project_alleles",
-      allelesTsv,
-      haplotypesTsv,
-      policyJson,
-      referenceFasta: panel?.referenceFasta ?? null,
-      trfMaskFasta: panel?.trfMaskFasta ?? null,
-    });
-    return {
-      primaryTsv: String(reply.primaryTsv),
-      uncollapsedTsv: String(reply.uncollapsedTsv),
-      report: JSON.parse(String(reply.reportJson)) as ExportReportJson,
-    };
-  } finally {
-    pool.terminate();
+  const policyJson = buildFilterPolicyJson(opts);
+  if (opts.dataset === "resistance") {
+    return queryProjectResistance(run, { policyJson }, "summary");
   }
+  return queryProjectAlleles(
+    run,
+    { policyJson, referenceFasta: panel?.referenceFasta ?? null, trfMaskFasta: panel?.trfMaskFasta ?? null }
+  );
 }
