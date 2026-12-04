@@ -120,6 +120,7 @@ export default defineConfig(({ mode }) => {
       twainCspPlugin({
         extraConnectOrigins: env.VITE_EXTRA_CONNECT_ORIGINS,
         analyticsUrl: env.VITE_ANALYTICS_URL,
+        sraProxyUrl: env.VITE_SRA_PROXY_URL,
       }),
       ...(!isTest
         ? [

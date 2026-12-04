@@ -95,6 +95,15 @@ ENA works without a proxy only because both hosts send `Access-Control-Allow-Ori
 ENA_LIVE=1 pnpm --dir web exec vitest run test/enaLive.test.ts
 ```
 
+**Build-time service origins (conditional)**
+
+These are added to `connect-src` only when the build sets the variable, and are absent otherwise.
+
+| Directive | Origin | Why |
+| --- | --- | --- |
+| `connect-src` | origin of `VITE_ANALYTICS_URL` | Anonymous usage counts. See [Anonymous usage counts](#anonymous-usage-counts-optional). |
+| `connect-src` | origin of `VITE_SRA_PROXY_URL` | `.sra` run files from AWS Open Data through the SRA proxy. See [AWS Open Data fast path](#aws-open-data-fast-path-optional). |
+
 ### Self-hosting: extra `connect-src` origins
 
 To use an endpoint that isn't listed (MinIO, an on-premises object store, another presigned host), build your own copy with `VITE_EXTRA_CONNECT_ORIGINS`:
@@ -133,6 +142,18 @@ When built with `VITE_ANALYTICS_URL` pointing at [`usage-worker/`](usage-worker/
 - **Opt-out & privacy controls:** Users see a subtle first-visit notice with one-click **Turn off**, and can inspect exact JSON payloads or toggle reporting anytime from the shield icon in the sidebar or **Panels & Priors**. Global Privacy Control and Do Not Track disable reporting automatically.
 - **Offline PWA support:** Sanitized records generated while offline are queued in `localStorage` (capped at 50) and flushed when back online, or cleared immediately if the user opts out.
 - **Off by default in custom builds:** Leave `VITE_ANALYTICS_URL` unset to keep all usage reporting disabled. See [`usage-worker/README.md`](usage-worker/README.md) for Cloudflare D1 setup and funder SQL queries.
+
+### AWS Open Data fast path (optional)
+
+Many ENA runs are mirrored as NCBI `.sra` files in the AWS Open Data bucket `sra-pub-run-odp`, which downloads far faster than ENA's FASTQ host. The bucket sends no CORS headers, so the browser reaches it through [`sra-odp-proxy/`](sra-odp-proxy/), a small Cloudflare Worker that streams only `https://sra-pub-run-odp.s3.amazonaws.com/sra/{ACC}/{ACC}` for a validated run accession, to allowed origins only.
+
+Build with `VITE_SRA_PROXY_URL` set to the deployed Worker, for example `https://twain-sra-odp-proxy.<account>.workers.dev`. The build adds its origin to `connect-src` (the `<meta>` CSP, `_headers` and `isOriginAllowed`), and fails if the value isn't HTTPS (plain HTTP is allowed only for `localhost`), includes credentials, or has a query string. Leave it unset to keep ENA FASTQ downloads only, with the CSP unchanged. The GitHub Pages workflow reads it from repository variables.
+
+To check a deployed proxy against the real bucket (skipped in the default test run):
+
+```sh
+SRA_PROXY_LIVE_URL=https://twain-sra-odp-proxy.<account>.workers.dev pnpm --dir web/sra-odp-proxy smoke
+```
 
 ### GitHub Pages caveat: worker fetches
 

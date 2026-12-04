@@ -10,6 +10,7 @@ import {
   injectMetaCsp,
   parseAnalyticsOrigin,
   parseExtraConnectOrigins,
+  parseSraProxyUrl,
   renderHeadersFile,
   renderPolicy,
 } from "../src/lib/csp/policy";
@@ -151,6 +152,37 @@ describe("VITE_ANALYTICS_URL", () => {
   });
 });
 
+describe("VITE_SRA_PROXY_URL", () => {
+  it("returns the origin and a trailing-slash-free base URL, and null when unset", () => {
+    expect(parseSraProxyUrl(undefined)).toBeNull();
+    expect(parseSraProxyUrl("  ")).toBeNull();
+    expect(parseSraProxyUrl("https://sra-proxy.example.workers.dev")).toEqual({
+      origin: "https://sra-proxy.example.workers.dev",
+      baseUrl: "https://sra-proxy.example.workers.dev",
+    });
+    expect(parseSraProxyUrl(" https://Proxy.Example.org/twain/ ")).toEqual({
+      origin: "https://proxy.example.org",
+      baseUrl: "https://proxy.example.org/twain",
+    });
+    expect(parseSraProxyUrl("http://localhost:8787/")).toEqual({
+      origin: "http://localhost:8787",
+      baseUrl: "http://localhost:8787",
+    });
+  });
+
+  it.each([
+    ["http://sra-proxy.example.com", /HTTPS/],
+    ["https://user:pass@sra-proxy.example.com", /credentials/],
+    ["https://sra-proxy.example.com/?x=1", /query string/],
+    ["https://sra-proxy.example.com/#frag", /fragment/],
+    ["ftp://sra-proxy.example.com", /HTTPS/],
+    ["not a url", /valid URL/],
+  ])("rejects %s", (value, reason) => {
+    expect(() => parseSraProxyUrl(value)).toThrow(/VITE_SRA_PROXY_URL/);
+    expect(() => parseSraProxyUrl(value)).toThrow(reason);
+  });
+});
+
 describe("injectMetaCsp", () => {
   const meta = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:">`;
 
@@ -214,6 +246,47 @@ describe("twainCspPlugin", () => {
     const out = String(transform({}, { analyticsUrl: "https://twain-usage.example.workers.dev/ingest" }));
     expect(out).toContain("https://twain-usage.example.workers.dev");
     expect(() => twainCspPlugin({ analyticsUrl: "http://example.com" })).toThrow(/VITE_ANALYTICS_URL/);
+  });
+
+  it("adds exactly the VITE_SRA_PROXY_URL origin to connect-src everywhere it is deployed", () => {
+    const sraProxyUrl = "https://sra-proxy.example.workers.dev/";
+    const plain = twainCspPlugin();
+    const withProxy = twainCspPlugin({ sraProxyUrl });
+    const metaConnect = (opts?: Parameters<typeof twainCspPlugin>[0]) => {
+      const html = String(transform({}, opts));
+      const content = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(html)![1]!;
+      return directives(content).get("connect-src")!;
+    };
+    expect(metaConnect({ sraProxyUrl })).toEqual([...metaConnect(), "https://sra-proxy.example.workers.dev"]);
+
+    const headersFor = (plugin: ReturnType<typeof twainCspPlugin>) => {
+      let source = "";
+      const emit = (plugin.generateBundle as unknown as (this: unknown) => void).bind({
+        emitFile: (file: { source: string }) => {
+          source = file.source;
+        },
+      });
+      emit();
+      return directives(/Content-Security-Policy: (.*)/.exec(source)![1]!).get("connect-src")!;
+    };
+    expect(headersFor(withProxy)).toEqual([...headersFor(plain), "https://sra-proxy.example.workers.dev"]);
+
+    const virtualConnect = (plugin: ReturnType<typeof twainCspPlugin>) => {
+      const load = plugin.load as (id: string) => string;
+      const code = load("\0virtual:twain-csp");
+      return JSON.parse(/Object\.freeze\((.*)\);/.exec(code)![1]!) as string[];
+    };
+    const connectSrc = virtualConnect(withProxy);
+    expect(connectSrc).toEqual([...virtualConnect(plain), "https://sra-proxy.example.workers.dev"]);
+    expect(isOriginAllowed("https://sra-proxy.example.workers.dev/sra/SRR11867614", connectSrc)).toBe(true);
+    expect(isOriginAllowed("https://other.example.workers.dev/sra/SRR11867614", connectSrc)).toBe(false);
+  });
+
+  it("leaves the policy unchanged when VITE_SRA_PROXY_URL is unset and fails the build when invalid", () => {
+    expect(String(transform({}, { sraProxyUrl: "" }))).toBe(String(transform({})));
+    expect(() => twainCspPlugin({ sraProxyUrl: "http://sra-proxy.example.com" })).toThrow(/VITE_SRA_PROXY_URL/);
+    expect(() => twainCspPlugin({ sraProxyUrl: "https://u:p@sra-proxy.example.com" })).toThrow(/credentials/);
+    expect(() => twainCspPlugin({ sraProxyUrl: "garbage" })).toThrow(/VITE_SRA_PROXY_URL/);
   });
 });
 

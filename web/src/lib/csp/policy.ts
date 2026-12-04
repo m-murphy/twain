@@ -38,6 +38,34 @@ export function parseExtraConnectOrigins(raw: string | undefined): string[] {
 }
 
 /**
+ * Parses a build-time service URL: HTTPS only (plain HTTP is allowed only for
+ * `localhost` / `127.0.0.1` to test a local Worker) and no credentials.
+ * Throws, naming `envName`, when the value is not acceptable.
+ */
+function parseServiceUrl(envName: string, trimmed: string, options: { bare?: boolean } = {}): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${envName} "${trimmed}" is not a valid URL`);
+  }
+  const local = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
+    throw new Error(`${envName} "${trimmed}" must use HTTPS (plain HTTP is allowed only for localhost)`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`${envName} "${trimmed}" must not include credentials`);
+  }
+  if (options.bare && (parsed.search !== "" || trimmed.includes("?"))) {
+    throw new Error(`${envName} "${trimmed}" must not include a query string`);
+  }
+  if (options.bare && (parsed.hash !== "" || trimmed.includes("#"))) {
+    throw new Error(`${envName} "${trimmed}" must not include a fragment`);
+  }
+  return parsed;
+}
+
+/**
  * Validates `VITE_ANALYTICS_URL` and returns its origin for `connect-src`,
  * or `null` when unset. Throws if non-empty and not an HTTPS URL (plain HTTP
  * is allowed only for `localhost` / `127.0.0.1` to test a local receiver).
@@ -45,20 +73,26 @@ export function parseExtraConnectOrigins(raw: string | undefined): string[] {
 export function parseAnalyticsOrigin(raw: string | undefined): string | null {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`VITE_ANALYTICS_URL "${trimmed}" is not a valid URL`);
-  }
-  const local = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
-    throw new Error(`VITE_ANALYTICS_URL "${trimmed}" must use HTTPS (plain HTTP is allowed only for localhost)`);
-  }
-  if (parsed.username !== "" || parsed.password !== "") {
-    throw new Error(`VITE_ANALYTICS_URL "${trimmed}" must not include credentials`);
-  }
-  return parsed.origin.toLowerCase();
+  return parseServiceUrl("VITE_ANALYTICS_URL", trimmed).origin.toLowerCase();
+}
+
+/** The SRA proxy's origin (for `connect-src`) and base URL (no trailing slash). */
+export interface SraProxyUrl {
+  origin: string;
+  baseUrl: string;
+}
+
+/**
+ * Validates `VITE_SRA_PROXY_URL` (the `web/sra-odp-proxy` Worker), or returns
+ * `null` when unset. Same rules as `VITE_ANALYTICS_URL`, and additionally no
+ * query string or fragment, since run paths are appended to the base URL.
+ */
+export function parseSraProxyUrl(raw: string | undefined): SraProxyUrl | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  const parsed = parseServiceUrl("VITE_SRA_PROXY_URL", trimmed, { bare: true });
+  const origin = parsed.origin.toLowerCase();
+  return { origin, baseUrl: `${origin}${parsed.pathname.replace(/\/+$/, "")}` };
 }
 
 /** Builds the full policy from the base directives, the registry and the extras. */

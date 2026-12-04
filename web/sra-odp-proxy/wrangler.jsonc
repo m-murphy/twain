@@ -1,0 +1,13 @@
+{
+  "name": "twain-sra-odp-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-04-01",
+  // Served at https://twain-sra-odp-proxy.<account>.workers.dev (or a custom route).
+  "workers_dev": true,
+  "preview_urls": false,
+  // No secrets and no bindings: the proxy only reads public AWS Open Data objects.
+  "vars": {
+    "ALLOWED_ORIGINS": "https://twain.eppi.center",
+    "ALLOW_LOOPBACK": "true"
+  }
+}
