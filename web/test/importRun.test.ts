@@ -365,3 +365,43 @@ describe("importing a shared export whose evidence files aren't reachable", () =
     expect(missingEvidenceNote(2)).toMatch(/2 Pass-1 evidence files weren't readable.*read-only.*\.tpe1.*evidence folder/);
   });
 });
+
+describe("importing a crafted twain_run.json (H-new)", () => {
+  async function withRun(patch: (run: Record<string, unknown>) => Record<string, unknown>) {
+    const files = await exportFiles();
+    const manifest = JSON.parse(dec.decode(files.get("twain_run.json")!)) as { run: Record<string, unknown> };
+    files.set("twain_run.json", enc.encode(JSON.stringify({ ...manifest, run: patch(manifest.run) })));
+    return files;
+  }
+
+  it.each([
+    ["an empty run", () => ({})],
+    ["a run without options.negativePatterns", (run: Record<string, unknown>) => ({ ...run, options: { chemistry: "auto" } })],
+    ["a run without sampleNames", ({ sampleNames: _s, ...run }: Record<string, unknown>) => run],
+  ])("refuses %s and writes nothing", async (_label, patch) => {
+    const { source, reads } = memorySource(await withRun(patch));
+    const mem = memoryStore();
+    const err = await rejection(importRun(source, options(mem.store)));
+    expect(err.errors.every((e) => /^twain_run\.json: run\..+ is missing or malformed\.$/.test(e))).toBe(true);
+    expect(reads).toEqual(["twain_run.json"]);
+    expect(mem.saved).toEqual([]);
+    expect(mem.files.size).toBe(0);
+  });
+
+  it("drops a smuggled id, export receipts and telemetry from the saved record", async () => {
+    const files = await withRun((run) => ({
+      ...run,
+      id: "run_victim",
+      exports: [{ provider: "gdrive", destinationId: "d", exportedAt: EXPORTED_AT, webUrl: "javascript:alert(1)", files: [] }],
+      telemetry: { injected: true },
+    }));
+    const mem = memoryStore();
+    const res = await importRun(memorySource(files).source, options(mem.store));
+    expect(res.kind).toBe("imported");
+    const saved = mem.saved[0]!;
+    expect(saved.id).toBe("run_new");
+    expect(saved.exports).toBeUndefined();
+    expect(saved.telemetry).toBeUndefined();
+    expect(JSON.stringify(saved)).not.toContain("javascript:");
+  });
+});
