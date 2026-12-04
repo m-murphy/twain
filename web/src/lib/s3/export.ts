@@ -19,7 +19,7 @@ import { plural } from "../cloud/plural";
 import { putToPresignedUrl } from "../cloud/presignedPut";
 import { createTransferSession } from "../cloud/transferSession";
 import { isOriginAllowed } from "../csp/allowed";
-import type { RunExportCategory } from "../export/bundle";
+import { selectExportEntries, type RunExportCategory } from "../export/bundle";
 import type { ExportDestinationPlugin } from "../export/destinationRegistry";
 import { formatBytes } from "../format";
 import { containsSecret, isUrlWithQuery } from "../secrets";
@@ -232,7 +232,6 @@ export function createS3ExportDestination(deps: S3ExportDestinationDeps): Export
         });
       }
 
-      const byPath = new Map(bundle.map((e) => [e.relativePath, e]));
       const files: ExportFileOption[] = bundle.map((e) => ({
         path: e.relativePath,
         size: e.size,
@@ -250,10 +249,13 @@ export function createS3ExportDestination(deps: S3ExportDestinationDeps): Export
           corsAccess: "read-write",
           actionLabel: "Upload files",
           createSession(paths) {
-            const items = paths.flatMap((path) => {
-              const entry = byPath.get(path);
-              return entry ? [{ id: path, label: keyOf(path), bytes: entry.size, entry }] : [];
-            });
+            // Only ticked files are read, and the manifest lists only them.
+            const items = selectExportEntries(bundle, paths).map((entry) => ({
+              id: entry.relativePath,
+              label: keyOf(entry.relativePath),
+              bytes: entry.size,
+              entry,
+            }));
             return createTransferSession(items, async (item, { signal, report }) => {
               report("Reading");
               const data = await item.entry.read();

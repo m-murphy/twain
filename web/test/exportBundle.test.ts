@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildQcSummaryTsv,
   buildRunExportBundle,
+  selectExportEntries,
   type RunBundleReader,
   type RunExportOptions,
 } from "../src/lib/export/bundle";
@@ -137,5 +138,49 @@ describe("run export bundle builder", () => {
     expect(ev.size).toBeNull();
     expect(new TextDecoder().decode(await ev.read())).toBe("tpe1:S1");
     expect(mem.reads).toEqual(["evidence:S1"]);
+  });
+});
+
+describe("exporting only the ticked files", () => {
+  const profile = { id: "default", name: "Default", thresholds: {} } as unknown as QcProfile;
+
+  it("neither reads nor lists unticked files in twain_run.json, and claims evidence only when all of it is ticked", async () => {
+    const run = fixtureRun();
+    const mem = memoryReader(run);
+    const bundle = buildRunExportBundle(
+      { run, qc: fixtureQc(), profile },
+      { files: "all", includeEvidence: true, includeManifest: true },
+      mem.reader
+    );
+    // The user unticks the per-sample evidence and the non-compact outputs.
+    const ticked = bundle.map((e) => e.relativePath).filter((p) => !p.startsWith("evidence/") && p !== "samples.tsv");
+    const chosen = selectExportEntries(bundle, ticked);
+    expect(chosen.map((e) => e.relativePath)).toEqual(ticked);
+    for (const e of chosen) await e.read();
+    expect(mem.reads.some((r) => r.startsWith("evidence:"))).toBe(false);
+    expect(mem.reads).not.toContain("output:samples.tsv.gz");
+    const manifest = JSON.parse(new TextDecoder().decode(await chosen.at(-1)!.read())) as {
+      includesEvidence: boolean;
+      files: Array<{ path: string }>;
+    };
+    expect(manifest.files.map((f) => f.path)).toEqual(ticked.filter((p) => p !== "twain_run.json"));
+    expect(manifest.includesEvidence).toBe(false);
+
+    // With every evidence file ticked the manifest says so.
+    const all = selectExportEntries(bundle, bundle.map((e) => e.relativePath));
+    const full = JSON.parse(new TextDecoder().decode(await all.at(-1)!.read())) as { includesEvidence: boolean; files: unknown[] };
+    expect(full.includesEvidence).toBe(true);
+    expect(full.files).toHaveLength(bundle.length - 1);
+  });
+
+  it("leaves non-manifest entries untouched and drops a manifest that isn't ticked", () => {
+    const run = fixtureRun();
+    const bundle = buildRunExportBundle(
+      { run, qc: fixtureQc(), profile },
+      { files: "compact", includeEvidence: false, includeManifest: true },
+      memoryReader(run).reader
+    );
+    const chosen = selectExportEntries(bundle, ["calls.tsv"]);
+    expect(chosen).toEqual([bundle[0]]);
   });
 });

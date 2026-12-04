@@ -51,6 +51,23 @@ export interface RunExportEntry {
   size: number | null;
   category: RunExportCategory;
   read(): Promise<Uint8Array>;
+  /**
+   * The manifest entry only: the same `twain_run.json`, listing (and so reading and hashing) only
+   * the files in `paths`. See `selectExportEntries`.
+   */
+  forSelection?(paths: ReadonlySet<string>): RunExportEntry;
+}
+
+/**
+ * The entries the user ticked, in bundle order. A ticked manifest lists only the ticked files, so
+ * an unticked file is never read, hashed or named in `twain_run.json`, and the export imports.
+ */
+export function selectExportEntries(bundle: readonly RunExportEntry[], paths: Iterable<string>): RunExportEntry[] {
+  const chosen = new Set(paths);
+  return bundle.flatMap((e) => {
+    if (!chosen.has(e.relativePath)) return [];
+    return [e.forSelection ? e.forSelection(chosen) : e];
+  });
 }
 
 export interface RunExportOptions {
@@ -188,27 +205,30 @@ export function buildRunExportBundle(
     },
   }));
 
-  const manifestEntry: RunExportEntry = {
+  /** The manifest over `listed`; evidence counts only when every evidence file is listed (re-call needs all). */
+  const manifestOver = (listed: RunExportEntry[]): RunExportEntry => ({
     relativePath: RUN_MANIFEST_FILE,
     contentType: contentTypeFor(RUN_MANIFEST_FILE),
     size: null,
     category: "manifest",
     read: async () => {
       const files: RunManifestFile[] = [];
-      for (const entry of hashing) {
+      for (const entry of listed) {
         if (!hashed.has(entry.relativePath)) await entry.read();
         files.push(hashed.get(entry.relativePath)!);
       }
+      const evidence = hashing.filter((e) => e.category === "evidence");
       const manifest = buildRunManifest({
         run,
         profile: source.profile,
         files,
-        includesEvidence: hashing.some((e) => e.category === "evidence"),
+        includesEvidence: evidence.length > 0 && evidence.every((e) => listed.includes(e)),
         exportedAt: (context.now ?? (() => new Date()))(),
         build: context.build ?? BUILD_INFO,
       });
       return new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
     },
-  };
-  return [...hashing, manifestEntry];
+    forSelection: (paths) => manifestOver(hashing.filter((e) => paths.has(e.relativePath))),
+  });
+  return [...hashing, manifestOver(hashing)];
 }

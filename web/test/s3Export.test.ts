@@ -212,6 +212,34 @@ describe("S3 export destination", () => {
     expect(JSON.stringify({ receipt, requests: requests.map(({ createSession: _, ...r }) => r) })).not.toMatch(SECRETS);
   });
 
+  it("uploads a twain_run.json naming only the ticked files, so the upload imports", async () => {
+    const { importRun } = await import("../src/lib/import/importRun");
+    const store = fakeStore();
+    // Evidence offered but left unticked, and the non-compact outputs unticked (the default).
+    await exportTo(store, { choice: { includeEvidence: true }, select: (p) => !p.startsWith("evidence/") && p !== "calibration.tsv" && p !== "samples.tsv" });
+    const uploaded = new Map(store.puts().map((p) => [p.path.slice(`/seq-runs/${PREFIX}`.length), p.body ?? ""]));
+    expect([...uploaded.keys()].some((p) => p.startsWith("evidence/"))).toBe(false);
+    const manifest = JSON.parse(uploaded.get("twain_run.json")!) as { includesEvidence: boolean; files: Array<{ path: string }> };
+    expect(manifest.files.map((f) => f.path).sort()).toEqual([...uploaded.keys()].filter((p) => p !== "twain_run.json").sort());
+    expect(manifest.includesEvidence).toBe(false);
+
+    const enc = new TextEncoder();
+    const result = await importRun(
+      {
+        provider: "s3",
+        locator: `s3://seq-runs/${PREFIX}`,
+        paths: new Set(uploaded.keys()),
+        read: async (path) => enc.encode(uploaded.get(path)!),
+      },
+      {
+        store: { writeOutput: async () => ({ compressedBytes: 1 }), writeEvidence: async () => {}, deleteRunFiles: async () => {}, saveRun: async () => {} },
+        existingRuns: [],
+        onDuplicate: async () => "cancel",
+      }
+    );
+    expect(result.kind).toBe("imported");
+  });
+
   it("lists the destination before any upload and warns which keys would be overwritten", async () => {
     const store = fakeStore({ existing: [`${PREFIX}calls.tsv`, `${PREFIX}notes.txt`, `${PREFIX}twain_run.json`] });
     const { requests } = await exportTo(store);

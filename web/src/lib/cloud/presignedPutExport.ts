@@ -9,7 +9,7 @@
  */
 import { isOriginAllowed } from "../csp/allowed";
 import type { ExportDestinationPlugin } from "../export/destinationRegistry";
-import type { RunExportEntry } from "../export/bundle";
+import { selectExportEntries, type RunExportEntry } from "../export/bundle";
 import { formatBytes } from "../format";
 import { buildZipBlob, type ZipEntry } from "../zip";
 import type { ExportReceipt, RunRecord } from "../../types";
@@ -97,7 +97,6 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
     if (blocked) throw new Error(blocked.message);
     const info = inspectPresignedUrl(choice.url);
     const label = withoutScheme(info.displayUrl);
-    const byPath = new Map(bundle.map((e) => [e.relativePath, e]));
     const readBytes = new Map<string, number>();
     let selection: RunExportEntry[] = [];
     let cached: { key: string; blob: Blob } | null = null;
@@ -113,7 +112,8 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
         corsAccess: "read-write",
         actionLabel: "Upload ZIP",
         createSession(paths) {
-          selection = paths.flatMap((p) => byPath.get(p) ?? []);
+          // Only ticked files go in the ZIP, and its manifest lists only them.
+          selection = selectExportEntries(bundle, paths);
           const known = selection.every((e) => e.size !== null);
           const item: TransferItem = {
             id: "zip",
@@ -222,10 +222,12 @@ export function createPresignedPutDestination(deps: PresignedPutDestinationDeps)
         corsAccess: "read-write",
         actionLabel: "Upload files",
         createSession(paths) {
-          const items = paths.flatMap((path) => {
-            const entry = byPath.get(path);
-            const target = urlFor.get(path);
-            return entry && target && !blocked.has(path) ? [{ id: path, label: path, bytes: entry.size, entry, target }] : [];
+          const items = selectExportEntries(
+            bundle,
+            paths.filter((path) => urlFor.has(path) && !blocked.has(path))
+          ).flatMap((entry) => {
+            const target = urlFor.get(entry.relativePath);
+            return target ? [{ id: entry.relativePath, label: entry.relativePath, bytes: entry.size, entry, target }] : [];
           });
           return createTransferSession(items, async (item, { signal, report }) => {
             report("Reading");
