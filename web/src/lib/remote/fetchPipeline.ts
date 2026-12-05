@@ -38,7 +38,8 @@ export interface PipelineDeps {
   random?: () => number;
 }
 
-export type RemoteFetchFailure = "http" | "network" | "size" | "md5";
+/** `no-length`: a response that had to declare its `Content-Length` (`verifyContentLength`) didn't. */
+export type RemoteFetchFailure = "http" | "network" | "size" | "md5" | "no-length";
 
 /** A sanitised download failure: display name, status and query-free URL only. Never headers. */
 export class RemoteFetchError extends Error {
@@ -240,8 +241,10 @@ export interface DownloadOptions {
   /** Hash every download while it streams, not only when the plan expects an MD5 (a container file). */
   alwaysMd5?: boolean;
   /**
-   * Check the bytes received against the response's `Content-Length` (when the plan expects no size):
-   * a mismatch is a retryable size failure, and a match makes `bytesVerified` true.
+   * Check the bytes received against the response's `Content-Length` (when the plan expects no size).
+   * A response without one fails at once (`no-length`); a mismatch is a `size` failure that isn't
+   * retried here (the caller decides: the `.sra` path downloads a corrupt file once more); a match
+   * makes `bytesVerified` true.
    */
   verifyContentLength?: boolean;
   /** Called on each attempt once the response arrives, with its declared body length (`null` when none). */
@@ -275,8 +278,14 @@ export async function downloadRemoteFastq(
       let file: Blob;
       try {
         const res = await openResponse(p, deps);
-        if (opts.verifyContentLength) contentLength = declaredLength(res);
         opts.onContentLength?.(declaredLength(res));
+        if (opts.verifyContentLength) {
+          contentLength = declaredLength(res);
+          if (contentLength === null) {
+            void res.body?.cancel().catch(() => {});
+            throw new RemoteFetchError({ plan: p, failure: "no-length", detail: "the response has no Content-Length", retryable: false });
+          }
+        }
         const write = async (chunk: Uint8Array) => {
           if (chunk.byteLength === 0) return;
           await sink.write(chunk);
@@ -323,7 +332,7 @@ export async function downloadRemoteFastq(
           plan: p,
           failure: "size",
           detail: `downloaded ${bytes} bytes, Content-Length ${contentLength} bytes`,
-          retryable: true,
+          retryable: false,
         });
       }
       const digest = md5?.digestHex();

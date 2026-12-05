@@ -332,14 +332,16 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
     expect(res.verification).toEqual({ bytes: BODY.byteLength, md5: md5Hex(BODY), bytesVerified: true, md5Verified: false });
   });
 
-  it("retries a body shorter than Content-Length, then succeeds", async () => {
+  it("doesn't retry a body shorter than Content-Length (the .sra path decides), and takes its bytes back", async () => {
     const f = fakeFetch([sized(BODY.slice(0, 100), BODY.byteLength), sized(BODY, BODY.byteLength)]);
     const w = fakeWriter();
     let net = 0;
-    const res = await downloadRemoteFastq(odp, w.writer, deps(f, { onBytes: (d) => (net += d) }, odp), container);
-    expect(f.calls).toHaveLength(2);
-    expect(res.verification.bytesVerified).toBe(true);
-    expect(net).toBe(BODY.byteLength);
+    const err = await downloadRemoteFastq(odp, w.writer, deps(f, { onBytes: (d) => (net += d) }, odp), container).catch((e) => e);
+    expect(err).toBeInstanceOf(RemoteFetchError);
+    expect(err.retryable).toBe(false);
+    expect(f.calls).toHaveLength(1);
+    expect(net).toBe(0);
+    expect(w.exists()).toBe(false);
   });
 
   it("fails with a size error naming Content-Length when it keeps disagreeing", async () => {
@@ -350,11 +352,15 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
     expect(err.message).toMatch(/Content-Length/);
   });
 
-  it("leaves bytes unverified when the response has no Content-Length", async () => {
+  it("fails at once, as no-length, when the response has no Content-Length", async () => {
     const f = fakeFetch([() => new Response(new Blob([BODY]).stream(), { status: 200 })]);
-    const res = await downloadRemoteFastq(odp, fakeWriter().writer, deps(f, {}, odp), container);
-    expect(res.verification.bytesVerified).toBe(false);
-    expect(res.verification.md5).toBe(md5Hex(BODY));
+    const w = fakeWriter();
+    const err = await downloadRemoteFastq(odp, w.writer, deps(f, {}, odp), container).catch((e) => e);
+    expect(err).toBeInstanceOf(RemoteFetchError);
+    expect(err.failure).toBe("no-length");
+    expect(err.message).toMatch(/Content-Length/);
+    expect(f.calls).toHaveLength(1);
+    expect(w.exists()).toBe(false);
   });
 
   it("FASTQ downloads (no options) ignore Content-Length and hash only when an MD5 is expected", async () => {

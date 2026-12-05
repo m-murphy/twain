@@ -4,9 +4,10 @@
  * fresh plans, abort, streaming MD5, `Content-Length` check), demux it from OPFS, check the spot
  * count against ENA's `read_count`, write the `.tpe1`, and delete the temp file in `finally`.
  *
- * A reader `corrupt` error downloads and reads the file once more before giving up. Every failure
- * except an abort becomes an `OdpTransportError` carrying its fallback reason, on which the runner
- * requeues the sample as ENA FASTQ.
+ * A `corrupt` file (the reader's `corrupt` error, or fewer or more bytes than `Content-Length`) is
+ * downloaded and read once more before giving up. Every failure except an abort becomes an
+ * `OdpTransportError` carrying its fallback reason, on which the runner requeues the sample as ENA
+ * FASTQ.
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { parseDemuxSummary } from "../lib/demuxSummary";
@@ -32,8 +33,11 @@ export function odpFailureReason(err: unknown): OdpFailureReason {
   if (err instanceof OdpTransportError) return err.reason;
   if (err instanceof RemoteFetchError) {
     if (err.failure === "http" && err.status === 404) return "not-in-odp";
-    if (err.failure === "network" || err.failure === "size") return "proxy-unavailable";
-    if (err.failure === "http" && err.status !== null && (err.status === 429 || err.status >= 500)) return "proxy-unavailable";
+    // Truncated or overlong: the file's problem, so a per-run reason that never feeds the breaker.
+    if (err.failure === "size") return "corrupt";
+    // The proxy always forwards the bucket's `Content-Length`; a response without one is a broken proxy.
+    if (err.failure === "network" || err.failure === "no-length") return "proxy-unavailable";
+    if (err.failure === "http" && err.status !== null && err.status >= 500) return "proxy-unavailable";
     return "sra-error";
   }
   if (err instanceof Error && err.name === "SraUnsupportedError") {
@@ -95,9 +99,6 @@ export interface SraDemuxResult {
 /** Downloads of one `.sra` when the reader finds it corrupt: the second copy may be clean. */
 const CORRUPT_ATTEMPTS = 2;
 
-function isCorruptReadError(err: unknown): boolean {
-  return err instanceof Error && err.name === "SraUnsupportedError" && odpFailureReason(err) === "corrupt";
-}
 
 export async function demuxSraDownload(args: DemuxSraArgs): Promise<SraDemuxResult> {
   const { plan, writer } = args;
@@ -112,7 +113,7 @@ export async function demuxSraDownload(args: DemuxSraArgs): Promise<SraDemuxResu
       try {
         return await downloadAndDemux(args, half, downloadMeter(args.onDownloadProgress));
       } catch (err) {
-        if (attempt >= CORRUPT_ATTEMPTS || !isCorruptReadError(err) || args.pipeline.signal?.aborted) throw err;
+        if (attempt >= CORRUPT_ATTEMPTS || odpFailureReason(err) !== "corrupt" || args.pipeline.signal?.aborted) throw err;
         args.onBytes?.(-reported);
         await writer.delete().catch(() => {});
       }

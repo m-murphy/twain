@@ -184,6 +184,65 @@ describe("demuxSraDownload", () => {
     });
   });
 
+  describe("a download whose byte count disagrees with Content-Length", () => {
+    const shortFetch = (shortTimes: number) => {
+      const calls = { n: 0 };
+      const fetch = (async () => {
+        calls.n += 1;
+        const body = calls.n <= shortTimes ? SRA.slice(0, 900) : SRA;
+        return new Response(body, { status: 200, headers: { "Content-Length": String(SRA.byteLength) } });
+      }) as typeof globalThis.fetch;
+      return { calls, fetch };
+    };
+
+    it("is downloaded once more, and succeeds when the second copy is whole", async () => {
+      const { calls, fetch } = shortFetch(1);
+      const { fs, args, evidence } = setup({ pipeline: { fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} } });
+      const out = await demuxSraDownload(args);
+      expect(calls.n).toBe(2);
+      expect(out.container.bytes).toBe(SRA.byteLength);
+      expect(evidence).toHaveLength(1);
+      expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
+    });
+
+    it("falls back as corrupt (never proxy-unavailable) when the second copy is short too", async () => {
+      const { calls, fetch } = shortFetch(Infinity);
+      const { fs, args, evidence } = setup({ pipeline: { fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} } });
+      const err = await demuxSraDownload(args).catch((e) => e);
+      expect(err).toBeInstanceOf(OdpTransportError);
+      expect(err.reason).toBe("corrupt");
+      expect(err.message).toMatch(/900 bytes, Content-Length 1000/);
+      expect(calls.n).toBe(2);
+      expect(evidence).toEqual([]);
+      expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
+    });
+  });
+
+  it("falls back as proxy-unavailable when the response has no Content-Length, without retrying", async () => {
+    let calls = 0;
+    const fetch = (async () => {
+      calls += 1;
+      // A stream body, so the Response doesn't invent a Content-Length.
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(SRA);
+          c.close();
+        },
+      });
+      return new Response(body, { status: 200 });
+    }) as typeof globalThis.fetch;
+    const demux = fakeDemux();
+    const { fs, args, evidence } = setup({ demux, pipeline: { fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} } });
+    const err = await demuxSraDownload(args).catch((e) => e);
+    expect(err).toBeInstanceOf(OdpTransportError);
+    expect(err.reason).toBe("proxy-unavailable");
+    expect(err.message).toMatch(/Content-Length/);
+    expect(calls).toBe(1);
+    expect(demux.seen).toEqual([]);
+    expect(evidence).toEqual([]);
+    expect(fs.list("twain-pwa/runs/run_1/temp-sra")).toEqual([]);
+  });
+
   it("a run that isn't in ODP fails as not-in-odp without a temp file left", async () => {
     const { fs, args } = setup({
       pipeline: { fetch: (async () => new Response("no", { status: 404 })) as typeof fetch, requestFreshPlan: async () => PLAN, sleep: async () => {} },
@@ -267,8 +326,12 @@ describe("odpFailureReason", () => {
     expect(odpFailureReason(http(502))).toBe("proxy-unavailable");
     expect(odpFailureReason(http(504))).toBe("proxy-unavailable");
     expect(odpFailureReason(new RemoteFetchError({ plan, failure: "network", detail: "network error", retryable: false }))).toBe("proxy-unavailable");
-    expect(odpFailureReason(new RemoteFetchError({ plan, failure: "size", detail: "short", retryable: false }))).toBe("proxy-unavailable");
+    // A truncated download is the file's problem, not the proxy's (spec story 7): `corrupt`.
+    expect(odpFailureReason(new RemoteFetchError({ plan, failure: "size", detail: "short", retryable: false }))).toBe("corrupt");
+    // A response without `Content-Length` means a broken proxy (it always forwards the bucket's).
+    expect(odpFailureReason(new RemoteFetchError({ plan, failure: "no-length", detail: "x", retryable: false }))).toBe("proxy-unavailable");
     expect(odpFailureReason(http(400))).toBe("sra-error");
+    expect(odpFailureReason(http(429))).toBe("sra-error");
     const sraErr = (code: string) => Object.assign(new Error(`${code}: x`), { name: "SraUnsupportedError" });
     for (const code of ["not-sra", "no-quality", "single-end", "unsupported-layout", "unsupported-codec", "corrupt", "io"]) {
       expect(odpFailureReason(sraErr(code))).toBe(code);
