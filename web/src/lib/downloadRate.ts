@@ -40,7 +40,9 @@ export class SlidingRate {
     const start = nowMs - this.windowMs;
     let base = this.points[0]!;
     for (const p of this.points) if (p.t <= start) base = p;
-    const span = Math.min(nowMs - base.t, this.windowMs);
+    // The baseline can sit before the window's start (updates are sparse): measure over the time
+    // the bytes actually took, not the window's length.
+    const span = nowMs - base.t;
     if (span <= 0) return 0;
     return Math.max(0, last.bytes - base.bytes) / (span / 1000);
   }
