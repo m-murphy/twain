@@ -493,7 +493,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
               className="btn primary"
               disabled={summary.runCount === 0}
               onClick={() =>
-                onStage({ ...enaStagePayload(selectedRuns), ...(panelHint ? { suggestedPanelId: panelHint } : {}) })
+                onStage({ ...enaStagePayload(selectedRuns, { readCount: proxyBaseUrl !== null }), ...(panelHint ? { suggestedPanelId: panelHint } : {}) })
               }
             >
               <Globe size={14} />

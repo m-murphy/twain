@@ -537,18 +537,58 @@ describe("ENA runs via AWS Open Data (.sra)", () => {
     expect(vi.mocked(opfs.deleteRunTempDownloads)).toHaveBeenCalledWith("run_odp");
   });
 
-  it("keeps ENA FASTQ (one sample at a time) when the run's fast path is off or no proxy is configured", async () => {
-    for (const extra of [{ sraFastPath: false }, { sraProxyBaseUrl: null }]) {
-      workerMessages = [];
-      demuxOverride = async () => ({ ok: true, summaryJson: JSON.stringify(SUMMARY), mates: fastqMates });
-      const active = new Set<number>();
-      const record = await odpRun({ ...extra, onProgress: (p) => p.phase === "demux" && active.add(p.activeWorkers) });
-      expect(workerMessages.filter((m) => m.type === "demux-sra")).toEqual([]);
-      expect(workerMessages.filter((m) => m.type === "demux")).toHaveLength(4);
-      expect([...active]).toEqual([1]);
-      expect(record.inputSources![0]!.attributes.transport).toBe("ena-fastq");
-      expect(record.inputSources![0]!.mates).toHaveLength(2);
-    }
+  it("keeps ENA FASTQ (one sample at a time) when the run's fast path is off, and records that transport", async () => {
+    workerMessages = [];
+    demuxOverride = async () => ({ ok: true, summaryJson: JSON.stringify(SUMMARY), mates: fastqMates });
+    const active = new Set<number>();
+    const record = await odpRun({ sraFastPath: false, onProgress: (p) => p.phase === "demux" && active.add(p.activeWorkers) });
+    expect(workerMessages.filter((m) => m.type === "demux-sra")).toEqual([]);
+    expect(workerMessages.filter((m) => m.type === "demux")).toHaveLength(4);
+    expect([...active]).toEqual([1]);
+    expect(record.inputSources![0]!.attributes.transport).toBe("ena-fastq");
+    expect(record.inputSources![0]!.mates).toHaveLength(2);
+  });
+
+  it("with no proxy configured, behaves as before the fast path: no transport anywhere", async () => {
+    const store = createMemoryCheckpointStore();
+    const pairs = accs.map(enaPair);
+    await store.put(
+      newRunCheckpoint({
+        runId: "run_odp", runName: "R", status: "active", queueOrder: 1, now: 1, pairs,
+        panel: panel.selection, prior: null, options, sampleMeta: {},
+      })
+    );
+    // Snapshot the checkpoint as Pass 2 starts, before it's deleted.
+    let atPass2: Awaited<ReturnType<typeof store.get>>;
+    const setStage = store.setStage.bind(store);
+    store.setStage = async (id, stage) => {
+      await setStage(id, stage);
+      atPass2 = await store.get(id);
+    };
+    workerMessages = [];
+    demuxOverride = async () => ({ ok: true, summaryJson: JSON.stringify(SUMMARY), mates: fastqMates });
+    const active = new Set<number>();
+    const seen: ActiveRunProgress[] = [];
+    const record = await odpRun({
+      sraProxyBaseUrl: null,
+      checkpoint: checkpointSink(store, "run_odp"),
+      onProgress: (p) => {
+        seen.push(p);
+        if (p.phase === "demux") active.add(p.activeWorkers);
+      },
+    });
+    const demuxes = workerMessages.filter((m) => m.type === "demux");
+    expect(workerMessages.filter((m) => m.type === "demux-sra")).toEqual([]);
+    expect(demuxes).toHaveLength(4);
+    expect(demuxes.every((m) => !("transport" in m))).toBe(true);
+    expect([...active]).toEqual([1]);
+    expect(record.inputSources![0]!.attributes).not.toHaveProperty("transport");
+    expect(provenanceOf(record).input_sources[0]!.attributes).not.toHaveProperty("transport");
+    expect(seen.flatMap((p) => p.telemetry?.samples ?? []).every((s) => s.transport === undefined)).toBe(true);
+    const e = atPass2;
+    if (!e?.ok || e.checkpoint.job !== "new-run") throw new Error("no checkpoint");
+    expect(Object.keys(e.checkpoint.completed)).toHaveLength(4);
+    expect(Object.values(e.checkpoint.completed).every((c) => !("transport" in c))).toBe(true);
   });
 
   describe("live progress", () => {
@@ -1060,7 +1100,6 @@ describe("run checkpoint", () => {
       demux: expect.objectContaining({ sample: "SRR1", input_pairs: 42 }),
       evidenceByteLength: 4321,
       mates,
-      transport: "ena-fastq",
     });
     expect(cp.failedSamples).toEqual([{ sample: "SRR2", error: expect.stringContaining("HTTP 404") }]);
     expect(eventLog.filter((e) => e === "checkpoint:completed:SRR1")).toHaveLength(1);

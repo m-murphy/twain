@@ -46,6 +46,7 @@ import { sraProxyBaseUrl } from "../lib/sraProxy";
 import {
   createFastPathBreaker,
   enaPairRunAccession,
+  isSampleTransport,
   odpSraFetchPlan,
   planTransport,
   type SampleTransport,
@@ -116,7 +117,7 @@ function workerProgressOf(msg: WorkerProgressMessage): WorkerProgress {
   };
   if (typeof msg.downloadBytes === "number") out.downloadBytes = msg.downloadBytes;
   if (typeof msg.downloading === "boolean") out.downloading = msg.downloading;
-  if (msg.transport === "aws-odp-sra" || msg.transport === "ena-fastq") out.transport = msg.transport;
+  if (isSampleTransport(msg.transport)) out.transport = msg.transport;
   if (typeof msg.containerBytes === "number" && msg.containerBytes > 0) out.containerBytes = msg.containerBytes;
   return out;
 }
@@ -293,14 +294,18 @@ function isRemoteFetchFailure(err: unknown): boolean {
 }
 
 /**
- * One sample in the Pass 1 dispatch. Its transport is planned again each time it is prepared (the
- * breaker may have opened since); `fallbackReason` is set once its ODP attempt failed this session,
- * which keeps it on ENA FASTQ from then on.
+ * One sample in the Pass 1 dispatch. `fallbackReason` is set once its ODP attempt failed this
+ * session, which keeps it on ENA FASTQ from then on.
  */
 interface DemuxItem {
   pair: MatchedFastqPair;
   origIdx: number;
   fallbackReason?: OdpFailureReason;
+  /**
+   * The transport its inputs were prepared under: planned when the dispatch first asks for its
+   * inputs (so after any breaker opening before then), cleared by a fallback to plan it again.
+   */
+  transport?: SampleTransport | null;
 }
 
 /** What a pair reads under `transport`: one ODP `.sra` plan, or its two mates. */
@@ -890,20 +895,24 @@ export async function executeNewRun(args: ExecuteNewRunArgs): Promise<NewRunOutc
       // Credentials that expired or were revoked mid-run aren't the sample's fault: a resume retries it.
       onItemFailed: ({ pair }, error) =>
         saveProgress(checkpoint && (() => checkpoint.patchFailed(pair.sample, error.message, isCredentialError(error)))),
-      inputsOf: (item) => transportInputs(item.pair, transportOf(item), proxyBaseUrl),
+      inputsOf: (item) => {
+        if (item.transport === undefined) item.transport = transportOf(item);
+        return transportInputs(item.pair, item.transport, proxyBaseUrl);
+      },
       // A failed ODP attempt never fails the sample: it goes back to the front of the queue as ENA FASTQ.
       requeueWithFallback: (item, err) => {
         if (!(err instanceof OdpTransportError) || item.fallbackReason !== undefined) return false;
         item.fallbackReason = err.reason;
+        item.transport = undefined;
         if (breaker.record(err.reason)) telemetry.noteFastPathOff();
         return true;
       },
       run: async (item, ctx) => {
         const { pair, origIdx } = item;
         const wi = ctx.slot;
-        // The inputs were prepared under the transport planned then: one prebuilt `.sra` plan for ODP.
-        const odp = ctx.inputs.length === 1 && !(ctx.inputs[0] instanceof Blob);
-        const transport: SampleTransport | null = odp ? "aws-odp-sra" : transportOf(item) === null ? null : "ena-fastq";
+        // The transport the inputs were prepared under (`inputsOf` planned it).
+        const transport = item.transport ?? null;
+        const odp = transport === "aws-odp-sra";
         telemetry.startDemux(pair.sample, wi, { transport, fallbackReason: item.fallbackReason, atMs: Date.now() });
         // Whatever ends an ODP worker request (bar an abort) is a fallback, even a failure outside the download.
         const asFallback = <V>(p: Promise<V>): Promise<V> =>

@@ -31,8 +31,8 @@ describe("planTransport", () => {
     expect(planTransport(pair(ena("DRR012345", 1), ena("DRR012345", 2)), on)).toBe("aws-odp-sra");
   });
 
-  it("keeps ENA FASTQ when the proxy is unset", () => {
-    expect(planTransport(pair(ena("SRR1", 1), ena("SRR1", 2)), { ...on, proxyBaseUrl: null })).toBe("ena-fastq");
+  it("has no transport when the proxy is unset: ENA runs behave as before the fast path", () => {
+    expect(planTransport(pair(ena("SRR1", 1), ena("SRR1", 2)), { ...on, proxyBaseUrl: null })).toBeNull();
   });
 
   it("keeps ENA FASTQ when the run's fast path is switched off", () => {

@@ -6,7 +6,7 @@
  */
 import type { ContainerVerification, FetchPlan } from "./remote/fetchPlan";
 import { sraProxyRunUrl } from "./sraProxy";
-import { isRemoteFastq } from "../types";
+import { isRemoteFastq, type EnaRemoteFastq } from "../types";
 
 /** How a sample's reads reach the worker. Pairs that aren't ENA runs have none (`null`). */
 export type SampleTransport = "aws-odp-sra" | "ena-fastq";
@@ -91,29 +91,27 @@ export interface TransportContext {
   fellBack?: boolean;
 }
 
+/** Both mates when the pair is two `ena` descriptors, else `null`. */
+function enaMates(pair: { r1: unknown; r2: unknown }): [EnaRemoteFastq, EnaRemoteFastq] | null {
+  const { r1, r2 } = pair;
+  return isRemoteFastq(r1) && isRemoteFastq(r2) && r1.kind === "ena" && r2.kind === "ena" ? [r1, r2] : null;
+}
+
 /** The run accession both mates share when the pair is two `ena` descriptors, else `null`. */
 export function enaPairRunAccession(pair: { r1: unknown; r2: unknown }): string | null {
-  const { r1, r2 } = pair;
-  if (!isRemoteFastq(r1) || !isRemoteFastq(r2) || r1.kind !== "ena" || r2.kind !== "ena") return null;
-  return r1.runAccession === r2.runAccession ? r1.runAccession : null;
+  const mates = enaMates(pair);
+  return mates && mates[0].runAccession === mates[1].runAccession ? mates[0].runAccession : null;
 }
 
-function isEnaPair(pair: { r1: unknown; r2: unknown }): boolean {
-  const { r1, r2 } = pair;
-  return isRemoteFastq(r1) && isRemoteFastq(r2) && r1.kind === "ena" && r2.kind === "ena";
-}
-
-/** `aws-odp-sra` when the pair is eligible for the fast path, `ena-fastq` for other ENA pairs, `null` otherwise. */
+/**
+ * `aws-odp-sra` when the pair is eligible for the fast path, `ena-fastq` for other ENA pairs, and
+ * `null` for pairs that aren't ENA runs or when the build has no proxy (ENA runs then behave as
+ * before the fast path existed: no transport is recorded or shown).
+ */
 export function planTransport(pair: { r1: unknown; r2: unknown }, ctx: TransportContext): SampleTransport | null {
-  if (!isEnaPair(pair)) return null;
+  if (ctx.proxyBaseUrl === null || !enaMates(pair)) return null;
   const acc = enaPairRunAccession(pair);
-  const eligible =
-    ctx.proxyBaseUrl !== null &&
-    ctx.fastPath &&
-    !ctx.breakerOpen &&
-    !ctx.fellBack &&
-    acc !== null &&
-    ODP_RUN_ACCESSION.test(acc);
+  const eligible = ctx.fastPath && !ctx.breakerOpen && !ctx.fellBack && acc !== null && ODP_RUN_ACCESSION.test(acc);
   return eligible ? "aws-odp-sra" : "ena-fastq";
 }
 

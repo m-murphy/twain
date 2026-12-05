@@ -78,8 +78,11 @@ function suggestedRunName(runs: readonly EnaRun[]): string | undefined {
   return studies.length === 1 ? studies[0] : `ENA_${first.runAccession}_+${runs.length - 1}`;
 }
 
-/** Stages every `ok` run as an explicit pair; unavailable runs are skipped. */
-export function enaStagePayload(runs: readonly EnaRun[]): StagePayload {
+/**
+ * Stages every `ok` run as an explicit pair; unavailable runs are skipped. `readCount` (set when the
+ * build has an SRA proxy) adds each run's ENA `read_count` to its pair's input-source hints.
+ */
+export function enaStagePayload(runs: readonly EnaRun[], opts: { readCount?: boolean } = {}): StagePayload {
   const ok = runs.filter((r): r is EnaStageableRun => r.availability === "ok");
   const names = sampleNames(ok);
   const pairs: ExplicitFastqPair[] = ok.map((run, i) => {
@@ -90,7 +93,7 @@ export function enaStagePayload(runs: readonly EnaRun[]): StagePayload {
     };
     if (run.chemistryHint) pair.chemistryHint = run.chemistryHint;
     // ENA's spot count: an AWS ODP `.sra` of this run must hold exactly this many.
-    if (run.readCount !== null) pair.inputSourceHints = { read_count: String(run.readCount) };
+    if (opts.readCount && run.readCount !== null) pair.inputSourceHints = { read_count: String(run.readCount) };
     return pair;
   });
   const payload: StagePayload = { pairs, sourceLabel: ENA_SOURCE_LABEL };
