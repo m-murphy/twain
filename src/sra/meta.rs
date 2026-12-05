@@ -31,6 +31,10 @@ pub(crate) struct Metadata {
 }
 
 impl Node {
+    pub(crate) fn children(&self) -> &[Node] {
+        &self.children
+    }
+
     /// The node at a `/`-separated path below this one.
     pub(crate) fn get(&self, path: &str) -> Option<&Node> {
         path.split('/')

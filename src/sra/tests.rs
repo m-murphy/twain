@@ -178,6 +178,21 @@ fn no_quality_scores() {
     assert_eq!(err_of(spec_with(|s| s.quality_column = None).build()), SraError::NoQualityScores);
 }
 
+/// SRA Lite qualities are `syn_quality<30, 3>`: 30 for reads that pass the filter, 3 for those that
+/// don't. A stored quality column whose load-time histogram holds only those values, or only one
+/// value, is a placeholder.
+#[test]
+fn constant_placeholder_quality_is_no_quality_scores() {
+    for stats in [vec![(30, 5000)], vec![(30, 4000), (3, 302)], vec![(40, 9)]] {
+        let bytes = spec_with(|s| s.quality_stats = Some(stats.clone())).build();
+        assert_eq!(err_of(bytes), SraError::NoQualityScores, "{stats:?}");
+    }
+    // Real histograms (binned NovaSeq qualities included) are fine, and so is a missing one.
+    for stats in [Some(vec![(2, 10), (12, 20), (23, 30), (37, 400)]), Some(vec![(3, 1), (30, 9), (31, 1)]), None] {
+        assert!(meta_of(spec_with(|s| s.quality_stats = stats.clone()).build()).is_ok(), "{stats:?}");
+    }
+}
+
 #[test]
 fn single_end() {
     let one = spec_with(|s| s.spots = (0..5).map(|_| segments(&[BIOLOGICAL], 8)).collect());

@@ -927,6 +927,8 @@ pub(crate) struct RunSpec {
     pub(crate) style: BlobStyle,
     /// Encoding of the quality column (`zip_encoding` by default).
     pub(crate) quality_encoding: Encoding,
+    /// `STATS/QUALITY/PHRED_<n>` counts in the table metadata, as loaders write them.
+    pub(crate) quality_stats: Option<Vec<(u8, u64)>>,
 }
 
 impl RunSpec {
@@ -1040,9 +1042,13 @@ impl RunSpec {
         let md = MetaNode::new("/")
             .child(MetaNode::new("schema").attr("name", self.schema.as_str()).value("version 2;"))
             .child(statics.into_iter().fold(MetaNode::new("col"), MetaNode::child))
-            .child(MetaNode::new("STATS").child(
-                MetaNode::new("TABLE").child(MetaNode::new("SPOT_COUNT").value(int_bytes(n, 8, swap))),
-            ));
+            .child(
+                MetaNode::new("STATS")
+                    .child(MetaNode::new("TABLE").child(MetaNode::new("SPOT_COUNT").value(int_bytes(n, 8, swap))))
+                    .child(self.quality_stats.iter().flatten().fold(MetaNode::new("QUALITY"), |q, &(phred, count)| {
+                        q.child(MetaNode::new(&format!("PHRED_{phred}")).value(int_bytes(count, 8, swap)))
+                    })),
+            );
         let md = md.to_file(swap);
         let table_md5 = md5_file(&[("md/cur", &md)]);
         ar.file(&format!("{dir}md/cur"), md);
@@ -1079,6 +1085,7 @@ impl Default for RunSpec {
             swap: false,
             style: BlobStyle::default(),
             quality_encoding: Encoding::Zip,
+            quality_stats: None,
         }
     }
 }

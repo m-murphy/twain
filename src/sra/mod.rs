@@ -14,7 +14,13 @@
 //! - `tbl/PRIMARY_ALIGNMENT`, `tbl/SECONDARY_ALIGNMENT` or `tbl/REFERENCE`, or a `SEQUENCE` that
 //!   stores `CMP_READ`/`PRIMARY_ALIGNMENT_ID` but no `READ`: [`SraError::AlignedSraNotSupported`].
 //! - `READ` must be `INSDC:2na:packed`; quality is `ORIGINAL_QUALITY` if stored, else `QUALITY`
-//!   (phred), else [`SraError::NoQualityScores`].
+//!   (phred), else [`SraError::NoQualityScores`] (SRA Lite stores neither). A stored column is a
+//!   constant placeholder, also [`SraError::NoQualityScores`], when the load-time quality histogram
+//!   (`STATS/QUALITY/PHRED_<n>`, written by `libs/sraxf/stats_quality.c` from every stored value)
+//!   holds one value only, or only SRA Lite's synthetic values: `NCBI:tbl:phred_quality` in
+//!   `interfaces/ncbi/seq.vschema` synthesises qualities as `syn_quality_read<30, 3>` (30 where the
+//!   read passes `RD_FILTER`, 3 where it doesn't; `libs/sraxf/syn_quality.c`) or `echo<30>`. Runs
+//!   without the histogram (2020-era loads) aren't checked.
 //! - The spot descriptor (`READ_LEN`, `READ_START`, `READ_TYPE`) is each read from a stored column
 //!   if present, otherwise from the static value in the table metadata. With a static `READ_TYPE`
 //!   the biological segment count is checked here (one: [`SraError::SingleEndOnly`]; zero or more
@@ -209,6 +215,9 @@ pub fn open<R: ReadAt>(reader: R) -> Result<SraRun<R>, SraError> {
     let md = sums.read(&kar, &reader, "md/cur")?.ok_or_else(|| SraError::corrupt(&md_path, "missing"))?;
     let md = Metadata::parse(&md, &md_path)?;
     let schema = md.get("schema").and_then(|n| n.attr_str("name")).unwrap_or_default();
+    if placeholder_quality(&md) {
+        return Err(SraError::NoQualityScores);
+    }
 
     let open_col = |name: &str| Column::open(&kar, &reader, &dir, name);
     let read = open_col("READ")?;
@@ -294,6 +303,19 @@ pub fn open<R: ReadAt>(reader: R) -> Result<SraRun<R>, SraError> {
         blob_checksum,
     };
     Ok(SraRun { reader, table, meta })
+}
+
+/// Whether the table's quality histogram says its stored qualities are a placeholder (see the
+/// module docs): one value only, or only SRA Lite's `syn_quality<30, 3>` values.
+fn placeholder_quality(md: &Metadata) -> bool {
+    let Some(hist) = md.get("STATS/QUALITY") else { return false };
+    let values: Vec<u32> = hist
+        .children()
+        .iter()
+        .filter(|n| md.uint(n).is_some_and(|c| c > 0))
+        .filter_map(|n| n.name.strip_prefix("PHRED_")?.parse().ok())
+        .collect();
+    !values.is_empty() && (values.len() == 1 || values.iter().all(|v| [3, 30].contains(v)))
 }
 
 /// Finds the `SEQUENCE` table: `tbl/SEQUENCE` in a database, or a bare table at the root.
