@@ -103,7 +103,11 @@ impl ColumnCursor {
             self.verified += 1;
         }
         let name = col.name.as_str();
-        let framed = blob::parse(&self.raw, loc.rows, name)?;
+        let framed = blob::parse(&self.raw, loc.rows, self.elem_bits, name)?;
+        if framed.v1 && col.codec != Codec::Raw {
+            let codec = "v1 blob framing of an encoded column".to_string();
+            return Err(SraError::UnsupportedCodec { column: name.to_string(), codec });
+        }
         let page_map = match framed.page_map {
             Some(pm) => pm,
             None => match col.row_len {

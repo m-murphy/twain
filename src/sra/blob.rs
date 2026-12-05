@@ -2,7 +2,7 @@
 //! and the row map (`PageMap`).
 //!
 //! Source: `ncbi-vdb` `libs/vdb/blob.c` (`VBlobCreateFromData_v2`, `decode_header_byte_v2`,
-//! `decode_header_v2_{0..3}`), `libs/vdb/blob-headers.c` (`BlobHeadersCreateFromData`,
+//! `decode_header_v2_{0..3}`, `VBlobCreateFromData_v1`, `VBlobSerialize`), `libs/vdb/blob-headers.c` (`BlobHeadersCreateFromData`,
 //! `deserialize_v0`), `libs/kdb/page-map.c` (`PageMapDeserialize`, `PageMapDeserialize_v0`,
 //! `PageMapDeserialize_v1`), `libs/klib/vlen-encode.c` (`vlen_decode1`, `vlen_decodeU1`).
 //!
@@ -11,6 +11,13 @@
 //! `aaa` the number of valid bits in the last data byte (0 = all 8). The page map maps rows to
 //! *data records*: identical neighbouring rows may share one stored record (`data_run`), so the
 //! data holds one copy per record, not per row.
+//!
+//! Byte 0 with the top bit clear is legacy v1 framing, which current loaders still write
+//! (`VBlobSerialize`) for a blob with no transform headers whose rows all have their own data of
+//! one fixed length, e.g. a raw READ column of equal-length spots: `0 ll aaa bb`, where `bb` is the
+//! byte order (`VByteOrder`: 2 little, 3 big endian), `aaa` the padding bits of the last data byte
+//! and `ll` the row-length code (0/1/2: the row length follows in 1/2/4 little-endian bytes; 3: rows
+//! of one element, no length bytes). No headers or page map follow; the data starts right after.
 
 use super::SraError;
 use flate2::{Decompress, FlushDecompress, Status};
@@ -44,6 +51,9 @@ pub(crate) struct Framed<'a> {
     /// Bits of `data` that are elements (the rest is padding in the last byte).
     pub(crate) data_bits: u64,
     pub(crate) big_endian: bool,
+    /// Legacy v1 framing: no transform headers, so only a raw column can decode it (NCBI hands
+    /// decoders a version-0 dummy header, which every codec rejects).
+    pub(crate) v1: bool,
 }
 
 /// Rows of one blob as run-length `(length, rows)` pairs, plus optional data runs: record `j` is
@@ -102,12 +112,12 @@ impl PageMap {
     }
 }
 
-/// Parses a v2-framed payload of a blob holding `rows` rows.
-pub(crate) fn parse<'a>(payload: &'a [u8], rows: u64, column: &str) -> Result<Framed<'a>, SraError> {
+/// Parses the payload of a blob holding `rows` rows of `elem_bits`-bit elements.
+pub(crate) fn parse<'a>(payload: &'a [u8], rows: u64, elem_bits: u64, column: &str) -> Result<Framed<'a>, SraError> {
     let bad = |d: &str| SraError::corrupt(column, d.to_string());
     let Some(&b0) = payload.first() else { return Err(bad("empty blob")) };
     if b0 & 0x80 == 0 {
-        return Err(SraError::UnsupportedCodec { column: column.to_string(), codec: "v1 blob framing".into() });
+        return parse_v1(payload, rows, elem_bits, column);
     }
     if b0 >> 6 != 2 {
         return Err(bad(&format!("bad blob header byte {b0:#04x}")));
@@ -134,7 +144,41 @@ pub(crate) fn parse<'a>(payload: &'a [u8], rows: u64, column: &str) -> Result<Fr
     let data = &payload[data_at..];
     let data_bits =
         (data.len() as u64 * 8).checked_sub(adjust).ok_or_else(|| bad("padding bits but no data"))?;
-    Ok(Framed { frames, page_map, data, data_bits, big_endian })
+    Ok(Framed { frames, page_map, data, data_bits, big_endian, v1: false })
+}
+
+/// `VBlobCreateFromData_v1`: a fixed row length and the data, no headers or page map.
+fn parse_v1<'a>(payload: &'a [u8], rows: u64, elem_bits: u64, column: &str) -> Result<Framed<'a>, SraError> {
+    let bad = |d: &str| SraError::corrupt(column, d.to_string());
+    let b0 = payload[0];
+    let adjust = u64::from((b0 >> 2) & 7);
+    let len_bytes = [1usize, 2, 4, 0][usize::from((b0 >> 5) & 3)];
+    let row_len = match len_bytes {
+        0 => 1,
+        n => {
+            let b = payload.get(1..1 + n).ok_or_else(|| bad("truncated v1 blob header"))?;
+            b.iter().rev().fold(0u64, |acc, &x| acc << 8 | u64::from(x))
+        }
+    };
+    let data = &payload[1 + len_bytes..];
+    let data_bits =
+        (data.len() as u64 * 8).checked_sub(adjust).ok_or_else(|| bad("padding bits but no data"))?;
+    let elems = data_bits / elem_bits.max(1);
+    // A 4-byte row length that disagrees with the data is "badly formed"; NCBI re-derives it from
+    // the element and row counts.
+    let row_len = if len_bytes == 4 && row_len.checked_mul(rows) != Some(elems) && rows != 0 {
+        elems / rows
+    } else {
+        row_len
+    };
+    Ok(Framed {
+        frames: Vec::new(),
+        page_map: Some(PageMap::fixed(row_len, rows)),
+        data,
+        data_bits,
+        big_endian: b0 & 3 == 3,
+        v1: true,
+    })
 }
 
 /// Signed vlen (`vlen_decode1`): first byte `C S xxxxxx`, then 7-bit groups, big-endian.
@@ -332,5 +376,32 @@ mod tests {
         pm.for_each_record(4, "C", |l, r| recs.push((l, r))).unwrap();
         assert_eq!(recs, [(3, 2), (5, 1), (5, 1)]);
         assert!(pm.for_each_record(5, "C", |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn v1_framing_row_length_codes() {
+        let rows_of = |f: &Framed| {
+            let mut v = Vec::new();
+            let rows = f.page_map.as_ref().unwrap().lengths.iter().map(|l| l.1).sum();
+            f.page_map.as_ref().unwrap().for_each_record(rows, "C", |l, r| v.push((l, r))).unwrap();
+            v
+        };
+        // Real READ blob byte 0 of SRR33216370: 0x22 = little endian, no padding, 2-byte row length.
+        let mut p = vec![0x22, 0x2E, 0x01];
+        p.extend([0u8; 302]); // 4 rows x 302 2na bases
+        let f = parse(&p, 4, 2, "READ").unwrap();
+        assert!(f.v1 && f.frames.is_empty() && !f.big_endian);
+        assert_eq!((rows_of(&f), f.data_bits), (vec![(302, 1); 4], 302 * 4 * 2));
+        // 0x32 (SRR33216511): 4 padding bits in the last byte (2 rows x 3 bases = 12 bits).
+        let f = parse(&[0x32, 3, 0, 0xAB, 0xC0], 2, 2, "READ").unwrap();
+        assert_eq!((rows_of(&f), f.data_bits), (vec![(3, 1); 2], 12));
+        // Code 3: rows of one element, no length bytes; byte order 3 = big endian.
+        let f = parse(&[0x63 | 0x0, 1, 2, 3, 4], 4, 8, "C").unwrap();
+        assert_eq!((rows_of(&f), f.data, f.big_endian), (vec![(1, 1); 4], &[1u8, 2, 3, 4][..], true));
+        // Code 2: a 4-byte row length that disagrees with the data is re-derived from it.
+        let f = parse(&[0x42, 9, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8], 4, 8, "C").unwrap();
+        assert_eq!(rows_of(&f), vec![(2, 1); 4]);
+        assert!(matches!(parse(&[0x22, 0x2E], 4, 2, "READ"), Err(SraError::Corrupt { .. })));
+        assert!(matches!(parse(&[0x1C], 4, 2, "READ"), Err(SraError::Corrupt { .. })));
     }
 }

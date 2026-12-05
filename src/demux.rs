@@ -1435,7 +1435,7 @@ mod tests {
             spots: pairs.iter().map(|(a, b)| vec![seg(a), seg(b)]).collect(),
             rows_per_blob: 16,
             per_row_lengths: true,
-            style: BlobStyle { dedup: true, page_map_version: 1 },
+            style: BlobStyle { dedup: true, page_map_version: 1, ..BlobStyle::default() },
             ..RunSpec::default()
         };
         let mut src = crate::sra::open(spec.build()).unwrap().pairs("SRR1").unwrap();

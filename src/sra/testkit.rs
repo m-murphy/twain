@@ -610,6 +610,33 @@ pub(crate) struct BlobStyle {
     pub(crate) dedup: bool,
     /// Page map version (0, or 1 as real loads write).
     pub(crate) page_map_version: u8,
+    /// Write raw equal-length blobs in legacy v1 framing, as NCBI's `VBlobSerialize` does when a
+    /// blob has no transform headers and every row has its own data of one fixed length.
+    pub(crate) v1_framing: bool,
+}
+
+/// A v1-framed blob payload (`encode_header_v1`): byte 0 = byte order (bits 0..1, 2 = little
+/// endian), padding bits of the last byte (bits 2..4) and the row-length code (bits 5..6: 0/1/2 =
+/// the row length follows in 1/2/4 bytes, 3 = rows of one element), then the data.
+pub(crate) fn frame_v1(row_len: u64, data: &[u8], data_bits: u64) -> Vec<u8> {
+    assert_eq!(data.len() as u64, data_bits.div_ceil(8));
+    let mut b0 = 2 | (((8 - (data_bits % 8)) % 8) as u8) << 2;
+    let len_bytes: Vec<u8> = if row_len == 1 {
+        b0 |= 3 << 5;
+        Vec::new()
+    } else if row_len < 0x100 {
+        vec![row_len as u8]
+    } else if row_len < 0x10000 {
+        b0 |= 1 << 5;
+        (row_len as u16).to_le_bytes().to_vec()
+    } else {
+        b0 |= 2 << 5;
+        (row_len as u32).to_le_bytes().to_vec()
+    };
+    let mut out = vec![b0];
+    out.extend(len_bytes);
+    out.extend(data);
+    out
 }
 
 /// One blob of `rows` (bases for `INSDC:2na:packed`, else elements of `elem_bytes` bytes).
@@ -628,6 +655,13 @@ pub(crate) fn encode_rows(rows: &[Vec<u8>], two_na: bool, elem_bytes: usize, enc
     }
     let map = page_map_v(&lens, style.dedup.then_some(&runs[..]), style.page_map_version);
     let data: Vec<u8> = records.iter().flat_map(|r| r.iter().copied()).collect();
+    let simple = records.len() == rows.len() && lens.iter().all(|&l| l == lens[0]);
+    if style.v1_framing && enc == Encoding::Raw && simple {
+        return match two_na {
+            true => frame_v1(lens[0], &pack_2na(&data), data.len() as u64 * 2),
+            false => frame_v1(lens[0], &data, data.len() as u64 * 8),
+        };
+    }
     if two_na {
         return frame_blob(&map, &pack_2na(&data), data.len() as u64 * 2, enc);
     }

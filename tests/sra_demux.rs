@@ -141,6 +141,17 @@ fn sra_and_ena_fastq_give_identical_outputs_2020() {
     golden_demux("SRR11867614", srr11867614_panel, 5_000);
 }
 
+/// A 2025 MAD4HatTeR run (same study as SRR33216516) whose READ blobs are in legacy v1 framing.
+/// Few of its reads start with a panel primer (R2s carry 5 leading non-primer bases), so the
+/// derep store is small (~2.5 KB); `sra::tests::fixture_v1_framing_stream_equals_ena_fastq` checks
+/// every spot against ENA.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn sra_and_ena_fastq_give_identical_outputs_v1_framing() {
+    golden_demux("SRR33216370", mad4hatter_panel, 2_000);
+}
+
 /// SRR11867614's reads are primer-trimmed and match no bundled panel, so this panel's "primers"
 /// are the run's most common distinct R1/R2 20-mer read starts. That's enough to drive the whole
 /// pipeline (matching, trimming, derep, Pass 1) over real per-row-length reads.

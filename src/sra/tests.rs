@@ -599,6 +599,14 @@ fn fixture_2020_stream_equals_ena_fastq() {
     golden_stream("SRR11867614");
 }
 
+/// A 2025 MAD4HatTeR run whose READ blobs are in legacy v1 framing (byte 0 `0x22`).
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR"]
+fn fixture_v1_framing_stream_equals_ena_fastq() {
+    golden_stream("SRR33216370");
+}
+
 // ---- pairs: the read stream -------------------------------------------------------------------
 
 type Pair = (String, String, String, String, String, String);
@@ -826,7 +834,7 @@ fn deduped(mut spec: RunSpec) -> RunSpec {
     for i in [3, 4, 5, 9] {
         spec.spots[i] = spec.spots[2].clone();
     }
-    spec.style = BlobStyle { dedup: true, page_map_version: 1 };
+    spec.style = BlobStyle { dedup: true, page_map_version: 1, ..BlobStyle::default() };
     spec
 }
 
@@ -839,6 +847,30 @@ fn deduplicated_rows_and_v1_page_maps() {
     varied.spots[7][0].quals.truncate(3);
     varied.per_row_lengths = true;
     assert_pairs(&varied);
+}
+
+#[test]
+fn legacy_v1_framed_blobs() {
+    // 2 x 7 bases a spot, 3 spots a blob: 84 bits of 2na, so the last byte carries 4 padding bits.
+    let mut spec = RunSpec::paired(10, 7);
+    spec.rows_per_blob = 3;
+    spec.quality_encoding = Encoding::Raw;
+    spec.style.v1_framing = true;
+    let bytes = spec.build();
+    let read = file_pos(&bytes, "tbl/SEQUENCE/col/READ/data").0;
+    assert_eq!(bytes[read] & 0x80, 0, "READ is v1-framed");
+    assert_pairs(&spec);
+    // A long row length takes the 2-byte row-length code.
+    let mut spec = RunSpec::paired(5, 150);
+    spec.style.v1_framing = true;
+    assert_pairs(&spec);
+    // v1 blobs carry no transform headers, so an encoded column can't hold them.
+    let mut ar = spec.archive();
+    replace_column_md(&mut ar, "READ", "INSDC:2na:packed", Some("<INSDC:2na:packed>zip_encoding#1"));
+    assert_eq!(
+        read_pairs(ar.build(), "SRR1").unwrap_err(),
+        SraError::UnsupportedCodec { column: "READ".into(), codec: "v1 blob framing of an encoded column".into() }
+    );
 }
 
 #[test]
@@ -949,7 +981,7 @@ fn cut_blob_vectors() {
     // READ: real 2na elements of each stored record, re-packed into two blobs.
     let read = &run.table.read;
     let raw = blob0(read);
-    let framed = blob::parse(&raw, read.blobs[0].rows, "READ").unwrap();
+    let framed = blob::parse(&raw, read.blobs[0].rows, 2, "READ").unwrap();
     let rows = rows_of(framed.page_map.as_ref().unwrap(), read.blobs[0].rows);
     let base = |e: u64| b"ACGT"[((framed.data[(e >> 2) as usize] >> (6 - 2 * (e & 3))) & 3) as usize];
     let read_blob = |from: i64, to: i64| {
@@ -978,7 +1010,7 @@ fn cut_blob_vectors() {
     // ORIGINAL_QUALITY: real phred rows, zipped again.
     let qcol = &run.table.quality;
     let raw = blob0(qcol);
-    let framed = blob::parse(&raw, qcol.blobs[0].rows, &qcol.name).unwrap();
+    let framed = blob::parse(&raw, qcol.blobs[0].rows, 8, &qcol.name).unwrap();
     let mut quals = Vec::new();
     flate2::read::DeflateDecoder::new(framed.data).read_to_end(&mut quals).unwrap();
     let qrows: Vec<Vec<u8>> = rows_of(framed.page_map.as_ref().unwrap(), qcol.blobs[0].rows)[(first - 1) as usize..last as usize]
@@ -986,7 +1018,7 @@ fn cut_blob_vectors() {
         .map(|&(off, len)| quals[off as usize..(off + len) as usize].to_vec())
         .collect();
     let mut qual_col = ColumnSpec::new("INSDC:quality:phred", Encoding::Zip);
-    qual_col.blobs = vec![(qrows.len() as u64, encode_rows(&qrows, false, 1, Encoding::Zip, BlobStyle { dedup: false, page_map_version: 1 }))];
+    qual_col.blobs = vec![(qrows.len() as u64, encode_rows(&qrows, false, 1, Encoding::Zip, BlobStyle { dedup: false, page_map_version: 1, ..BlobStyle::default() }))];
 
     // ALTREAD: the real blob, untouched.
     let alt = run.table.altread.as_ref().unwrap();
@@ -1103,7 +1135,7 @@ fn cut_2020_blob_vectors() {
         assert!(loc.end_id() > last, "{} blob {i} ends inside the vector rows", col.name);
         let mut buf = Vec::new();
         assert!(col.read_blob(&run.reader, i, &mut buf).unwrap(), "{} blob {i} should be CRC'd", col.name);
-        let framed = blob::parse(&buf, loc.rows, &col.name).unwrap();
+        let framed = blob::parse(&buf, loc.rows, super::elem_bits(&col.elem_type).unwrap() as u64, &col.name).unwrap();
         let (mut rows, mut off) = (Vec::new(), 0u64);
         framed.page_map.as_ref().unwrap().for_each_record(loc.rows, "", |len, run| {
             rows.extend((0..run).map(|_| (off, len)));
@@ -1118,10 +1150,10 @@ fn cut_2020_blob_vectors() {
     // READ: real 2na bases of the vector rows.
     let read = &run.table.read;
     let (_, raw, rows) = holding(read);
-    let framed = blob::parse(&raw, read.blobs[read.blob_for_row(first).unwrap()].rows, "READ").unwrap();
+    let framed = blob::parse(&raw, read.blobs[read.blob_for_row(first).unwrap()].rows, 2, "READ").unwrap();
     let base = |e: u64| b"ACGT"[((framed.data[(e >> 2) as usize] >> (6 - 2 * (e & 3))) & 3) as usize];
     let spots: Vec<Vec<u8>> = rows.iter().map(|&(off, len)| (off..off + len).map(base).collect()).collect();
-    let blob = widen_framing(&encode_rows(&spots, true, 1, Encoding::Raw, BlobStyle { dedup: false, page_map_version: 1 }));
+    let blob = widen_framing(&encode_rows(&spots, true, 1, Encoding::Raw, BlobStyle { dedup: false, page_map_version: 1, ..BlobStyle::default() }));
     assert_ne!(blob[0] & 7, 0, "the READ vector should end mid-byte (adjust bits)");
     let mut c = ColumnSpec::new("INSDC:2na:packed", Encoding::Raw);
     c.blobs = vec![(spots.len() as u64, blob)];
@@ -1132,12 +1164,12 @@ fn cut_2020_blob_vectors() {
     let q = &run.table.quality;
     assert_eq!(q.name, "QUALITY");
     let (i, raw, rows) = holding(q);
-    let framed = blob::parse(&raw, q.blobs[i].rows, "QUALITY").unwrap();
+    let framed = blob::parse(&raw, q.blobs[i].rows, 8, "QUALITY").unwrap();
     let mut quals = Vec::new();
     std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(framed.data), &mut quals).unwrap();
     let qrows: Vec<Vec<u8>> = rows.iter().map(|&(off, len)| quals[off as usize..(off + len) as usize].to_vec()).collect();
     let mut c = ColumnSpec::new("INSDC:quality:phred", Encoding::Zip);
-    c.blobs = vec![(qrows.len() as u64, widen_framing(&encode_rows(&qrows, false, 1, Encoding::Zip, BlobStyle { dedup: false, page_map_version: 1 })))];
+    c.blobs = vec![(qrows.len() as u64, widen_framing(&encode_rows(&qrows, false, 1, Encoding::Zip, BlobStyle { dedup: false, page_map_version: 1, ..BlobStyle::default() })))];
     c.first_row = first;
     cols.push(("QUALITY", c));
 
@@ -1209,7 +1241,7 @@ fn real_2020_blob_vectors_decode_to_ena_reads() {
     run.table.quality.read_blob(&run.reader, 0, &mut buf).unwrap();
     assert_eq!(buf[0], 0x90);
     read_len.read_blob(&run.reader, 0, &mut buf).unwrap();
-    let frame = &blob::parse(&buf, read_len.blobs[0].rows, "READ_LEN").unwrap().frames[0];
+    let frame = &blob::parse(&buf, read_len.blobs[0].rows, 32, "READ_LEN").unwrap().frames[0];
     assert_eq!((frame.version, frame.args.get(1).copied()), (2, Some(0x7fff_ffff_ffff_fff2)), "irzip v2, DELTA_BOTH");
     let mut src = run.pairs("SRR11867614").unwrap();
     let mut ena: Vec<Reader> =
@@ -1231,4 +1263,103 @@ fn real_2020_blob_vectors_decode_to_ena_reads() {
     assert!(ns > 0 && unequal > 0, "{ns} Ns, {unequal} spots with unequal mates");
     // Every blob read (READ, QUALITY, ALTREAD, READ_LEN, READ_START) carries a CRC-32.
     assert_eq!(src.blobs_verified(), 5);
+}
+
+// ---- blob vectors cut from SRR33216370 (legacy v1 blob framing) -------------------------------
+
+/// Spots `VECTOR_V1_ROWS` of `SRR33216370` as a tiny archive: `READ` is the first rows of the real
+/// v1-framed blob 0 (its real header byte `0x22` and 2-byte row length 302, data truncated after
+/// spot 31, so the last byte is half padding and byte 0 becomes `0x32`, as in SRR33216511), and
+/// `ORIGINAL_QUALITY` rows cut from the real blob 0 and zipped again. Expected reads: ENA's FASTQ
+/// records for the same spots.
+const VECTOR_V1_ROWS: std::ops::RangeInclusive<i64> = 1..=31;
+const VECTOR_V1_NAME: &str = "SRR33216370_rows1-31";
+
+/// Regenerates the committed v1 vector files from the real fixture:
+/// `TWAIN_REGEN_SRA_VECTORS=1 TWAIN_SRA_FIXTURE_DIR=... cargo test --lib cut_v1_blob_vectors -- --ignored`.
+#[cfg(feature = "native")]
+#[test]
+#[ignore = "needs TWAIN_SRA_FIXTURE_DIR and TWAIN_REGEN_SRA_VECTORS"]
+fn cut_v1_blob_vectors() {
+    use crate::fastq::{Reader, Record};
+    use std::io::{Read as _, Write as _};
+    let acc = "SRR33216370";
+    let Some(path) = fixture(acc) else { return };
+    if std::env::var_os("TWAIN_REGEN_SRA_VECTORS").is_none() {
+        return;
+    }
+    let run = open(SraFile::open(&path).unwrap()).unwrap();
+    let last = *VECTOR_V1_ROWS.end();
+    let blob0 = |col: &column::Column| {
+        assert!(col.blobs[0].start_id == 1 && col.blobs[0].end_id() > last);
+        let mut buf = Vec::new();
+        col.read_blob(&run.reader, 0, &mut buf).unwrap();
+        buf
+    };
+
+    let raw = blob0(&run.table.read);
+    assert_eq!(raw[..3], [0x22, 0x2E, 0x01], "v1 framing, little endian, row length 302");
+    let bits = last as usize * 302 * 2;
+    let mut read = raw[..3 + bits.div_ceil(8)].to_vec();
+    read[0] |= (((8 - bits % 8) % 8) as u8) << 2;
+    let mut read_col = ColumnSpec::new("INSDC:2na:packed", Encoding::Raw);
+    read_col.blobs = vec![(last as u64, read)];
+
+    let qcol = &run.table.quality;
+    let raw = blob0(qcol);
+    let framed = blob::parse(&raw, qcol.blobs[0].rows, 8, &qcol.name).unwrap();
+    let mut quals = Vec::new();
+    flate2::read::DeflateDecoder::new(framed.data).read_to_end(&mut quals).unwrap();
+    let qrows: Vec<Vec<u8>> = (0..last as usize).map(|i| quals[i * 302..(i + 1) * 302].to_vec()).collect();
+    let mut qual_col = ColumnSpec::new("INSDC:quality:phred", Encoding::Zip);
+    let style = BlobStyle { page_map_version: 1, ..BlobStyle::default() };
+    qual_col.blobs = vec![(last as u64, encode_rows(&qrows, false, 1, Encoding::Zip, style))];
+
+    let mut ar = RunSpec::paired(last as usize, 151).archive();
+    for (name, mut col) in [("READ", read_col), ("ORIGINAL_QUALITY", qual_col)] {
+        col.checksum = column::Checksum::None;
+        ar.files.retain(|p, _| !p.starts_with(&format!("tbl/SEQUENCE/col/{name}/")));
+        for (f, b) in col.files(false) {
+            ar.file(&format!("tbl/SEQUENCE/col/{name}/{f}"), b);
+        }
+    }
+    ar.files.retain(|p, _| !p.starts_with("tbl/SEQUENCE/col/ALTREAD/"));
+    std::fs::write(named_vector_path(VECTOR_V1_NAME, ".sra"), ar.build()).unwrap();
+
+    let dir = path.parent().unwrap();
+    for mate in [1, 2] {
+        let mut rd = Reader::open(&dir.join(format!("{acc}_{mate}.fastq.gz"))).unwrap();
+        let mut rec = Record::default();
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        for _ in VECTOR_V1_ROWS {
+            assert!(rd.next_into(&mut rec).unwrap());
+            out.write_all(&[b"@", &rec.head[..], b"\n", &rec.seq, b"\n+\n", &rec.qual, b"\n"].concat()).unwrap();
+        }
+        std::fs::write(named_vector_path(VECTOR_V1_NAME, &format!("_{mate}.fastq.gz")), out.finish().unwrap()).unwrap();
+    }
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn real_v1_blob_vector_decodes_to_ena_reads() {
+    use crate::fastq::{Reader, Record};
+    let run = open(std::fs::read(named_vector_path(VECTOR_V1_NAME, ".sra")).unwrap()).unwrap();
+    assert_eq!((run.meta().first_row_id, run.meta().spot_count), (1, 31));
+    let mut buf = Vec::new();
+    run.table.read.read_blob(&run.reader, 0, &mut buf).unwrap();
+    assert_eq!(buf[..3], [0x32, 0x2E, 0x01], "v1 framing, 4 padding bits, row length 302");
+    let mut src = run.pairs("SRR33216370").unwrap();
+    let mut ena: Vec<Reader> =
+        (1..=2).map(|m| Reader::open(&named_vector_path(VECTOR_V1_NAME, &format!("_{m}.fastq.gz"))).unwrap()).collect();
+    let (mut a, mut b, mut e) = (Record::default(), Record::default(), Record::default());
+    for spot in VECTOR_V1_ROWS {
+        assert!(src.next_spot(&mut a, &mut b).unwrap(), "spot {spot}");
+        for (rec, rd) in [&a, &b].into_iter().zip(&mut ena) {
+            assert!(rd.next_into(&mut e).unwrap());
+            assert!(e.head.starts_with(format!("SRR33216370.{spot} ").as_bytes()));
+            assert_eq!(String::from_utf8_lossy(&rec.seq), String::from_utf8_lossy(&e.seq), "spot {spot}");
+            assert_eq!(rec.qual, e.qual, "spot {spot}");
+        }
+    }
+    assert!(!src.next_spot(&mut a, &mut b).unwrap());
 }

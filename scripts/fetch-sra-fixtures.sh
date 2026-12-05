@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Downloads the SRA reader's golden fixtures: two MAD4HatTeR runs as .sra from AWS Open Data and
+# Downloads the SRA reader's golden fixtures: three MAD4HatTeR runs (SRR33216370's READ blobs
+# use legacy v1 framing) as .sra from AWS Open Data and
 # their R1/R2 FASTQs from ENA, checking every file's size and MD5 (ENA's published MD5s for the
 # FASTQs; local MD5s for the .sra files, whose ODP ETags are multipart, not MD5s).
 #
 #   scripts/fetch-sra-fixtures.sh [DIR]      # default DIR: ./sra-fixtures
 #   TWAIN_SRA_FIXTURE_DIR=DIR cargo test --release -- --ignored sra
 #
-# Existing files that already match are kept. About 130 MB in total.
+# Existing files that already match are kept. About 160 MB in total.
 set -euo pipefail
 
 dir=${1:-sra-fixtures}
@@ -20,6 +21,9 @@ fixtures=(
   "SRR11867614.sra 33381080 e9b7a561fada37c2f4d2f62c5c192ced https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR11867614/SRR11867614"
   "SRR11867614_1.fastq.gz 15812449 052bbcdb980600ff9d7a8d42c72cc942 https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR118/014/SRR11867614/SRR11867614_1.fastq.gz"
   "SRR11867614_2.fastq.gz 18074777 336ea6de88945c1fa733aac1bcd124bf https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR118/014/SRR11867614/SRR11867614_2.fastq.gz"
+  "SRR33216370.sra 14158610 9b4d72bc60bc192944d43c92e04a4400 https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR33216370/SRR33216370"
+  "SRR33216370_1.fastq.gz 7999557 f9a74f5b15879738cad88f19153169d0 https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR332/070/SRR33216370/SRR33216370_1.fastq.gz"
+  "SRR33216370_2.fastq.gz 7594503 967cb48bf17a87b7dbb63e4a6c9013f3 https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR332/070/SRR33216370/SRR33216370_2.fastq.gz"
 )
 
 md5_of() {
