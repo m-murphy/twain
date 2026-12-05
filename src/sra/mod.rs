@@ -22,7 +22,8 @@
 //!   mates. A per-row `READ_TYPE` or `READ_LEN` can only be checked as rows are read (a stored
 //!   `READ_LEN` with a fixed `row-len` is still checked against the static segment count).
 //! - A read filter (`RD_FILTER`/`READ_FILTER`) is only reported; filtered reads are kept, as
-//!   `fastq-dump` and ENA's FASTQs do (pending confirmation against a run that filters).
+//!   `fastq-dump` and ENA's FASTQs do (pending confirmation against a run that filters). A stored
+//!   filter column is never opened, so its encoding doesn't matter.
 //!
 //! Integrity: blob checksums (CRC-32 or MD5, per column) are verified on every blob read. Columns
 //! of 2025-era loads have no blob checksum, so the metadata and index files read at open are also
@@ -153,7 +154,6 @@ pub(crate) struct SequenceTable {
     pub(crate) read_len: SpotField<u32>,
     pub(crate) read_start: SpotField<i32>,
     pub(crate) read_type: SpotField<u8>,
-    pub(crate) read_filter: Option<SpotField<u8>>,
 }
 
 impl SequenceTable {
@@ -161,7 +161,6 @@ impl SequenceTable {
         [Some(&self.read), self.altread.as_ref(), Some(&self.quality)]
             .into_iter()
             .chain([self.read_len.column(), self.read_start.column(), self.read_type.column()])
-            .chain([self.read_filter.as_ref().and_then(SpotField::column)])
             .flatten()
     }
 }
@@ -243,13 +242,19 @@ pub fn open<R: ReadAt>(reader: R) -> Result<SraRun<R>, SraError> {
     let read_len = required("READ_LEN", 4)?.map(|v| v as u32);
     let read_start = required("READ_START", 4)?.map(|v| v as u32 as i32);
     let read_type = required("READ_TYPE", 1)?.map(|v| v as u8);
-    let read_filter = match field("RD_FILTER", 1)? {
-        Some(f) => Some(f),
-        None => field("READ_FILTER", 1)?,
+    let mut read_filter = ReadFilterSource::None;
+    for name in ["RD_FILTER", "READ_FILTER"] {
+        if has_col(name) {
+            read_filter = ReadFilterSource::PerRow;
+            break;
+        }
+        if static_values(&md, &md_path, name, 1)?.is_some() {
+            read_filter = ReadFilterSource::Static;
+            break;
+        }
     }
-    .map(|f| f.map(|v| v as u8));
 
-    let table = SequenceTable { read, altread, quality, read_len, read_start, read_type, read_filter };
+    let table = SequenceTable { read, altread, quality, read_len, read_start, read_type };
     let read_lengths = check_spot_descriptor(&table)?;
 
     let (first_row_id, end_row) = table.read.row_range();
@@ -285,11 +290,7 @@ pub fn open<R: ReadAt>(reader: R) -> Result<SraRun<R>, SraError> {
         } else {
             SpotDescriptorSource::Static
         },
-        read_filter: match &table.read_filter {
-            None => ReadFilterSource::None,
-            Some(SpotField::Static(_)) => ReadFilterSource::Static,
-            Some(SpotField::PerRow(_)) => ReadFilterSource::PerRow,
-        },
+        read_filter,
         blob_checksum,
     };
     Ok(SraRun { reader, table, meta })

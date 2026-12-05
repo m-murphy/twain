@@ -825,6 +825,16 @@ fn per_row_read_filter_is_reported_and_filtered_reads_are_kept() {
     assert_pairs(&spec);
 }
 
+#[test]
+fn read_filter_in_an_unknown_encoding_is_still_reported_and_never_read() {
+    let mut spec = varied_lengths(9);
+    spec.per_row_read_filter = Some(vec![vec![0, 0]; 9]);
+    let mut ar = spec.archive();
+    replace_column_md(&mut ar, "RD_FILTER", "INSDC:SRA:read_filter", Some("<INSDC:SRA:read_filter>zstd_encoding#1"));
+    assert_eq!(meta_of(ar.build()).unwrap().read_filter, ReadFilterSource::PerRow);
+    assert_eq!(read_pairs(ar.build(), "SRR1").unwrap(), expected_pairs(&spec, "SRR1"));
+}
+
 /// Real loads store identical neighbouring rows once and write version-1 page maps.
 fn deduped(mut spec: RunSpec) -> RunSpec {
     for i in [3, 4, 5, 9] {
