@@ -286,6 +286,15 @@ describe("temporary .sra downloads", () => {
     expect(fs.list("twain-pwa/runs/run_cp/temp-sra")).toEqual(["S3.sra"]);
   });
 
+  it("the orphan sweep never touches the downloads of a saved run that is also in use", async () => {
+    // A run saves its record before it lets go of its lease and checkpoint: it can be in both lists.
+    const fs = useOpfs();
+    fs.put("twain-pwa/runs/run_both/temp-sra/S1.sra", bytes(40));
+    fs.put("twain-pwa/runs/run_both/temp-fastq/S2_R1.fastq.gz", bytes(5));
+    expect(await sweepOrphanedTwainStorage(["run_both"], [], ["run_both"])).toBe(0);
+    expect(fs.list("twain-pwa/runs/run_both")).toEqual(["temp-fastq", "temp-sra"]);
+  });
+
   it("the storage panel counts a saved run's leftover downloads as orphaned scratch", async () => {
     const fs = useOpfs();
     fs.put("twain-pwa/runs/run_saved/evidence/S1.tpe1", bytes(10));

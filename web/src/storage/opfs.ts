@@ -397,7 +397,9 @@ export async function sweepOrphanedTwainStorage(
     const root = await getDir([], false);
     try {
       const runsDir = await root.getDirectoryHandle("runs", { create: false });
-      // Saved runs (not checkpointed ones, which may be downloading) keep no temp downloads.
+      // Saved runs keep no temp downloads: a run downloads only under its lease and checkpoint
+      // (`extraKnownRunIds`, read before the saved IDs), and no job downloads into a saved run's ID,
+      // so a saved run that isn't also in use can't be downloading.
       const extra = new Set(extraKnownRunIds);
       for (const runId of knownRunIds) {
         if (extra.has(runId)) continue;
