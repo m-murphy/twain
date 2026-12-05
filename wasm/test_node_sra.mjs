@@ -3,7 +3,9 @@
  * `.sra` mode of the WASM-vs-native identity script (`node wasm/test_node.mjs --sra [FIXTURE_DIR]`).
  *
  * For each gated fixture run (`$TWAIN_SRA_FIXTURE_DIR/<ACC>.sra` + ENA's `<ACC>_{1,2}.fastq.gz`, from
- * `scripts/fetch-sra-fixtures.sh`), with the MAD4HatTeR D1.1 + R1.2 + R2.1 panel:
+ * `scripts/fetch-sra-fixtures.sh`), with the MAD4HatTeR D1.1 + R1.2 + R2.1 panel (SRR11867614: the
+ * 4-target panel of `tests/sra_demux.rs`, as its primer-trimmed reads match no bundled panel), each
+ * accession on its own (its own work directory, a one-sample native run and WASM run):
  *   1. WASM `demux_sra_stream` over a positional `fs.readSync` callback gives evidence bytes equal to
  *      WASM `demux_and_merge_stream` on the ENA FASTQs (the FASTQ path), with equal read-loss counters;
  *   2. native `twain demux --sra` and `twain demux -1/-2` write identical derep stores;
@@ -13,7 +15,7 @@
  * It also measures WASM linear-memory growth of `demux_sra_stream` against the FASTQ path, each in a
  * fresh instance, and fails when the `.sra` path grows more than 10 MB beyond the FASTQ path.
  *
- * Accessions: `TWAIN_SRA_ACCESSIONS` (comma-separated), default `SRR33216516,SRR11867614`.
+ * Accessions: `TWAIN_SRA_ACCESSIONS` (comma-separated), default `SRR33216516,SRR11867614,SRR33216370`.
  * Build first: `wasm-pack build --release --target nodejs --out-dir pkg-node` in `wasm/`, and
  * `cargo build --release`.
  */
@@ -76,6 +78,27 @@ function fileReader(filePath) {
   return { read, stats, size: fs.fstatSync(fd).size, close: () => fs.closeSync(fd) };
 }
 
+/**
+ * SRR11867614's reads are primer-trimmed, so its "primers" are the run's most common R1/R2 20-mer
+ * starts. Keep in step with `srr11867614_panel` in `tests/sra_demux.rs` (the canonical copy).
+ */
+function srr11867614Panel(work) {
+  const pairs = [
+    ['TATATGTATTTACCATTATC', 'CAGTATATCCTCCACATATC'],
+    ['TGTTGTAACTGCACGAAAAT', 'GAACAAGTCTGCGACGTTTT'],
+    ['GTTCTAGACAATATAACATT', 'GTTACAACATATGTGAATGA'],
+    ['ATATATATGTTTAATCACAT', 'GTATTTATGTATTTCTTTTC'],
+  ];
+  const amp = 'target_name\tfwd_primer\trev_primer\n' + pairs.map(([f, r], i) => `T${i + 1}\t${f}\t${r}\n`).join('');
+  const ampPath = path.join(work, 'amplicon_info.tsv');
+  fs.writeFileSync(ampPath, amp);
+  return { amp, ref: undefined, ampPath, refPath: undefined };
+}
+
+function panelFor(acc, work) {
+  return acc === 'SRR11867614' ? srr11867614Panel(work) : mad4hatterPanel(work);
+}
+
 function mad4hatterPanel(work) {
   const pools = ['D1.1', 'R1.2', 'R2.1'];
   const amp = pools
@@ -118,18 +141,49 @@ const COUNTERS = [
 
 const mb = (n) => `${(n / 1e6).toFixed(2)} MB`;
 
+/** Native `calibrate-run` + `call` on one accession's `--sra` derep store vs WASM on its evidence. */
+function nativeVsWasmCalls(bin, work, panel, acc, evidence) {
+  const derep = path.join(work, 'derep_sra');
+  const out = path.join(work, 'native');
+  fs.mkdirSync(out);
+  const cal = path.join(out, 'calibration.tsv');
+  const common = ['--derep-dir', derep, '--amplicon-info', panel.ampPath, '--run-name', 'SRA_RUN', '-t', '1'];
+  if (panel.refPath) common.push('--reference', panel.refPath);
+  execFileSync(bin, ['calibrate-run', ...common, '-o', cal], { stdio: 'pipe' });
+  const clustersPath = path.join(out, 'dada2.clusters.txt');
+  execFileSync(bin, ['call', ...common, '--model', '--calibration', cal, '-o', clustersPath], { stdio: 'pipe' });
+
+  const { wasm } = freshWasm();
+  const builder = new wasm.WasmCalibrationBuilder('SRA_RUN', 50);
+  builder.observe_majors(evidence);
+  builder.begin_counts();
+  builder.observe_counts(evidence);
+  const calTsv = builder.finish();
+  const caller = new wasm.WasmCaller(calTsv, null, null);
+  const res = caller.call_sample(acc, evidence, undefined);
+  const clusters = wasm.clusters_header() + res.clusters_rows;
+  const calls = wasm.calls_header() + res.calls_rows;
+  const samples = wasm.samples_header() + res.sample_row;
+  res.free();
+  caller.free();
+  console.log(`  Native --sra (derep -> calibrate-run -> call) vs WASM demux_sra_stream evidence:`);
+  sameText('calibration.tsv', fs.readFileSync(cal, 'utf8'), calTsv);
+  sameText('dada2.clusters.txt', fs.readFileSync(clustersPath, 'utf8'), clusters);
+  sameText('calls.tsv', fs.readFileSync(path.join(out, 'calls.tsv'), 'utf8'), calls);
+  sameText('samples.tsv', fs.readFileSync(path.join(out, 'samples.tsv'), 'utf8'), samples);
+}
+
 export function runSraMode(dirArg) {
   const fixtures = dirArg || process.env.TWAIN_SRA_FIXTURE_DIR;
   if (!fixtures) fail('pass the fixture directory or set TWAIN_SRA_FIXTURE_DIR (scripts/fetch-sra-fixtures.sh)');
-  const accessions = (process.env.TWAIN_SRA_ACCESSIONS || 'SRR33216516,SRR11867614').split(',').filter(Boolean);
+  const accessions = (process.env.TWAIN_SRA_ACCESSIONS || 'SRR33216516,SRR11867614,SRR33216370').split(',').filter(Boolean);
   const bin = nativeBin();
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'twain-wasm-sra-'));
-  const panel = mad4hatterPanel(work);
   const opts = JSON.stringify({ chemistry: 'auto' });
-  const evidence = new Map();
   const report = [];
 
   for (const acc of accessions) {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), `twain-wasm-sra-${acc}-`));
+    const panel = panelFor(acc, work);
     const sraPath = path.join(fixtures, `${acc}.sra`);
     const fq = [1, 2].map((m) => path.join(fixtures, `${acc}_${m}.fastq.gz`));
     for (const f of [sraPath, ...fq]) if (!fs.existsSync(f)) fail(`${acc}: missing fixture ${f}`);
@@ -190,9 +244,8 @@ export function runSraMode(dirArg) {
     console.log(`  PASS memory: linear-memory growth .sra ${mb(srGrowth)} vs FASTQ ${mb(fqGrowth)} (limit FASTQ + 10 MB)`);
     report.push({
       acc, spots: s.spots, fqGrowth, srGrowth, fqMs, srMs, probe: probeReader.stats, stream: reader.stats,
-      sraBytes: reader.size,
+      sraBytes: reader.size, evidenceBytes: srBytes.length,
     });
-    evidence.set(acc, srBytes);
 
     // 2. Native `--sra` vs `-1/-2` derep stores (`-1/-2` names the sample from `<sample>_R1`).
     const links = [1, 2].map((m) => {
@@ -210,41 +263,11 @@ export function runSraMode(dirArg) {
       if (!x.equals(y)) fail(`${acc}: native --sra ${ext} != -1/-2 ${ext}`);
     }
     console.log('  PASS [byte-identical] native --sra derep store == native -1/-2 derep store');
-  }
 
-  // 3. Native calibrate + call on the `--sra` derep stores vs WASM on the `.sra` evidence.
-  const derep = path.join(work, 'derep_sra');
-  const out = path.join(work, 'native');
-  fs.mkdirSync(out);
-  const cal = path.join(out, 'calibration.tsv');
-  const common = ['--derep-dir', derep, '--amplicon-info', panel.ampPath, '--reference', panel.refPath, '--run-name', 'SRA_RUN', '-t', '1'];
-  execFileSync(bin, ['calibrate-run', ...common, '-o', cal], { stdio: 'pipe' });
-  const clustersPath = path.join(out, 'dada2.clusters.txt');
-  execFileSync(bin, ['call', ...common, '--model', '--calibration', cal, '-o', clustersPath], { stdio: 'pipe' });
-
-  const { wasm } = freshWasm();
-  const builder = new wasm.WasmCalibrationBuilder('SRA_RUN', 50);
-  for (const ev of evidence.values()) builder.observe_majors(ev);
-  builder.begin_counts();
-  for (const ev of evidence.values()) builder.observe_counts(ev);
-  const calTsv = builder.finish();
-  const caller = new wasm.WasmCaller(calTsv, null, null);
-  let clusters = wasm.clusters_header();
-  let calls = wasm.calls_header();
-  let samples = wasm.samples_header();
-  for (const [acc, ev] of evidence) {
-    const res = caller.call_sample(acc, ev, undefined);
-    clusters += res.clusters_rows;
-    calls += res.calls_rows;
-    samples += res.sample_row;
-    res.free();
+    // 3. Native calibrate + call on the `--sra` derep store vs WASM on the `.sra` evidence.
+    nativeVsWasmCalls(bin, work, panel, acc, srBytes);
+    fs.rmSync(work, { recursive: true, force: true });
   }
-  caller.free();
-  console.log('\nNative --sra (derep -> calibrate-run -> call) vs WASM demux_sra_stream evidence:');
-  sameText('calibration.tsv', fs.readFileSync(cal, 'utf8'), calTsv);
-  sameText('dada2.clusters.txt', fs.readFileSync(clustersPath, 'utf8'), clusters);
-  sameText('calls.tsv', fs.readFileSync(path.join(out, 'calls.tsv'), 'utf8'), calls);
-  sameText('samples.tsv', fs.readFileSync(path.join(out, 'samples.tsv'), 'utf8'), samples);
 
   console.log('\nMemory and I/O (fresh WASM instance per path):');
   for (const r of report) {
@@ -252,9 +275,9 @@ export function runSraMode(dirArg) {
       `  ${r.acc}: ${r.spots.toLocaleString()} spots | linear-memory growth .sra ${mb(r.srGrowth)} vs FASTQ ${mb(r.fqGrowth)}` +
       ` | demux .sra ${(r.srMs / 1000).toFixed(2)}s vs FASTQ ${(r.fqMs / 1000).toFixed(2)}s` +
       ` | probe read ${r.probe.calls} calls / ${(r.probe.bytes / 1024).toFixed(1)} KB` +
-      ` | stream read ${r.stream.calls} calls / ${mb(r.stream.bytes)} of ${mb(r.sraBytes)}`
+      ` | stream read ${r.stream.calls} calls / ${mb(r.stream.bytes)} of ${mb(r.sraBytes)}` +
+      ` | evidence ${r.evidenceBytes.toLocaleString()} B`
     );
   }
-  fs.rmSync(work, { recursive: true, force: true });
   console.log('\nALL .sra PARITY CHECKS PASSED!');
 }
