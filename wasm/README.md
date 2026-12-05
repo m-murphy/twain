@@ -32,7 +32,8 @@ The `.sra` mode runs `demux_sra_stream` on the gated SRA fixtures (`scripts/fetc
 It checks that the evidence bytes equal the FASTQ path's on ENA's reads, that native `--sra` derep
 stores equal native `-1`/`-2` ones, and that native calibration and calls on them equal WASM's. It
 also fails if the `.sra` path's linear-memory growth exceeds the FASTQ path's by more than 10 MB.
-`TWAIN_SRA_ACCESSIONS` (comma-separated) picks the runs:
+Each run is checked on its own. `TWAIN_SRA_ACCESSIONS` (comma-separated) picks the runs; the
+default is all three fixtures:
 
 ```sh
 TWAIN_SRA_FIXTURE_DIR=path/to/fixtures node wasm/test_node.mjs --sra
