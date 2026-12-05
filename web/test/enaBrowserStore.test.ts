@@ -107,4 +107,13 @@ describe("ENA browser store", () => {
     expect(store.getSnapshot()).toMatchObject({ status: "failed", catalog: null });
     expect(store.getSnapshot().error).toMatch(/needs a network connection/);
   });
+
+  it("keeps a lookup's run roles until a lookup without them replaces it", async () => {
+    const store = createEnaBrowserStore({ fetch: fixtureFetch });
+    expect(store.getSnapshot().runRoles).toEqual({});
+    await store.lookUp("PRJNA1252738", { runRoles: { SRR33216360: "pos" } });
+    expect(store.getSnapshot().runRoles).toEqual({ SRR33216360: "pos" });
+    await store.lookUp("SRP128900");
+    expect(store.getSnapshot().runRoles).toEqual({});
+  });
 });

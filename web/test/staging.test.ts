@@ -92,4 +92,22 @@ describe("matchStagePayload", () => {
     expect(res.pairs[0]!.inputSourceHints).toEqual({ study: "own", read_count: "7" });
     expect(res.pairs[1]!.inputSourceHints).toEqual({ study: "PRJEB1" });
   });
+
+  it("keeps an explicit pair's role over the name-based guess, and guesses for pairs without one", () => {
+    const res = matchStagePayload(
+      {
+        pairs: [
+          { sample: "DS2-DC1-10k", r1: ena("SRR33216360", 1, 10), r2: ena("SRR33216360", 2, 10), role: "pos" },
+          { sample: "AG-07-001", r1: ena("SRR33216516", 1, 10), r2: ena("SRR33216516", 2, 10) },
+        ],
+        sourceLabel: "ENA",
+      },
+      ["ntc"]
+    );
+    expect(res.pairs.map((p) => [p.sample, p.detectedRole])).toEqual([
+      ["DS2-DC1-10k", "pos"],
+      ["AG-07-001", "sample"],
+    ]);
+    expect(res.posCount).toBe(1);
+  });
 });

@@ -5,7 +5,7 @@
  */
 import { detectRoleFromName, matchFastqInputs, type FastqMatchResult } from "../lib/fastqMatch";
 import { containsSecret, isUrlWithQuery } from "../lib/secrets";
-import { fastqInputSize, type ChemistryHint, type FastqInput, type MatchedFastqPair } from "../types";
+import { fastqInputSize, type ChemistryHint, type FastqInput, type MatchedFastqPair, type SampleRole } from "../types";
 
 /** A pair a source already knows (it bypasses filename-based pairing). */
 export interface ExplicitFastqPair {
@@ -15,6 +15,8 @@ export interface ExplicitFastqPair {
   chemistryHint?: ChemistryHint;
   /** Non-secret hints for this pair only (e.g. ENA's `read_count`), over the payload's. */
   inputSourceHints?: Record<string, string>;
+  /** A role the source already knows (e.g. a curated control); wins over the name-based guess. */
+  role?: SampleRole;
 }
 
 export interface StagePayload {
@@ -61,9 +63,9 @@ export function matchStagePayload(
       r1: p.r1,
       r2: p.r2,
       totalBytes: fastqInputSize(p.r1) + fastqInputSize(p.r2),
-      detectedRole: det.role,
+      detectedRole: p.role ?? det.role,
     };
-    if (det.strain) pair.detectedStrain = det.strain;
+    if (det.strain && (p.role === undefined || p.role === det.role)) pair.detectedStrain = det.strain;
     if (p.chemistryHint) pair.chemistryHint = p.chemistryHint;
     const own = secretFreeHints(p.inputSourceHints);
     if (own) pair.inputSourceHints = own;

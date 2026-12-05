@@ -1,6 +1,7 @@
 /** ENA catalog runs → New Run stage payload, checked through `matchStagePayload` as New Run consumes it. */
 import { describe, expect, it } from "vitest";
 import { resolveEnaAccessions, type EnaRun, type EnaStageableRun } from "../src/lib/ena/catalog";
+import { CURATED_EXAMPLES, curatedRunRoles } from "../src/lib/ena/curatedExamples";
 import { enaStagePayload } from "../src/lib/ena/staging";
 import { matchStagePayload } from "../src/sources/staging";
 import { isRemoteFastq, type FastqInput } from "../src/types";
@@ -132,5 +133,28 @@ describe("enaStagePayload", () => {
     expect(res.pairs[1]).not.toHaveProperty("inputSourceHints");
     // Without an SRA proxy, staging is as before the fast path.
     expect(matchStagePayload(enaStagePayload(runs)).pairs[0]).not.toHaveProperty("inputSourceHints");
+  });
+
+  it("stages curated controls as positive controls and leaves field samples to name rules", async () => {
+    const base = await stageable();
+    const workshop = CURATED_EXAMPLES.find((ex) => ex.id === "prjna1252738-workshop")!;
+    const runRoles = curatedRunRoles(workshop.runs);
+    expect(runRoles).toEqual({ SRR33216365: "pos", SRR33216364: "pos", SRR33216357: "pos", SRR33216360: "pos" });
+
+    const runs = workshop.runs.map((r) => variant(base, { runAccession: r.run, sampleAlias: r.sampleAlias }));
+    const payload = enaStagePayload(runs, { runRoles });
+    const roleOf = Object.fromEntries((payload.pairs ?? []).map((p) => [p.sample, p.role]));
+    expect(roleOf["DS2-DC1-10"]).toBe("pos");
+    expect(roleOf["DS2-DC1-100"]).toBe("pos");
+    expect(roleOf["DS2-DC1-1K"]).toBe("pos");
+    expect(roleOf["DS2-DC1-10k"]).toBe("pos");
+    expect(payload.pairs!.find((p) => p.sample === "AG-07-001")).not.toHaveProperty("role");
+
+    const matched = matchStagePayload(payload);
+    expect(matched.posCount).toBe(4);
+    expect(matched.pairs.find((p) => p.sample === "AG-07-001")!.detectedRole).toBe("sample");
+    expect(matched.pairs.find((p) => p.sample === "DS2-DC1-10k")!.detectedRole).toBe("pos");
+    // Without roles, the DS2-DC1 names alone don't mark them as controls.
+    expect(matchStagePayload(enaStagePayload(runs)).posCount).toBe(0);
   });
 });

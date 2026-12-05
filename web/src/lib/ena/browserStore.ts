@@ -7,6 +7,7 @@
  * into the browser (an example picker, a search result, a deep link).
  */
 import { isAbortError } from "../abort";
+import type { SampleRole } from "../../types";
 import { isBrowserOnline } from "../online";
 import { resolveEnaAccessions, type EnaCatalog, type EnaRun } from "./catalog";
 import { enaDeepLinkParams, type EnaDeepLink } from "./deepLink";
@@ -39,12 +40,16 @@ export interface EnaBrowserState {
   selected: ReadonlySet<string>;
   /** Panel preset the loaded example or deep link suggests; staging passes it on to New Run. */
   panelHint: string | null;
+  /** Known roles by run accession from the loaded example (curated controls); staging passes them on. */
+  runRoles: Readonly<Record<string, SampleRole>>;
 }
 
 export interface EnaLookupOptions {
   /** Runs to select instead of the default selection (unselectable ones are skipped). */
   select?: readonly string[];
   panelHint?: string | null;
+  /** Roles for known runs; they apply to whichever of these runs the lookup returns. */
+  runRoles?: Readonly<Record<string, SampleRole>>;
 }
 
 /** Shown instead of a fetch error when the browser reports it is offline. */
@@ -89,6 +94,7 @@ const INITIAL: EnaBrowserState = {
   page: 0,
   selected: new Set(),
   panelHint: null,
+  runRoles: {},
 };
 
 export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowserStore {
@@ -143,6 +149,7 @@ export function createEnaBrowserStore(deps: EnaBrowserStoreDeps = {}): EnaBrowse
               )
             : defaultSelection(catalog.runs),
           panelHint: opts.panelHint ?? null,
+          runRoles: opts.runRoles ?? {},
         });
       } catch (err) {
         if (current !== ctrl || isAbortError(err)) return;

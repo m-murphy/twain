@@ -166,7 +166,7 @@ function RunRowCells({ run, checked, onToggle }: { run: EnaRun; checked: boolean
 
 export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: EnaBrowserProps) {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const { text, status, progress, catalog, error, filter, sort, page, selected, panelHint } = state;
+  const { text, status, progress, catalog, error, filter, sort, page, selected, panelHint, runRoles } = state;
   const storage = useStorageEstimate();
   const online = useOnline();
   const [copied, copy] = useCopy();
@@ -493,7 +493,7 @@ export function EnaBrowser({ onStage, stagedCount, store = enaBrowserStore }: En
               className="btn primary"
               disabled={summary.runCount === 0}
               onClick={() =>
-                onStage({ ...enaStagePayload(selectedRuns, { readCount: proxyBaseUrl !== null }), ...(panelHint ? { suggestedPanelId: panelHint } : {}) })
+                onStage({ ...enaStagePayload(selectedRuns, { readCount: proxyBaseUrl !== null, runRoles }), ...(panelHint ? { suggestedPanelId: panelHint } : {}) })
               }
             >
               <Globe size={14} />

@@ -335,7 +335,20 @@ export function NewRunView({
       ...options,
       workers: effectiveWorkers,
     };
-    const allMeta = sheetMerge.metaBySample;
+    // Detected lab controls (e.g. `DS2-DC1-*` dilution series) get their role unless the sheet set one.
+    const withDetectedRoles = (
+      meta: Record<string, SampleMeta>,
+      pairs: readonly MatchedFastqPair[]
+    ): Record<string, SampleMeta> => {
+      let out = meta;
+      for (const pair of pairs) {
+        if (pair.detectedRole === "sample" || meta[pair.sample]?.role) continue;
+        if (out === meta) out = { ...meta };
+        out[pair.sample] = { ...(meta[pair.sample] ?? { sample: pair.sample }), sample: pair.sample, role: pair.detectedRole };
+      }
+      return out;
+    };
+    const allMeta = withDetectedRoles(sheetMerge.metaBySample, match.pairs);
     const allSources = layersToSourceRefs(sheetLayers, sheetMerge);
     // The fast-path switch as it is now is recorded on runs that have ENA pairs (resumes keep it).
     const fastPath = fastPathAtSubmit(sraProxyBaseUrl());
@@ -355,7 +368,7 @@ export function NewRunView({
             pairs: g.pairs,
             panel: panelPayload,
             prior: resolvedPrior,
-            sampleMeta: slice.sampleMeta,
+            sampleMeta: withDetectedRoles(slice.sampleMeta, g.pairs),
             sampleSheetSources: slice.sampleSheetSources,
             options: resolvedOpts,
             ...fastPathFor(g.pairs),

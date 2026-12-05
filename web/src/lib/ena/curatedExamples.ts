@@ -4,6 +4,8 @@
  * MAD4HatTeR-compatible studies only. Bump `CURATED_EXAMPLES_VERSION` when an entry changes.
  */
 
+import type { SampleRole } from "../../types";
+
 export const CURATED_EXAMPLES_VERSION = 1;
 
 export interface CuratedRun {
@@ -68,3 +70,11 @@ export const CURATED_EXAMPLES: readonly CuratedExample[] = [
     full: { accessions: ["PRJNA1252738"], runCount: 291, approxBytes: 9_961_873_046 },
   },
 ];
+
+/**
+ * Staging roles for an example's runs: each `control` run maps to `"pos"` (a lab mixture at a
+ * known density), so it never stages as a clinical sample. Field samples are left to name rules.
+ */
+export function curatedRunRoles(runs: readonly CuratedRun[]): Record<string, SampleRole> {
+  return Object.fromEntries(runs.filter((r) => r.role === "control").map((r) => [r.run, "pos" as const]));
+}

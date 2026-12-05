@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { BookOpen, Loader2, Search } from "lucide-react";
 import type { EnaBrowserStore } from "../lib/ena/browserStore";
-import { CURATED_EXAMPLES } from "../lib/ena/curatedExamples";
+import { CURATED_EXAMPLES, curatedRunRoles } from "../lib/ena/curatedExamples";
 import { enaBrowserUrl } from "../lib/ena/endpoints";
 import { searchEnaStudies, type EnaStudyHit } from "../lib/ena/studySearch";
 import { formatBytes } from "../lib/format";
@@ -64,7 +64,12 @@ export function EnaDiscover({ store, offline, busy }: EnaDiscoverProps) {
               type="button"
               className="btn sm"
               disabled={disabled}
-              onClick={() => void store.lookUp(ex.runs.map((r) => r.run).join(" "), { panelHint: ex.panelHint })}
+              onClick={() =>
+                void store.lookUp(ex.runs.map((r) => r.run).join(" "), {
+                  panelHint: ex.panelHint,
+                  runRoles: curatedRunRoles(ex.runs),
+                })
+              }
             >
               Load {ex.runs.length} runs
             </button>
@@ -73,7 +78,12 @@ export function EnaDiscover({ store, offline, busy }: EnaDiscoverProps) {
                 type="button"
                 className="btn sm"
                 disabled={disabled}
-                onClick={() => void store.lookUp(ex.full!.accessions.join(" "), { panelHint: ex.panelHint })}
+                onClick={() =>
+                  void store.lookUp(ex.full!.accessions.join(" "), {
+                    panelHint: ex.panelHint,
+                    runRoles: curatedRunRoles(ex.runs),
+                  })
+                }
               >
                 Open full BioProject ({ex.full.runCount} runs, {formatBytes(ex.full.approxBytes)})
               </button>

@@ -4,7 +4,7 @@
  * metadata instead of going through filename-based pairing.
  */
 import type { ExplicitFastqPair, StagePayload } from "../../sources/staging";
-import type { EnaRemoteFastq } from "../../types";
+import type { EnaRemoteFastq, SampleRole } from "../../types";
 import type { EnaFastqFile, EnaRun, EnaStageableRun } from "./catalog";
 import { INSTRUMENT_MODEL_ATTRIBUTE } from "./endpoints";
 
@@ -78,11 +78,15 @@ function suggestedRunName(runs: readonly EnaRun[]): string | undefined {
   return studies.length === 1 ? studies[0] : `ENA_${first.runAccession}_+${runs.length - 1}`;
 }
 
-/**
- * Stages every `ok` run as an explicit pair; unavailable runs are skipped. `readCount` (set when the
- * build has an SRA proxy) adds each run's ENA `read_count` to its pair's input-source hints.
- */
-export function enaStagePayload(runs: readonly EnaRun[], opts: { readCount?: boolean } = {}): StagePayload {
+export interface EnaStageOptions {
+  /** Adds each run's ENA `read_count` to its pair's input-source hints (set when the build has an SRA proxy). */
+  readCount?: boolean;
+  /** Known roles by run accession (e.g. curated controls); a run listed here stages with that role. */
+  runRoles?: Readonly<Record<string, SampleRole>>;
+}
+
+/** Stages every `ok` run as an explicit pair; unavailable runs are skipped. */
+export function enaStagePayload(runs: readonly EnaRun[], opts: EnaStageOptions = {}): StagePayload {
   const ok = runs.filter((r): r is EnaStageableRun => r.availability === "ok");
   const names = sampleNames(ok);
   const pairs: ExplicitFastqPair[] = ok.map((run, i) => {
@@ -92,6 +96,8 @@ export function enaStagePayload(runs: readonly EnaRun[], opts: { readCount?: boo
       r2: descriptor(run, run.mates[1], 2),
     };
     if (run.chemistryHint) pair.chemistryHint = run.chemistryHint;
+    const role = opts.runRoles?.[run.runAccession];
+    if (role) pair.role = role;
     // ENA's spot count: an AWS ODP `.sra` of this run must hold exactly this many.
     if (opts.readCount && run.readCount !== null) pair.inputSourceHints = { read_count: String(run.readCount) };
     return pair;
