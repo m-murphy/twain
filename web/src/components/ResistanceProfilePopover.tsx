@@ -1,11 +1,12 @@
 /**
- * Live Resistance Calling Profile popover (opened from the Trust bar chip and the `Calling` button).
+ * Live Resistance Calling profile popover (opened from the Trust bar's Calling chip, Cohort and
+ * prevalence-convention segments). Positioned `fixed` and clamped to the viewport (clear of the sidebar).
  *
  * Every edit lands in a working copy (default scope) or the run's pinned snapshot (run scope);
  * saved profiles change only through Save / Save as new. Calling edits re-project through the warm
  * query worker (debounced in `useResistanceBundle`); aggregation edits recompute instantly.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { Copy, ExternalLink, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Save, Star, Trash2 } from "lucide-react";
 import { NullableNumericInput, NumericInput } from "./NumericInput";
 import { KNOWN_CALLER_FLAGS } from "../lib/exportProfiles";
@@ -53,8 +54,10 @@ export interface ResistanceProfilePopoverProps {
   counts: ResistanceLiveCounts;
   reprojecting: boolean;
   projectionMs: number | null;
-  /** Scroll to a section on open (e.g. the Trust bar cohort segment). */
-  focusSection?: "cohort" | null;
+  /** Scroll to a section on open (the Trust bar Cohort / prevalence-convention segments). */
+  focusSection?: "cohort" | "convention" | null;
+  /** Active QC profile name; cohort membership depends on it. */
+  qcProfileName?: string;
   align?: "left" | "right";
   onOpenExportStudio?: () => void;
   onClose: () => void;
@@ -216,6 +219,7 @@ export function ResistanceProfilePopover({
   reprojecting,
   projectionMs,
   focusSection,
+  qcProfileName,
   align = "left",
   onOpenExportStudio,
   onClose,
@@ -225,6 +229,11 @@ export function ResistanceProfilePopover({
   const [menuOpen, setMenuOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const cohortRef = useRef<HTMLDivElement>(null);
+  const conventionRef = useRef<HTMLDivElement>(null);
+  const menuAnchorRef = useRef<HTMLDivElement>(null);
+  const menuOpenRef = useRef(menuOpen);
+  menuOpenRef.current = menuOpen;
+  const [placement, setPlacement] = useState<{ left: number; top: number; width: number; maxHeight: number } | null>(null);
 
   const ref: ResistanceScopeRef = resolved.scope === "run" ? { scope: "run", runId } : { scope: "default" };
   const s = resolved.settings;
@@ -234,15 +243,71 @@ export function ResistanceProfilePopover({
   const customs = profiles.filter((p) => !p.builtIn);
   const change = (patch: Partial<ResistanceFilterSettings>) => actions.change(ref, patch);
 
+  // Viewport clamping: place against the anchor with `position: fixed`, never under the sidebar,
+  // past the right edge or below the viewport (flips above the anchor when there is more room).
+  useLayoutEffect(() => {
+    if (typeof window === "undefined") return;
+    const place = (e?: Event) => {
+      const el = rootRef.current;
+      const anchor = el?.parentElement;
+      if (!el || !anchor) return;
+      if (e && e.target instanceof Node && el.contains(e.target)) return;
+      const a = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const margin = 8;
+      const sidebar = document.querySelector(".sidebar");
+      const sb = sidebar?.getBoundingClientRect();
+      const minLeft = sb && sb.width > 0 && sb.right > 0 && sb.right < vw / 2 ? sb.right + margin : margin;
+      const width = Math.max(240, Math.min(480, vw - minLeft - margin));
+      const rawLeft = align === "right" ? a.right - width : a.left;
+      const left = Math.max(Math.min(minLeft, vw - margin - width), Math.min(rawLeft, vw - margin - width));
+      const below = vh - a.bottom - margin - 4;
+      const above = a.top - margin - 4;
+      const desired = Math.min(760, vh * 0.78);
+      let top: number;
+      let maxHeight: number;
+      if (below >= Math.min(desired, 320) || below >= above) {
+        top = a.bottom + 4;
+        maxHeight = Math.max(160, Math.min(desired, below));
+      } else {
+        maxHeight = Math.min(desired, above);
+        top = Math.max(margin, a.top - 4 - Math.min(el.scrollHeight, maxHeight));
+      }
+      setPlacement((prev) =>
+        prev && prev.left === left && prev.top === top && prev.width === width && prev.maxHeight === maxHeight
+          ? prev
+          : { left, top, width, maxHeight }
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [align]);
+
   useEffect(() => {
-    if (focusSection === "cohort") cohortRef.current?.scrollIntoView({ block: "nearest" });
+    const target = focusSection === "cohort" ? cohortRef.current : focusSection === "convention" ? conventionRef.current : null;
+    if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "start", behavior: "smooth" });
   }, [focusSection]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // Escape closes the inner `…` menu first, then the popover.
+      if (menuOpenRef.current) {
+        e.preventDefault();
+        setMenuOpen(false);
+        return;
+      }
+      e.preventDefault();
+      onClose();
     };
     const onDown = (e: MouseEvent) => {
+      if (menuOpenRef.current && !menuAnchorRef.current?.contains(e.target as Node)) setMenuOpen(false);
       const anchor = rootRef.current?.parentElement;
       if (anchor && !anchor.contains(e.target as Node)) onClose();
     };
@@ -282,17 +347,23 @@ export function ResistanceProfilePopover({
 
   const live = reprojecting ? "Re-projecting…" : projectionMs !== null ? `Live · ${Math.round(projectionMs)} ms` : "Live";
   const isDefault = store.defaultProfileId === profile.id && resolved.scope === "default";
+  const showDefaultStar = resolved.scope === "default";
+  const modifiedBuiltInGlobal = resolved.modified && profile.builtIn && !resolved.orphaned && resolved.scope === "default";
+  const style: CSSProperties | undefined = placement
+    ? { left: placement.left, top: placement.top, width: placement.width, maxWidth: placement.width, maxHeight: placement.maxHeight }
+    : undefined;
 
   return (
     <div
       ref={rootRef}
-      className={`popover qc-thresh-popover res-profile-popover ${align === "right" ? "align-right" : ""}`}
+      className={`popover qc-thresh-popover res-profile-popover ${align === "right" ? "align-right" : ""} ${placement ? "fixed" : ""}`}
+      style={style}
       role="dialog"
-      aria-label="Resistance calling profiles"
+      aria-label="Calling profile"
       onMouseLeave={() => setHovered(null)}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <div style={{ fontWeight: 600, fontSize: 13 }}>Resistance Calling Profiles</div>
+        <div style={{ fontWeight: 600, fontSize: 13 }}>Calling profile</div>
         <span style={{ fontSize: 11, color: "var(--fg-3)" }} aria-live="polite">
           {live}
         </span>
@@ -332,7 +403,7 @@ export function ResistanceProfilePopover({
             {BUILTIN_RESISTANCE_PROFILES.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
-                {p.id === store.defaultProfileId ? " ★" : ""}
+                {showDefaultStar && p.id === store.defaultProfileId ? " ★" : ""}
                 {p.id === profile.id && resolved.modified ? " (modified)" : ""}
               </option>
             ))}
@@ -342,7 +413,7 @@ export function ResistanceProfilePopover({
               {customs.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
-                  {p.id === store.defaultProfileId ? " ★" : ""}
+                  {showDefaultStar && p.id === store.defaultProfileId ? " ★" : ""}
                   {p.id === profile.id && resolved.modified ? " (modified)" : ""}
                 </option>
               ))}
@@ -367,7 +438,7 @@ export function ResistanceProfilePopover({
             <RotateCcw size={12} />
           </button>
         )}
-        <div className="res-pop-anchor">
+        <div className="res-pop-anchor" ref={menuAnchorRef}>
           <button type="button" className="btn ghost sm" aria-label="More profile actions" aria-expanded={menuOpen} onClick={() => setMenuOpen((o) => !o)}>
             <MoreHorizontal size={13} />
           </button>
@@ -442,7 +513,19 @@ export function ResistanceProfilePopover({
         </div>
       )}
 
-      {profile.description && !naming && <div style={{ fontSize: 11.5, color: "var(--fg-2)", marginTop: -4 }}>{profile.description}</div>}
+      {modifiedBuiltInGlobal && !naming && (
+        <div className="alert-banner warn" role="status" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, padding: "6px 9px" }}>
+          <span style={{ flex: 1 }}>Modified — changes apply to all unpinned runs</span>
+          <button type="button" className="btn sm" onClick={() => setNaming({ mode: "new", value: `${profile.name} custom` })}>
+            Save as…
+          </button>
+          <button type="button" className="btn ghost sm" onClick={() => actions.reset(ref)}>
+            Discard
+          </button>
+        </div>
+      )}
+
+      {profile.description && !naming && !resolved.modified && <div style={{ fontSize: 11.5, color: "var(--fg-2)", marginTop: -4 }}>{profile.description}</div>}
 
       <div className="qc-thresh-sections">
         <div className="qc-thresh-group">
@@ -560,6 +643,9 @@ export function ResistanceProfilePopover({
 
         <div className="qc-thresh-group" ref={cohortRef} onMouseEnter={() => setHovered("cohortScope")}>
           <div className="qc-thresh-group-title">Cohort</div>
+          {qcProfileName && (
+            <div style={{ fontSize: 11, color: "var(--fg-3)", marginTop: -2, marginBottom: 4 }}>under QC profile "{qcProfileName}"</div>
+          )}
           <div className="res-radio-row" role="radiogroup" aria-label="Cohort scope">
             {COHORT_OPTIONS.map(([v, label]) => (
               <label key={v}>
@@ -570,7 +656,7 @@ export function ResistanceProfilePopover({
           </div>
         </div>
 
-        <div className="qc-thresh-group" onMouseEnter={() => setHovered("mixedConvention")}>
+        <div className="qc-thresh-group" ref={conventionRef} onMouseEnter={() => setHovered("mixedConvention")}>
           <div className="qc-thresh-group-title">Prevalence convention</div>
           <div className="res-radio-row" role="radiogroup" aria-label="Prevalence convention">
             {MIXED_OPTIONS.map(([v, label]) => (
@@ -584,13 +670,19 @@ export function ResistanceProfilePopover({
         <div className="qc-thresh-group" onMouseEnter={() => setHovered("categories")}>
           <div className="qc-thresh-group-title">Marker categories</div>
           <div className="res-radio-row">
-            {CATEGORY_OPTIONS.map(([v, label]) => (
-              <label key={v}>
-                <input type="checkbox" checked={s.categories.includes(v)} onChange={() => toggleCategory(v)} /> {label}
-                <span className="meta">({counts.categories[v]})</span>
-              </label>
-            ))}
+            {CATEGORY_OPTIONS.map(([v, label]) => {
+              const lastOne = s.categories.length === 1 && s.categories.includes(v);
+              return (
+                <label key={v} title={lastOne ? "At least one category must stay enabled" : undefined}>
+                  <input type="checkbox" checked={s.categories.includes(v)} disabled={lastOne} onChange={() => toggleCategory(v)} /> {label}
+                  <span className="meta">({counts.categories[v]})</span>
+                </label>
+              );
+            })}
           </div>
+          {s.categories.length === 1 && (
+            <div style={{ fontSize: 11, color: "var(--fg-3)", marginTop: 4 }}>At least one category must stay enabled</div>
+          )}
         </div>
       </div>
 

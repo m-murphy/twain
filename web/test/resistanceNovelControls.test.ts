@@ -314,7 +314,7 @@ describe("buildControlsView: negative controls", () => {
       leaks: [leak("NTC2", "crt:76", 9)],
       calls: [],
     });
-    expect(v.summary).toEqual({ posOk: 1, posTotal: 2, negOk: 1, negTotal: 2 });
+    expect(v.summary).toEqual({ posOk: 1, posChecked: 2, posObserved: 0, posFailed: 1, posTotal: 2, negOk: 1, negTotal: 2 });
   });
 
   it("never counts unknown-strain or all-no-call positive controls as OK in summary", () => {
@@ -325,7 +325,7 @@ describe("buildControlsView: negative controls", () => {
       leaks: [],
       calls: [],
     });
-    expect(unknown.summary).toEqual({ posOk: 0, posTotal: 1, negOk: 0, negTotal: 0 });
+    expect(unknown.summary).toEqual({ posOk: 0, posChecked: 0, posObserved: 1, posFailed: 0, posTotal: 1, negOk: 0, negTotal: 0 });
     expect(unknown.positives[0]!.verdict).toBe("unknown_strain");
 
     const allNoCall = buildControlsView({
@@ -335,7 +335,7 @@ describe("buildControlsView: negative controls", () => {
       leaks: [],
       calls: [],
     });
-    expect(allNoCall.summary).toEqual({ posOk: 0, posTotal: 1, negOk: 0, negTotal: 0 });
+    expect(allNoCall.summary).toEqual({ posOk: 0, posChecked: 1, posObserved: 0, posFailed: 0, posTotal: 1, negOk: 0, negTotal: 0 });
     expect(allNoCall.positives[0]!.verdict).toBe("no_call");
   });
 });
@@ -365,7 +365,7 @@ describe("resistanceLabFindings (Overview & QC)", () => {
       convention: "carrier",
     });
     expect(f.map((x) => x.id)).toEqual(["pos-control-mismatch", "neg-control-leak"]);
-    for (const x of f) expect(x.link).toEqual({ tab: "resistance", resView: "novel", resNovelMode: "controls", resSelection: null });
+    for (const x of f) expect(x.link).toEqual({ tab: "resistance", resView: "controls", resSelection: null });
   });
 
   it("reports control problems even when the cohort is empty, and nothing else", () => {
@@ -407,5 +407,74 @@ describe("controlCheckCells", () => {
     expect(controlCheckCells(chk("crt:76", "T", ".", "no_call"))).toMatchObject({ observed: { state: "nocall", glyph: "" }, expected: { state: "mut", glyph: "T" } });
     expect(controlCheckCells(chk("crt_72_76", "CVIET", "CVIET", "match"))).toMatchObject({ observed: { state: "mut", glyph: "CVIET" }, expected: { state: "mut" } });
     expect(controlCheckCells(chk("crt:76", null, "T", "observed"))).toEqual({ observed: { state: "mut", glyph: "T" }, expected: null, mismatch: false });
+  });
+});
+
+describe("buildNovelVariantRows: codon deletions and display-label search", () => {
+  const base: NovelRowOptions = {
+    cohort: new Set(["S1", "S2"]),
+    positiveControls: new Set(),
+    categories: ["drug_resistance"],
+    minReads: 5,
+    minSharePct: 1,
+    showLowSupport: true,
+  };
+  const del = (sample: string, pos: number, ref: string, extra: Partial<NovelVariantCall> = {}) =>
+    nv(sample, `mdr2:${ref}${pos}A`, { aa: "-", codon: "---", effect: "codon_indel", sensitive_effect: "codon_indel", ...extra });
+
+  it("groups contiguous deleted codons of one sample / target into one HGVS row", () => {
+    const rows = buildNovelVariantRows(
+      [del("S1", 1520, "K", { reads: 40 }), del("S1", 1521, "Y", { reads: 60 }), del("S1", 1522, "D", { reads: 50 }), del("S2", 1526, "K")],
+      base
+    );
+    expect(rows.map((r) => [r.key, r.change, r.positions, r.endPosition, r.isDeletion])).toEqual([
+      ["mdr2:1520:-1522", "p.K1520_D1522del", [1520, 1521, 1522], 1522, true],
+      ["mdr2:1526:-", "p.K1526del", [1526], undefined, true],
+    ]);
+    // Reads are not triple-counted across the run.
+    expect(rows[0]!.totalReads).toBe(60);
+  });
+
+  it("keeps runs from different targets or with a gap apart", () => {
+    const rows = buildNovelVariantRows(
+      [del("S1", 1520, "K"), del("S1", 1522, "D"), del("S2", 1520, "K", { target: "T1" }), del("S2", 1521, "Y", { target: "T2" })],
+      base
+    );
+    expect(rows.map((r) => r.change).sort()).toEqual(["p.D1522del", "p.K1520del", "p.Y1521del"]);
+    expect(rows.find((r) => r.change === "p.K1520del")!.samples).toBe(2);
+  });
+
+  it("matches compact display labels, codon notation and the change without `p.`", () => {
+    const variants = [nv("SiteA_2025_S1", "k13:C580Y"), nv("SiteA_2025_S2", "crt:K76T")];
+    const displayMap = { byFull: new Map([["SiteA_2025_S1", "S1"], ["SiteA_2025_S2", "S2"]]), strippedSummary: "SiteA_2025_" };
+    const opts = { ...base, cohort: new Set(["SiteA_2025_S1", "SiteA_2025_S2"]), displayMap };
+    expect(buildNovelVariantRows(variants, { ...opts, query: "s1" }).map((r) => r.gene)).toEqual(["k13"]);
+    expect(buildNovelVariantRows(variants, { ...opts, query: "k13:580" }).map((r) => r.gene)).toEqual(["k13"]);
+    expect(buildNovelVariantRows(variants, { ...opts, query: "K76T" }).map((r) => r.gene)).toEqual(["crt"]);
+  });
+});
+
+describe("buildControlsView: polyclonal mixture controls", () => {
+  it("labels DS2-DC1 dilution-series and mixture controls instead of `Strain unknown`", () => {
+    const view = buildControlsView({
+      qcSamples: [
+        { sample: "DS2-DC1-10k", role: "pos" },
+        { sample: "POS_A", role: "pos", strain: "lab mixture 3D7+Dd2" },
+        { sample: "POS_B", role: "pos" },
+      ],
+      sampleMeta: {},
+      validations: [],
+      leaks: [],
+      calls: [],
+    });
+    const [ds, mix, unknown] = view.positives;
+    expect(ds).toMatchObject({
+      isMixture: true,
+      verdict: "unknown_strain",
+      verdictText: "Polyclonal mixture control (DS2-DC1) — expected multi-allele ratios not in clonal strain catalog",
+    });
+    expect(mix).toMatchObject({ isMixture: true, strainNote: "Polyclonal mixture control — expected multi-allele ratios not in clonal strain catalog" });
+    expect(unknown!.isMixture).toBeUndefined();
+    expect(unknown!.verdictText).toBe("Strain unknown — set in sample sheet");
   });
 });

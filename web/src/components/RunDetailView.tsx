@@ -103,7 +103,7 @@ import type { ResistanceProfileActions } from "./ResistanceProfilePopover";
 import { useResistanceBundle } from "../lib/resistance/useResistanceBundle";
 import { panelHasResistanceMarkers, resolveCohort } from "../lib/resistance/aggregate";
 import { buildTargetCodonIndex, summarizeSampleResistance, type SampleResistanceSummary } from "../lib/resistance/matrix";
-import { resistanceLabFindings } from "../lib/resistance/novelControls";
+import { buildControlsView, buildNovelVariantRows, resistanceLabFindings } from "../lib/resistance/novelControls";
 import { formatResSelection } from "../lib/resistance/selection";
 import {
   getAllResistanceProfiles,
@@ -149,6 +149,8 @@ interface RunDetailViewProps {
   onRenameRun: (runId: string, name: string) => void;
   onAttachPlateMap: (file: File) => void;
   onUpdateSampleRole?: (sample: string, role: SampleRole) => void;
+  /** Bulk role edit (e.g. assigning lab controls from the Resistance tab); re-evaluates QC once. */
+  onUpdateSampleRoles?: (runId: string, updates: Readonly<Record<string, SampleRole>>) => void;
   onDeleteRun: (runId: string) => void;
   onRecordExport: (runId: string, receipt: ExportReceipt) => void;
   onNotify: (msg: string) => void;
@@ -240,6 +242,7 @@ export function RunDetailView({
   onRenameRun,
   onAttachPlateMap,
   onUpdateSampleRole,
+  onUpdateSampleRoles,
   onDeleteRun,
   onRecordExport,
   onNotify,
@@ -541,7 +544,8 @@ export function RunDetailView({
         tab: "samples",
         sampleFilter: "all",
         sampleQuery: "",
-        brushedSamples: [],
+        // Keep the shared brush so returning to the previous tab restores its scope.
+        brushedSamples: viewStateRef.current.brushedSamples,
         expandedSample: sample,
       },
       "push"
@@ -576,14 +580,29 @@ export function RunDetailView({
 
   const openSampleInResistance = (sample: string) => {
     patchView(
-      { ...tabSwitchPatch(viewStateRef.current, "resistance"), resView: "matrix", resSelection: formatResSelection({ kind: "sample", sample }) },
+      {
+        ...tabSwitchPatch(viewStateRef.current, "resistance"),
+        resView: "matrix",
+        resQuery: "",
+        resGene: "all",
+        resDiscordantOnly: false,
+        resSelection: formatResSelection({ kind: "sample", sample }),
+      },
       "push"
     );
   };
 
   const openMarkerInResistance = (gene: string, aaPosition: number) => {
     patchView(
-      { ...tabSwitchPatch(viewStateRef.current, "resistance"), resSelection: formatResSelection({ kind: "marker", gene, aaPosition, allele: null }) },
+      {
+        ...tabSwitchPatch(viewStateRef.current, "resistance"),
+        // The marker's row must be visible: Overview, unfiltered.
+        resView: "overview",
+        resGene: "all",
+        resQuery: "",
+        resDiscordantOnly: false,
+        resSelection: formatResSelection({ kind: "marker", gene, aaPosition, allele: null }),
+      },
       "push"
     );
   };
@@ -912,11 +931,83 @@ export function RunDetailView({
   // Resistance toolbar `Export ▾`: synced 1:1 quick exports + Linked Export Studio handoff.
   const resistanceExportKinds: ResistanceExportKind[] =
     onRunProjection && hasAaCalls
-      ? ["summary", "prevalence", "haplotypes", "matrix", "resmarker", "resmarker_mhap", "studio"]
+      ? ["summary", "prevalence", "haplotypes", "matrix", "novel", "controls", "resmarker", "resmarker_mhap", "studio"]
       : [];
+
+  /** Novel variants / control validation TSVs, built from the projected bundle the tab shows. */
+  const downloadResistanceTableTsv = (kind: "novel" | "controls") => {
+    const b = resistanceBundle.bundle;
+    if (!b) {
+      onNotify("Resistance calls are still loading; try again in a moment.");
+      return;
+    }
+    const tsvCell = (v: string | number | boolean | null | undefined) =>
+      v === null || v === undefined ? "" : String(v).replace(/[\t\r\n]+/g, " ");
+    const lines: string[] = [];
+    const push = (cols: Array<string | number | boolean | null | undefined>) => lines.push(cols.map(tsvCell).join("\t"));
+    if (kind === "novel") {
+      const rows = buildNovelVariantRows(b.novel_variants, {
+        cohort: resistanceClinicalCohort.samples,
+        positiveControls: new Set(qc.samples.filter((s) => s.role === "pos").map((s) => s.sample)),
+        categories: resistance.settings.categories,
+        minReads: resistance.settings.minReads,
+        minSharePct: resistance.settings.minSharePct,
+        showLowSupport: true,
+      });
+      push(["gene", "aa_position", "ref_aa", "aa", "change", "effect", "category", "n_samples", "max_share", "total_reads", "in_k13_propeller", "in_positive_controls", "low_support", "flags", "carriers"]);
+      for (const r of rows) {
+        push([
+          r.gene,
+          r.aaPosition,
+          r.refAa,
+          r.aa,
+          r.change,
+          r.effect,
+          r.category,
+          r.samples,
+          r.maxShare.toFixed(4),
+          r.totalReads,
+          r.inK13Propeller,
+          r.inControls,
+          r.lowSupport,
+          r.flags.join(","),
+          r.carriers.map((c) => `${c.sample}:${c.share.toFixed(3)}:${c.reads}`).join(","),
+        ]);
+      }
+    } else {
+      const view = buildControlsView({
+        qcSamples: qc.samples,
+        sampleMeta: run.sampleMeta,
+        validations: b.control_validations,
+        leaks: b.negative_control_leaks,
+        calls: resistanceBundle.calls,
+      });
+      push(["role", "sample", "strain", "control_verdict", "target", "expected", "observed", "call_status", "check_verdict", "reads"]);
+      for (const p of view.positives) {
+        if (p.checks.length === 0) push(["pos", p.sample, p.strain ?? p.strainNote ?? "", p.verdictText, "", "", "", "", "", ""]);
+        for (const c of p.checks) {
+          push(["pos", p.sample, p.strain ?? p.strainNote ?? "", p.verdictText, c.targetKey, c.expected ?? "", c.observed, c.status, c.verdict, c.totalReads]);
+        }
+      }
+      for (const n of view.negatives) {
+        if (n.leaks.length === 0) push(["neg", n.sample, "", n.verdictText, "", "", "", "", "clean", 0]);
+        for (const l of n.leaks) {
+          push(["neg", n.sample, "", n.verdictText, `${l.gene}:${l.aa_position}`, "", l.genotype, l.status, "leak", l.total_reads]);
+        }
+      }
+    }
+    const fileName = `${run.name}_resistance_${kind === "novel" ? "novel_variants" : "controls"}.tsv`.replace(/[^\w.-]+/g, "_");
+    triggerDownload(new Blob([lines.join("\n") + "\n"], { type: "text/tab-separated-values;charset=utf-8" }), fileName);
+    usageAnalytics.recordExport("resistance-output", "download");
+    onNotify(`Downloaded ${fileName} (${Math.max(0, lines.length - 1).toLocaleString()} rows)`);
+  };
 
   const handleResistanceExport = (kind: ResistanceExportKind) => {
     if (!onRunProjection || !hasAaCalls) return;
+    if (kind === "novel" || kind === "controls") {
+      downloadResistanceTableTsv(kind);
+      return;
+    }
     if (kind === "studio") {
       setExportModalSeed({
         source: "resistance-tab",
@@ -931,7 +1022,7 @@ export function RunDetailView({
       setExportModalOpen(true);
       return;
     }
-    const formatByKind: Record<Exclude<ResistanceExportKind, "studio">, ResistanceExportOutputFormat> = {
+    const formatByKind: Record<Exclude<ResistanceExportKind, "studio" | "novel" | "controls">, ResistanceExportOutputFormat> = {
       summary: "summary",
       prevalence: "allele_prev",
       haplotypes: "haplotype_prev",
@@ -1172,7 +1263,7 @@ export function RunDetailView({
             >
               <SlidersHorizontal size={13} />
               <span>
-                QC: {activeQcProfile.name}
+                QC profile: {activeQcProfile.name}
                 {isModifiedBuiltIn ? "*" : ""}
               </span>
             </button>
@@ -1219,6 +1310,7 @@ export function RunDetailView({
                 onSaveAsNewProfile={onSaveNewQcProfile}
                 onDeleteProfile={onDeleteQcProfile}
                 onResetProfile={onResetQcProfile}
+                onClose={() => setOpenPop(null)}
               />
             )}
 
@@ -1967,6 +2059,7 @@ export function RunDetailView({
           onExport={handleResistanceExport}
           exportKinds={resistanceExportKinds}
           extraExportItems={resistanceExtraExportItems}
+          onAssignSampleRoles={onUpdateSampleRoles ? (updates) => onUpdateSampleRoles(run.id, updates) : undefined}
         />
       )}
 

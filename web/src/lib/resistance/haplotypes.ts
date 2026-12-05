@@ -6,6 +6,7 @@
 
 import {
   getGeneMeta,
+  getMarkerMeta,
   getProfileDef,
   getWindowDef,
   RESISTANCE_CATALOG,
@@ -449,8 +450,12 @@ export interface MultiLocusProfileRow {
   lowerCi: readonly [number, number] | null;
   upperCi: readonly [number, number] | null;
   rangeText: string;
+  /** Samples counted in `confirmed` (under `complete_only`, complete CONFIRMED carriers only). */
   confirmedSamples: string[];
+  /** CONFIRMED samples not counted in `confirmed` (partial carriers outside the active denominator). */
+  confirmedPartialSamples: string[];
   possibleSamples: string[];
+  /** `confirmedSamples` ∪ `possibleSamples`: consistent with `confirmed + possible`. */
   carriers: string[];
 }
 
@@ -478,7 +483,36 @@ function profileGenes(profileId: string, calls: readonly SampleProfileCall[]): s
   return [...seen];
 }
 
-function profileRowMatchesQuery(row: MultiLocusProfileRow, tokens: readonly string[]): boolean {
+/** `gene:pos:aa` component keys of a profile: catalog components ∪ keys seen in its sample calls. */
+function profileComponentKeys(profileId: string, calls: readonly SampleProfileCall[]): string[] {
+  const keys = new Set<string>();
+  const def = getProfileDef(profileId);
+  if (def) for (const c of def.components) keys.add(`${c.gene}:${c.aa_position}:${c.aa}`);
+  for (const call of calls) for (const k of Object.keys(call.component_wsafs)) keys.add(k);
+  return [...keys];
+}
+
+/**
+ * Search tokens for each component allele (all of them, not the truncated definition string):
+ * `dhfr:51:I`, `dhfr:51`, `dhfr 51`, `51I`, and the canonical `N51I` form when the sensitive amino
+ * acid is curated.
+ */
+function componentSearchTokens(keys: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const key of keys) {
+    const [gene, posStr, aa] = key.split(":");
+    if (!gene || !posStr) continue;
+    out.push(key, `${gene}:${posStr}`, `${gene} ${posStr}`);
+    if (!aa) continue;
+    out.push(`${posStr}${aa}`, `${gene} ${posStr}${aa}`);
+    const pos = Number(posStr);
+    const sens = Number.isFinite(pos) ? getMarkerMeta(gene, pos)?.sensitive_aa : undefined;
+    if (sens) out.push(`${sens}${posStr}${aa}`, `${gene} ${sens}${posStr}${aa}`);
+  }
+  return out;
+}
+
+function profileRowMatchesQuery(row: MultiLocusProfileRow, tokens: readonly string[], componentTokens: readonly string[]): boolean {
   if (tokens.length === 0) return true;
   const hay = [
     row.profileId,
@@ -486,7 +520,9 @@ function profileRowMatchesQuery(row: MultiLocusProfileRow, tokens: readonly stri
     row.definition,
     row.drugGroup,
     ...row.genes,
+    ...componentTokens,
     ...row.carriers,
+    ...row.confirmedPartialSamples,
   ]
     .join(" ")
     .toLowerCase();
@@ -541,7 +577,10 @@ export function computeMultiLocusProfiles(
     let absentPartial = 0;
     let incomplete = 0;
     const confirmedSamples: string[] = [];
+    const confirmedPartialSamples: string[] = [];
     const possibleSamples: string[] = [];
+    // Partial CONFIRMED carriers count only for OR rollups under `all_resolved` (Rust parity).
+    const partialCounts = kind === "any" && opts.denominator === "all_resolved";
 
     for (const s of opts.cohort) {
       const p = bucket.bySample.get(s);
@@ -550,9 +589,14 @@ export function computeMultiLocusProfiles(
         continue;
       }
       if (p.state === "CONFIRMED") {
-        if (p.is_complete) confirmedComplete++;
-        else confirmedPartial++;
-        confirmedSamples.push(s);
+        if (p.is_complete) {
+          confirmedComplete++;
+          confirmedSamples.push(s);
+        } else {
+          confirmedPartial++;
+          if (partialCounts) confirmedSamples.push(s);
+          else confirmedPartialSamples.push(s);
+        }
       } else if (p.state === "POSSIBLE") {
         possible++;
         possibleSamples.push(s);
@@ -565,6 +609,7 @@ export function computeMultiLocusProfiles(
     }
 
     confirmedSamples.sort(natural);
+    confirmedPartialSamples.sort(natural);
     possibleSamples.sort(natural);
 
     let n: number;
@@ -612,10 +657,12 @@ export function computeMultiLocusProfiles(
       upperCi,
       rangeText: formatPrevalenceRange(lower, upper),
       confirmedSamples,
+      confirmedPartialSamples,
       possibleSamples,
       carriers: [...confirmedSamples, ...possibleSamples].sort(natural),
     };
-    if (profileRowMatchesQuery(row, queryTokens)) out.push(row);
+    const componentTokens = queryTokens.length > 0 ? componentSearchTokens(profileComponentKeys(profileId, bucket.all)) : [];
+    if (profileRowMatchesQuery(row, queryTokens, componentTokens)) out.push(row);
   }
 
   return out.sort((a, b) => {
@@ -724,14 +771,14 @@ export function formatPhasingReason(call: SampleProfileCall, pigeonholeMinCis: n
     case "pigeonhole": {
       const wMin = call.w_min_cis !== null ? call.w_min_cis.toFixed(2) : "?";
       const tau = pigeonholeMinCis !== null ? formatThreshold(pigeonholeMinCis) : "0";
-      return `${call.n_mixed_units} mixed ${unitWord(call.n_mixed_units)}, w_min_cis ${wMin} ≥ ${tau} (pigeonhole)`;
+      return `${call.n_mixed_units} mixed ${unitWord(call.n_mixed_units)}, min cis share ${wMin} ≥ ${tau} (pigeonhole)`;
     }
     case "ambiguous": {
       const wMin = call.w_min_cis !== null ? call.w_min_cis.toFixed(2) : "0.00";
       if (pigeonholeMinCis === null) {
-        return `${call.n_mixed_units} mixed ${unitWord(call.n_mixed_units)} (pigeonhole disabled, w_min_cis ${wMin})`;
+        return `${call.n_mixed_units} mixed ${unitWord(call.n_mixed_units)} (pigeonhole disabled, min cis share ${wMin})`;
       }
-      return `${call.n_mixed_units} mixed ${unitWord(call.n_mixed_units)}, w_min_cis ${wMin} < ${formatThreshold(pigeonholeMinCis)}`;
+      return `${call.n_mixed_units} mixed ${unitWord(call.n_mixed_units)}, min cis share ${wMin} < ${formatThreshold(pigeonholeMinCis)}`;
     }
     case "absent": {
       const zeros = Object.entries(call.component_wsafs)
@@ -784,6 +831,10 @@ export interface ProfileSampleEntry {
   /** Always null for cross-amplicon profiles — never fabricate a phased string for POSSIBLE samples. */
   phasedHaplotype: null;
   flags: string[];
+  /** Cohort sample with no profile call at all (no reads at any unit); listed last as `INCOMPLETE`. */
+  uncovered?: boolean;
+  /** Focused non-cohort sample (control or QC-excluded) shown for inspection without entering cohort counts. */
+  notInCohort?: boolean;
 }
 
 export interface ProfileInspectorModel {
@@ -836,7 +887,11 @@ function buildComponentWsafList(profileId: string, wsafs: Readonly<Record<string
   return out;
 }
 
-/** Builds the `HaplotypeInspector` model for a cross-amplicon multi-locus profile or OR rollup. */
+/**
+ * Builds the `HaplotypeInspector` model for a cross-amplicon multi-locus profile or OR rollup. Every
+ * cohort sample is listed: those without any profile call come last as `INCOMPLETE` with
+ * `uncovered: true`.
+ */
 export function buildProfileInspectorModel(
   profileId: string,
   sampleProfiles: readonly SampleProfileCall[],
@@ -844,6 +899,7 @@ export function buildProfileInspectorModel(
     cohort: ReadonlySet<string>;
     denominator: ProfileDenominator;
     pigeonholeMinCis: number | null;
+    focusSample?: string | null;
   }
 ): ProfileInspectorModel | null {
   const rows = computeMultiLocusProfiles(sampleProfiles, {
@@ -858,7 +914,28 @@ export function buildProfileInspectorModel(
     if (p.profile_id === profileId && opts.cohort.has(p.sample)) bySample.set(p.sample, p);
   }
 
-  const samples: ProfileSampleEntry[] = [...bySample.values()]
+  const def = getProfileDef(profileId);
+  const uncovered: ProfileSampleEntry[] = [...opts.cohort]
+    .filter((s) => !bySample.has(s))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+    .map((sample) => ({
+      sample,
+      state: "INCOMPLETE",
+      phasingBasis: "incomplete",
+      reason: "No profile call (no reads at any unit)",
+      isComplete: false,
+      wMinCis: null,
+      wMaxCis: null,
+      nUnits: def?.components.length ?? 0,
+      nMixedUnits: 0,
+      missingUnits: [],
+      componentWsafs: def?.kind === "any" ? [] : buildComponentWsafList(profileId, {}),
+      phasedHaplotype: null,
+      flags: [],
+      uncovered: true,
+    }));
+
+  const called: ProfileSampleEntry[] = [...bySample.values()]
     .map((call): ProfileSampleEntry => ({
       sample: call.sample,
       state: call.state,
@@ -882,11 +959,34 @@ export function buildProfileInspectorModel(
         a.sample.localeCompare(b.sample, undefined, { numeric: true })
     );
 
+  const extraFocused: ProfileSampleEntry[] = [];
+  if (opts.focusSample && !opts.cohort.has(opts.focusSample)) {
+    const focusCall = sampleProfiles.find((p) => p.profile_id === profileId && p.sample === opts.focusSample);
+    if (focusCall) {
+      extraFocused.push({
+        sample: focusCall.sample,
+        state: focusCall.state,
+        phasingBasis: focusCall.phasing_basis,
+        reason: formatPhasingReason(focusCall, opts.pigeonholeMinCis),
+        isComplete: focusCall.is_complete,
+        wMinCis: focusCall.w_min_cis,
+        wMaxCis: focusCall.w_max_cis,
+        nUnits: focusCall.n_units,
+        nMixedUnits: focusCall.n_mixed_units,
+        missingUnits: [...focusCall.missing_units],
+        componentWsafs: buildComponentWsafList(profileId, focusCall.component_wsafs),
+        phasedHaplotype: null,
+        flags: [...focusCall.flags],
+        notInCohort: true,
+      });
+    }
+  }
+
   return {
     kind: "profile",
     profile,
     pigeonholeMinCis: opts.pigeonholeMinCis,
-    samples,
+    samples: [...extraFocused, ...called, ...uncovered],
   };
 }
 
@@ -917,6 +1017,8 @@ export interface WindowSampleEntry {
   noCallReason: string;
   flags: string[];
   haplotypes: WindowSampleHaplotype[];
+  /** Cohort sample with no call for this window at all (`NO_CALL`, `no reads`); listed last. */
+  uncovered?: boolean;
 }
 
 export interface WindowInspectorModel {
@@ -956,7 +1058,11 @@ function summarizeWindowTargets(calls: readonly PhasedWindowCall[]): WindowTarge
   return [...byTarget.values()].sort((a, b) => a.target.localeCompare(b.target));
 }
 
-/** Builds the `HaplotypeInspector` model for a curated physically phased within-amplicon window. */
+/**
+ * Builds the `HaplotypeInspector` model for a curated physically phased within-amplicon window.
+ * Every cohort sample is listed: those without any call for the window come last as `NO_CALL`
+ * (`noCallReason: "no reads"`, `uncovered: true`).
+ */
 export function buildWindowInspectorModel(
   selectionId: string,
   phasedWindows: readonly PhasedWindowCall[],
@@ -1031,11 +1137,29 @@ export function buildWindowInspectorModel(
     .filter((s) => s.haplotypes.some((h) => !h.diff.isSensitive))
     .map((s) => s.sample);
 
+  const uncovered: WindowSampleEntry[] = [...opts.cohort]
+    .filter((s) => !bySample.has(s))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+    .map((sample) => ({
+      sample,
+      status: "NO_CALL",
+      mutantWsaf: null,
+      totalReads: 0,
+      artefactReads: 0,
+      noCallReads: 0,
+      concordance: "na",
+      wsafDivergent: false,
+      noCallReason: "no reads",
+      flags: [],
+      haplotypes: [],
+      uncovered: true,
+    }));
+
   return {
     kind: "window",
     window: win,
     targets,
-    samples,
+    samples: [...samples, ...uncovered],
     nonSensitiveCarriers,
   };
 }

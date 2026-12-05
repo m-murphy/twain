@@ -8,10 +8,11 @@
  * - `control:` → `ControlInspector`, `novel:` → `NovelVariantInspector`
  *   (`resistance/NovelControlInspectors.tsx`).
  */
-import { useMemo, type ReactNode } from "react";
-import { ChevronDown, ChevronUp, ExternalLink, Users, X } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Users, X } from "lucide-react";
 import {
   DRUG_GROUP_LABELS,
+  isGenotyped,
   markerKeyOf,
   prevalenceRowLabel,
   summarizeMarkerTargets,
@@ -19,6 +20,7 @@ import {
 } from "../lib/resistance/aggregate";
 import { fmtCi, fmtPct, fmtWsaf, NAIVE_FREQ_NOTE } from "../lib/resistance/format";
 import { formatResSelection, type ResSelection } from "../lib/resistance/selection";
+import type { ResistanceCall } from "../lib/resistanceBundle";
 import { shortSampleName } from "../lib/sampleNames";
 import { CellInspector, SampleResistanceInspector } from "./resistance/CellSampleInspectors";
 import { HaplotypeInspector } from "./resistance/HaplotypeInspector";
@@ -34,12 +36,55 @@ const CONCORDANCE_LABEL: Record<string, string> = {
   na: "no call",
 };
 
+/**
+ * Picks the allele row to inspect at a codon. When `allele` is omitted (e.g. from a Matrix header,
+ * alert, or Loci link), picks the non-sensitive allele with the highest observed prevalence
+ * (`prev > 0`, breaking ties by `pure + mixed`, then catalog order), falling back to the first
+ * catalog allele when all non-sensitive alleles are 0%.
+ */
+function pickMarkerRow(rows: readonly AllelePrevalence[], allele: string | null): AllelePrevalence | undefined {
+  if (allele !== null) {
+    const exact = rows.find((r) => r.allele === allele);
+    if (exact) return exact;
+  }
+  const nonSens = rows.filter((r) => r.alleleRole !== "sensitive");
+  const observed = nonSens.filter((r) => (r.prevalence ?? 0) > 0);
+  if (observed.length > 0) {
+    return [...observed].sort(
+      (a, b) => (b.prevalence ?? 0) - (a.prevalence ?? 0) || b.pure + b.mixed - (a.pure + a.mixed)
+    )[0];
+  }
+  return nonSens[0] ?? rows[0];
+}
+
+function sampleStatusLabel(c: ResistanceCall, allele: string, isSens: boolean): string {
+  if (c.status === "WT" || c.status === "SYN") return "Wild type";
+  const fa = c.allele_freqs[allele] ?? 0;
+  const fs = c.allele_freqs[c.sensitive_aa] ?? 0;
+  if (isSens) return fs > 0 ? "Mixed" : "Other";
+  if (fa > 0) return fs > 0 ? "Mixed" : "Mutant";
+  return "Other";
+}
+
+function uncoveredSummary(call: ResistanceCall | undefined): string {
+  if (!call) return "No reads";
+  if (call.status === "ARTEFACT") {
+    return call.artefact_reads > 0 ? `Artefact (${call.artefact_reads.toLocaleString()} reads)` : "Artefact";
+  }
+  if (call.no_call_reason && call.no_call_reason !== ".") {
+    return `No call (${call.no_call_reason.replace(/_/g, " ")})`;
+  }
+  return "No call";
+}
+
 /** Inspector chrome shared by every Resistance inspector. */
 export function InspectorShell({
   label,
   title,
   badges,
   positionLabel,
+  onBack,
+  backLabel,
   onPrev,
   onNext,
   onClose,
@@ -49,6 +94,8 @@ export function InspectorShell({
   title: ReactNode;
   badges?: ReactNode;
   positionLabel?: string;
+  onBack?: () => void;
+  backLabel?: string;
   onPrev?: () => void;
   onNext?: () => void;
   onClose: () => void;
@@ -58,6 +105,29 @@ export function InspectorShell({
     <aside className="inspector-pane" aria-label={label}>
       <div className="inspector-head">
         <div style={{ minWidth: 0, flex: 1 }}>
+          {onBack && (
+            <div style={{ marginBottom: 4 }}>
+              <button
+                type="button"
+                className="link-btn"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  fontSize: 11.5,
+                  color: "var(--fg-2)",
+                  maxWidth: "100%",
+                }}
+                title={backLabel ? `Back to ${backLabel}` : "Back"}
+                onClick={onBack}
+              >
+                <ArrowLeft size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {backLabel ? `Back to ${backLabel}` : "Back"}
+                </span>
+              </button>
+            </div>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             {badges}
             {positionLabel && (
@@ -101,33 +171,65 @@ function Stat({ label, value, title }: { label: string; value: ReactNode; title?
 }
 
 export function MarkerInspector(props: ResistanceInspectorProps & { selection: Extract<ResSelection, { kind: "marker" }> }) {
-  const { selection, prevalence, calls, cohort, displayMap, onSelect, onBrushSamples, onJumpToLocus } = props;
+  const { selection, prevalence, calls, cohort, displayMap, onSelect, onBrushSamples, onJumpToLocus, onViewInMatrix } = props;
   const markerKey = markerKeyOf(selection.gene, selection.aaPosition);
+  const [showUncovered, setShowUncovered] = useState(false);
+
+  useEffect(() => {
+    setShowUncovered(false);
+  }, [markerKey]);
+
   const rows = useMemo(() => prevalence.filter((r) => r.markerKey === markerKey), [prevalence, markerKey]);
-  const row: AllelePrevalence | undefined =
-    rows.find((r) => r.allele === selection.allele) ?? rows.find((r) => r.alleleRole !== "sensitive") ?? rows[0];
+  const row: AllelePrevalence | undefined = useMemo(() => pickMarkerRow(rows, selection.allele), [rows, selection.allele]);
   const markerCalls = useMemo(
     () => calls.filter((c) => c.gene === selection.gene && c.aa_position === selection.aaPosition && cohort.samples.has(c.sample)),
     [calls, selection.gene, selection.aaPosition, cohort.samples]
   );
   const targets = useMemo(() => summarizeMarkerTargets(markerCalls), [markerCalls]);
 
+  const uncovered = useMemo(() => {
+    const bySample = new Map<string, ResistanceCall>();
+    for (const c of markerCalls) bySample.set(c.sample, c);
+    const list: Array<{ sample: string; call: ResistanceCall | undefined }> = [];
+    for (const sample of cohort.samples) {
+      const call = bySample.get(sample);
+      if (!call || !isGenotyped(call.status)) list.push({ sample, call });
+    }
+    return list.sort((a, b) =>
+      shortSampleName(displayMap, a.sample).localeCompare(shortSampleName(displayMap, b.sample), undefined, { numeric: true })
+    );
+  }, [markerCalls, cohort.samples, displayMap]);
+
   const label = `${selection.gene} ${selection.aaPosition}${selection.allele ? selection.allele : ""}`;
   if (!row) {
     return (
-      <InspectorShell label={`Marker ${label}`} title={label} onClose={props.onClose}>
+      <InspectorShell
+        label={`Marker ${label}`}
+        title={label}
+        onBack={props.onBack}
+        backLabel={props.backLabel}
+        onClose={props.onClose}
+      >
         <div className="inspector-note">
           {selection.gene}:{selection.aaPosition}
           {selection.allele ? `:${selection.allele}` : ""} isn't in the current scope. Check the marker categories in the calling profile, or the
           gene filter.
         </div>
+        {onViewInMatrix && (
+          <div className="res-insp-links">
+            <button type="button" className="link-btn" onClick={() => onViewInMatrix(selection.gene)}>
+              View in Matrix ›
+            </button>
+          </div>
+        )}
       </InspectorShell>
     );
   }
 
   const allele = row.allele;
+  const isSens = row.alleleRole === "sensitive";
   const samples = markerCalls
-    .filter((c) => c.status !== "NO_CALL" && c.status !== "ARTEFACT")
+    .filter((c) => isGenotyped(c.status))
     .map((c) => ({ call: c, wsaf: c.allele_freqs[allele] ?? 0 }))
     .sort((a, b) => b.wsaf - a.wsaf || b.call.total_reads - a.call.total_reads);
   const carriers = row.carriers;
@@ -140,10 +242,15 @@ export function MarkerInspector(props: ResistanceInspectorProps & { selection: E
         <>
           <TierBadge tier={row.tier} />
           <span style={{ fontSize: 11.5, color: "var(--fg-2)" }}>{DRUG_GROUP_LABELS[row.drugGroup] ?? row.drugGroup}</span>
-          {row.direction && <span style={{ fontSize: 11, color: "var(--fg-3)" }}>{row.direction.replace(/_/g, " ")}</span>}
+          {row.direction &&
+            !(DRUG_GROUP_LABELS[row.drugGroup] ?? row.drugGroup).toLowerCase().endsWith(row.direction.replace(/_/g, " ").toLowerCase()) && (
+              <span style={{ fontSize: 11, color: "var(--fg-3)" }}>{row.direction.replace(/_/g, " ")}</span>
+            )}
         </>
       }
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -171,6 +278,14 @@ export function MarkerInspector(props: ResistanceInspectorProps & { selection: E
               <span className="pool-chip-meta">{fmtPct(r.prevalence)}</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {onViewInMatrix && (
+        <div className="res-insp-links">
+          <button type="button" className="link-btn" onClick={() => onViewInMatrix(row.gene)}>
+            View in Matrix ›
+          </button>
         </div>
       )}
 
@@ -213,7 +328,7 @@ export function MarkerInspector(props: ResistanceInspectorProps & { selection: E
                         .map(([aa, n]) => `${aa}:${n.toLocaleString()}`)
                         .join(" ")}
                     </td>
-                    <td>
+                    <td className="action-col">
                       <button type="button" className="link-btn" style={{ fontSize: 11.5, whiteSpace: "nowrap" }} onClick={() => onJumpToLocus(t.target)}>
                         Open in Loci <ExternalLink size={10} />
                       </button>
@@ -232,37 +347,101 @@ export function MarkerInspector(props: ResistanceInspectorProps & { selection: E
             Samples by {allele} share ({samples.length})
           </span>
           {carriers.length > 0 && (
-            <button type="button" className="btn sm" onClick={() => onBrushSamples(carriers, "push")} title="Brush these samples on every tab">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => onBrushSamples(carriers, "push")}
+              title="Filter Resistance views to these carriers"
+            >
               <Users size={12} /> Brush {carriers.length} {carriers.length === 1 ? "carrier" : "carriers"}
             </button>
           )}
         </div>
         <div className="res-sample-list">
-          {samples.map(({ call: c, wsaf }) => (
-            <div key={c.sample} className="res-sample-row">
-              <button
-                type="button"
-                className="link-btn mono"
-                style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                title={`${c.sample} · ${c.status}`}
-                onClick={() => onSelect(formatResSelection({ kind: "cell", sample: c.sample, gene: c.gene, aaPosition: c.aa_position }))}
-              >
-                {shortSampleName(displayMap, c.sample)}
-              </button>
-              <span className="res-wsaf-bar" title={`${allele} share ${wsaf.toFixed(3)}`}>
-                <span style={{ width: `${wsaf * 100}%` }} />
-              </span>
-              <span className="mono" style={{ fontSize: 11, textAlign: "right" }}>
-                {wsaf.toFixed(2)}
-              </span>
-              <span className="counts">
-                {c.status} · {c.aa_counts && c.aa_counts !== "." ? c.aa_counts : Object.entries(c.allele_reads).map(([a, n]) => `${a}:${n}`).join(";")} ·{" "}
-                {c.total_reads} reads
-              </span>
-            </div>
-          ))}
+          {samples.map(({ call: c, wsaf }) => {
+            const statusText = sampleStatusLabel(c, allele, isSens);
+            const countsText =
+              c.aa_counts && c.aa_counts !== "."
+                ? c.aa_counts
+                : Object.entries(c.allele_reads)
+                    .map(([a, n]) => `${a}:${n}`)
+                    .join(";");
+            return (
+              <div key={c.sample} className="res-sample-row">
+                <button
+                  type="button"
+                  className="link-btn mono"
+                  style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={`${c.sample} · ${statusText}`}
+                  onClick={() => onSelect(formatResSelection({ kind: "cell", sample: c.sample, gene: c.gene, aaPosition: c.aa_position }))}
+                >
+                  {shortSampleName(displayMap, c.sample)}
+                </button>
+                <span className="res-wsaf-bar" title={`${allele} share ${wsaf.toFixed(3)}`}>
+                  <span style={{ width: `${wsaf * 100}%` }} />
+                </span>
+                <span className="mono" style={{ fontSize: 11, textAlign: "right" }}>
+                  {wsaf.toFixed(2)}
+                </span>
+                <span className="counts" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span>
+                    {statusText} · {countsText} · {c.total_reads.toLocaleString()} reads
+                  </span>
+                  {c.concordance === "discordant" && (
+                    <span className="conc-pill discordant" title="Overlapping amplicons disagree at this codon">
+                      discordant
+                    </span>
+                  )}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </div>
+
+      {uncovered.length > 0 && (
+        <div>
+          <button
+            type="button"
+            className="inspector-collapse-toggle"
+            aria-expanded={showUncovered}
+            onClick={() => setShowUncovered((v) => !v)}
+          >
+            {showUncovered ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+            Not genotyped ({uncovered.length})
+          </button>
+          {showUncovered && (
+            <div className="res-sample-list" style={{ marginTop: 4 }}>
+              {uncovered.map(({ sample, call }) => {
+                const reason = uncoveredSummary(call);
+                return (
+                  <div key={sample} className="res-sample-row compact">
+                    <button
+                      type="button"
+                      className="link-btn mono"
+                      style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      title={`${sample} · ${reason}`}
+                      onClick={() =>
+                        onSelect(formatResSelection({ kind: "cell", sample, gene: selection.gene, aaPosition: selection.aaPosition }))
+                      }
+                    >
+                      {shortSampleName(displayMap, sample)}
+                    </button>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, color: "var(--fg-3)", whiteSpace: "nowrap" }}>
+                      {call?.concordance === "discordant" && (
+                        <span className="conc-pill discordant" title="Overlapping amplicons disagree at this codon">
+                          discordant
+                        </span>
+                      )}
+                      <span>{reason}</span>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </InspectorShell>
   );
 }

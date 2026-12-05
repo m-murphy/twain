@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildResistanceQueryInputs, markersSchemaVersionFromProvenance } from "../src/lib/resistance/bundleInputs";
 import { fmtCi, fmtPct } from "../src/lib/resistance/format";
 import { genotypeOfCall, genotypeOfProfileState } from "../src/lib/resistance/genotype";
-import { formatResSelection, parseResSelection } from "../src/lib/resistance/selection";
+import { findSelectionIndex, formatResSelection, parseResSelection, resSelectionsMatch } from "../src/lib/resistance/selection";
 import { DEFAULT_RESISTANCE_VIEW_PREFS, loadResistanceViewPrefs, saveResistanceViewPrefs } from "../src/lib/resistance/viewPrefs";
 import type { SampleMeta } from "../src/types";
 import { call } from "./resistanceFixtures";
@@ -56,6 +56,42 @@ describe("resistance selection strings", () => {
     expect(parseResSelection("novel:mdr1:189:*")).toEqual({ kind: "novel", gene: "mdr1", aaPosition: 189, aa: "*" });
     expect(parseResSelection("novel:k13:553")).toBeNull();
     for (const s of ["novel:k13:553:L", "novel:mdr1:189:*"]) expect(formatResSelection(parseResSelection(s)!)).toBe(s);
+  });
+});
+
+describe("hap selection focus and selection matching", () => {
+  it("parses and round-trips hap:<id>|<focus>", () => {
+    expect(parseResSelection("hap:crt_72_76|CVIET")).toEqual({ kind: "hap", id: "crt_72_76", focus: "CVIET" });
+    expect(parseResSelection("hap:k13_who_validated_any|AG-07-016")).toEqual({ kind: "hap", id: "k13_who_validated_any", focus: "AG-07-016" });
+    expect(parseResSelection("hap:crt_72_76|")).toEqual({ kind: "hap", id: "crt_72_76", focus: null });
+    expect(parseResSelection("hap:|CVIET")).toBeNull();
+    for (const s of ["hap:crt_72_76|CVIET", "hap:k13_cis_double:493/539|S2"]) expect(formatResSelection(parseResSelection(s)!)).toBe(s);
+    expect(formatResSelection({ kind: "hap", id: "crt_72_76", focus: null })).toBe("hap:crt_72_76");
+  });
+
+  it("matches exact, marker codon vs allele, and hap id vs focus in either direction", () => {
+    expect(resSelectionsMatch("sample:S1", "sample:S1")).toBe(true);
+    expect(resSelectionsMatch("marker:crt:76", "marker:crt:76:T")).toBe(true);
+    expect(resSelectionsMatch("marker:crt:76:T", "marker:crt:76")).toBe(true);
+    expect(resSelectionsMatch("marker:crt:76:T", "marker:crt:76:N")).toBe(false);
+    expect(resSelectionsMatch("marker:crt:76", "marker:crt:72")).toBe(false);
+    expect(resSelectionsMatch("hap:crt_72_76", "hap:crt_72_76|CVIET")).toBe(true);
+    expect(resSelectionsMatch("hap:crt_72_76|CVIET", "hap:crt_72_76")).toBe(true);
+    expect(resSelectionsMatch("hap:crt_72_76|CVIET", "hap:crt_72_76|CVMNK")).toBe(false);
+    expect(resSelectionsMatch("hap:crt_72_76", "hap:crt_72_76_x")).toBe(false);
+    expect(resSelectionsMatch("cell:S1|crt:76", "marker:crt:76")).toBe(false);
+    expect(resSelectionsMatch(null, "sample:S1")).toBe(false);
+    expect(resSelectionsMatch(undefined, undefined)).toBe(false);
+  });
+
+  it("finds a selection in a visible list, preferring an exact match", () => {
+    const list = ["marker:crt:76:T", "marker:crt:76", "hap:crt_72_76", "sample:S1"];
+    expect(findSelectionIndex(list, "marker:crt:76")).toBe(1);
+    expect(findSelectionIndex(list, "marker:crt:76:N")).toBe(1);
+    expect(findSelectionIndex(["marker:crt:76:T"], "marker:crt:76")).toBe(0);
+    expect(findSelectionIndex(list, "hap:crt_72_76|CVIET")).toBe(2);
+    expect(findSelectionIndex(list, "sample:S9")).toBe(-1);
+    expect(findSelectionIndex(list, null)).toBe(-1);
   });
 });
 

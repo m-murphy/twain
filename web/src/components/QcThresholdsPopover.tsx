@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { NumericInput } from "./NumericInput";
 import {
@@ -16,6 +16,8 @@ interface QcThresholdsPopoverProps {
   onSaveAsNewProfile: (name: string) => void;
   onDeleteProfile: (profileId: string) => void;
   onResetProfile: () => void;
+  /** Dismisses the popover (Escape). */
+  onClose?: () => void;
 }
 
 const THRESHOLD_HELP: Record<keyof QcThresholds, { title: string; detail: string }> = {
@@ -163,6 +165,7 @@ export function QcThresholdsPopover({
   onSaveAsNewProfile,
   onDeleteProfile,
   onResetProfile,
+  onClose,
 }: QcThresholdsPopoverProps) {
   const [savingNew, setSavingNew] = useState(false);
   const [newName, setNewName] = useState("");
@@ -184,9 +187,28 @@ export function QcThresholdsPopover({
 
   const activeHelp = hoveredKey ? THRESHOLD_HELP[hoveredKey] : null;
 
+  useEffect(() => {
+    if (!onClose) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // Escape inside the "save as" name field cancels naming first.
+      if (savingNew) {
+        e.preventDefault();
+        setSavingNew(false);
+        return;
+      }
+      e.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose, savingNew]);
+
   return (
     <div
       className="popover qc-thresh-popover"
+      role="dialog"
+      aria-label="QC threshold profiles"
       onMouseLeave={() => setHoveredKey(null)}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>

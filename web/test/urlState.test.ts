@@ -150,7 +150,7 @@ describe("Resistance view URL state", () => {
       resGroupBy: "site",
       resExpandWt: true,
       resHapMode: "multi",
-      resNovelMode: "controls",
+      resDiscordantOnly: true,
     });
     const hash = serializeAppHash(state);
     const params = new URLSearchParams(hash.split("?")[1]);
@@ -163,7 +163,7 @@ describe("Resistance view URL state", () => {
       rgb: "site",
       rwt: "1",
       rh: "multi",
-      rn: "controls",
+      rdisc: "1",
     });
     const parsed = parseAppLocation(hash, null);
     expect(parsed.state.runView).toMatchObject(state.runView);
@@ -171,9 +171,36 @@ describe("Resistance view URL state", () => {
   });
 
   it("treats differing resistance fields as unequal", () => {
+    expect(appStateEquals(run({ resDiscordantOnly: true }), run({}))).toBe(false);
+    expect(appStateEquals(run({ resView: "controls" }), run({ resView: "novel" }))).toBe(false);
     expect(appStateEquals(run({ resGene: "crt" }), run({}))).toBe(false);
     expect(appStateEquals(run({ resExpandWt: true }), run({}))).toBe(false);
     expect(appStateEquals(run({ resSelection: "sample:S01" }), run({}))).toBe(false);
+  });
+
+  it("defaults resDiscordantOnly to false and parses only rdisc=1", () => {
+    expect(DEFAULT_RUN_VIEW.resDiscordantOnly).toBe(false);
+    expect(parseAppLocation("#/run/r1?tab=resistance&rdisc=1", null).state.runView.resDiscordantOnly).toBe(true);
+    expect(parseAppLocation("#/run/r1?tab=resistance&rdisc=true", null).state.runView.resDiscordantOnly).toBe(false);
+    expect(serializeAppHash(run({ tab: "resistance" }))).not.toContain("rdisc");
+  });
+
+  it("treats Controls as its own view and upgrades legacy rv=novel&rn=controls links", () => {
+    const controls = run({ tab: "resistance", resView: "controls" });
+    expect(serializeAppHash(controls)).toBe("#/run/r1?tab=resistance&rv=controls");
+    expect(parseAppLocation("#/run/r1?tab=resistance&rv=controls", null).state.runView.resView).toBe("controls");
+
+    const legacy = parseAppLocation("#/run/r1?tab=resistance&rv=novel&rn=controls", null).state;
+    expect(legacy.runView).toMatchObject({ resView: "controls", resNovelMode: "novel" });
+    expect(appStateEquals(legacy, controls)).toBe(true);
+    expect(parseAppLocation("#/run/r1?tab=resistance&rv=novel&rn=novel", null).state.runView.resView).toBe("novel");
+    // `rn` alone never changes a non-novel view.
+    expect(parseAppLocation("#/run/r1?tab=resistance&rv=matrix&rn=controls", null).state.runView.resView).toBe("matrix");
+
+    // An in-memory legacy patch serializes as the Controls view and round-trips equal.
+    const patched = run({ tab: "resistance", resView: "novel", resNovelMode: "controls" });
+    expect(serializeAppHash(patched)).toBe("#/run/r1?tab=resistance&rv=controls");
+    expect(appStateEquals(parseAppLocation(serializeAppHash(patched), null).state, patched)).toBe(true);
   });
 
   it("falls back to defaults on invalid enum values", () => {

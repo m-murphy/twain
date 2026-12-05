@@ -406,7 +406,7 @@ describe("HaplotypeInspector view models & phasing rationale", () => {
         "dhps:540:E": 0.48,
       },
     });
-    expect(formatPhasingReason(possible, 0.5)).toBe("2 mixed units, w_min_cis 0.12 < 0.5");
+    expect(formatPhasingReason(possible, 0.5)).toBe("2 mixed units, min cis share 0.12 < 0.5");
     expect(formatPhasingReason(possible, null)).toContain("pigeonhole disabled");
 
     const pigeonhole = profCall("S_PIG", "sp_quintuple", "CONFIRMED", {
@@ -416,7 +416,7 @@ describe("HaplotypeInspector view models & phasing rationale", () => {
       w_min_cis: 0.62,
       w_max_cis: 0.8,
     });
-    expect(formatPhasingReason(pigeonhole, 0.5)).toBe("2 mixed units, w_min_cis 0.62 ≥ 0.5 (pigeonhole)");
+    expect(formatPhasingReason(pigeonhole, 0.5)).toBe("2 mixed units, min cis share 0.62 ≥ 0.5 (pigeonhole)");
 
     const mono = profCall("S_MONO", "sp_quintuple", "CONFIRMED", {
       phasing_basis: "monoclonal",
@@ -462,7 +462,7 @@ describe("HaplotypeInspector view models & phasing rationale", () => {
     const possEntry = model!.samples.find((s) => s.sample === "S_POSS")!;
     // Zero fabricated phased strings for POSSIBLE samples: only per-locus component WSAFs!
     expect(possEntry.phasedHaplotype).toBeNull();
-    expect(possEntry.reason).toBe("2 mixed units, w_min_cis 0.12 < 0.5");
+    expect(possEntry.reason).toBe("2 mixed units, min cis share 0.12 < 0.5");
     expect(possEntry.componentWsafs.map((c) => [c.label, c.wsaf])).toEqual([
       ["dhfr 51I", 1.0],
       ["dhfr 59R", 1.0],
@@ -504,5 +504,58 @@ describe("HaplotypeInspector view models & phasing rationale", () => {
       ["CVMNK", 0, 0.7],
       ["CVIET", 3, 0.3],
     ]);
+  });
+});
+
+describe("Wave 1B: carriers consistency, inspector coverage and component search", () => {
+  const orCalls: SampleProfileCall[] = [
+    profCall("S1", "k13_who_validated_any", "CONFIRMED", { is_complete: true, phasing_basis: "or_carrier", component_wsafs: { "k13:580:Y": 1 } }),
+    profCall("S2", "k13_who_validated_any", "CONFIRMED", { is_complete: false, phasing_basis: "or_carrier", missing_units: ["k13:675"], component_wsafs: { "k13:561:H": 1 } }),
+    profCall("S3", "k13_who_validated_any", "ABSENT", { is_complete: true, phasing_basis: "or_non_carrier" }),
+  ];
+  const cohort = new Set(["S1", "S2", "S3", "S4"]);
+
+  it("keeps carriers consistent with confirmed under complete_only (partial carriers tracked separately)", () => {
+    const row = computeMultiLocusProfiles(orCalls, { cohort, denominator: "complete_only" })[0]!;
+    expect(row).toMatchObject({ confirmed: 1, confirmedSamples: ["S1"], confirmedPartialSamples: ["S2"], carriers: ["S1"] });
+    const all = computeMultiLocusProfiles(orCalls, { cohort, denominator: "all_resolved" })[0]!;
+    expect(all).toMatchObject({ confirmed: 2, confirmedSamples: ["S1", "S2"], confirmedPartialSamples: [], carriers: ["S1", "S2"] });
+    for (const r of [row, all]) expect(r.carriers.length).toBe(r.confirmed + r.possible);
+  });
+
+  it("matches canonical allele names and every OR-rollup component, not just the truncated definition", () => {
+    const q = (query: string) => computeMultiLocusProfiles(orCalls, { cohort, denominator: "complete_only", query }).map((r) => r.profileId);
+    expect(getProfileDef("k13_who_validated_any")!.components.length).toBeGreaterThan(4);
+    for (const query of ["C580Y", "R561H", "P574L", "k13:675", "k13 469"]) expect(q(query), query).toEqual(["k13_who_validated_any"]);
+    const sp = [profCall("S1", "sp_quintuple", "CONFIRMED"), profCall("S1", "dhfr_triple", "ABSENT")];
+    const spq = (query: string) => computeMultiLocusProfiles(sp, { cohort, denominator: "complete_only", query }).map((r) => r.profileId);
+    expect(spq("N51I").sort()).toEqual(["dhfr_triple", "sp_quintuple"]);
+    expect(spq("C59R").sort()).toEqual(["dhfr_triple", "sp_quintuple"]);
+    expect(spq("A437G")).toEqual(["sp_quintuple"]);
+    expect(spq("K540E")).toEqual(["sp_quintuple"]);
+    expect(spq("zzz")).toEqual([]);
+  });
+
+  it("lists cohort samples without a profile call last as uncovered INCOMPLETE", () => {
+    const model = buildProfileInspectorModel("k13_who_validated_any", orCalls, { cohort, denominator: "complete_only", pigeonholeMinCis: 0.5 })!;
+    expect(model.samples.map((s) => [s.sample, s.state, s.uncovered ?? false])).toEqual([
+      ["S1", "CONFIRMED", false],
+      ["S2", "CONFIRMED", false],
+      ["S3", "ABSENT", false],
+      ["S4", "INCOMPLETE", true],
+    ]);
+    expect(model.samples.at(-1)!.reason).toBe("No profile call (no reads at any unit)");
+  });
+
+  it("lists cohort samples without a window call last as uncovered NO_CALL", () => {
+    const wins = [winCall("S1", "crt_72_76", { CVIET: 1 }), winCall("S2", "crt_72_76", {}, { status: "NO_CALL", no_call_reason: "low_depth" })];
+    const model = buildWindowInspectorModel("crt_72_76", wins, { cohort: new Set(["S1", "S2", "S10", "S3"]), convention: "carrier" })!;
+    expect(model.samples.map((s) => [s.sample, s.status, s.noCallReason, s.uncovered ?? false])).toEqual([
+      ["S1", "MUT", ".", false],
+      ["S2", "NO_CALL", "low_depth", false],
+      ["S3", "NO_CALL", "no reads", true],
+      ["S10", "NO_CALL", "no reads", true],
+    ]);
+    expect(model.nonSensitiveCarriers).toEqual(["S1"]);
   });
 });

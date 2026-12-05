@@ -657,6 +657,6 @@ describe("WASM end-to-end phased window & multi-locus parity", () => {
     const s2 = insp.samples.find((s) => s.sample === "S2")!;
     expect(s2.state).toBe("POSSIBLE");
     expect(s2.phasedHaplotype).toBeNull();
-    expect(s2.reason).toBe("2 mixed units, w_min_cis 0.20 < 0.5");
+    expect(s2.reason).toBe("2 mixed units, min cis share 0.20 < 0.5");
   });
 });

@@ -1477,13 +1477,17 @@ export function App() {
     [resolvePanelForRun, notify]
   );
 
-  const handleUpdateSampleRole = useCallback(
-    async (run: RunRecord, sample: string, role: SampleRole) => {
-      const existing = run.sampleMeta[sample] ?? { sample };
-      const mergedMeta: Record<string, SampleMeta> = {
-        ...run.sampleMeta,
-        [sample]: { ...existing, sample, role },
-      };
+  /**
+   * Persists role edits for one or more samples and re-evaluates QC under the active thresholds
+   * (shared by single-sample role edits and bulk control assignment).
+   */
+  const applySampleRoles = useCallback(
+    async (run: RunRecord, updates: Readonly<Record<string, SampleRole>>): Promise<RunRecord> => {
+      const mergedMeta: Record<string, SampleMeta> = { ...run.sampleMeta };
+      for (const [sample, role] of Object.entries(updates)) {
+        const existing = run.sampleMeta[sample] ?? { sample };
+        mergedMeta[sample] = { ...existing, sample, role };
+      }
       const updatedQc = reapplyQcThresholds(
         run.qc,
         qcThresholds,
@@ -1498,11 +1502,46 @@ export function App() {
       };
       await saveRun(updated);
       setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      return updated;
+    },
+    [qcThresholds]
+  );
+
+  const handleUpdateSampleRole = useCallback(
+    async (run: RunRecord, sample: string, role: SampleRole) => {
+      await applySampleRoles(run, { [sample]: role });
       usageAnalytics.recordAction("sample-role-edited");
       const roleLabel = role === "neg" ? "Negative Control" : role === "pos" ? "Positive Control" : "Clinical Sample";
       notify(`Set ${sample} as ${roleLabel}`);
     },
-    [qcThresholds, notify]
+    [applySampleRoles, notify]
+  );
+
+  const handleUpdateSampleRoles = useCallback(
+    async (run: RunRecord, updates: Readonly<Record<string, SampleRole>>) => {
+      const effectiveBySample = new Map(
+        reapplyQcThresholds(run.qc, qcThresholds, run.sampleMeta, run.options.negativePatterns).samples.map((s) => [s.sample, s.role])
+      );
+      const changed = Object.entries(updates).filter(
+        ([sample, role]) => (effectiveBySample.get(sample) ?? run.sampleMeta[sample]?.role ?? "sample") !== role
+      );
+      if (changed.length === 0) return;
+      try {
+        await applySampleRoles(run, Object.fromEntries(changed));
+        usageAnalytics.recordAction("sample-role-edited");
+        const counts = { sample: 0, pos: 0, neg: 0 } as Record<SampleRole, number>;
+        for (const [, role] of changed) counts[role] = (counts[role] ?? 0) + 1;
+        const parts = [
+          counts.pos ? `${counts.pos} positive control${counts.pos === 1 ? "" : "s"}` : "",
+          counts.neg ? `${counts.neg} negative control${counts.neg === 1 ? "" : "s"}` : "",
+          counts.sample ? `${counts.sample} clinical sample${counts.sample === 1 ? "" : "s"}` : "",
+        ].filter(Boolean);
+        notify(`Updated sample roles: ${parts.join(", ")}`);
+      } catch (err) {
+        notify(`Failed to update sample roles: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [applySampleRoles, notify]
   );
 
   const handleReannotateRun = useCallback(
@@ -1944,7 +1983,7 @@ export function App() {
   const isFillWorkspace =
     route.kind === "run" &&
     Boolean(selectedRun) &&
-    (runView.tab === "samples" || runView.tab === "loci");
+    (runView.tab === "samples" || runView.tab === "loci" || runView.tab === "resistance");
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -2161,6 +2200,10 @@ export function App() {
               onRecordExport={(id, receipt) => void handleRecordExport(id, receipt)}
               onAttachPlateMap={(file) => void handleAttachPlateMap(selectedRun, file)}
               onUpdateSampleRole={(sample, role) => void handleUpdateSampleRole(selectedRun, sample, role)}
+              onUpdateSampleRoles={(runId, updates) => {
+                const target = runs.find((r) => r.id === runId) ?? selectedRun;
+                if (target.id === runId) void handleUpdateSampleRoles(target, updates);
+              }}
               onDeleteRun={(id) => void handleDeleteRun(id)}
               onNotify={notify}
               resistance={selectedRunResistance ?? resolveRunResistance(resistanceStore, selectedRun.id)}

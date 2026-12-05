@@ -32,10 +32,17 @@ export function NovelVariantInspector(props: ResistanceInspectorProps & { select
   const { selection, bundle, cohort, settings, displayMap, qcSamples, onBrushSamples, onInspectSample, onJumpToLocus } = props;
   const positives = useMemo(() => positiveControlSet(bundle, qcSamples), [bundle, qcSamples]);
   const key = novelKey(selection.gene, selection.aaPosition, selection.aa);
+  const controlRoles = useMemo(() => {
+    const out = new Map<string, "pos" | "neg">();
+    for (const s of qcSamples ?? []) if (s.role === "pos" || s.role === "neg") out.set(s.sample, s.role);
+    return out;
+  }, [qcSamples]);
+  // Grouped multi-codon deletions (`aa = "-<end>"`) only exist after `buildNovelVariantRows` groups
+  // the gene's per-codon calls, so build every row for the gene and pick ours by key.
   const row = useMemo(
     () =>
       buildNovelVariantRows(
-        bundle.novel_variants.filter((v) => v.gene === selection.gene && v.aa_position === selection.aaPosition && v.aa === selection.aa),
+        bundle.novel_variants.filter((v) => v.gene === selection.gene),
         {
           cohort: cohort.samples,
           positiveControls: positives,
@@ -48,18 +55,23 @@ export function NovelVariantInspector(props: ResistanceInspectorProps & { select
     [bundle.novel_variants, selection, cohort.samples, positives, settings.categories, settings.minReads, settings.minSharePct, key]
   );
   // Carriers outside the cohort (controls, QC-excluded samples), shown separately and never counted.
-  const outside = useMemo(
-    () =>
-      bundle.novel_variants.filter(
-        (v) => v.gene === selection.gene && v.aa_position === selection.aaPosition && v.aa === selection.aa && !cohort.samples.has(v.sample)
-      ),
-    [bundle.novel_variants, selection, cohort.samples]
-  );
+  const outside = useMemo(() => {
+    const positions = new Set(row?.positions ?? [selection.aaPosition]);
+    const matches = (aa: string, pos: number) =>
+      row?.isDeletion ? aa === "-" && positions.has(pos) : pos === selection.aaPosition && aa === selection.aa;
+    return bundle.novel_variants.filter((v) => v.gene === selection.gene && matches(v.aa, v.aa_position) && !cohort.samples.has(v.sample));
+  }, [bundle.novel_variants, selection, cohort.samples, row]);
   const title = `${selection.gene} ${row?.change ?? `${selection.aaPosition}${selection.aa}`}`;
 
   if (!row) {
     return (
-      <InspectorShell label={`Novel variant ${title}`} title={<span className="mono">{title}</span>} onClose={props.onClose}>
+      <InspectorShell
+        label={`Novel variant ${title}`}
+        title={<span className="mono">{title}</span>}
+        onBack={props.onBack}
+        backLabel={props.backLabel}
+        onClose={props.onClose}
+      >
         <div className="inspector-note">
           This variant has no cohort carriers under the current calling profile, categories or cohort scope.
         </div>
@@ -78,6 +90,11 @@ export function NovelVariantInspector(props: ResistanceInspectorProps & { select
             {row.effect.replace("_", " ")}
           </span>
           {row.inK13Propeller && <span className="pill brand">k13 propeller</span>}
+          {row.endPosition !== undefined && (
+            <span className="pill" title={`In-frame deletion of codons ${row.aaPosition}–${row.endPosition}`}>
+              {row.endPosition - row.aaPosition + 1} codons
+            </span>
+          )}
           {row.inControls && (
             <span className="pill" title="Also seen in a positive control: often a strain marker or an artefact">
               In controls
@@ -86,6 +103,8 @@ export function NovelVariantInspector(props: ResistanceInspectorProps & { select
         </>
       }
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -122,15 +141,22 @@ export function NovelVariantInspector(props: ResistanceInspectorProps & { select
         <div className="res-sample-list">
           {row.carriers.map((c) => (
             <div key={c.sample} className="res-sample-row">
-              <button
-                type="button"
-                className="link-btn mono"
-                style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                title={`Inspect ${c.sample} in Samples`}
-                onClick={() => onInspectSample(c.sample)}
-              >
-                {shortSampleName(displayMap, c.sample)}
-              </button>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                <button
+                  type="button"
+                  className="link-btn mono"
+                  style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={`Inspect ${c.sample} in Samples`}
+                  onClick={() => onInspectSample(c.sample)}
+                >
+                  {shortSampleName(displayMap, c.sample)}
+                </button>
+                {controlRoles.has(c.sample) && (
+                  <span className="pill warn" title={controlRoles.get(c.sample) === "pos" ? "Positive control" : "Negative control"}>
+                    Control
+                  </span>
+                )}
+              </span>
               <span className="res-wsaf-bar" title={`Share ${c.share.toFixed(3)}`}>
                 <span style={{ width: `${c.share * 100}%` }} />
               </span>
@@ -153,7 +179,12 @@ export function NovelVariantInspector(props: ResistanceInspectorProps & { select
           </div>
           <div className="inspector-note">
             {[...new Set(outside.map((v) => v.sample))]
-              .map((s) => `${shortSampleName(displayMap, s)}${positives.has(s) ? " (positive control)" : ""}`)
+              .map(
+                (s) =>
+                  `${shortSampleName(displayMap, s)}${
+                    controlRoles.get(s) === "neg" ? " (negative control)" : positives.has(s) ? " (positive control)" : ""
+                  }`
+              )
               .join(", ")}
           </div>
         </div>
@@ -191,6 +222,8 @@ export function ControlInspector(props: ResistanceInspectorProps & { selection: 
       title={<span className="mono">{name}</span>}
       badges={badges}
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -259,8 +292,11 @@ export function ControlInspector(props: ResistanceInspectorProps & { selection: 
   return shell(
     <>
       <span className="pill">Positive control</span>
+      {pos.isMixture && <span className="pill brand">Mixture</span>}
       {pos.strain && <span className="pill brand">{pos.strain}</span>}
-      <span className={`pill ${pill}`}>{pos.verdictText}</span>
+      <span className={`pill ${pos.isMixture && pos.verdict === "unknown_strain" ? "" : pill}`}>
+        {pos.isMixture && pos.verdict === "unknown_strain" ? "Observed only" : pos.verdictText}
+      </span>
     </>,
     <>
       {pos.strainKnown ? (
@@ -271,6 +307,8 @@ export function ControlInspector(props: ResistanceInspectorProps & { selection: 
           <Stat label="Unexpected mixed" value={counts.mixed} />
           <Stat label="No call" value={pos.noCalls} />
         </div>
+      ) : pos.isMixture ? (
+        <div className="inspector-note">{pos.strainNote ?? "Polyclonal mixture control."} Observed calls only.</div>
       ) : (
         <div className="inspector-note">
           {pos.strain ? `${pos.strain} has no curated expected genotype.` : "Strain unknown."} Set the strain in the sample sheet (3D7, NF54, Dd2, W2, HB3,
@@ -295,7 +333,7 @@ export function ControlInspector(props: ResistanceInspectorProps & { selection: 
               const bad = chk.verdict === "mismatch" || chk.verdict === "unexpected_mixed";
               const [gene, p] = chk.targetKey.split(":");
               return (
-                <tr key={chk.targetKey} style={bad ? { color: "var(--err)" } : undefined}>
+                <tr key={chk.targetKey}>
                   <td className="mono">
                     {c ? (
                       <button
@@ -313,7 +351,14 @@ export function ControlInspector(props: ResistanceInspectorProps & { selection: 
                     <ControlCheckCell check={chk} />
                   </td>
                   {pos.strainKnown && <td className="mono">{chk.expected}</td>}
-                  <td className="mono">{chk.observed === "." ? "no call" : chk.observed}</td>
+                  <td>
+                    <span className="mono">{chk.observed === "." ? "no call" : chk.observed}</span>
+                    {bad && (
+                      <span className="pill err" style={{ marginLeft: 6 }}>
+                        {chk.verdict === "mismatch" ? "Mismatch" : "Unexpected mixed"}
+                      </span>
+                    )}
+                  </td>
                   <td className="num">{chk.totalReads}</td>
                   <td className="mono" style={{ fontSize: 11, wordBreak: "break-all", color: "var(--fg-2)" }}>
                     {c ? (c.target_breakdown && c.target_breakdown !== "." ? c.target_breakdown : c.aa_counts) : ""}

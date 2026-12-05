@@ -1,7 +1,8 @@
 /**
  * Shared lazy hook: projects a run's resistance bundle through the warm query worker.
  *
- * - Re-projects only when the run's `aa_calls.tsv`, the calling policy JSON, or the stable sample
+ * - Re-projects only when the run's `aa_calls.tsv`, the calling policy JSON (minus
+ *   `profileDenominator`, see `resistanceSettingsToBundlePolicyJson`), or the stable sample
  *   context changes. Aggregation settings, QC verdicts and the brush never re-project.
  * - Calling edits are debounced (150 ms) and latest-wins on the `resistance-tab` channel.
  * - The previous bundle stays visible while re-projecting (`reprojecting = true`).
@@ -10,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { queryResistanceBundle } from "../../engine/queryWorker";
 import { readRunOutputText } from "../../storage/opfs";
 import type { ResistanceBundle, ResistanceCall } from "../resistanceBundle";
-import { MARKER_CATEGORIES, resistanceSettingsToFilterPolicyJson, type ResistanceFilterSettings } from "../resistanceProfiles";
+import { resistanceSettingsToBundlePolicyJson, type ResistanceFilterSettings } from "../resistanceProfiles";
 import type { RunRecord, SampleMeta } from "../../types";
 import { buildResistanceQueryInputs, markersSchemaVersionFromProvenance, type BundleSampleInput } from "./bundleInputs";
 
@@ -53,11 +54,10 @@ export function useResistanceBundle(
   const provenance = run.outputs.find((o) => o.fileName === "provenance.json");
   const filesKey = aaCalls ? `${aaCalls.opfsKey}:${aaCalls.rawBytes}:${aaCalls.compressedBytes}` : null;
   // Keep all marker categories in the interactive tab's warm bundle so category checkboxes
-  // toggle instantaneously without re-projecting and `liveCounts.categories` stays accurate.
-  const policyJson = useMemo(
-    () => resistanceSettingsToFilterPolicyJson({ ...settings, categories: [...MARKER_CATEGORIES] }),
-    [settings]
-  );
+  // toggle instantaneously without re-projecting and `liveCounts.categories` stays accurate, and
+  // pin `profile_denominator` (recomputed in TS) so the denominator toggle never re-projects. The
+  // effect keys on the JSON string, so aggregation-only edits produce an identical policy.
+  const policyJson = useMemo(() => resistanceSettingsToBundlePolicyJson(settings), [settings]);
   const inputs = useMemo(() => buildResistanceQueryInputs(opts.samples, opts.sampleMeta), [opts.samples, opts.sampleMeta]);
   const inputsRef = useRef(inputs);
   inputsRef.current = inputs;

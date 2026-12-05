@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveCohort } from "../src/lib/resistance/aggregate";
-import { buildMatrixColumns, buildMatrixModel, buildTargetCodonIndex, codonRanges, parseTargetBreakdown, summarizeSampleResistance, type MatrixModelInput } from "../src/lib/resistance/matrix";
+import { buildMatrixColumns, buildMatrixModel, groupMatrixColumns, buildTargetCodonIndex, codonRanges, parseTargetBreakdown, summarizeSampleResistance, type MatrixModelInput } from "../src/lib/resistance/matrix";
 import type { SampleQcRow } from "../src/types";
 import type { ControlValidationRow } from "../src/lib/resistanceBundle";
 import { call, profCall } from "./resistanceFixtures";
@@ -277,5 +277,67 @@ describe("parseTargetBreakdown", () => {
     ]);
     expect(parseTargetBreakdown(".")).toEqual([]);
     expect(parseTargetBreakdown("")).toEqual([]);
+  });
+});
+
+describe("buildMatrixModel query routing (queryMode: auto) and discordantOnly", () => {
+  const allCols = buildMatrixColumns({ calls: rowCalls, profiles: [profCall("S2", "sp_quintuple", "ABSENT")], keyMarkersOnly: false, showComposites: true, gene: "all" }).columns;
+  const auto = (query: string, over: Partial<MatrixModelInput> = {}) => model({ columns: allCols, query, queryMode: "auto", ...over });
+  const colKeys = (m: ReturnType<typeof model>) => m.columns.map((c) => c.key);
+
+  it("keeps legacy row-only filtering by default and reports what matched", () => {
+    const m = model({ query: "C469Y" });
+    expect(cohortRows(m)).toEqual([]);
+    expect(m.columns).toEqual(cols);
+    expect(m.queryMatched).toBe("none");
+    expect(model({ query: "s1" }).queryMatched).toBe("samples");
+    expect(model().queryMatched).toBeUndefined();
+  });
+
+  it("filters rows when the query names samples", () => {
+    const m = auto("s1");
+    expect(m.queryMatched).toBe("samples");
+    expect(cohortRows(m)).toEqual(["S10"]);
+    expect(colKeys(m)).toEqual(allCols.map((c) => c.key));
+  });
+
+  it("filters columns when the query names markers, codons, alleles or composites", () => {
+    for (const q of ["crt:76", "K76T", "crt 76", "76", "CVIET"]) {
+      const m = auto(q);
+      expect(m.queryMatched, q).toBe("markers");
+      expect(colKeys(m), q).toEqual(["crt:76"]);
+      expect(cohortRows(m), q).toEqual(["S2", "S3", "S10"]);
+      expect(m.sections.flatMap((s) => s.rows).every((r) => r.cells.length === 1), q).toBe(true);
+    }
+    expect(colKeys(auto("dhfr"))).toEqual(["dhfr:108", "profile:sp_quintuple"]);
+    expect(colKeys(auto("N51I"))).toEqual(["profile:sp_quintuple"]);
+    expect(auto("dhfr").groups).toEqual([
+      { kind: "gene", label: "dhfr", span: 1 },
+      { kind: "composite", label: "Composite", span: 1 },
+    ]);
+  });
+
+  it("reports both / none, filtering rows only for both", () => {
+    const both = auto("crt", { labelOf: (s) => (s === "S3" ? "crt-site-3" : s) });
+    expect(both.queryMatched).toBe("both");
+    expect(cohortRows(both)).toEqual(["S3"]);
+    expect(colKeys(both)).toEqual(allCols.map((c) => c.key));
+    const none = auto("zzz");
+    expect(none.queryMatched).toBe("none");
+    expect(cohortRows(none)).toEqual([]);
+  });
+
+  it("keeps only marker columns with a discordant call among visible rows, and marks those cells", () => {
+    const discCalls = rowCalls.map((c) => (c.sample === "S3" && c.gene === "crt" ? { ...c, concordance: "discordant" as const } : c));
+    const m = model({ calls: discCalls, columns: allCols, discordantOnly: true });
+    expect(colKeys(m)).toEqual(["crt:76"]);
+    const s3 = m.sections.flatMap((s) => s.rows).find((r) => r.sample === "S3")!;
+    expect(s3.cells[0]!.discordant).toBe(true);
+    // The discordant sample filtered out by the search: no discordant columns remain.
+    expect(colKeys(model({ calls: discCalls, columns: allCols, discordantOnly: true, query: "S2" }))).toEqual([]);
+  });
+
+  it("groups arbitrary column subsets by gene", () => {
+    expect(groupMatrixColumns(cols)).toEqual(buildMatrixColumns({ calls: rowCalls, profiles: [], keyMarkersOnly: true, showComposites: false, gene: "all" }).groups);
   });
 });

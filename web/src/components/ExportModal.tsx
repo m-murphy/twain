@@ -517,6 +517,16 @@ export function ExportModal({
     !selectedProfile.builtIn &&
     (draftName.trim() !== selectedProfile.name || draftDesc.trim() !== (selectedProfile.description ?? ""));
   const isDirty = settingsChanged || metaChanged;
+  // A linked Resistance preset whose only difference is the synced Resistance profile is not "Modified".
+  const onlyLinkSynced = useMemo(() => {
+    if (!settingsChanged || !isLinked || selectedProfile.settings.dataset !== "resistance") return false;
+    const synced = normalizeExportSettings({
+      ...resistanceSettingsToExportSettings(exportSettingsToResistanceSettings(effectiveSettings), selectedProfile.settings),
+      resistanceLink: effectiveSettings.resistanceLink,
+    });
+    return exportSettingsEqual(effectiveSettings, synced);
+  }, [settingsChanged, isLinked, selectedProfile.settings, effectiveSettings]);
+  const showModifiedBadge = isDirty && !onlyLinkSynced;
 
   const resistanceCohort = useMemo(() => {
     if (!isResistance) return null;
@@ -556,6 +566,7 @@ export function ExportModal({
     !selectedProfile.builtIn || settingsChanged || seedModifiedActive,
     activeFingerprint
   );
+  const downloadFormatLabel = /\.([a-z0-9]+)$/i.exec(outputFilename)?.[1]?.toUpperCase() ?? "TSV";
 
   const catalog = useMemo(
     () => columnCatalogFor(effectiveSettings.dataset, effectiveSettings.collapse, run.sampleMeta),
@@ -1057,7 +1068,7 @@ export function ExportModal({
                   <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                     <strong style={{ fontSize: 14.5 }}>{selectedProfile.name}</strong>
                     <span className="pill">Built-in</span>
-                    {isDirty && <span className="pill brand">Modified</span>}
+                    {showModifiedBadge && <span className="pill brand">Modified</span>}
                   </div>
                   {selectedProfile.description && (
                     <div style={{ fontSize: 12, color: "var(--fg-2)", marginTop: 3 }}>
@@ -2183,7 +2194,7 @@ export function ExportModal({
               onClick={() => void handleDownload()}
             >
               {downloading ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
-              {downloading ? "Exporting…" : `Download ${effectiveProfileName}`}
+              {downloading ? "Exporting…" : `Download ${downloadFormatLabel}`}
             </button>
           </div>
         </div>

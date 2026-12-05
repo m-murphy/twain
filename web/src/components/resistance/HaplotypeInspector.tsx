@@ -4,8 +4,8 @@
  * Never renders fabricated phased strings for `POSSIBLE` cross-amplicon samples — shows per-locus
  * component WSAFs and phasing rationale only.
  */
-import { useMemo, type ReactNode } from "react";
-import { ExternalLink, Users } from "lucide-react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { ExternalLink, Grid3x3, Users } from "lucide-react";
 import { DRUG_GROUP_LABELS } from "../../lib/resistance/aggregate";
 import { fmtCi, fmtPct, fmtWsaf } from "../../lib/resistance/format";
 import {
@@ -15,9 +15,11 @@ import {
   type WindowInspectorModel,
 } from "../../lib/resistance/haplotypes";
 import { formatResSelection, type ResSelection } from "../../lib/resistance/selection";
-import type { ProfileState } from "../../lib/resistanceBundle";
+import type { CallStatus, ProfileState } from "../../lib/resistanceBundle";
+import { getProfileDef, getWindowDef } from "../../panels/resistanceCatalog";
 import { shortSampleName } from "../../lib/sampleNames";
 import { InspectorShell } from "../ResistanceInspectors";
+import { plainFlag } from "./CellSampleInspectors";
 import { HaplotypeSequence } from "./HaplotypesView";
 import type { ResistanceInspectorProps } from "./types";
 
@@ -36,6 +38,55 @@ const PROFILE_STATE_META: Record<ProfileState, { label: string; cls: string }> =
   INCOMPLETE: { label: "Incomplete", cls: "incomplete" },
 };
 
+const STATUS_META: Record<CallStatus, { label: string; cls: string }> = {
+  WT: { label: "Wild type", cls: "ok" },
+  SYN: { label: "Synonymous", cls: "ok" },
+  MUT: { label: "Single mutant", cls: "brand" },
+  POLY_MUT: { label: "Polyclonal mutant", cls: "brand" },
+  MIXED: { label: "Mixed", cls: "brand" },
+  ARTEFACT: { label: "Artifact", cls: "warn" },
+  NO_CALL: { label: "No call", cls: "" },
+};
+
+type HapSelection = Extract<ResSelection, { kind: "hap" }>;
+
+function FlagList({ flags }: { flags: readonly string[] }) {
+  if (flags.length === 0) return null;
+  return (
+    <ul style={{ margin: 0, paddingLeft: 16, fontSize: 10.5, color: "var(--fg-3)" }}>
+      {flags.map((f) => (
+        <li key={f} title={f}>
+          {plainFlag(f)}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Uses the profile definition's preferred windows to split components into physically phased and cross-amplicon units. */
+function phasingUnits(profileId: string): { windowId: string; label: string; codons: string[] }[] | null {
+  const def = getProfileDef(profileId);
+  if (!def) return null;
+  const used = new Set<number>();
+  const units: { windowId: string; label: string; codons: string[] }[] = [];
+  for (const wid of def.preferred_windows) {
+    const w = getWindowDef(wid);
+    if (!w) continue;
+    const codons: string[] = [];
+    def.components.forEach((c, i) => {
+      if (!used.has(i) && c.gene === w.gene && w.positions.includes(c.aa_position)) {
+        used.add(i);
+        codons.push(`${c.aa_position}${c.aa}`);
+      }
+    });
+    if (codons.length > 0) units.push({ windowId: wid, label: w.label, codons });
+  }
+  def.components.forEach((c, i) => {
+    if (!used.has(i)) units.push({ windowId: "", label: c.gene, codons: [`${c.aa_position}${c.aa}`] });
+  });
+  return units;
+}
+
 function Stat({ label, value, title }: { label: string; value: ReactNode; title?: string }) {
   return (
     <div className="inspector-stat" title={title}>
@@ -48,12 +99,23 @@ function Stat({ label, value, title }: { label: string; value: ReactNode; title?
 function WindowInspectorBody({
   model,
   props,
+  selection,
 }: {
   model: WindowInspectorModel;
   props: ResistanceInspectorProps;
+  selection: HapSelection;
 }) {
-  const { displayMap, onBrushSamples, onInspectSample, onJumpToLocus } = props;
+  const { displayMap, onBrushSamples, onInspectSample, onJumpToLocus, onSelect } = props;
   const win = model.window;
+  const focus = selection.focus && win.rows.some((r) => r.haplotype === selection.focus) ? selection.focus : null;
+  const focusRow = focus ? win.rows.find((r) => r.haplotype === focus) : undefined;
+  const samples = useMemo(() => {
+    if (!focus) return model.samples;
+    const carries = (s: (typeof model.samples)[number]) => s.haplotypes.some((h) => h.haplotype === focus);
+    return [...model.samples.filter(carries), ...model.samples.filter((s) => !carries(s))];
+  }, [model.samples, focus]);
+  const setFocus = (h: string | null) =>
+    onSelect(formatResSelection({ kind: "hap", id: selection.id, focus: h }));
 
   return (
     <InspectorShell
@@ -73,6 +135,8 @@ function WindowInspectorBody({
         </>
       }
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -100,11 +164,18 @@ function WindowInspectorBody({
                 <th>Prevalence</th>
                 <th className="num">Sole</th>
                 <th className="num">Max share</th>
+                <th />
               </tr>
             </thead>
             <tbody>
               {win.rows.map((r) => (
-                <tr key={r.key}>
+                <tr
+                  key={r.key}
+                  className={`clickable ${focus === r.haplotype ? "row-selected" : ""}`}
+                  aria-selected={focus === r.haplotype}
+                  onClick={() => setFocus(focus === r.haplotype ? null : r.haplotype)}
+                  title={focus === r.haplotype ? "Clear haplotype focus" : `Focus ${r.haplotype}`}
+                >
                   <td>
                     <HaplotypeSequence diff={r.diff} />
                     {r.alias && (
@@ -118,6 +189,22 @@ function WindowInspectorBody({
                   <td className="num">{r.soleCount}</td>
                   <td className="num mono" style={{ fontSize: 11 }}>
                     {fmtWsaf(r.maxWsaf)}
+                  </td>
+                  <td className="action-col">
+                    {r.carriers.length > 0 && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        style={{ fontSize: 11.5 }}
+                        title={`Brush cohort samples carrying ${r.haplotype}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onBrushSamples(r.carriers, "push");
+                        }}
+                      >
+                        Brush {r.carriers.length}
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -177,7 +264,7 @@ function WindowInspectorBody({
                         .map(([h, n]) => `${h}:${n.toLocaleString()}`)
                         .join(" ")}
                     </td>
-                    <td>
+                    <td className="action-col">
                       <button
                         type="button"
                         className="link-btn"
@@ -197,7 +284,15 @@ function WindowInspectorBody({
 
       <div>
         <div className="inspector-section-head">
-          <span>Cohort samples ({model.samples.length})</span>
+          <span>
+            Cohort samples ({model.samples.length})
+            {focusRow && (
+              <span style={{ fontWeight: 400, color: "var(--fg-3)" }}>
+                {" "}
+                · {focusRow.carriers.length} carrying <span className="mono">{focusRow.haplotype}</span> first
+              </span>
+            )}
+          </span>
           {model.nonSensitiveCarriers.length > 0 && (
             <button
               type="button"
@@ -211,14 +306,18 @@ function WindowInspectorBody({
           )}
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {model.samples.map((s) => (
+          {samples.map((s) => {
+            const carriesFocus = !!focus && s.haplotypes.some((h) => h.haplotype === focus);
+            const status = STATUS_META[s.status];
+            return (
             <div
               key={s.sample}
               style={{
-                border: "1px solid var(--bd)",
+                border: `1px solid ${carriesFocus ? "var(--brand)" : "var(--bd)"}`,
                 borderRadius: 6,
                 padding: "7px 9px",
-                background: "var(--bg-card)",
+                background: s.uncovered ? "var(--bg-sub)" : "var(--bg-card)",
+                opacity: s.uncovered ? 0.8 : 1,
                 display: "flex",
                 flexDirection: "column",
                 gap: 4,
@@ -234,25 +333,33 @@ function WindowInspectorBody({
                 >
                   {shortSampleName(displayMap, s.sample)}
                 </button>
-                <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-2)" }}>
-                  {s.status}
-                </span>
+                {s.uncovered ? (
+                  <span className="pill" style={{ color: "var(--fg-3)" }}>
+                    Not covered (no reads)
+                  </span>
+                ) : (
+                  <span className={`pill ${status.cls}`} title={s.status}>
+                    {status.label}
+                  </span>
+                )}
                 {s.concordance !== "single_target" && s.concordance !== "na" && (
                   <span className={`conc-pill ${s.concordance === "discordant" ? "discordant" : ""}`}>
                     {CONCORDANCE_LABEL[s.concordance] ?? s.concordance}
                   </span>
                 )}
                 {s.wsafDivergent && <span className="conc-pill discordant">WSAF divergent</span>}
-                <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)", marginLeft: "auto" }}>
-                  {s.totalReads.toLocaleString()} reads
-                </span>
+                {!s.uncovered && (
+                  <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)", marginLeft: "auto" }}>
+                    {s.totalReads.toLocaleString()} reads
+                  </span>
+                )}
               </div>
-              {s.haplotypes.length === 0 ? (
+              {s.uncovered ? null : s.haplotypes.length === 0 ? (
                 <div style={{ fontSize: 11, color: "var(--fg-3)" }}>
                   {s.status === "NO_CALL" && s.noCallReason && s.noCallReason !== "."
                     ? `No call (${s.noCallReason.replace(/_/g, " ")})`
                     : s.status === "ARTEFACT"
-                      ? `Artefact (${s.artefactReads} reads)`
+                      ? `Artifact (${s.artefactReads} reads)`
                       : "No surviving haplotypes"}
                 </div>
               ) : (
@@ -262,10 +369,11 @@ function WindowInspectorBody({
                       key={h.haplotype}
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "minmax(58px, auto) 1fr 38px auto",
+                        gridTemplateColumns: "minmax(58px, auto) 1fr 38px 64px",
                         alignItems: "center",
                         gap: 8,
                         fontSize: 11.5,
+                        fontWeight: focus === h.haplotype ? 600 : undefined,
                       }}
                     >
                       <HaplotypeSequence diff={h.diff} />
@@ -275,18 +383,17 @@ function WindowInspectorBody({
                       <span className="mono" style={{ fontSize: 11, textAlign: "right" }}>
                         {h.wsaf.toFixed(2)}
                       </span>
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)" }}>
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)", textAlign: "right" }}>
                         {h.reads.toLocaleString()}r
                       </span>
                     </div>
                   ))}
                 </div>
               )}
-              {s.flags.length > 0 && (
-                <div style={{ fontSize: 10.5, color: "var(--fg-3)" }}>Flags: {s.flags.join(", ")}</div>
-              )}
+              <FlagList flags={s.flags} />
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </InspectorShell>
@@ -296,13 +403,26 @@ function WindowInspectorBody({
 function ProfileInspectorBody({
   model,
   props,
+  selection,
 }: {
   model: ProfileInspectorModel;
   props: ResistanceInspectorProps;
+  selection: HapSelection;
 }) {
-  const { displayMap, onSelect, onBrushSamples, onInspectSample } = props;
+  const { displayMap, onSelect, onBrushSamples, onInspectSample, onOpenWindow, onViewInMatrix } = props;
   const p = model.profile;
   const isOr = p.kind === "any";
+  const focus = selection.focus && model.samples.some((s) => s.sample === selection.focus) ? selection.focus : null;
+  const samples = useMemo(
+    () => (focus ? [...model.samples.filter((s) => s.sample === focus), ...model.samples.filter((s) => s.sample !== focus)] : model.samples),
+    [model.samples, focus]
+  );
+  const focusRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (focus) focusRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [focus]);
+  const units = useMemo(() => (isOr ? null : phasingUnits(p.profileId)), [isOr, p.profileId]);
+  const denomLabel = p.denominatorRule === "complete_only" ? "Complete only" : "All resolved";
 
   return (
     <InspectorShell
@@ -311,7 +431,7 @@ function ProfileInspectorBody({
       badges={
         <>
           {isOr ? (
-            <span className="hap-badge absent">OR rollup</span>
+            <span className="hap-badge rollup">OR rollup</span>
           ) : (
             <span className="hap-badge possible" title="Cross-amplicon (phase inferred)">
               Cross-amplicon (phase inferred)
@@ -323,6 +443,8 @@ function ProfileInspectorBody({
         </>
       }
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -334,17 +456,68 @@ function ProfileInspectorBody({
           </div>
         )}
         <div>
-          Denominator: <strong className="mono">{p.denominatorRule}</strong>
+          Denominator: <strong>{denomLabel}</strong>
           {!isOr && (
             <>
               {" · "}Pigeonhole:{" "}
-              <strong className="mono">
-                {model.pigeonholeMinCis !== null ? `w_min_cis ≥ ${model.pigeonholeMinCis}` : "disabled"}
+              <strong>
+                {model.pigeonholeMinCis !== null ? `min cis share ≥ ${model.pigeonholeMinCis.toFixed(2)}` : "disabled"}
               </strong>
             </>
           )}
         </div>
+        {onViewInMatrix && (
+          <div>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => onViewInMatrix(p.genes.length === 1 ? p.genes[0] : undefined)}
+              title="Show this profile's samples and codons in the Matrix"
+            >
+              <Grid3x3 size={12} /> View in Matrix
+            </button>
+          </div>
+        )}
       </div>
+
+      {units && units.length > 0 && (
+        <div>
+          <div className="inspector-section-head">
+            <span>Phasing units ({units.length})</span>
+          </div>
+          <div className="inspector-note" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {units.map((u, i) => (
+              <div key={`${u.windowId}:${i}`} style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {u.windowId ? (
+                  <>
+                    <span className="hap-badge phased">Physically phased</span>
+                    {onOpenWindow ? (
+                      <button type="button" className="link-btn mono" onClick={() => onOpenWindow(u.windowId)} title={`Open ${u.label} window`}>
+                        {u.label}
+                      </button>
+                    ) : (
+                      <span className="mono">{u.label}</span>
+                    )}
+                    <span className="mono" style={{ color: "var(--fg-3)" }}>
+                      {u.codons.join(" ")}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="hap-badge possible">Separate amplicon</span>
+                    <span className="mono">
+                      {u.label} {u.codons.join(" ")}
+                    </span>
+                  </>
+                )}
+              </div>
+            ))}
+            <div style={{ fontSize: 11, color: "var(--fg-3)" }}>
+              Codons within one unit are read on the same molecule; phase between units is inferred.
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="inspector-summary-strip">
         <Stat
@@ -356,12 +529,16 @@ function ProfileInspectorBody({
               : `Confirmed ${fmtPct(p.lower)} ${fmtCi(p.lowerCi)}`
           }
         />
-        <Stat label="Denominator" value={`${p.n}/${p.nEligible}`} title={`Active rule: ${p.denominatorRule}`} />
-        <Stat label="Confirmed" value={p.confirmed} />
+        <Stat label="Denominator" value={`${p.n}/${p.nEligible}`} title={`Active rule: ${denomLabel}`} />
+        <Stat
+          label="Confirmed"
+          value={p.confirmedPartial > 0 ? `${p.confirmed} (+${p.confirmedPartial} partial)` : p.confirmed}
+          title={p.confirmedPartial > 0 ? `${p.confirmed} complete + ${p.confirmedPartial} partial carriers` : undefined}
+        />
         {!isOr && <Stat label="Possible" value={p.possible} title="Polyclonal phase-ambiguous samples" />}
         <Stat
           label="Absent"
-          value={p.absentPartial > 0 && p.denominatorRule === "complete_only" ? `${p.absent} (+${p.absentPartial}p)` : p.absentTotal}
+          value={p.absentPartial > 0 && p.denominatorRule === "complete_only" ? `${p.absent} (+${p.absentPartial} partial)` : p.absentTotal}
           title={p.absentPartial > 0 ? `${p.absent} complete + ${p.absentPartial} partial absent` : undefined}
         />
         <Stat label="Incomplete" value={p.incomplete} />
@@ -383,8 +560,9 @@ function ProfileInspectorBody({
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {model.samples.map((s) => {
+          {samples.map((s) => {
             const stMeta = PROFILE_STATE_META[s.state];
+            const isFocus = s.sample === focus;
             const showBounds =
               !isOr &&
               (s.state === "CONFIRMED" || s.state === "POSSIBLE") &&
@@ -393,11 +571,14 @@ function ProfileInspectorBody({
             return (
               <div
                 key={s.sample}
+                ref={isFocus ? focusRef : undefined}
                 style={{
-                  border: "1px solid var(--bd)",
+                  border: `1px solid ${isFocus ? "var(--brand)" : "var(--bd)"}`,
+                  boxShadow: isFocus ? "0 0 0 1px var(--brand)" : undefined,
                   borderRadius: 6,
                   padding: "7px 9px",
-                  background: "var(--bg-card)",
+                  background: s.uncovered ? "var(--bg-sub)" : "var(--bg-card)",
+                  opacity: s.uncovered ? 0.8 : 1,
                   display: "flex",
                   flexDirection: "column",
                   gap: 5,
@@ -413,17 +594,29 @@ function ProfileInspectorBody({
                   >
                     {shortSampleName(displayMap, s.sample)}
                   </button>
-                  <span className={`hap-badge ${stMeta.cls}`}>{stMeta.label}</span>
+                  {s.uncovered ? (
+                    <span className="pill" style={{ color: "var(--fg-3)" }}>
+                      Not covered (no reads)
+                    </span>
+                  ) : (
+                    <span className={`hap-badge ${stMeta.cls}`}>{stMeta.label}</span>
+                  )}
+                  {isFocus && <span className="pill brand">Selected</span>}
+                  {s.notInCohort && <span className="pill">not in cohort</span>}
                   {showBounds && (
-                    <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)", marginLeft: "auto" }}>
-                      w_cis [{s.wMinCis!.toFixed(2)}, {s.wMaxCis!.toFixed(2)}]
+                    <span
+                      className="mono"
+                      style={{ fontSize: 10.5, color: "var(--fg-3)", marginLeft: "auto" }}
+                      title="Bounds on the share of this sample's parasites carrying every allele in cis"
+                    >
+                      cis share [{s.wMinCis!.toFixed(2)}, {s.wMaxCis!.toFixed(2)}]
                     </span>
                   )}
                 </div>
 
-                <div style={{ fontSize: 11.5, color: "var(--fg-2)" }}>{s.reason}</div>
+                {!s.uncovered && <div style={{ fontSize: 11.5, color: "var(--fg-2)" }}>{s.reason}</div>}
 
-                {s.componentWsafs.length > 0 && (
+                {!s.uncovered && s.componentWsafs.length > 0 && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                     {s.componentWsafs.map((c) => {
                       const canJump = c.gene && c.aaPosition !== null;
@@ -466,9 +659,7 @@ function ProfileInspectorBody({
                   </div>
                 )}
 
-                {s.flags.length > 0 && (
-                  <div style={{ fontSize: 10.5, color: "var(--fg-3)" }}>Flags: {s.flags.join(", ")}</div>
-                )}
+                <FlagList flags={s.flags} />
               </div>
             );
           })}
@@ -501,17 +692,20 @@ export function HaplotypeInspector(
             cohort: cohort.samples,
             denominator: settings.profileDenominator,
             pigeonholeMinCis: settings.pigeonholeMinCis,
+            focusSample: selection.focus,
           }),
-    [windowModel, selection.id, bundle.sample_profiles, cohort.samples, settings.profileDenominator, settings.pigeonholeMinCis]
+    [windowModel, selection.id, selection.focus, bundle.sample_profiles, cohort.samples, settings.profileDenominator, settings.pigeonholeMinCis]
   );
 
-  if (windowModel) return <WindowInspectorBody model={windowModel} props={props} />;
-  if (profileModel) return <ProfileInspectorBody model={profileModel} props={props} />;
+  if (windowModel) return <WindowInspectorBody model={windowModel} props={props} selection={selection} />;
+  if (profileModel) return <ProfileInspectorBody model={profileModel} props={props} selection={selection} />;
 
   return (
     <InspectorShell
       label={`Haplotype ${selection.id}`}
       title={<span className="mono">{selection.id}</span>}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onClose={props.onClose}
     >
       <div className="inspector-note">

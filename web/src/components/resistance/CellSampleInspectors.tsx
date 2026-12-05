@@ -15,7 +15,7 @@ import { genotypeOfCall, GENOTYPE_STATE_LABELS } from "../../lib/resistance/geno
 import { codonRanges, parseTargetBreakdown, summarizeSampleResistance, type SampleResistanceSummary, type TargetCodon } from "../../lib/resistance/matrix";
 import { formatResSelection, type ResSelection } from "../../lib/resistance/selection";
 import { shortSampleName } from "../../lib/sampleNames";
-import { GenotypeCell, ProfileGenotypeCell } from "../GenotypeCell";
+import { GenotypeCell, isWildTypeCompositeProfile, ProfileGenotypeCell } from "../GenotypeCell";
 import { InspectorShell } from "../ResistanceInspectors";
 import type { ResistanceInspectorProps } from "./types";
 
@@ -96,7 +96,16 @@ export function CellInspector(props: ResistanceInspectorProps & { selection: Ext
 
   if (!call) {
     return (
-      <InspectorShell label={`${name} · ${markerLabel}`} title={`${name} · ${markerLabel}`} positionLabel={props.positionLabel} onPrev={props.onPrev} onNext={props.onNext} onClose={props.onClose}>
+      <InspectorShell
+        label={`${name} · ${markerLabel}`}
+        title={`${name} · ${markerLabel}`}
+        positionLabel={props.positionLabel}
+        onBack={props.onBack}
+        backLabel={props.backLabel}
+        onPrev={props.onPrev}
+        onNext={props.onNext}
+        onClose={props.onClose}
+      >
         <div className="inspector-note">
           No call for {selection.sample} at {selection.gene}:{selection.aaPosition} under the current settings. The codon may be outside the active marker categories.
         </div>
@@ -114,7 +123,12 @@ export function CellInspector(props: ResistanceInspectorProps & { selection: Ext
       label={`${name} · ${markerLabel}`}
       title={
         <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <GenotypeCell state={g.state} glyph={g.glyph} mismatch={validation ? validation.verdict === "mismatch" || validation.verdict === "mixed_unexpected" : false} />
+          <GenotypeCell
+            state={g.state}
+            glyph={g.glyph}
+            discordant={call.concordance === "discordant"}
+            mismatch={validation ? validation.verdict === "mismatch" || validation.verdict === "mixed_unexpected" : false}
+          />
           <span className="mono">{name}</span>
           <span style={{ color: "var(--fg-2)" }}>·</span>
           <span className="mono">{markerLabel}</span>
@@ -127,6 +141,8 @@ export function CellInspector(props: ResistanceInspectorProps & { selection: Ext
         </>
       }
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -220,7 +236,7 @@ export function CellInspector(props: ResistanceInspectorProps & { selection: Ext
                       )}
                     </td>
                     <td className="num">{t.totalReads.toLocaleString()}</td>
-                    <td>
+                    <td className="action-col">
                       <button type="button" className="link-btn" style={{ fontSize: 11.5, whiteSpace: "nowrap" }} onClick={() => onJumpToLocus(t.target)}>
                         Open in Loci <ExternalLink size={10} />
                       </button>
@@ -239,11 +255,15 @@ export function CellInspector(props: ResistanceInspectorProps & { selection: Ext
             <span>Flags</span>
           </div>
           <ul className="res-insp-flags">
-            {call.flags.map((f) => (
-              <li key={f}>
-                {plainFlag(f)} <span className="mono">{f}</span>
-              </li>
-            ))}
+            {call.flags.map((f) => {
+              const label = plainFlag(f);
+              return (
+                <li key={f}>
+                  {label}
+                  {label.toLowerCase() !== f.toLowerCase() && <> <span className="mono">{f}</span></>}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
@@ -311,6 +331,7 @@ export function SampleResistanceCard({
             <ProfileGenotypeCell
               size="sm"
               state={p.glyph.state === "confirmed" ? "CONFIRMED" : "POSSIBLE"}
+              isWildTypeComposite={isWildTypeCompositeProfile(p.profileId, p.label)}
               title={`${p.label}: ${p.glyph.state}`}
               onClick={onSelectProfile ? () => onSelectProfile(p.profileId) : undefined}
             />
@@ -340,13 +361,31 @@ export function SampleResistanceInspector(props: ResistanceInspectorProps & { se
   const profiles = bundle.sample_profiles.filter((p) => p.sample === selection.sample);
   const name = shortSampleName(displayMap, selection.sample);
   const inCohort = props.cohort.samples.has(selection.sample);
+  const profileSel = (id: string) => formatResSelection({ kind: "hap", id, focus: selection.sample });
+  const pills: ReactNode[] = [];
+  if (!inCohort) pills.push(<span key="cohort" className="pill">not in cohort</span>);
 
   return (
     <InspectorShell
       label={`Resistance profile ${name}`}
       title={<span className="mono">{name}</span>}
-      badges={!inCohort ? <span className="pill">not in cohort</span> : undefined}
+      badges={
+        <>
+          {pills}
+          <button
+            type="button"
+            className="link-btn"
+            style={{ fontSize: 11.5, whiteSpace: "nowrap" }}
+            title={`Open ${name} in the Samples tab`}
+            onClick={() => onInspectSample(selection.sample)}
+          >
+            Open in Samples <ExternalLink size={10} />
+          </button>
+        </>
+      }
       positionLabel={props.positionLabel}
+      onBack={props.onBack}
+      backLabel={props.backLabel}
       onPrev={props.onPrev}
       onNext={props.onNext}
       onClose={props.onClose}
@@ -355,7 +394,7 @@ export function SampleResistanceInspector(props: ResistanceInspectorProps & { se
         <SampleResistanceCard
           summary={summary}
           onSelectMarker={(gene, aaPosition) => onSelect(formatResSelection({ kind: "cell", sample: selection.sample, gene, aaPosition }))}
-          onSelectProfile={(id) => onSelect(formatResSelection({ kind: "hap", id }))}
+          onSelectProfile={(id) => onSelect(profileSel(id))}
         />
       ) : (
         <div className="inspector-note">No key-marker calls for this sample under the current settings.</div>
@@ -372,22 +411,26 @@ export function SampleResistanceInspector(props: ResistanceInspectorProps & { se
             {allCalls.map((c) => {
               const gl = genotypeOfCall(c);
               return (
-                <div key={`${c.gene}:${c.aa_position}`} className="res-sample-row">
-                  <button
-                    type="button"
-                    className="link-btn mono"
-                    style={{ textAlign: "left" }}
-                    onClick={() => onSelect(formatResSelection({ kind: "cell", sample: c.sample, gene: c.gene, aaPosition: c.aa_position }))}
-                  >
-                    {c.gene} {c.sensitive_aa}
-                    {c.aa_position}
-                  </button>
-                  <GenotypeCell size="sm" state={gl.state} glyph={gl.glyph} />
-                  <span className="mono" style={{ fontSize: 11, textAlign: "right" }}>
-                    {fmtWsaf(c.mutant_wsaf)}
+                <div key={`${c.gene}:${c.aa_position}`} className="res-sample-row compact">
+                  <span style={{ display: "inline-flex", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+                    <button
+                      type="button"
+                      className="link-btn mono"
+                      style={{ textAlign: "left", whiteSpace: "nowrap" }}
+                      onClick={() => onSelect(formatResSelection({ kind: "cell", sample: c.sample, gene: c.gene, aaPosition: c.aa_position }))}
+                    >
+                      {c.gene} {c.sensitive_aa}
+                      {c.aa_position}
+                    </button>
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {c.status} · {c.total_reads} reads
+                    </span>
                   </span>
-                  <span className="counts">
-                    {c.status} · {c.total_reads} reads
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <span className="mono" style={{ fontSize: 11 }} title={NAIVE_FREQ_NOTE}>
+                      {fmtWsaf(c.mutant_wsaf)}
+                    </span>
+                    <GenotypeCell size="sm" state={gl.state} glyph={gl.glyph} discordant={c.concordance === "discordant"} />
                   </span>
                 </div>
               );
@@ -403,27 +446,22 @@ export function SampleResistanceInspector(props: ResistanceInspectorProps & { se
           </div>
           <div className="res-sample-list">
             {profiles.map((p) => (
-              <div key={p.profile_id} className="res-sample-row">
-                <button type="button" className="link-btn" style={{ textAlign: "left" }} onClick={() => onSelect(formatResSelection({ kind: "hap", id: p.profile_id }))}>
-                  {p.label}
-                </button>
-                <ProfileGenotypeCell size="sm" state={p.state} />
-                <span />
-                <span className="counts">
-                  {p.state.toLowerCase()}
-                  {p.missing_units.length > 0 ? ` · missing ${p.missing_units.join(", ")}` : ""}
+              <div key={p.profile_id} className="res-sample-row compact">
+                <span style={{ display: "inline-flex", alignItems: "baseline", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
+                  <button type="button" className="link-btn" style={{ textAlign: "left" }} onClick={() => onSelect(profileSel(p.profile_id))}>
+                    {p.label}
+                  </button>
+                  <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)" }}>
+                    {p.state.toLowerCase()}
+                    {p.missing_units.length > 0 ? ` · missing ${p.missing_units.join(", ")}` : ""}
+                  </span>
                 </span>
+                <ProfileGenotypeCell size="sm" state={p.state} isWildTypeComposite={isWildTypeCompositeProfile(p.profile_id, p.label)} />
               </div>
             ))}
           </div>
         </div>
       )}
-
-      <div className="res-insp-links">
-        <button type="button" className="link-btn" onClick={() => onInspectSample(selection.sample)}>
-          Open in Samples <ExternalLink size={10} />
-        </button>
-      </div>
     </InspectorShell>
   );
 }

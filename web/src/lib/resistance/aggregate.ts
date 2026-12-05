@@ -394,10 +394,19 @@ export type AlertAction =
   | { kind: "view-gene"; gene: string }
   | { kind: "show-discordant" }
   | { kind: "view-marker"; key: string }
-  | { kind: "widen-cohort" };
+  | { kind: "widen-cohort" }
+  | { kind: "assign-controls"; samples: string[] };
 
 export interface ResistanceAlert {
-  id: "pos-control-mismatch" | "neg-control-leak" | "k13-validated" | "k13-candidate" | "discordant" | "low-call-rate" | "empty-cohort";
+  id:
+    | "pos-control-mismatch"
+    | "neg-control-leak"
+    | "suspected-controls"
+    | "k13-validated"
+    | "k13-candidate"
+    | "discordant"
+    | "low-call-rate"
+    | "empty-cohort";
   tone: AlertTone;
   message: string;
   actionLabel: string;
@@ -410,6 +419,32 @@ export interface AlertInput {
   cohort: ReadonlySet<string>;
   controlValidations: readonly ControlValidationRow[];
   negativeLeaks: readonly NegativeControlLeak[];
+  /** Cohort samples whose names look like lab controls (`detectSuspectedControls`). */
+  suspectedControls?: readonly string[];
+}
+
+/**
+ * Lab-control-like name tokens: dilution-series / mixture controls (`DS2-DC1-10`, `DC3`), `pos`,
+ * `neg`, `ntc`, `ctrl`, `control`, `mix`, `mixture`, `dilution`, `std`. Tokens are delimited by
+ * anything that is not a letter or digit (so `_` separates too, unlike `\b`).
+ */
+const CONTROL_NAME_RE =
+  /(?:^|[^a-z0-9])(?:ds\d+-dc\d+|dc\d+|pos(?:ctrl)?|neg(?:ctrl)?|ntc|ctrl|control|mix(?:ture)?|dilution|std)(?=$|[^a-z0-9])/i;
+
+/** `true` when a sample name looks like a lab control (positive, negative, mixture or dilution). */
+export function looksLikeControlName(sample: string): boolean {
+  return CONTROL_NAME_RE.test(sample);
+}
+
+/**
+ * Clinical (`role === "sample"`) cohort samples whose names look like lab controls, in natural
+ * order. These would otherwise silently enter clinical prevalence.
+ */
+export function detectSuspectedControls(samples: readonly SampleQcRow[], cohortSamples: ReadonlySet<string>): string[] {
+  return samples
+    .filter((s) => s.role === "sample" && cohortSamples.has(s.sample) && looksLikeControlName(s.sample))
+    .map((s) => s.sample)
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -438,7 +473,10 @@ function k13Alert(
   };
 }
 
-/** Actionable alerts in severity order: QC errors, k13 findings, then QC warnings. */
+/**
+ * Actionable alerts in severity order: QC errors, suspected lab controls in the cohort, k13
+ * findings, then other QC warnings.
+ */
 export function computeAlerts(input: AlertInput): ResistanceAlert[] {
   if (input.cohort.size === 0) {
     return [
@@ -473,6 +511,18 @@ export function computeAlerts(input: AlertInput): ResistanceAlert[] {
       message: `${plural(negs.size, "negative control")} ${negs.size === 1 ? "has" : "have"} reads at ${plural(input.negativeLeaks.length, "resistance codon")} (max ${maxReads} reads).`,
       actionLabel: "View controls",
       action: { kind: "view-controls" },
+    });
+  }
+  const suspected = (input.suspectedControls ?? []).filter((s) => input.cohort.has(s));
+  if (suspected.length > 0) {
+    const shown = suspected.slice(0, 2).join(", ") + (suspected.length > 2 ? ", …" : "");
+    const n = suspected.length;
+    out.push({
+      id: "suspected-controls",
+      tone: "qc-warn",
+      message: `${plural(n, "cohort sample")} ${n === 1 ? "looks" : "look"} like ${n === 1 ? "a lab control" : "lab controls"} (${shown}) and ${n === 1 ? "is" : "are"} included in clinical prevalence.`,
+      actionLabel: "Mark as controls",
+      action: { kind: "assign-controls", samples: [...suspected] },
     });
   }
   const validated = k13Alert(input.prevalence, "who_validated", "k13-validated", "bio", "WHO-validated");
@@ -583,6 +633,8 @@ export interface ProfilePrevalence {
   possible: number;
   absent: number;
   incomplete: number;
+  /** CONFIRMED samples with ≥1 ungenotyped unit (OR rollups); in `confirmed` only under `all_resolved`. */
+  confirmedPartial: number;
   n: number;
   /** Confirmed / n. */
   lower: number | null;
@@ -594,11 +646,14 @@ export interface ProfilePrevalence {
 }
 
 /**
- * Per-profile prevalence range over the cohort for Overview drug-class cards. All CONFIRMED
- * (including partial carriers on `kind === "any"` OR rollups) and POSSIBLE samples enter `n`;
- * under `complete_only` only completely genotyped ABSENT samples enter `n`, whereas `all_resolved`
- * also counts partial ABSENT. (For strict Rust `complete_only` parity on OR rollups, see
- * `computeMultiLocusProfiles` in `haplotypes.ts`.)
+ * Per-profile prevalence range over the cohort for Overview drug-class cards, with the same
+ * denominator rules as `computeMultiLocusProfiles` and Rust `compute_haplotype_prevalence`:
+ *
+ * - AND profiles: `n` = complete CONFIRMED + POSSIBLE + complete ABSENT, plus partial ABSENT under
+ *   `all_resolved`.
+ * - OR rollups (`kind === "any"`): `n` = complete CONFIRMED + complete ABSENT, plus partial
+ *   CONFIRMED under `all_resolved`. Under `complete_only` a partial CONFIRMED carrier enters neither
+ *   `confirmed` nor `n` (nor `carriers`); it is counted in `confirmedPartial`.
  */
 export function computeProfilePrevalence(
   profiles: readonly SampleProfileCall[],
@@ -619,6 +674,7 @@ export function computeProfilePrevalence(
         possible: 0,
         absent: 0,
         incomplete: 0,
+        confirmedPartial: 0,
         n: 0,
         lower: null,
         upper: null,
@@ -628,17 +684,20 @@ export function computeProfilePrevalence(
       };
       byId.set(p.profile_id, row);
     }
+    const isAny = p.kind === "any";
     if (p.state === "CONFIRMED") {
-      row.confirmed++;
-      row.n++;
-      row.carriers.push(p.sample);
+      if (p.is_complete || (isAny && denominator === "all_resolved")) {
+        row.confirmed++;
+        row.n++;
+        row.carriers.push(p.sample);
+      } else row.confirmedPartial++;
     } else if (p.state === "POSSIBLE") {
       row.possible++;
-      row.n++;
+      if (!isAny) row.n++;
       row.carriers.push(p.sample);
     } else if (p.state === "ABSENT") {
       row.absent++;
-      if (p.is_complete || denominator === "all_resolved") row.n++;
+      if (p.is_complete || (!isAny && denominator === "all_resolved")) row.n++;
     } else row.incomplete++;
   }
   const out = [...byId.values()];
@@ -843,7 +902,16 @@ export function buildDrugClassCards(
 export type PrevalenceTableItem =
   | { type: "gene"; gene: string; drugGroup: string; codons: number }
   | { type: "allele"; row: AllelePrevalence }
-  | { type: "wt-summary"; gene: string; codons: number; n: number; markerKeys: string[] };
+  | {
+      type: "wt-summary";
+      gene: string;
+      codons: number;
+      /** Largest genotyped count across the collapsed codons (= `maxGenotyped`). */
+      n: number;
+      minGenotyped: number;
+      maxGenotyped: number;
+      markerKeys: string[];
+    };
 
 export interface PrevalenceTableOptions {
   gene: string;
@@ -853,12 +921,29 @@ export interface PrevalenceTableOptions {
 }
 
 function rowHaystack(r: AllelePrevalence): string {
-  const parts = [r.gene, String(r.aaPosition), `${r.gene}${r.aaPosition}`, `${r.aaPosition}${r.allele}`, alleleLabel(r), prevalenceRowLabel(r)];
+  const parts = [
+    r.gene,
+    String(r.aaPosition),
+    `${r.gene}${r.aaPosition}`,
+    `${r.gene}:${r.aaPosition}`,
+    `${r.gene}:${r.aaPosition}:${r.allele}`,
+    `${r.aaPosition}${r.allele}`,
+    alleleLabel(r),
+    prevalenceRowLabel(r),
+    r.drugGroup,
+    DRUG_GROUP_LABELS[r.drugGroup] ?? "",
+  ];
+  if (r.tier) parts.push(r.tier, r.tier.replace(/_/g, " "));
   if (r.alleleRole !== "sensitive") parts.push(...r.carriers);
   return parts.join(" ").toLowerCase();
 }
 
-function matchesQuery(r: AllelePrevalence, tokens: string[]): boolean {
+/** Lower-cased search tokens; `crt:76` stays one token (matched against `gene:pos`). */
+export function prevalenceQueryTokens(query: string): string[] {
+  return query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function matchesQuery(r: AllelePrevalence, tokens: readonly string[]): boolean {
   if (tokens.length === 0) return true;
   const hay = rowHaystack(r);
   return tokens.every((t) => hay.includes(t));
@@ -867,10 +952,13 @@ function matchesQuery(r: AllelePrevalence, tokens: string[]): boolean {
 /**
  * Rows grouped by gene (input order, i.e. `comparePrevalenceRows`). At polymorphic codons the
  * uncurated sensitive allele is hidden (its count is the WT column) and, unless `expandWt`,
- * zero-carrier alleles too. All-WT codons collapse into one summary row per gene unless `expandWt`.
+ * zero-carrier alleles too. All-WT codons collapse into one summary row per gene unless `expandWt`
+ * or a search is active: a search never hides a matching codon in a summary row. At an all-WT codon
+ * the search shows the allele rows it names (`C580Y`), or one row for the codon when it matches
+ * every allele there (`k13`, `crt:76`).
  */
 export function buildPrevalenceTable(rows: readonly AllelePrevalence[], opts: PrevalenceTableOptions): PrevalenceTableItem[] {
-  const tokens = opts.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = prevalenceQueryTokens(opts.query);
   const geneFilter = opts.gene === "all" ? null : opts.gene.toLowerCase();
 
   // gene -> markerKey -> rows (insertion order preserved)
@@ -903,18 +991,25 @@ export function buildPrevalenceTable(rows: readonly AllelePrevalence[], opts: Pr
           );
       const matched = shown.filter((r) => matchesQuery(r, tokens));
       if (matched.length === 0) continue;
-      if (allWt && !opts.expandWt) collapsed.push(matched[0]!);
-      else visible.push(...matched);
+      if (allWt && !opts.expandWt) {
+        if (tokens.length === 0) collapsed.push(matched[0]!);
+        else if (matched.length < shown.length) visible.push(...matched);
+        else visible.push(matched.find((r) => r.alleleRole === "sensitive") ?? matched[0]!);
+      } else visible.push(...matched);
     }
     if (visible.length === 0 && collapsed.length === 0) continue;
     out.push({ type: "gene", gene, drugGroup: g.drugGroup, codons: g.markers.size });
     for (const r of visible) out.push({ type: "allele", row: r });
     if (collapsed.length > 0) {
+      const counts = collapsed.map((r) => r.nGenotyped);
+      const maxGenotyped = Math.max(...counts);
       out.push({
         type: "wt-summary",
         gene,
         codons: collapsed.length,
-        n: Math.max(...collapsed.map((r) => r.nGenotyped)),
+        n: maxGenotyped,
+        minGenotyped: Math.min(...counts),
+        maxGenotyped,
         markerKeys: collapsed.map((r) => r.markerKey),
       });
     }

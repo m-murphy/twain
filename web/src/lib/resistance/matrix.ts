@@ -2,7 +2,7 @@
  * Pure Sample × Marker matrix view-model (`rv=matrix`) plus the cross-tab seams built on it:
  * the SampleInspector resistance card summary and the LocusInspector target → codon index.
  */
-import { getControlStrain, getMarkerMeta, RESISTANCE_CATALOG } from "../../panels/resistanceCatalog";
+import { getAllelesForMarker, getControlStrain, getMarkerMeta, RESISTANCE_CATALOG } from "../../panels/resistanceCatalog";
 import type { ControlValidationRow, ResistanceCall, SampleProfileCall } from "../resistanceBundle";
 import type { SampleMeta, SampleQcRow } from "../../types";
 import { stratumValue } from "../sampleAttributes";
@@ -96,14 +96,25 @@ export function buildMatrixColumns(opts: MatrixColumnOptions): { columns: Matrix
     );
   }
 
+  const columns = [...markerCols, ...profileCols];
+  return { columns, groups: groupMatrixColumns(columns) };
+}
+
+/** Header groups for ordered columns: one per contiguous gene run, then `Composite`. */
+export function groupMatrixColumns(columns: readonly MatrixColumn[]): MatrixColumnGroup[] {
   const groups: MatrixColumnGroup[] = [];
-  for (const m of markerCols) {
+  let composites = 0;
+  for (const c of columns) {
+    if (c.kind === "profile") {
+      composites++;
+      continue;
+    }
     const last = groups.at(-1);
-    if (last && last.label === m.gene) last.span++;
-    else groups.push({ kind: "gene", label: m.gene, span: 1 });
+    if (last && last.label === c.gene) last.span++;
+    else groups.push({ kind: "gene", label: c.gene, span: 1 });
   }
-  if (profileCols.length > 0) groups.push({ kind: "composite", label: "Composite", span: profileCols.length });
-  return { columns: [...markerCols, ...profileCols], groups };
+  if (composites > 0) groups.push({ kind: "composite", label: "Composite", span: composites });
+  return groups;
 }
 
 export interface MatrixCell {
@@ -117,6 +128,8 @@ export interface MatrixCell {
   mismatch: boolean;
   /** Negative controls: no genotyped reads here, render an empty slot. */
   blank: boolean;
+  /** Overlapping amplicons disagree on this call (`concordance === "discordant"`). */
+  discordant?: boolean;
 }
 
 export interface MatrixRow {
@@ -159,10 +172,26 @@ export interface MatrixModelInput {
   controlValidations: readonly ControlValidationRow[];
   query: string;
   labelOf?: (sample: string) => string;
+  /**
+   * `"samples"` (default): the query filters rows by sample name / display label only.
+   * `"auto"`: a query that names no sample but names markers (`C469Y`, `k13`, `76`, `crt:76`,
+   * `CVIET`, a composite) filters columns instead; read `model.columns` / `model.groups`.
+   */
+  queryMode?: "samples" | "auto";
+  /** Keep only marker columns with ≥1 discordant call among the visible rows. */
+  discordantOnly?: boolean;
 }
+
+/** What a non-empty query matched (`buildMatrixModel`, `queryMode: "auto"`). */
+export type MatrixQueryMatch = "samples" | "markers" | "both" | "none";
 
 export interface MatrixModel {
   sections: MatrixSection[];
+  /** Columns after query / `discordantOnly` filtering (equal to the input columns otherwise). */
+  columns: MatrixColumn[];
+  groups: MatrixColumnGroup[];
+  /** Set for a non-empty query: `"both"` filters rows to the matched samples and keeps all columns. */
+  queryMatched?: MatrixQueryMatch;
 }
 
 const NON_WT: ReadonlySet<GenotypeState> = new Set<GenotypeState>(["mut", "mixed", "poly", "other"]);
@@ -216,7 +245,7 @@ function buildRow(
       const call = calls?.get(column.key);
       const glyph = genotypeOfCall(call);
       if (NON_WT.has(glyph.state)) nonWt++;
-      return { column, glyph, call, mismatch: false, blank: false };
+      return { column, glyph, call, mismatch: false, blank: false, discordant: call?.concordance === "discordant" };
     }
     const profile = profiles?.get(column.profileId);
     return { column, glyph: genotypeOfProfileState(profile?.state ?? "INCOMPLETE"), profile, mismatch: false, blank: false };
@@ -265,26 +294,113 @@ function decorateNegative(row: MatrixRow): MatrixRow {
   return { ...row, cells };
 }
 
+const WINDOWS = RESISTANCE_CATALOG.windows;
+
+function pushAlleleTokens(out: string[], gene: string, pos: number, sens: string | undefined, aa: string): void {
+  out.push(`${gene}:${pos}:${aa}`, `${pos}${aa}`);
+  if (sens) out.push(`${sens}${pos}${aa}`);
+}
+
+/** Whole search words (lower-case) and codon positions for one matrix column. */
+function columnSearchIndex(column: MatrixColumn, observed: ReadonlyMap<string, ReadonlySet<string>>): { words: Set<string>; positions: Set<number> } {
+  const parts: string[] = [];
+  const positions = new Set<number>();
+  if (column.kind === "marker") {
+    const { gene, aaPosition: pos, sensitiveAa: sens } = column;
+    positions.add(pos);
+    parts.push(gene, `${gene}:${pos}`, `${gene}${pos}`, `${sens}${pos}`, column.drugGroup);
+    const alleles = new Set<string>(getAllelesForMarker(gene, pos).map((a) => a.aa));
+    for (const aa of observed.get(column.key) ?? []) alleles.add(aa);
+    for (const aa of alleles) pushAlleleTokens(parts, gene, pos, sens, aa);
+    for (const w of WINDOWS) {
+      if (w.gene !== gene || !w.positions.includes(pos)) continue;
+      parts.push(w.window_id, w.label, w.sensitive_haplotype, ...Object.keys(w.named_haplotypes), ...Object.values(w.named_haplotypes));
+    }
+  } else {
+    parts.push(column.profileId, column.label, column.drugGroup);
+    const def = RESISTANCE_CATALOG.profiles.find((d) => d.profile_id === column.profileId);
+    for (const c of def?.components ?? []) {
+      positions.add(c.aa_position);
+      parts.push(c.gene, `${c.gene}:${c.aa_position}`, `${c.gene}${c.aa_position}`);
+      pushAlleleTokens(parts, c.gene, c.aa_position, getMarkerMeta(c.gene, c.aa_position)?.sensitive_aa, c.aa);
+    }
+  }
+  const words = new Set<string>();
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    words.add(lower);
+    for (const w of lower.split(/[\s()+/,]+/)) if (w) words.add(w);
+  }
+  return { words, positions };
+}
+
+/**
+ * Every token must name the column as a whole word (`k13`, `crt:76`, `K76T`, `CVIET`), so a sample
+ * fragment like `s1` never hits `S108N`; a bare number names a codon exactly (`76` ≠ `276`).
+ */
+function columnMatchesTokens(idx: { words: ReadonlySet<string>; positions: ReadonlySet<number> }, tokens: readonly string[]): boolean {
+  return tokens.every((t) => (/^\d+$/.test(t) ? idx.positions.has(Number(t)) : idx.words.has(t)));
+}
+
 /** Matrix rows in sections: pinned controls, then the cohort (or one section per `Group by` value). */
 export function buildMatrixModel(input: MatrixModelInput): MatrixModel {
   const labelOf = input.labelOf ?? ((s: string) => s);
   const callIdx = indexBySample(input.calls, (c) => markerKeyOf(c.gene, c.aa_position));
   const profileIdx = indexBySample(input.profiles, (p) => p.profile_id);
-  const row = (q: MatrixQcInput) => buildRow(q, input.columns, callIdx.get(q.sample), profileIdx.get(q.sample));
-  const cmp = rowComparator(input.sort, input.columns, labelOf);
-
-  const query = input.query.trim().toLowerCase();
-  const matches = (sample: string) => !query || sample.toLowerCase().includes(query) || labelOf(sample).toLowerCase().includes(query);
   const { cohort } = input;
 
-  const cohortRows: MatrixRow[] = [];
+  const query = input.query.trim().toLowerCase();
+  const nameMatches = (sample: string) => sample.toLowerCase().includes(query) || labelOf(sample).toLowerCase().includes(query);
+
+  // Resolve what the query names: samples (rows), markers (columns), both or neither.
+  let filterRows = query.length > 0;
+  let columns: MatrixColumn[] = [...input.columns];
+  let queryMatched: MatrixQueryMatch | undefined;
+  if (query && input.queryMode === "auto") {
+    const sampleHit = input.qcSamples.some((q) => (q.role === "sample" || q.role === "pos" || q.role === "neg") && nameMatches(q.sample));
+    const observed = new Map<string, Set<string>>();
+    for (const c of input.calls) {
+      if (!isGenotyped(c.status)) continue;
+      const key = markerKeyOf(c.gene, c.aa_position);
+      let set = observed.get(key);
+      if (!set) observed.set(key, (set = new Set()));
+      for (const aa of Object.keys(c.allele_freqs)) set.add(aa);
+    }
+    const tokens = query.split(/\s+/).filter(Boolean);
+    const markerCols = input.columns.filter((col) => columnMatchesTokens(columnSearchIndex(col, observed), tokens));
+    queryMatched = sampleHit ? (markerCols.length > 0 ? "both" : "samples") : markerCols.length > 0 ? "markers" : "none";
+    if (queryMatched === "markers") {
+      filterRows = false;
+      columns = markerCols;
+    }
+  } else if (query) {
+    queryMatched = input.qcSamples.some((q) => nameMatches(q.sample)) ? "samples" : "none";
+  }
+  const matches = (sample: string) => !filterRows || nameMatches(sample);
+
+  // Rows shown (before building cells), so `discordantOnly` sees only visible samples.
+  const cohortQc: Array<{ q: MatrixQcInput; excluded: boolean }> = [];
   for (const q of input.qcSamples) {
     if (q.role !== "sample" || !matches(q.sample)) continue;
-    if (cohort.samples.has(q.sample)) cohortRows.push(row(q));
+    if (cohort.samples.has(q.sample)) cohortQc.push({ q, excluded: false });
     else if (input.showExcluded && !cohort.scoped.has(q.sample) && (cohort.brushSize === 0 || input.brushed?.has(q.sample))) {
-      cohortRows.push({ ...row(q), excluded: true });
+      cohortQc.push({ q, excluded: true });
     }
   }
+  const controlQc = input.qcSamples.filter((q) => (q.role === "pos" || q.role === "neg") && matches(q.sample));
+
+  if (input.discordantOnly) {
+    const discordantKeys = new Set<string>();
+    for (const q of [...cohortQc.map((x) => x.q), ...controlQc]) {
+      for (const [key, c] of callIdx.get(q.sample) ?? []) if (c.concordance === "discordant") discordantKeys.add(key);
+    }
+    columns = columns.filter((c) => c.kind === "marker" && discordantKeys.has(c.key));
+  }
+
+  const row = (q: MatrixQcInput) => buildRow(q, columns, callIdx.get(q.sample), profileIdx.get(q.sample));
+  const cmp = rowComparator(input.sort, columns, labelOf);
+
+  const cohortRows: MatrixRow[] = cohortQc.map(({ q, excluded }) => (excluded ? { ...row(q), excluded: true } : row(q)));
   cohortRows.sort(cmp);
 
   const validationIdx = indexBySample(
@@ -293,8 +409,8 @@ export function buildMatrixModel(input: MatrixModelInput): MatrixModel {
   );
   const controlRows: MatrixRow[] = [];
   for (const role of ["pos", "neg"] as const) {
-    const rows = input.qcSamples
-      .filter((q) => q.role === role && matches(q.sample))
+    const rows = controlQc
+      .filter((q) => q.role === role)
       .map((q) => (role === "pos" ? decoratePositive(row(q), q.strain, validationIdx.get(q.sample)) : decorateNegative(row(q))));
     controlRows.push(...rows.sort((a, b) => natural(labelOf(a.sample), labelOf(b.sample))));
   }
@@ -315,7 +431,7 @@ export function buildMatrixModel(input: MatrixModelInput): MatrixModel {
     );
     for (const v of values) sections.push({ id: `group:${v}`, kind: "group", label: v, rows: groups.get(v)! });
   }
-  return { sections };
+  return { sections, columns, groups: groupMatrixColumns(columns), ...(queryMatched ? { queryMatched } : {}) };
 }
 
 export interface SampleResistanceCell {

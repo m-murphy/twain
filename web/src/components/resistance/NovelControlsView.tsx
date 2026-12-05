@@ -1,5 +1,5 @@
 /**
- * Novel & Controls (`rv=novel`), switched by the inner `.seg.sm` (`rn=novel|controls`).
+ * Novel (`rv=novel`) and Controls (`rv=controls`) sub-views, chosen by `novelMode`.
  *
  * - Novel variants: `bundle.novel_variants` (already filtered by the calling profile in Rust),
  *   scoped to the active categories and cohort by `buildNovelVariantRows`. Rows select `novel:`.
@@ -51,7 +51,8 @@ export function ControlCheckCell({ check }: { check: ControlCheck | undefined })
 }
 
 function NovelTable(props: ResistanceViewProps) {
-  const { bundle, cohort, settings, gene, query, qcSamples, displayMap, selection, onSelect, onVisibleSelectionsChange, novelMode } = props;
+  const { bundle, cohort, settings, gene, query, qcSamples, displayMap, selection, onSelect, onVisibleSelectionsChange, onPatchView, onClearFilters, hasControlsDefined } =
+    props;
   const [showLowSupport, setShowLowSupport] = useState(false);
   const positiveControls = useMemo(() => new Set(qcSamples.filter((s) => s.role === "pos").map((s) => s.sample)), [qcSamples]);
   const rows = useMemo(
@@ -73,8 +74,10 @@ function NovelTable(props: ResistanceViewProps) {
     [rows]
   );
   useEffect(() => {
-    if (novelMode === "novel") onVisibleSelectionsChange?.(visible);
-  }, [visible, novelMode, onVisibleSelectionsChange]);
+    onVisibleSelectionsChange?.(visible);
+  }, [visible, onVisibleSelectionsChange]);
+  const filtered = gene !== "all" || query.trim().length > 0;
+  const clearFilters = () => (onClearFilters ? onClearFilters() : onPatchView({ resGene: "all", resQuery: "" }, "push"));
   const csp = !settings.categories.includes("vaccine_antigen");
 
   return (
@@ -108,7 +111,16 @@ function NovelTable(props: ResistanceViewProps) {
             {rows.length === 0 ? (
               <tr className="res-inline-empty">
                 <td colSpan={8}>
-                  No novel coding variants pass the calling profile in this scope.
+                  {filtered ? (
+                    <>
+                      No novel variants match the active filter.{" "}
+                      <button type="button" className="link-btn" onClick={clearFilters}>
+                        Clear filters
+                      </button>
+                    </>
+                  ) : (
+                    "No novel coding variants pass the calling profile in this scope."
+                  )}
                   {!showLowSupport && (
                     <>
                       {" "}
@@ -141,7 +153,18 @@ function NovelTable(props: ResistanceViewProps) {
                         </span>
                       )}
                     </td>
-                    <td className="mono">{r.change}</td>
+                    <td className="mono">
+                      {r.change}
+                      {r.endPosition !== undefined && (
+                        <span
+                          className="pill"
+                          style={{ marginLeft: 6, fontFamily: "var(--f-sans)" }}
+                          title={`In-frame deletion of codons ${r.aaPosition}–${r.endPosition} (${r.endPosition - r.aaPosition + 1} codons)`}
+                        >
+                          {r.endPosition - r.aaPosition + 1} codons
+                        </span>
+                      )}
+                    </td>
                     <td>
                       <span className="res-effect" data-effect={r.effect}>
                         {r.effect.replace("_", " ")}
@@ -150,7 +173,15 @@ function NovelTable(props: ResistanceViewProps) {
                     <td className="num">{r.samples}</td>
                     <td className="num">{fmtPct(r.maxShare)}</td>
                     <td className="num">{r.totalReads.toLocaleString()}</td>
-                    <td>{r.inControls ? <span title="Also seen in a positive control">✓</span> : ""}</td>
+                    <td>
+                      {r.inControls ? (
+                        <span title="Also seen in a positive control">✓</span>
+                      ) : hasControlsDefined === false ? (
+                        <span style={{ color: "var(--fg-3)", fontSize: 11 }} title="No controls defined in this run">
+                          No controls
+                        </span>
+                      ) : null}
+                    </td>
                     <td className="mono" style={{ fontSize: 11, color: "var(--fg-2)" }}>
                       {r.flags.join(", ")}
                       {r.lowSupport && <span className="pill" style={{ marginLeft: r.flags.length ? 6 : 0 }}>low support</span>}
@@ -167,7 +198,7 @@ function NovelTable(props: ResistanceViewProps) {
 }
 
 function ControlsTable(props: ResistanceViewProps) {
-  const { bundle, qcSamples, sampleMeta, displayMap, selection, onSelect, onVisibleSelectionsChange, novelMode } = props;
+  const { bundle, qcSamples, sampleMeta, displayMap, selection, onSelect, onVisibleSelectionsChange, onAssignControls } = props;
   const view = useMemo(
     () =>
       buildControlsView({
@@ -184,8 +215,8 @@ function ControlsTable(props: ResistanceViewProps) {
     [view]
   );
   useEffect(() => {
-    if (novelMode === "controls") onVisibleSelectionsChange?.(visible);
-  }, [visible, novelMode, onVisibleSelectionsChange]);
+    onVisibleSelectionsChange?.(visible);
+  }, [visible, onVisibleSelectionsChange]);
 
   const colCount = 4 + CONTROL_KEY_COLUMNS.length;
   const rowProps = (sample: string) => {
@@ -209,10 +240,23 @@ function ControlsTable(props: ResistanceViewProps) {
       <tr key={`p:${p.sample}`} {...rowProps(p.sample)}>
         {sampleCell(p.sample)}
         <td>Positive</td>
-        <td>{p.strain ?? <span style={{ color: "var(--fg-3)" }}>—</span>}</td>
         <td>
-          <span className={`pill ${VERDICT_PILL[p.verdict]}`} title={p.verdictText}>
-            {p.verdictText}
+          {p.isMixture ? (
+            <span title={p.strainNote}>
+              <span className="pill brand">Mixture</span>
+              {p.strain && (
+                <span className="mono" style={{ marginLeft: 6 }}>
+                  {p.strain}
+                </span>
+              )}
+            </span>
+          ) : (
+            p.strain ?? <span style={{ color: "var(--fg-3)" }}>—</span>
+          )}
+        </td>
+        <td>
+          <span className={`pill ${p.isMixture && p.verdict === "unknown_strain" ? "" : VERDICT_PILL[p.verdict]}`} title={p.isMixture ? p.strainNote : p.verdictText}>
+            {p.isMixture && p.verdict === "unknown_strain" ? "Mixture — observed only" : p.verdictText}
           </span>
         </td>
         {CONTROL_KEY_COLUMNS.map((k) => (
@@ -245,12 +289,30 @@ function ControlsTable(props: ResistanceViewProps) {
     );
   };
 
+  if (view.summary.posTotal === 0 && view.summary.negTotal === 0) {
+    return (
+      <div className="res-empty-card">
+        <strong>No controls in this run</strong>
+        <span>Assign positive controls (with a strain) and negative controls to validate calls against expected genotypes and check for contamination.</span>
+        {onAssignControls && (
+          <button type="button" className="btn sm primary" onClick={() => onAssignControls()}>
+            Assign controls…
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <>
       <div className="res-subbar">
         <span style={{ color: "var(--fg-2)" }}>
-          {view.summary.posOk}/{view.summary.posTotal} positive controls match · {view.summary.negOk}/{view.summary.negTotal} negative controls clean ·
-          Controls never enter prevalence denominators.
+          {view.summary.posChecked > 0
+            ? `${view.summary.posOk}/${view.summary.posChecked} positive controls match${view.summary.posObserved > 0 ? ` (+${view.summary.posObserved} observed only)` : ""}`
+            : view.summary.posObserved > 0
+              ? `${view.summary.posObserved} positive control${view.summary.posObserved === 1 ? "" : "s"} (observed only — mixture)`
+              : "0 positive controls"}{" "}
+          · {view.summary.negOk}/{view.summary.negTotal} negative controls clean · Controls never enter prevalence denominators.
         </span>
       </div>
       <div className="table-wrap fill">
@@ -269,12 +331,7 @@ function ControlsTable(props: ResistanceViewProps) {
             </tr>
           </thead>
           <tbody>
-            {view.positives.length + view.negatives.length === 0 ? (
-              <tr className="res-inline-empty">
-                <td colSpan={colCount}>No positive or negative controls in this run. Mark them with a role or strain column in the sample sheet.</td>
-              </tr>
-            ) : (
-              [
+            {[
                 ["Positive controls", view.positives.map(posRow)] as const,
                 ["Negative controls", view.negatives.map(negRow)] as const,
               ].map(([label, rows]) =>
@@ -288,8 +345,7 @@ function ControlsTable(props: ResistanceViewProps) {
                     {rows}
                   </Fragment>
                 )
-              )
-            )}
+              )}
           </tbody>
         </table>
       </div>
@@ -297,24 +353,25 @@ function ControlsTable(props: ResistanceViewProps) {
   );
 }
 
-export function NovelControlsView(props: ResistanceViewProps) {
-  const { novelMode, onPatchView } = props;
+/** Novel coding variants (`rv=novel`). */
+export function NovelView(props: ResistanceViewProps) {
   return (
     <div className="res-overview">
-      <div className="seg sm" role="group" aria-label="Novel or controls" style={{ alignSelf: "flex-start" }}>
-        <button type="button" className={novelMode === "novel" ? "active" : ""} aria-pressed={novelMode === "novel"} onClick={() => onPatchView({ resNovelMode: "novel" }, "push")}>
-          Novel variants
-        </button>
-        <button
-          type="button"
-          className={novelMode === "controls" ? "active" : ""}
-          aria-pressed={novelMode === "controls"}
-          onClick={() => onPatchView({ resNovelMode: "controls" }, "push")}
-        >
-          Controls
-        </button>
-      </div>
-      {novelMode === "controls" ? <ControlsTable {...props} /> : <NovelTable {...props} />}
+      <NovelTable {...props} />
     </div>
   );
+}
+
+/** Positive / negative control validation (`rv=controls`). */
+export function ControlsView(props: ResistanceViewProps) {
+  return (
+    <div className="res-overview">
+      <ControlsTable {...props} />
+    </div>
+  );
+}
+
+/** Renders the Novel or Controls view for `props.novelMode`. */
+export function NovelControlsView(props: ResistanceViewProps) {
+  return props.novelMode === "controls" ? <ControlsView {...props} /> : <NovelView {...props} />;
 }

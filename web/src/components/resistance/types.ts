@@ -38,6 +38,12 @@ export interface ResistanceViewProps {
   onSwitchView: (view: ResistanceView) => void;
   /** Visible row selections in display order (for inspector prev/next). */
   onVisibleSelectionsChange?: (selections: readonly string[]) => void;
+  /** Clears gene / search / discordant filters (empty-state and "no matches" actions). */
+  onClearFilters?: () => void;
+  /** Opens the control-assignment flow, preselecting `samples` (e.g. suspected lab controls). */
+  onAssignControls?: (samples?: readonly string[]) => void;
+  /** `true` when the run has any positive or negative control assigned. */
+  hasControlsDefined?: boolean;
 }
 
 export interface ResistanceInspectorProps {
@@ -59,4 +65,12 @@ export interface ResistanceInspectorProps {
   onBrushSamples: (samples: readonly string[], mode?: "push" | "none") => void;
   onInspectSample: (sample: string) => void;
   onJumpToLocus: (target: string) => void;
+  /** Returns to the previous inspector selection (breadcrumb). */
+  onBack?: () => void;
+  /** Label for the back affordance, e.g. `crt CVIET`. */
+  backLabel?: string;
+  /** Switches to the Matrix view, optionally filtered to `gene`. */
+  onViewInMatrix?: (gene?: string) => void;
+  /** Opens the within-amplicon window inspector (`hap:<windowId>`). */
+  onOpenWindow?: (windowId: string) => void;
 }

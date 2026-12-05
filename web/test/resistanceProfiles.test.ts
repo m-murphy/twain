@@ -26,6 +26,7 @@ import {
   resetResistanceProfile,
   resistanceCallingEqual,
   resistanceSettingsEqual,
+  resistanceSettingsToBundlePolicyJson,
   resistanceSettingsToExportSettings,
   resistanceSettingsToFilterPolicyJson,
   resolveRunResistance,
@@ -436,5 +437,24 @@ describe("Export Studio conversion", () => {
       categories: ["drug_resistance"],
     });
     expect(resistanceSettingsToExportSettings(STRICT.settings, DEFAULT_EXPORT_SETTINGS).columns).toEqual(RES_BASE.columns);
+  });
+});
+
+describe("resistanceSettingsToBundlePolicyJson (interactive warm bundle)", () => {
+  it("ignores profileDenominator and categories so those toggles never re-project", () => {
+    const base = resistanceSettingsToBundlePolicyJson(DEFAULT_RESISTANCE_SETTINGS);
+    expect(resistanceSettingsToBundlePolicyJson({ ...DEFAULT_RESISTANCE_SETTINGS, profileDenominator: "all_resolved" })).toBe(base);
+    expect(resistanceSettingsToBundlePolicyJson({ ...DEFAULT_RESISTANCE_SETTINGS, categories: ["background"] })).toBe(base);
+    expect(resistanceSettingsToBundlePolicyJson({ ...DEFAULT_RESISTANCE_SETTINGS, cohortScope: "all_clinical", mixedConvention: "pure_only" })).toBe(base);
+    expect(resistanceSettingsToBundlePolicyJson({ ...DEFAULT_RESISTANCE_SETTINGS, minReads: 9 })).not.toBe(base);
+  });
+
+  it("stays a complete Rust FilterPolicy payload (default denominator, every category)", () => {
+    const p = JSON.parse(resistanceSettingsToBundlePolicyJson({ ...DEFAULT_RESISTANCE_SETTINGS, profileDenominator: "all_resolved" }));
+    expect(p.profile_denominator).toBe("complete_only");
+    expect(p.categories).toEqual([...MARKER_CATEGORIES]);
+    expect(Object.keys(p)).toEqual(Object.keys(JSON.parse(resistanceSettingsToFilterPolicyJson(DEFAULT_RESISTANCE_SETTINGS))));
+    // Exports keep the real denominator.
+    expect(JSON.parse(resistanceSettingsToFilterPolicyJson({ ...DEFAULT_RESISTANCE_SETTINGS, profileDenominator: "all_resolved" })).profile_denominator).toBe("all_resolved");
   });
 });

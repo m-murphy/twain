@@ -351,6 +351,21 @@ export function resistanceSettingsToFilterPolicyJson(settings: ResistanceFilterS
   return JSON.stringify(payload);
 }
 
+/**
+ * Policy JSON for the interactive Resistance tab's warm bundle. Every marker category is kept (the
+ * tab filters categories in memory) and `profile_denominator` is pinned to the default: in Rust it
+ * only shapes `haplotype_prevalence`, which the tab recomputes in TS (`computeMultiLocusProfiles`,
+ * `computeProfilePrevalence`), so switching the denominator never re-projects in the worker.
+ * Exports still serialize the real denominator via `resistanceSettingsToFilterPolicyJson`.
+ */
+export function resistanceSettingsToBundlePolicyJson(settings: ResistanceFilterSettings): string {
+  return resistanceSettingsToFilterPolicyJson({
+    ...settings,
+    categories: [...MARKER_CATEGORIES],
+    profileDenominator: DEFAULT_RESISTANCE_SETTINGS.profileDenominator,
+  });
+}
+
 /** Removes float noise from percent → fraction conversion (`0.5 / 100` stays `0.005`). */
 function roundShare(x: number): number {
   return Math.round(x * 1e12) / 1e12;

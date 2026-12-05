@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { UNASSIGNED_STRATUM, summarizeMarkerTargets, buildPrevalenceTable, buildDrugClassCards, computeProfilePrevalence, classifyEmptyState, needsMarkerRefresh, panelHasResistanceMarkers, computeAlerts, computeAllelePrevalence, computeGroupedPrevalence, resolveCohort, stratifyCohort, wilsonCi95 } from "../src/lib/resistance/aggregate";
+import { UNASSIGNED_STRATUM, summarizeMarkerTargets, buildPrevalenceTable, buildDrugClassCards, computeProfilePrevalence, classifyEmptyState, detectSuspectedControls, looksLikeControlName, needsMarkerRefresh, panelHasResistanceMarkers, computeAlerts, computeAllelePrevalence, computeGroupedPrevalence, resolveCohort, stratifyCohort, wilsonCi95 } from "../src/lib/resistance/aggregate";
+import { computeMultiLocusProfiles } from "../src/lib/resistance/haplotypes";
+import type { SampleQcRow } from "../src/types";
 import type { CallStatus, PhasedWindowCall, ResistanceCall } from "../src/lib/resistanceBundle";
 import { call, profCall } from "./resistanceFixtures";
 
@@ -282,6 +284,76 @@ describe("computeProfilePrevalence", () => {
     const [p] = computeProfilePrevalence(profiles, cohort, "all_resolved");
     expect(p).toMatchObject({ n: 4, lower: 0.25, upper: 0.5 });
   });
+  describe("OR rollups match computeMultiLocusProfiles and Rust compute_haplotype_prevalence", () => {
+    const any = { kind: "any" as const, drug_group: "artemisinin" };
+    const orCalls = [
+      profCall("A1", "k13_who_validated_any", "CONFIRMED", { ...any, is_complete: true, phasing_basis: "or_carrier" }),
+      profCall("A2", "k13_who_validated_any", "CONFIRMED", { ...any, is_complete: false, phasing_basis: "or_carrier", missing_units: ["k13:675"] }),
+      profCall("A3", "k13_who_validated_any", "ABSENT", { ...any, is_complete: true, phasing_basis: "or_non_carrier" }),
+      profCall("A4", "k13_who_validated_any", "ABSENT", { ...any, is_complete: false, phasing_basis: "absent", missing_units: ["k13:675"] }),
+      profCall("A5", "k13_who_validated_any", "INCOMPLETE", { ...any }),
+    ];
+    const orCohort = new Set(["A1", "A2", "A3", "A4", "A5"]);
+
+    it("excludes partial CONFIRMED carriers from confirmed, n and carriers under complete_only", () => {
+      const [p] = computeProfilePrevalence(orCalls, orCohort, "complete_only");
+      expect(p).toMatchObject({ confirmed: 1, confirmedPartial: 1, n: 2, lower: 0.5, carriers: ["A1"] });
+    });
+
+    it("counts partial CONFIRMED (not partial ABSENT) under all_resolved", () => {
+      const [p] = computeProfilePrevalence(orCalls, orCohort, "all_resolved");
+      expect(p).toMatchObject({ confirmed: 2, confirmedPartial: 0, n: 3, carriers: ["A1", "A2"] });
+    });
+
+    it("agrees with the Haplotypes view for both denominators", () => {
+      for (const d of ["complete_only", "all_resolved"] as const) {
+        const [p] = computeProfilePrevalence(orCalls, orCohort, d);
+        const row = computeMultiLocusProfiles(orCalls, { cohort: orCohort, denominator: d }).find((r) => r.profileId === "k13_who_validated_any")!;
+        expect([p!.confirmed, p!.n, p!.lower]).toEqual([row.confirmed, row.n, row.lower]);
+        const [andP] = computeProfilePrevalence(profiles, cohort, d);
+        const andRow = computeMultiLocusProfiles(profiles, { cohort, denominator: d }).find((r) => r.profileId === "sp_quintuple")!;
+        expect([andP!.confirmed, andP!.n, andP!.lower, andP!.upper]).toEqual([andRow.confirmed, andRow.n, andRow.lower, andRow.upper]);
+      }
+    });
+  });
+});
+
+describe("suspected lab controls in the clinical cohort", () => {
+  const qc = (sample: string, role: SampleQcRow["role"] = "sample") => ({ sample, role, status: "pass" }) as SampleQcRow;
+
+  it("recognizes dilution-series, mixture and control-like names", () => {
+    for (const name of ["DS2-DC1-10", "DS2-DC1-100", "DS2-DC1-1K", "DS2-DC1-10k", "DC3", "Plate1_NTC", "pos_ctrl", "S1-neg", "3D7 mixture", "Dd2-dilution-4", "STD-1"]) {
+      expect(looksLikeControlName(name), name).toBe(true);
+    }
+    for (const name of ["AG-07-016", "S10", "positive_site", "MIXEDSITE", "DCX", "DS2_1", "control1"]) {
+      expect(looksLikeControlName(name), name).toBe(false);
+    }
+  });
+
+  it("returns only cohort clinical samples, in natural order", () => {
+    const samples = [qc("DS2-DC1-100"), qc("DS2-DC1-10"), qc("S1"), qc("NTC", "neg"), qc("DS2-DC1-1K"), qc("DS2-DC1-10k"), qc("mix_out")];
+    const cohort = new Set(["DS2-DC1-100", "DS2-DC1-10", "S1", "NTC", "DS2-DC1-1K", "DS2-DC1-10k"]);
+    expect(detectSuspectedControls(samples, cohort)).toEqual(["DS2-DC1-1K", "DS2-DC1-10", "DS2-DC1-10k", "DS2-DC1-100"]);
+  });
+
+  it("raises a Mark-as-controls alert ahead of k13 findings", () => {
+    const suspected = ["DS2-DC1-10", "DS2-DC1-100", "DS2-DC1-1K", "DS2-DC1-10k"];
+    const cohort = new Set([...suspected, "S1"]);
+    const calls = [call("S1", "k13:580", "MUT", { Y: 1 }, { sensitive_aa: "C", group: "artemisinin" })];
+    const prevalence = computeAllelePrevalence(calls, { cohort, convention: "carrier", categories: ["drug_resistance"] });
+    const alerts = computeAlerts({ calls, prevalence, cohort, controlValidations: [], negativeLeaks: [], suspectedControls: suspected });
+    expect(alerts.map((a) => a.id).slice(0, 2)).toEqual(["suspected-controls", "k13-validated"]);
+    expect(alerts[0]).toEqual({
+      id: "suspected-controls",
+      tone: "qc-warn",
+      message: "4 cohort samples look like lab controls (DS2-DC1-10, DS2-DC1-100, …) and are included in clinical prevalence.",
+      actionLabel: "Mark as controls",
+      action: { kind: "assign-controls", samples: suspected },
+    });
+    expect(computeAlerts({ calls, prevalence, cohort, controlValidations: [], negativeLeaks: [], suspectedControls: [] }).map((a) => a.id)).not.toContain("suspected-controls");
+    const one = computeAlerts({ calls: [], prevalence: [], cohort, controlValidations: [], negativeLeaks: [], suspectedControls: ["DS2-DC1-10", "OUTSIDE"] });
+    expect(one[0]!.message).toBe("1 cohort sample looks like a lab control (DS2-DC1-10) and is included in clinical prevalence.");
+  });
 });
 
 describe("buildDrugClassCards", () => {
@@ -483,6 +555,33 @@ describe("buildPrevalenceTable", () => {
     // Sample search matches carriers of non-sensitive alleles.
     expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "S2", expandWt: false }))).toEqual(["# mdr1", "mdr1:86:Y"]);
     expect(buildPrevalenceTable(rows, { gene: "all", query: "zzz", expandWt: false })).toEqual([]);
+  });
+  it("supports colon codon notation, drug group and tier search", () => {
+    expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "crt:76", expandWt: false }))).toEqual(["# crt", "crt:76:T"]);
+    expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "lumefantrine", expandWt: false }))).toEqual(["# mdr1", "mdr1:86:Y", "mdr1:86:N"]);
+    expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "chloroquine K76T", expandWt: false }))).toEqual(["# crt", "crt:76:T"]);
+  });
+
+  it("never hides a searched all-WT codon in a summary row", () => {
+    // An allele named at an all-WT codon shows that allele's own row.
+    expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "H97Y", expandWt: false }))).toEqual(["# crt", "crt:97:Y"]);
+    expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "crt 220", expandWt: false }))).toEqual(["# crt", "crt:220:A"]);
+    // A codon-level match shows one row per all-WT codon rather than every catalog allele.
+    expect(shape(buildPrevalenceTable(rows, { gene: "all", query: "crt:97", expandWt: false }))).toEqual(["# crt", "crt:97:H"]);
+    const items = buildPrevalenceTable(rows, { gene: "all", query: "crt", expandWt: false });
+    expect(items.some((i) => i.type === "wt-summary")).toBe(false);
+    // Input (`comparePrevalenceRows`) order: crt 97 ranks under piperaquine, after cq_aq crt 220.
+    expect(shape(items)).toEqual(["# crt", "crt:76:T", "crt:220:A", "crt:97:H"]);
+  });
+
+  it("reports the genotyped range on collapsed wild-type summaries", () => {
+    const uneven = computeAllelePrevalence([...calls, dr("S3", "crt:97", "WT", { H: 1 }, "H", "cq_aq")], {
+      cohort: new Set(["S1", "S2", "S3"]),
+      convention: "carrier",
+      categories: ["drug_resistance"],
+    });
+    const summary = buildPrevalenceTable(uneven, { gene: "crt", query: "", expandWt: false }).find((i) => i.type === "wt-summary");
+    expect(summary).toMatchObject({ codons: 2, n: 3, minGenotyped: 2, maxGenotyped: 3 });
   });
 });
 

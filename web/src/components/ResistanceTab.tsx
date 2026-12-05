@@ -1,16 +1,18 @@
 /**
- * Resistance workspace shell: Trust & Calling bar, Actionable Alerts strip, toolbar
- * (view switch, gene chips, search, Group by, View, Calling, Export), the active sub-view in
- * `.data-region`, and the docked inspector. Sub-views live in `./resistance/*`; analytics in
+ * Resistance workspace shell: Trust & Calling bar (the single Calling-profile entry point), a
+ * compact Actionable Alerts strip, toolbar (Overview / Matrix / Haplotypes / Novel / Controls,
+ * gene chips, search, Group by, View, Export), the active sub-view in `.data-region`, the docked
+ * inspector (with an in-tab Back stack), and the Assign sample roles dialog. Sub-views live in `./resistance/*`; analytics in
  * `lib/resistance/aggregate.ts`; the projected bundle comes from `useResistanceBundle`.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, Download, Pin, RefreshCw, Settings2, SlidersHorizontal, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, Download, Pin, RefreshCw, Settings2, SlidersHorizontal, Users, X } from "lucide-react";
 import {
   classifyEmptyState,
   computeAlerts,
   computeAllelePrevalence,
   computeProfilePrevalence,
+  detectSuspectedControls,
   drugGroupRank,
   panelHasResistanceMarkers,
   needsMarkerRefresh,
@@ -19,7 +21,7 @@ import {
   type ResistanceEmptyState,
 } from "../lib/resistance/aggregate";
 import { buildControlsView } from "../lib/resistance/novelControls";
-import { parseResSelection } from "../lib/resistance/selection";
+import { findSelectionIndex, formatResSelection, parseResSelection, type ResSelection } from "../lib/resistance/selection";
 import type { ResistanceBundleState } from "../lib/resistance/useResistanceBundle";
 import {
   loadResistanceViewPrefs,
@@ -38,9 +40,9 @@ import {
   type ResolvedResistance,
 } from "../lib/resistanceProfiles";
 import { getStratifiableFields, type StratifiableField } from "../lib/sampleAttributes";
-import type { SampleDisplayMap } from "../lib/sampleNames";
-import type { ResistanceView, RunViewState } from "../lib/urlState";
-import type { RunQcSummary, RunRecord, SampleMeta } from "../types";
+import { shortSampleName, type SampleDisplayMap } from "../lib/sampleNames";
+import { effectiveResView, type ResistanceView, type RunViewState } from "../lib/urlState";
+import type { RunQcSummary, RunRecord, SampleMeta, SampleQcRow, SampleRole } from "../types";
 import { ResistanceInspector } from "./ResistanceInspectors";
 import { ResistanceProfilePopover, type ResistanceLiveCounts, type ResistanceProfileActions } from "./ResistanceProfilePopover";
 import { HaplotypesView } from "./resistance/HaplotypesView";
@@ -55,6 +57,8 @@ export type ResistanceExportKind =
   | "prevalence"
   | "haplotypes"
   | "matrix"
+  | "novel"
+  | "controls"
   | "resmarker"
   | "resmarker_mhap"
   | "studio";
@@ -93,14 +97,25 @@ export interface ResistanceTabProps {
   exportKinds?: readonly ResistanceExportKind[];
   /** Optional extra export actions (e.g. `nf-core/plasmodiumdrugres` ZIP bundle). */
   extraExportItems?: readonly ExtraResistanceExportItem[];
+  /** Persists bulk sample-role edits for this run (QC re-evaluates); absent = read-only roles. */
+  onAssignSampleRoles?: (updates: Readonly<Record<string, SampleRole>>) => void;
 }
 
 const VIEWS: Array<[ResistanceView, string]> = [
   ["overview", "Overview"],
   ["matrix", "Matrix"],
   ["haplotypes", "Haplotypes"],
-  ["novel", "Novel & Controls"],
+  ["novel", "Novel"],
+  ["controls", "Controls"],
 ];
+
+/** Views that apply gene / search / discordant filters and `Group by`. */
+const FILTERED_VIEWS: ReadonlySet<ResistanceView> = new Set<ResistanceView>(["overview", "matrix", "haplotypes"]);
+
+/** Overview columns that are naive (cohort-wide) and so only make sense ungrouped. */
+const UNGROUPED_ONLY_PREFS: ReadonlySet<string> = new Set(["meanWsaf", "monoclonal"]);
+
+type PopoverAt = "chip" | "cohort" | "convention";
 
 const CONVENTION_SHORT: Record<MixedConvention, string> = {
   carrier: "Carrier prevalence",
@@ -119,6 +134,11 @@ const EXPORT_SURVEILLANCE_ITEMS: Array<[ResistanceExportKind, string]> = [
   ["prevalence", "Allele prevalence (TSV)"],
   ["haplotypes", "Haplotypes & profiles (TSV)"],
   ["matrix", "Sample × marker matrix (TSV)"],
+];
+
+const EXPORT_REVIEW_ITEMS: Array<[ResistanceExportKind, string]> = [
+  ["novel", "Novel variants (TSV)"],
+  ["controls", "Control validation (TSV)"],
 ];
 
 const EXPORT_MAD4HATTER_ITEMS: Array<[ResistanceExportKind, string]> = [
@@ -143,6 +163,7 @@ const EMPTY_PREFS_VIEW: Record<ResistanceView, Array<[keyof ResistanceViewPrefs[
   ],
   haplotypes: [],
   novel: [],
+  controls: [],
 };
 
 function EmptyState({ state, props, onAction }: { state: ResistanceEmptyState; props: ResistanceTabProps; onAction: (a: AlertAction | "clear-brush") => void }) {
@@ -217,18 +238,253 @@ function EmptyState({ state, props, onAction }: { state: ResistanceEmptyState; p
   }
 }
 
+const ROLE_OPTIONS: Array<[SampleRole, string]> = [
+  ["sample", "Clinical"],
+  ["pos", "Positive control"],
+  ["neg", "Negative control"],
+];
+
+/** Bulk sample-role editor: toggle any run sample between clinical, positive and negative control. */
+function AssignRolesDialog({
+  samples,
+  displayMap,
+  preselect,
+  onSave,
+  onClose,
+}: {
+  samples: readonly Pick<SampleQcRow, "sample" | "role">[];
+  displayMap: SampleDisplayMap;
+  /** Samples to start as positive controls (e.g. suspected lab controls), checked for bulk edits. */
+  preselect: readonly string[];
+  onSave: (updates: Record<string, SampleRole>) => void;
+  onClose: () => void;
+}) {
+  const current = useMemo(() => new Map(samples.map((s) => [s.sample, s.role])), [samples]);
+  const [draft, setDraft] = useState<Record<string, SampleRole>>(() => {
+    const out: Record<string, SampleRole> = {};
+    for (const s of samples) out[s.sample] = s.role;
+    for (const s of preselect) if (current.has(s) && out[s] === "sample") out[s] = "pos";
+    return out;
+  });
+  const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set(preselect.filter((s) => current.has(s))));
+  const [filter, setFilter] = useState("");
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  useEffect(() => {
+    dialogRef.current?.querySelector<HTMLInputElement>("input[type=text]")?.focus();
+  }, []);
+
+  const q = filter.trim().toLowerCase();
+  const shown = useMemo(
+    () =>
+      samples.filter((s) => !q || s.sample.toLowerCase().includes(q) || shortSampleName(displayMap, s.sample).toLowerCase().includes(q)),
+    [samples, q, displayMap]
+  );
+  const changes = Object.entries(draft).filter(([s, r]) => current.get(s) !== r);
+  const allShownChecked = shown.length > 0 && shown.every((s) => checked.has(s.sample));
+  const setChecks = (ids: readonly string[], on: boolean) =>
+    setChecked((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (on) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  const applyToChecked = (role: SampleRole) =>
+    setDraft((d) => {
+      const next = { ...d };
+      for (const s of checked) next[s] = role;
+      return next;
+    });
+  const counts = { sample: 0, pos: 0, neg: 0 } as Record<SampleRole, number>;
+  for (const r of Object.values(draft)) counts[r] += 1;
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div ref={dialogRef} className="modal-dialog" role="dialog" aria-modal="true" aria-label="Assign sample roles" style={{ maxWidth: 620 }}>
+        <div className="modal-header">
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 14.5 }}>Assign sample roles</div>
+            <div style={{ fontSize: 12, color: "var(--fg-2)", marginTop: 3 }}>
+              Controls never enter clinical prevalence. Positive controls with a known strain are validated against expected genotypes; negative
+              controls are checked for resistance-marker reads.
+            </div>
+          </div>
+          <button type="button" className="btn ghost sm" aria-label="Close" onClick={onClose}>
+            <X size={14} />
+          </button>
+        </div>
+        <div className="modal-body" style={{ gap: 10 }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <input
+              type="text"
+              aria-label="Filter samples"
+              placeholder="Filter samples…"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              style={{ flex: "1 1 160px", padding: "5px 9px", fontSize: 12.5 }}
+            />
+            <span style={{ fontSize: 12, color: "var(--fg-2)" }}>{checked.size} checked → set as</span>
+            {ROLE_OPTIONS.map(([role, label]) => (
+              <button key={role} type="button" className="btn sm" disabled={checked.size === 0} onClick={() => applyToChecked(role)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="table-wrap" style={{ maxHeight: "min(50vh, 420px)", overflow: "auto" }}>
+            <table className="data-table compact" aria-label="Sample roles">
+              <thead>
+                <tr>
+                  <th style={{ width: 28 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Check all shown samples"
+                      checked={allShownChecked}
+                      onChange={(e) => setChecks(shown.map((s) => s.sample), e.target.checked)}
+                    />
+                  </th>
+                  <th>Sample</th>
+                  <th>Role</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((s) => {
+                  const role = draft[s.sample] ?? s.role;
+                  const changed = role !== s.role;
+                  return (
+                    <tr key={s.sample}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Check ${s.sample}`}
+                          checked={checked.has(s.sample)}
+                          onChange={(e) => setChecks([s.sample], e.target.checked)}
+                        />
+                      </td>
+                      <td className="mono" title={s.sample} style={{ fontWeight: changed ? 600 : undefined }}>
+                        {shortSampleName(displayMap, s.sample)}
+                      </td>
+                      <td>
+                        <select
+                          aria-label={`Role of ${s.sample}`}
+                          value={role}
+                          onChange={(e) => setDraft((d) => ({ ...d, [s.sample]: e.target.value as SampleRole }))}
+                          style={{ padding: "3px 6px", fontSize: 12 }}
+                        >
+                          {ROLE_OPTIONS.map(([r, label]) => (
+                            <option key={r} value={r}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                        {changed && <span className="pill brand" style={{ marginLeft: 6 }}>changed</span>}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {shown.length === 0 && (
+                  <tr>
+                    <td colSpan={3} style={{ color: "var(--fg-3)" }}>
+                      No samples match "{filter}".
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="modal-footer">
+          <span style={{ fontSize: 12, color: "var(--fg-2)" }}>
+            {counts.sample} clinical · {counts.pos} pos · {counts.neg} neg
+            {changes.length > 0 ? ` · ${changes.length} change${changes.length === 1 ? "" : "s"}` : ""}
+          </span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={changes.length === 0}
+              onClick={() => {
+                onSave(Object.fromEntries(changes));
+                onClose();
+              }}
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Short label for the inspector Back affordance. */
+function selectionLabel(sel: ResSelection | null, displayMap: SampleDisplayMap): string {
+  if (!sel) return "Back";
+  switch (sel.kind) {
+    case "marker":
+      return `${sel.gene} ${sel.aaPosition}${sel.allele ? ` ${sel.allele}` : ""}`;
+    case "cell":
+      return `${shortSampleName(displayMap, sel.sample)} · ${sel.gene} ${sel.aaPosition}`;
+    case "sample":
+    case "control":
+      return shortSampleName(displayMap, sel.sample);
+    case "hap":
+      return sel.focus ? `${sel.id} ${sel.focus}` : sel.id;
+    case "novel":
+      return `${sel.gene} ${sel.aaPosition}${sel.aa}`;
+  }
+}
+
+/** `true` when an `rsel` of this kind still makes sense on `view` (otherwise it is cleared on switch). */
+function selectionFitsView(sel: ResSelection | null, view: ResistanceView): boolean {
+  if (!sel) return true;
+  if (sel.kind === "novel") return view === "novel";
+  if (sel.kind === "control") return view === "controls";
+  if (sel.kind === "hap") return view !== "novel" && view !== "controls";
+  return true;
+}
+
 export function ResistanceTab(props: ResistanceTabProps) {
   const { run, qc, viewState, onPatchView, resistance, resistanceStore, resistanceActions, bundle, displayMap } = props;
   const settings = resistance.settings;
-  const [popover, setPopover] = useState<null | { at: "chip" | "toolbar" | "cohort" }>(null);
-  const [menu, setMenu] = useState<null | "view" | "export">(null);
+  const [popover, setPopoverState] = useState<null | { at: PopoverAt }>(null);
+  const [menu, setMenuState] = useState<null | "view" | "export">(null);
   const [alertsExpanded, setAlertsExpanded] = useState(false);
-  const [discordantOnly, setDiscordantOnly] = useState(false);
+  const [assignRoles, setAssignRoles] = useState<null | { preselect: readonly string[] }>(null);
   const [refreshDismissed, setRefreshDismissed] = useState(false);
   const [prefs, setPrefs] = useState<ResistanceViewPrefs>(loadResistanceViewPrefs);
   const [visibleSelections, setVisibleSelections] = useState<readonly string[]>([]);
+  /** In-tab inspector drill-down history (previous `rsel` values), for the inspector Back button. */
+  const selectionHistoryRef = useRef<string[]>([]);
+  const view = effectiveResView(viewState);
+  const discordantOnly = viewState.resDiscordantOnly && FILTERED_VIEWS.has(view);
+
+  // `menu` and `popover` are mutually exclusive.
+  const setMenu = useCallback((next: null | "view" | "export" | ((m: null | "view" | "export") => null | "view" | "export")) => {
+    setMenuState(next);
+    setPopoverState(null);
+  }, []);
+  const setPopover = useCallback((next: null | { at: PopoverAt }) => {
+    setPopoverState(next);
+    if (next) setMenuState(null);
+  }, []);
 
   useEffect(() => saveResistanceViewPrefs(prefs), [prefs]);
+  useEffect(() => setMenuState(null), [view]);
 
   const brushed = useMemo(() => new Set(viewState.brushedSamples), [viewState.brushedSamples]);
   const cohort = useMemo(
@@ -252,6 +508,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
     () => computeProfilePrevalence(bundle.bundle?.sample_profiles ?? [], cohort.samples, settings.profileDenominator),
     [bundle.bundle, cohort.samples, settings.profileDenominator]
   );
+  const suspectedControls = useMemo(() => detectSuspectedControls(qc.samples, cohort.samples), [qc.samples, cohort.samples]);
   const alerts = useMemo(
     () =>
       bundle.bundle
@@ -261,9 +518,10 @@ export function ResistanceTab(props: ResistanceTabProps) {
             cohort: cohort.samples,
             controlValidations: bundle.bundle.control_validations,
             negativeLeaks: bundle.bundle.negative_control_leaks,
+            suspectedControls,
           })
         : [],
-    [bundle.bundle, calls, prevalence, cohort.samples]
+    [bundle.bundle, calls, prevalence, cohort.samples, suspectedControls]
   );
 
   const liveCounts: ResistanceLiveCounts = useMemo(() => {
@@ -303,7 +561,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
         : null;
 
   const hasAaCalls = run.outputs.some((o) => o.fileName === "aa_calls.tsv");
-  const emptyState = classifyEmptyState({
+  const classified = classifyEmptyState({
     hasAaCalls,
     panelHasMarkers: panelHasResistanceMarkers(run.panel),
     status: bundle.status === "unavailable" ? "ready" : bundle.status,
@@ -316,66 +574,166 @@ export function ResistanceTab(props: ResistanceTabProps) {
     // State 6 (filters match nothing) is shown inline by each view.
     nVisible: 1,
   });
+  // An empty brush still lets Controls (controls are never in the cohort) and Matrix (`Brushed only`
+  // can be unchecked) render, so the user can inspect controls or clear the brush from there.
+  const emptyState = classified?.kind === "empty_brush" && (view === "controls" || view === "matrix") ? null : classified;
   const replacesRegion = emptyState !== null && emptyState.state <= 3;
 
   const parsedSelection = useMemo(() => parseResSelection(viewState.resSelection), [viewState.resSelection]);
-  const onSelect = useCallback((sel: string | null) => onPatchView({ resSelection: sel }, "push"), [onPatchView]);
+  /** Top-level (table) selection: starts a fresh inspector history. */
+  const onSelect = useCallback(
+    (sel: string | null) => {
+      selectionHistoryRef.current = [];
+      onPatchView({ resSelection: sel }, "push");
+    },
+    [onPatchView]
+  );
+  /** Drill-down from inside the inspector: remembers where we came from. */
+  const onInspectorSelect = useCallback(
+    (sel: string | null) => {
+      const cur = viewState.resSelection;
+      if (sel === null) selectionHistoryRef.current = [];
+      else if (cur && cur !== sel) selectionHistoryRef.current = [...selectionHistoryRef.current, cur].slice(-20);
+      onPatchView({ resSelection: sel }, "push");
+    },
+    [onPatchView, viewState.resSelection]
+  );
+  const stepSelection = useCallback(
+    (sel: string) => {
+      selectionHistoryRef.current = [];
+      onPatchView({ resSelection: sel }, "replace");
+    },
+    [onPatchView]
+  );
+  useEffect(() => {
+    if (!viewState.resSelection) {
+      selectionHistoryRef.current = [];
+      return;
+    }
+    const hist = selectionHistoryRef.current;
+    if (hist.length > 0 && hist[hist.length - 1] === viewState.resSelection) {
+      selectionHistoryRef.current = hist.slice(0, -1);
+    }
+  }, [viewState.resSelection]);
+  const history = selectionHistoryRef.current;
+  const rawPrev = history.length > 0 ? history[history.length - 1]! : null;
+  const prevSelection = rawPrev && rawPrev !== viewState.resSelection ? rawPrev : null;
+  const onBack = prevSelection
+    ? () => {
+        selectionHistoryRef.current = selectionHistoryRef.current.slice(0, -1);
+        onPatchView({ resSelection: prevSelection }, "push");
+      }
+    : undefined;
+
   const onBrushSamples = useCallback(
     (samples: readonly string[], mode: "push" | "none" = "push") => onPatchView({ brushedSamples: [...samples] }, mode),
     [onPatchView]
   );
-  const onSwitchView = useCallback((v: ResistanceView) => onPatchView({ resView: v }, "push"), [onPatchView]);
+  const onSwitchView = useCallback(
+    (v: ResistanceView) => {
+      const patch: Partial<RunViewState> = { resView: v, resNovelMode: "novel" };
+      if (!selectionFitsView(parseResSelection(viewState.resSelection), v)) {
+        patch.resSelection = null;
+        selectionHistoryRef.current = [];
+      }
+      onPatchView(patch, "push");
+    },
+    [onPatchView, viewState.resSelection]
+  );
+  const onClearFilters = useCallback(
+    () => onPatchView({ resGene: "all", resQuery: "", resDiscordantOnly: false }, "push"),
+    [onPatchView]
+  );
+  const openAssignRoles = useCallback(
+    (samples?: readonly string[]) => {
+      if (!props.onAssignSampleRoles) return;
+      setPopover(null);
+      setMenuState(null);
+      setAssignRoles({ preselect: samples ?? [] });
+    },
+    [props.onAssignSampleRoles, setPopover]
+  );
+  const setDiscordant = (on: boolean) => {
+    if (on) {
+      setPrefs((p) => (p.overview.discordant ? p : { ...p, overview: { ...p.overview, discordant: true } }));
+      onPatchView(
+        { resDiscordantOnly: true, resGene: "all", resQuery: "", ...(FILTERED_VIEWS.has(view) ? {} : { resView: "overview" as const }) },
+        "push"
+      );
+    } else {
+      onPatchView({ resDiscordantOnly: false }, "push");
+    }
+  };
   const runAction = (a: AlertAction | "clear-brush") => {
     if (a === "clear-brush") return onBrushSamples([], "push");
     switch (a.kind) {
       case "view-controls":
-        return onPatchView({ resView: "novel", resNovelMode: "controls" }, "push");
+        return onSwitchView("controls");
       case "view-gene":
-        return onPatchView({ resView: "overview", resGene: a.gene }, "push");
+        return onPatchView({ resView: "overview", resNovelMode: "novel", resGene: a.gene }, "push");
       case "show-discordant":
-        setDiscordantOnly(true);
-        return onPatchView({ resView: "overview" }, "push");
+        return setDiscordant(!discordantOnly);
       case "view-marker": {
         const [g, pos] = a.key.split(":");
-        return onPatchView({ resView: "overview", resSelection: `marker:${g}:${pos}` }, "push");
+        return onPatchView(
+          { resView: "overview", resNovelMode: "novel", resGene: "all", resQuery: "", resDiscordantOnly: false, resSelection: `marker:${g}:${pos}` },
+          "push"
+        );
       }
       case "widen-cohort":
         return resistanceActions.change({ scope: "run", runId: run.id }, { cohortScope: "all_clinical" });
+      case "assign-controls":
+        if (props.onAssignSampleRoles) {
+          props.onAssignSampleRoles(Object.fromEntries(a.samples.map((s) => [s, "pos" as SampleRole])));
+        }
+        return;
     }
   };
 
   // Inspector keyboard navigation: Esc closes, ↑/↓ (k/j) step through visible rows.
-  const selIdx = viewState.resSelection ? visibleSelections.indexOf(viewState.resSelection) : -1;
+  const selIdx = findSelectionIndex(visibleSelections, viewState.resSelection);
   useEffect(() => {
     if (!viewState.resSelection) return;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-      if (popover || menu) return;
+      if (popover || menu || assignRoles || e.defaultPrevented) return;
       if (typeof document !== "undefined" && document.querySelector('[role="dialog"]')) return;
       if (e.key === "Escape") onSelect(null);
       else if ((e.key === "ArrowDown" || e.key === "j") && selIdx >= 0 && selIdx < visibleSelections.length - 1) {
         e.preventDefault();
-        onPatchView({ resSelection: visibleSelections[selIdx + 1]! }, "replace");
+        stepSelection(visibleSelections[selIdx + 1]!);
       } else if ((e.key === "ArrowUp" || e.key === "k") && selIdx > 0) {
         e.preventDefault();
-        onPatchView({ resSelection: visibleSelections[selIdx - 1]! }, "replace");
+        stepSelection(visibleSelections[selIdx - 1]!);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [viewState.resSelection, visibleSelections, selIdx, popover, menu, onSelect, onPatchView]);
+  }, [viewState.resSelection, visibleSelections, selIdx, popover, menu, assignRoles, onSelect, stepSelection]);
 
+  // Toolbar menus close on outside click and Escape.
   useEffect(() => {
     if (!menu) return;
     const close = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement).closest?.(".res-menu-anchor")) setMenu(null);
+      if (!(e.target as HTMLElement).closest?.(".res-menu-anchor")) setMenuState(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMenuState(null);
+      }
     };
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", onKey);
+    };
   }, [menu]);
 
-  const popoverEl = (at: "chip" | "toolbar" | "cohort", align: "left" | "right") =>
+  const closePopover = useCallback(() => setPopoverState(null), []);
+  const popoverEl = (at: PopoverAt) =>
     popover?.at === at ? (
       <ResistanceProfilePopover
         store={resistanceStore}
@@ -385,15 +743,16 @@ export function ResistanceTab(props: ResistanceTabProps) {
         counts={liveCounts}
         reprojecting={bundle.reprojecting}
         projectionMs={bundle.projectionMs}
-        focusSection={at === "cohort" ? "cohort" : null}
-        align={align}
+        focusSection={at === "chip" ? null : at}
+        qcProfileName={props.qcProfileName}
+        align="left"
         onOpenExportStudio={props.onExport ? () => props.onExport!("studio") : undefined}
-        onClose={() => setPopover(null)}
+        onClose={closePopover}
       />
     ) : null;
-  const togglePopover = (at: "chip" | "toolbar" | "cohort") => setPopover((p) => (p?.at === at ? null : { at }));
+  const togglePopover = (at: PopoverAt) => setPopover(popover?.at === at ? null : { at });
 
-  // Share `buildControlsView` as the single source of truth with Novel & Controls so unknown-strain
+  // Share `buildControlsView` as the single source of truth with the Controls view so unknown-strain
   // or all-no-call controls never report `1/1 OK` in the Trust bar.
   const controls = useMemo(
     () =>
@@ -405,39 +764,37 @@ export function ResistanceTab(props: ResistanceTabProps) {
             leaks: bundle.bundle.negative_control_leaks,
             calls: allCalls,
           }).summary
-        : { posOk: 0, posTotal: 0, negOk: 0, negTotal: 0 },
+        : { posOk: 0, posChecked: 0, posObserved: 0, posFailed: 0, posTotal: 0, negOk: 0, negTotal: 0 },
     [qc.samples, sampleMeta, bundle.bundle, allCalls]
   );
-  const controlsBad = controls.posOk < controls.posTotal || controls.negOk < controls.negTotal;
+  const hasControls = controls.posTotal > 0 || controls.negTotal > 0;
+  const controlsBad = controls.posFailed > 0 || controls.negOk < controls.negTotal;
+  const controlsAllCheckedOk = hasControls && !controlsBad && (controls.posChecked > 0 || controls.negTotal > 0);
   const profileLabel = `${resistance.profile.name}${resistance.orphaned ? " (deleted · snapshot)" : resistance.modified ? " (modified)" : ""}`;
   const isRaw = resistance.profile.id === RAW_RESISTANCE_PROFILE_ID;
   const showTrustBar = !(emptyState && emptyState.state <= 2);
+  const projectionStatus = bundle.reprojecting ? "Re-projecting…" : bundle.status === "loading" ? "Projecting…" : "";
 
   const trustBar = showTrustBar && (
     <div className="res-trust-bar" role="region" aria-label="Trust and calling">
-      <div className="res-trust-seg">
-        <span className="res-pop-anchor">
-          <button
-            type="button"
-            className="res-profile-chip"
-            aria-expanded={popover?.at === "chip"}
-            title={`${resistance.profile.description ?? resistance.profile.name}\nFingerprint ${resistance.fingerprint}${
-              resistance.scope === "run" ? "\nPinned to this run" : ""
-            }`}
-            onClick={() => togglePopover("chip")}
-          >
-            {resistance.scope === "run" ? <Pin size={11} aria-label="Pinned to this run" /> : <Settings2 size={11} />}
-            {profileLabel}
-            <ChevronDown size={11} />
-          </button>
-          {popoverEl("chip", "left")}
-        </span>
-        {resistance.scope === "run" && <span style={{ fontSize: 11 }}>Pinned to this run</span>}
-      </div>
-      <span
-        className="res-trust-seg summary"
-        title={`${summarizeResistanceSettings(settings)} · #${resistance.fingerprint}`}
-      >
+      <span className="res-pop-anchor">
+        <button
+          type="button"
+          className="res-profile-chip"
+          aria-haspopup="dialog"
+          aria-expanded={popover?.at === "chip"}
+          title={`Calling profile: ${resistance.profile.description ?? resistance.profile.name}\nFingerprint ${resistance.fingerprint}${
+            resistance.scope === "run" ? "\nPinned to this run" : ""
+          }${bundle.projectionMs !== null ? `\nLast projection ${Math.round(bundle.projectionMs)} ms` : ""}`}
+          onClick={() => togglePopover("chip")}
+        >
+          {resistance.scope === "run" ? <Pin size={11} aria-label="Pinned to this run" /> : <Settings2 size={11} />}
+          Calling: {profileLabel}
+          <ChevronDown size={11} />
+        </button>
+        {popoverEl("chip")}
+      </span>
+      <span className="res-trust-seg summary" title={`${summarizeResistanceSettings(settings)} · #${resistance.fingerprint}`}>
         <span className="res-trust-summary-text">{summarizeResistanceSettings(settings)}</span>
         <span className="fp">#{resistance.fingerprint}</span>
       </span>
@@ -445,6 +802,8 @@ export function ResistanceTab(props: ResistanceTabProps) {
         <button
           type="button"
           className="res-trust-seg"
+          aria-haspopup="dialog"
+          aria-expanded={popover?.at === "cohort"}
           title={`Cohort: ${COHORT_SCOPE_LABEL[settings.cohortScope]} under QC profile "${props.qcProfileName}"`}
           onClick={() => togglePopover("cohort")}
         >
@@ -462,32 +821,54 @@ export function ResistanceTab(props: ResistanceTabProps) {
             </span>
           )}
         </button>
-        {popoverEl("cohort", "left")}
+        {popoverEl("cohort")}
       </span>
-      <span className="res-trust-seg">{CONVENTION_SHORT[settings.mixedConvention]}</span>
-      {(controls.posTotal > 0 || controls.negTotal > 0) && (
+      <span className="res-pop-anchor">
         <button
           type="button"
-          className={`res-trust-seg ${controlsBad ? "err" : "ok"}`}
-          title="Positive controls vs expected strain genotypes; negative controls checked for resistance-marker reads"
-          onClick={() => runAction({ kind: "view-controls" })}
+          className="res-trust-seg"
+          aria-haspopup="dialog"
+          aria-expanded={popover?.at === "convention"}
+          title="Prevalence convention (Calling profile)"
+          onClick={() => togglePopover("convention")}
         >
-          Controls{" "}
-          {controls.posTotal > 0 && (
-            <span>
-              {controls.posOk === controls.posTotal ? "✓" : "✗"} {controls.posOk}/{controls.posTotal} pos
-            </span>
-          )}
-          {controls.negTotal > 0 && (
-            <span>
-              {controls.negOk === controls.negTotal ? "✓" : "✗"} {controls.negOk}/{controls.negTotal} neg
-            </span>
-          )}
+          {CONVENTION_SHORT[settings.mixedConvention]}
         </button>
-      )}
+        {popoverEl("convention")}
+      </span>
+      <button
+        type="button"
+        className={`res-trust-seg ${hasControls ? (controlsBad ? "err" : controlsAllCheckedOk ? "ok" : "") : ""}`}
+        style={hasControls ? undefined : { color: "var(--fg-3)" }}
+        aria-pressed={view === "controls"}
+        title={
+          hasControls
+            ? "Positive controls vs expected strain genotypes (mixture controls are observed only); negative controls checked for resistance-marker reads"
+            : "No positive or negative controls assigned in this run"
+        }
+        onClick={() => onSwitchView("controls")}
+      >
+        {hasControls ? "Controls" : "Controls: none"}
+        {controls.posTotal > 0 && (
+          <span>
+            {controls.posChecked > 0
+              ? `${controls.posFailed === 0 && controls.posOk === controls.posChecked ? "✓" : "✗"} ${controls.posOk}/${controls.posChecked} pos${controls.posObserved > 0 ? ` (+${controls.posObserved} obs)` : ""}`
+              : `${controls.posObserved} pos (observed)`}
+          </span>
+        )}
+        {controls.negTotal > 0 && (
+          <span>
+            {controls.negOk === controls.negTotal ? "✓" : "✗"} {controls.negOk}/{controls.negTotal} neg
+          </span>
+        )}
+      </button>
       {cohort.brushSize > 0 && (
         <span className="res-trust-seg">
-          <span className="pill brand">Scoped to {cohort.brushSize} brushed samples</span>
+          <span className="pill brand" title={`${cohort.brushSize} brushed samples; ${cohort.samples.size} of them are in the cohort`}>
+            {cohort.samples.size === cohort.brushSize
+              ? `Scoped to ${cohort.samples.size} brushed`
+              : `Scoped to ${cohort.samples.size} of ${cohort.brushSize} brushed`}
+          </span>
           <button type="button" className="btn ghost sm" style={{ padding: 2 }} aria-label="Clear brush" title="Clear brush" onClick={() => onBrushSamples([])}>
             <X size={12} />
           </button>
@@ -498,27 +879,47 @@ export function ResistanceTab(props: ResistanceTabProps) {
           <span className="pill warn">Raw profile, not for reporting</span>
         </span>
       )}
-      <span className="res-trust-seg" style={{ marginLeft: "auto", color: "var(--fg-3)", fontSize: 11 }} aria-live="polite">
-        {bundle.reprojecting ? "Re-projecting…" : bundle.projectionMs !== null ? `${Math.round(bundle.projectionMs)} ms` : bundle.status === "loading" ? "Projecting…" : ""}
-      </span>
+      {projectionStatus && (
+        <span className="res-trust-seg" style={{ marginLeft: "auto", color: "var(--fg-3)", fontSize: 11 }} aria-live="polite">
+          {projectionStatus}
+        </span>
+      )}
     </div>
   );
 
-  const shownAlerts = alertsExpanded ? alerts : alerts.slice(0, 3);
-  const alertsStrip = !emptyState && bundle.status === "ready" && alerts.length > 0 && (
-    <div className="res-alerts" role="region" aria-label="Alerts">
-      {shownAlerts.map((a) => (
-        <div key={a.id} className="res-alert">
-          <span className={`reason-dot ${a.tone === "qc-err" ? "fail" : a.tone === "qc-warn" ? "warn" : a.tone}`} aria-hidden="true" />
-          <span className="msg">{a.message}</span>
-          <button type="button" className="btn sm" onClick={() => runAction(a.action)}>
-            {a.actionLabel}
-          </button>
-        </div>
-      ))}
-      {alerts.length > 3 && (
-        <button type="button" className="res-alert-more" onClick={() => setAlertsExpanded((x) => !x)}>
-          {alertsExpanded ? "Show fewer" : `+${alerts.length - 3} more`}
+  const alertButtonLabel = (a: (typeof alerts)[number]) =>
+    a.action.kind === "show-discordant" && discordantOnly ? "Showing discordant ✕" : a.actionLabel;
+  const alertDisabled = (a: (typeof alerts)[number]) => a.action.kind === "assign-controls" && !props.onAssignSampleRoles;
+  const renderAlert = (a: (typeof alerts)[number]) => (
+    <div key={a.id} className="res-alert">
+      <span className={`reason-dot ${a.tone === "qc-err" ? "fail" : a.tone === "qc-warn" ? "warn" : a.tone}`} aria-hidden="true" />
+      <span className="msg" title={a.message}>
+        {a.message}
+      </span>
+      {a.action.kind === "assign-controls" && props.onAssignSampleRoles && (
+        <button type="button" className="btn ghost sm" onClick={() => openAssignRoles(a.action.kind === "assign-controls" ? a.action.samples : [])}>
+          Review…
+        </button>
+      )}
+      <button
+        type="button"
+        className="btn sm"
+        aria-pressed={a.action.kind === "show-discordant" ? discordantOnly : undefined}
+        disabled={alertDisabled(a)}
+        title={alertDisabled(a) ? "Sample roles can't be edited here" : undefined}
+        onClick={() => runAction(a.action)}
+      >
+        {alertButtonLabel(a)}
+      </button>
+    </div>
+  );
+  const alertsCollapsed = alerts.length > 1 && !alertsExpanded;
+  const alertsStrip = !classified && bundle.status === "ready" && alerts.length > 0 && (
+    <div className={`res-alerts ${alertsCollapsed ? "res-alerts-collapsed" : ""}`} role="region" aria-label="Alerts">
+      {alertsCollapsed ? renderAlert(alerts[0]!) : alerts.map(renderAlert)}
+      {alerts.length > 1 && (
+        <button type="button" className="res-alert-toggle" aria-expanded={alertsExpanded} onClick={() => setAlertsExpanded((x) => !x)}>
+          {alertsExpanded ? "Show fewer" : `+${alerts.length - 1} more`} <ChevronDown size={11} style={alertsExpanded ? { transform: "rotate(180deg)" } : undefined} />
         </button>
       )}
     </div>
@@ -539,11 +940,37 @@ export function ResistanceTab(props: ResistanceTabProps) {
     </div>
   );
 
-  const view = viewState.resView;
+  const exportDisabledReason = (kind: ResistanceExportKind): string | undefined => {
+    if (!props.onExport) return "Exports are not available for this run";
+    if (!(props.exportKinds ?? []).includes(kind)) return "Needs amino-acid calls (aa_calls.tsv) and the projection worker; annotate the run first";
+    return undefined;
+  };
+  const exportItem = (kind: ResistanceExportKind, label: string) => {
+    const reason = exportDisabledReason(kind);
+    return (
+      <button
+        key={kind}
+        type="button"
+        role="menuitem"
+        disabled={Boolean(reason)}
+        title={reason}
+        onClick={() => {
+          setMenuState(null);
+          props.onExport?.(kind);
+        }}
+      >
+        {label}
+      </button>
+    );
+  };
+
   const viewPrefItems = EMPTY_PREFS_VIEW[view];
+  const filtersApply = view !== "controls";
+  const groupApplies = FILTERED_VIEWS.has(view);
+  const searchPlaceholder = view === "novel" ? "Search gene, codon, variant, sample…" : "Search gene, codon, allele, sample…";
   const toolbar = !replacesRegion && (
     <div className="table-toolbar">
-      <div className="toolbar-group">
+      <div className="toolbar-group" style={{ flex: "1 1 auto", minWidth: 0 }}>
         <div className="seg" role="group" aria-label="Resistance view">
           {VIEWS.map(([v, label]) => (
             <button key={v} type="button" className={view === v ? "active" : ""} aria-pressed={view === v} onClick={() => onSwitchView(v)}>
@@ -551,7 +978,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
             </button>
           ))}
         </div>
-        {genes.length > 1 && (
+        {filtersApply && genes.length > 1 && (
           <div className="pool-chips" role="group" aria-label="Filter by gene">
             <button
               type="button"
@@ -577,42 +1004,71 @@ export function ResistanceTab(props: ResistanceTabProps) {
             })}
           </div>
         )}
-        <input
-          type="text"
-          aria-label="Search gene, codon, allele or sample"
-          placeholder="Search gene, codon, allele, sample…"
-          value={viewState.resQuery}
-          onChange={(e) => onPatchView({ resQuery: e.target.value }, "replace")}
-          style={{ width: 210, padding: "5px 9px", fontSize: 12.5 }}
-        />
+        {filtersApply && (
+          <span style={{ position: "relative", display: "inline-flex", alignItems: "center", flex: "1 1 130px", minWidth: 110, maxWidth: 210 }}>
+            <input
+              type="text"
+              className="res-toolbar-search"
+              aria-label={searchPlaceholder.replace("…", "")}
+              placeholder={searchPlaceholder}
+              value={viewState.resQuery}
+              onChange={(e) => onPatchView({ resQuery: e.target.value }, "replace")}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && viewState.resQuery) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onPatchView({ resQuery: "" }, "replace");
+                }
+              }}
+              style={{ maxWidth: "none", width: "100%", paddingRight: viewState.resQuery ? 24 : undefined }}
+            />
+            {viewState.resQuery && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                aria-label="Clear search"
+                title="Clear search"
+                style={{ position: "absolute", right: 2, padding: 2 }}
+                onClick={() => onPatchView({ resQuery: "" }, "replace")}
+              >
+                <X size={12} />
+              </button>
+            )}
+          </span>
+        )}
         {discordantOnly && (
           <span className="pill warn">
             Discordant only{" "}
-            <button type="button" className="btn ghost sm" style={{ padding: 0 }} aria-label="Show all markers" onClick={() => setDiscordantOnly(false)}>
+            <button type="button" className="btn ghost sm" style={{ padding: 0 }} aria-label="Show all markers" onClick={() => setDiscordant(false)}>
               <X size={11} />
             </button>
           </span>
         )}
       </div>
       <div className="toolbar-group">
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--fg-2)" }}>
-          Group by
-          <select
-            aria-label="Group by"
-            value={groupBy ?? ""}
-            onChange={(e) => onPatchView({ resGroupBy: e.target.value || null }, "push")}
-            style={{ padding: "4px 6px", fontSize: 12 }}
-            disabled={groupFields.length === 0}
-            title={groupFields.length === 0 ? "No sample-sheet field has 2–30 distinct values in the cohort" : undefined}
-          >
-            <option value="">None</option>
-            {groupFields.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.label} ({f.values.length})
-              </option>
-            ))}
-          </select>
-        </label>
+        {view === "controls" && props.onAssignSampleRoles && (
+          <button type="button" className="btn sm" onClick={() => openAssignRoles()}>
+            <Users size={12} /> Assign roles…
+          </button>
+        )}
+        {groupApplies && groupFields.length > 0 && (
+          <label className="res-toolbar-label">
+            Group by
+            <select
+              aria-label="Group by"
+              value={groupBy ?? ""}
+              onChange={(e) => onPatchView({ resGroupBy: e.target.value || null }, "push")}
+              style={{ padding: "4px 6px", fontSize: 12 }}
+            >
+              <option value="">None</option>
+              {groupFields.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.label} ({f.values.length})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {viewPrefItems.length > 0 && (
           <span className="res-pop-anchor res-menu-anchor">
             <button type="button" className="btn sm" aria-expanded={menu === "view"} onClick={() => setMenu((m) => (m === "view" ? null : "view"))}>
@@ -623,14 +1079,21 @@ export function ResistanceTab(props: ResistanceTabProps) {
                 {viewPrefItems.map(([key, label]) => {
                   const section = view === "matrix" ? "matrix" : "overview";
                   const checked = (prefs[section] as Record<string, boolean>)[key] ?? false;
+                  const ungroupedOnly = section === "overview" && groupBy !== null && UNGROUPED_ONLY_PREFS.has(key);
                   return (
-                    <label key={key}>
+                    <label
+                      key={key}
+                      title={ungroupedOnly ? "Naive cohort-wide column; shown only when Group by is None" : undefined}
+                      style={ungroupedOnly ? { opacity: 0.55, cursor: "not-allowed" } : undefined}
+                    >
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={ungroupedOnly}
                         onChange={(e) => setPrefs((p) => ({ ...p, [section]: { ...p[section], [key]: e.target.checked } }))}
                       />
                       {label}
+                      {ungroupedOnly && <span style={{ color: "var(--fg-3)", fontSize: 11 }}>(ungrouped only)</span>}
                     </label>
                   );
                 })}
@@ -647,58 +1110,24 @@ export function ResistanceTab(props: ResistanceTabProps) {
             )}
           </span>
         )}
-        <span className="res-pop-anchor">
-          <button type="button" className="btn sm" aria-expanded={popover?.at === "toolbar"} onClick={() => togglePopover("toolbar")}>
-            <Settings2 size={12} /> Calling
-          </button>
-          {popoverEl("toolbar", "right")}
-        </span>
         <span className="res-pop-anchor res-menu-anchor">
           <button type="button" className="btn sm" aria-expanded={menu === "export"} onClick={() => setMenu((m) => (m === "export" ? null : "export"))}>
-            <Download size={12} /> Export <ChevronDown size={11} />
+            <Download size={12} /> Export resistance <ChevronDown size={11} />
           </button>
           {menu === "export" && (
             <div className="res-menu" role="menu">
               {EXPORT_SURVEILLANCE_ITEMS.map(([kind, baseLabel]) => {
-                const enabled = Boolean(props.onExport) && (props.exportKinds ?? []).includes(kind);
                 const groupLabel = groupBy ? (groupBy.startsWith("attributes.") ? groupBy.slice("attributes.".length) : groupBy) : null;
                 const label =
                   groupLabel && (kind === "prevalence" || kind === "haplotypes")
                     ? `${baseLabel.replace(" (TSV)", "")} by ${groupLabel} (TSV)`
                     : baseLabel;
-                return (
-                  <button
-                    key={kind}
-                    type="button"
-                    role="menuitem"
-                    disabled={!enabled}
-                    onClick={() => {
-                      setMenu(null);
-                      props.onExport?.(kind);
-                    }}
-                  >
-                    {label}
-                  </button>
-                );
+                return exportItem(kind, label);
               })}
               <div className="res-menu-sep" />
-              {EXPORT_MAD4HATTER_ITEMS.map(([kind, label]) => {
-                const enabled = Boolean(props.onExport) && (props.exportKinds ?? []).includes(kind);
-                return (
-                  <button
-                    key={kind}
-                    type="button"
-                    role="menuitem"
-                    disabled={!enabled}
-                    onClick={() => {
-                      setMenu(null);
-                      props.onExport?.(kind);
-                    }}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+              {EXPORT_REVIEW_ITEMS.map(([kind, label]) => exportItem(kind, label))}
+              <div className="res-menu-sep" />
+              {EXPORT_MAD4HATTER_ITEMS.map(([kind, label]) => exportItem(kind, label))}
               {props.extraExportItems && props.extraExportItems.length > 0 && (
                 <>
                   <div className="res-menu-sep" />
@@ -711,7 +1140,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
                         title={item.title}
                         style={{ width: "100%" }}
                         onClick={() => {
-                          setMenu(null);
+                          setMenuState(null);
                           item.onClick();
                         }}
                       >
@@ -722,17 +1151,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
                 </>
               )}
               <div className="res-menu-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                disabled={!props.onExport || !(props.exportKinds ?? []).includes("studio")}
-                onClick={() => {
-                  setMenu(null);
-                  props.onExport?.("studio");
-                }}
-              >
-                Open in Export Studio…
-              </button>
+              {exportItem("studio", "Open in Export Studio…")}
             </div>
           )}
         </span>
@@ -766,7 +1185,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
       groupBy,
       expandWt: viewState.resExpandWt,
       hapMode: viewState.resHapMode,
-      novelMode: viewState.resNovelMode,
+      novelMode: view === "controls" ? "controls" : "novel",
       discordantOnly,
       prefs,
       onChangePrefs: setPrefs,
@@ -778,14 +1197,17 @@ export function ResistanceTab(props: ResistanceTabProps) {
       onBrushSamples,
       onSwitchView,
       onVisibleSelectionsChange: setVisibleSelections,
+      onClearFilters,
+      onAssignControls: props.onAssignSampleRoles ? openAssignRoles : undefined,
+      hasControlsDefined: hasControls,
     };
     content =
       view === "matrix" ? (
         <MatrixView {...viewProps} />
       ) : view === "haplotypes" ? (
         <HaplotypesView {...viewProps} />
-      ) : view === "novel" ? (
-        <NovelControlsView {...viewProps} />
+      ) : view === "novel" || view === "controls" ? (
+        <NovelControlsView {...viewProps} novelMode={view === "controls" ? "controls" : "novel"} />
       ) : (
         <OverviewView {...viewProps} />
       );
@@ -814,21 +1236,32 @@ export function ResistanceTab(props: ResistanceTabProps) {
               qcSamples={qc.samples}
               selection={parsedSelection}
               positionLabel={selIdx >= 0 ? `${selIdx + 1} / ${visibleSelections.length}` : undefined}
-              onPrev={selIdx > 0 ? () => onPatchView({ resSelection: visibleSelections[selIdx - 1]! }, "replace") : undefined}
-              onNext={
-                selIdx >= 0 && selIdx < visibleSelections.length - 1
-                  ? () => onPatchView({ resSelection: visibleSelections[selIdx + 1]! }, "replace")
-                  : undefined
-              }
+              onPrev={selIdx > 0 ? () => stepSelection(visibleSelections[selIdx - 1]!) : undefined}
+              onNext={selIdx >= 0 && selIdx < visibleSelections.length - 1 ? () => stepSelection(visibleSelections[selIdx + 1]!) : undefined}
               onClose={() => onSelect(null)}
-              onSelect={onSelect}
+              onSelect={onInspectorSelect}
               onBrushSamples={onBrushSamples}
               onInspectSample={props.onInspectSample}
               onJumpToLocus={props.onJumpToLocus}
+              onBack={onBack}
+              backLabel={prevSelection ? selectionLabel(parseResSelection(prevSelection), displayMap) : undefined}
+              onViewInMatrix={(gene) =>
+                onPatchView({ resView: "matrix", resNovelMode: "novel", resGene: gene ?? viewState.resGene, resQuery: "", resDiscordantOnly: false }, "push")
+              }
+              onOpenWindow={(windowId) => onInspectorSelect(formatResSelection({ kind: "hap", id: windowId }))}
             />
           </>
         )}
       </div>
+      {assignRoles && props.onAssignSampleRoles && (
+        <AssignRolesDialog
+          samples={qc.samples}
+          displayMap={displayMap}
+          preselect={assignRoles.preselect}
+          onSave={(updates) => props.onAssignSampleRoles?.(updates)}
+          onClose={() => setAssignRoles(null)}
+        />
+      )}
     </div>
   );
 }

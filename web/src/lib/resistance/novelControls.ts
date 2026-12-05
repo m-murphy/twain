@@ -1,5 +1,5 @@
 /**
- * Pure view models for the Resistance `Novel & Controls` sub-view (`rv=novel`).
+ * Pure view models for the Resistance `Novel` (`rv=novel`) and `Controls` (`rv=controls`) sub-views.
  *
  * - Novel CDS variants: Rust already filters `bundle.novel_variants` through the active calling
  *   profile; this layer scopes them to the active categories and cohort, re-asserts the
@@ -11,6 +11,7 @@ import { getControlStrain, getMarkerMeta, getWindowDef } from "../../panels/resi
 import type { GenotypeGlyph } from "./genotype";
 import type { ControlValidationRow, NegativeControlLeak, NovelVariantCall, ResistanceCall } from "../resistanceBundle";
 import type { MarkerCategory, MixedConvention } from "../resistanceProfiles";
+import type { SampleDisplayMap } from "../sampleNames";
 import type { RunViewState } from "../urlState";
 import type { SampleMeta, SampleQcRow } from "../../types";
 import { computeAlerts, computeAllelePrevalence, type AlertTone, type ResistanceAlert } from "./aggregate";
@@ -48,6 +49,12 @@ export interface NovelVariantRow {
   totalReads: number;
   flags: string[];
   lowSupport: boolean;
+  /** In-frame codon deletion (single `p.K1526del` or a contiguous run `p.K1520_D1522del`). */
+  isDeletion?: boolean;
+  /** Every codon the row covers (`[aaPosition]`, or the whole deletion run). */
+  positions?: number[];
+  /** Last codon of a multi-codon deletion run (`aaPosition` is the first). */
+  endPosition?: number;
 }
 
 export interface NovelRowOptions {
@@ -60,6 +67,8 @@ export interface NovelRowOptions {
   showLowSupport: boolean;
   gene?: string;
   query?: string;
+  /** Matches compact display labels as well as full sample IDs when searching. */
+  displayMap?: SampleDisplayMap;
 }
 
 export const novelKey = (gene: string, aaPosition: number, aa: string) => `${gene}:${aaPosition}:${aa}`;
@@ -72,7 +81,104 @@ function isPropeller(v: NovelVariantCall): boolean {
   return v.in_k13_propeller || (v.gene.toLowerCase() === "k13" && v.aa_position >= K13_PROPELLER[0] && v.aa_position <= K13_PROPELLER[1]);
 }
 
-/** One row per novel variant (`gene:pos:aa`) carried by ≥1 cohort sample. */
+/** A codon deleted in frame (`aa === "-"`, `codon_indel`). */
+export function isCodonDeletion(v: Pick<NovelVariantCall, "aa">): boolean {
+  return v.aa === "-";
+}
+
+/**
+ * `aa` of a grouped deletion row: `-` for one codon, `-<end>` for a contiguous run starting at
+ * `aaPosition` (so `novel:gene:pos:aa` selections stay colon-free and distinct).
+ */
+export function deletionAa(start: number, end: number): string {
+  return end === start ? "-" : `-${end}`;
+}
+
+/** Last codon of a deletion row's `aa` (`-` → `start`, `-1522` → 1522); `null` when not a deletion. */
+export function deletionEnd(aa: string, start: number): number | null {
+  if (aa === "-") return start;
+  const m = /^-(\d+)$/.exec(aa);
+  return m ? Number(m[1]) : null;
+}
+
+/** HGVS-style protein deletion: `p.K1526del` or `p.K1520_D1522del`. */
+export function formatDeletionChange(startRef: string, start: number, endRef: string, end: number): string {
+  return end === start ? `p.${startRef}${start}del` : `p.${startRef}${start}_${endRef}${end}del`;
+}
+
+interface DeletionRun {
+  positions: number[];
+  change: string;
+}
+
+/**
+ * Collapses contiguous deleted codons of one sample / gene / target into a single synthetic call at
+ * the run start (`aa = deletionAa(start, end)`, max reads / share over the run, flags unioned).
+ * Non-deletion calls pass through unchanged.
+ */
+function groupDeletionRuns(variants: readonly NovelVariantCall[]): { calls: NovelVariantCall[]; runs: Map<string, DeletionRun> } {
+  const calls: NovelVariantCall[] = [];
+  const bySampleTarget = new Map<string, NovelVariantCall[]>();
+  for (const v of variants) {
+    if (!isCodonDeletion(v)) {
+      calls.push(v);
+      continue;
+    }
+    const k = `${v.sample}\u0000${v.gene}\u0000${v.target}`;
+    const list = bySampleTarget.get(k);
+    if (list) list.push(v);
+    else bySampleTarget.set(k, [v]);
+  }
+  const runs = new Map<string, DeletionRun>();
+  for (const list of bySampleTarget.values()) {
+    // One call per codon (keep the best-supported), in codon order.
+    const byPos = new Map<number, NovelVariantCall>();
+    for (const v of list) {
+      const prev = byPos.get(v.aa_position);
+      if (!prev || v.reads > prev.reads) byPos.set(v.aa_position, v);
+    }
+    const sorted = [...byPos.values()].sort((a, b) => a.aa_position - b.aa_position);
+    let run: NovelVariantCall[] = [];
+    const flush = () => {
+      if (run.length === 0) return;
+      const first = run[0]!;
+      const last = run[run.length - 1]!;
+      const start = first.aa_position;
+      const end = last.aa_position;
+      const aa = deletionAa(start, end);
+      const key = novelKey(first.gene, start, aa);
+      if (!runs.has(key)) {
+        runs.set(key, {
+          positions: run.map((v) => v.aa_position),
+          change: formatDeletionChange(first.sensitive_aa || first.ref_aa, start, last.sensitive_aa || last.ref_aa, end),
+        });
+      }
+      calls.push({
+        ...first,
+        aa,
+        reads: Math.max(...run.map((v) => v.reads)),
+        share: Math.max(...run.map((v) => v.share)),
+        in_k13_propeller: run.some((v) => v.in_k13_propeller),
+        in_positive_control: run.some((v) => v.in_positive_control),
+        flags: [...new Set(run.flatMap((v) => v.flags))],
+      });
+      run = [];
+    };
+    for (const v of sorted) {
+      const prev = run[run.length - 1];
+      if (prev && v.aa_position !== prev.aa_position + 1) flush();
+      run.push(v);
+    }
+    flush();
+  }
+  return { calls, runs };
+}
+
+/**
+ * One row per novel variant (`gene:pos:aa`) carried by ≥1 cohort sample. Contiguous in-frame codon
+ * deletions in one sample / gene / target become one HGVS-style row (`p.K1520_D1522del`) keyed at
+ * the run start with `aa = deletionAa(start, end)`.
+ */
 export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opts: NovelRowOptions): NovelVariantRow[] {
   const categories = new Set<string>(opts.categories);
   const minShare = opts.minSharePct / 100;
@@ -83,11 +189,17 @@ export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opt
     carriers: Map<string, NovelCarrier>;
     inControls: boolean;
   }
+  const passing = variants.filter(
+    (v) =>
+      categories.has(v.category) &&
+      NOVEL_SIGNAL_EFFECTS.has(effectOf(v)) &&
+      v.reads >= opts.minReads &&
+      v.share >= minShare &&
+      (!geneFilter || v.gene === geneFilter)
+  );
+  const { calls: grouped, runs } = groupDeletionRuns(passing);
   const acc = new Map<string, Acc>();
-  for (const v of variants) {
-    if (!categories.has(v.category) || !NOVEL_SIGNAL_EFFECTS.has(effectOf(v))) continue;
-    if (v.reads < opts.minReads || v.share < minShare) continue;
-    if (geneFilter && v.gene !== geneFilter) continue;
+  for (const v of grouped) {
     const key = novelKey(v.gene, v.aa_position, v.aa);
     let a = acc.get(key);
     if (!a) {
@@ -108,6 +220,7 @@ export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opt
   }
 
   const q = opts.query?.trim().toLowerCase() ?? "";
+  const labelOf = (sample: string) => opts.displayMap?.byFull.get(sample) ?? sample;
   const rows: NovelVariantRow[] = [];
   for (const [key, a] of acc) {
     if (a.carriers.size === 0) continue;
@@ -117,13 +230,16 @@ export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opt
     const lowSupport = carriers.length < NOVEL_MIN_SAMPLES && maxShare < NOVEL_MIN_MAX_SHARE;
     if (lowSupport && !opts.showLowSupport) continue;
     const ref = v.sensitive_aa || v.ref_aa;
+    const run = runs.get(key);
+    const positions = run?.positions ?? [v.aa_position];
+    const endPosition = positions[positions.length - 1]!;
     const row: NovelVariantRow = {
       key,
       gene: v.gene,
       aaPosition: v.aa_position,
       refAa: ref,
       aa: v.aa,
-      change: `p.${ref}${v.aa_position}${v.aa}`,
+      change: run?.change ?? `p.${ref}${v.aa_position}${v.aa}`,
       effect: effectOf(v),
       category: v.category,
       inK13Propeller: isPropeller(v),
@@ -134,8 +250,10 @@ export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opt
       totalReads: carriers.reduce((s, c) => s + c.reads, 0),
       flags: [...new Set(carriers.flatMap((c) => c.flags))].sort(),
       lowSupport,
+      positions,
+      ...(run ? { isDeletion: true, ...(endPosition !== v.aa_position ? { endPosition } : {}) } : {}),
     };
-    if (q && !`${row.gene} ${row.change} ${row.gene} ${row.aaPosition} ${carriers.map((c) => c.sample).join(" ")}`.toLowerCase().includes(q)) continue;
+    if (q && !novelRowHaystack(row, labelOf).includes(q)) continue;
     rows.push(row);
   }
   return rows.sort(
@@ -146,6 +264,19 @@ export function buildNovelVariantRows(variants: readonly NovelVariantCall[], opt
       x.aaPosition - y.aaPosition ||
       x.aa.localeCompare(y.aa)
   );
+}
+
+/** Lower-case search text: gene, change, codons (`k13 580`, `k13:580`, `C580Y`), carriers and labels. */
+function novelRowHaystack(row: NovelVariantRow, labelOf: (sample: string) => string): string {
+  const positions = row.positions ?? [row.aaPosition];
+  const parts = [row.gene, row.change, row.change.replace(/^p\./, ""), row.effect];
+  for (const pos of positions) parts.push(`${row.gene} ${pos}`, `${row.gene}:${pos}`, `${row.gene}${pos}`);
+  for (const c of row.carriers) {
+    parts.push(c.sample);
+    const label = labelOf(c.sample);
+    if (label !== c.sample) parts.push(label);
+  }
+  return parts.join(" ").toLowerCase();
 }
 
 /** Key-marker columns in the Controls table (every expected marker still drives the verdict). */
@@ -184,6 +315,10 @@ export interface PositiveControlRow {
   sample: string;
   strain: string | null;
   strainKnown: boolean;
+  /** Polyclonal mixture / dilution-series control (e.g. `DS2-DC1-10`): no clonal strain genotype applies. */
+  isMixture?: boolean;
+  /** Why no expected genotype applies (mixture controls), shown instead of "Strain unknown". */
+  strainNote?: string;
   verdict: PositiveControlVerdict;
   verdictText: string;
   checks: ControlCheck[];
@@ -203,7 +338,15 @@ export interface NegativeControlRow {
 export interface ControlsView {
   positives: PositiveControlRow[];
   negatives: NegativeControlRow[];
-  summary: { posOk: number; posTotal: number; negOk: number; negTotal: number };
+  summary: {
+    posOk: number;
+    posChecked: number;
+    posObserved: number;
+    posFailed: number;
+    posTotal: number;
+    negOk: number;
+    negTotal: number;
+  };
 }
 
 export interface ControlsInput {
@@ -215,9 +358,10 @@ export interface ControlsInput {
   calls: readonly ResistanceCall[];
 }
 
-/** `crt:76` → `crt 76`; window ids keep their own form. */
+/** `crt:76` → `crt 76`; window ids use their curated label (e.g. `crt 72–76`). */
 export function controlTargetLabel(targetKey: string): string {
-  return targetKey.includes(":") ? targetKey.replace(":", " ") : targetKey;
+  if (targetKey.includes(":")) return targetKey.replace(":", " ");
+  return getWindowDef(targetKey)?.label ?? targetKey.replace(/_/g, " ");
 }
 
 function checkVerdict(raw: string): ControlCheckVerdict {
@@ -245,6 +389,26 @@ function observedOfCall(c: ResistanceCall | undefined): string {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+const MIXTURE_SERIES_RE = /(?:^|[^a-z0-9])(ds\d+-dc\d+)(?=$|[^a-z0-9])/i;
+const MIXTURE_WORD_RE = /mix(?:ture)?|polyclonal/i;
+
+/**
+ * Polyclonal mixture control detection from the sample name or strain: a dilution-series token
+ * (`DS2-DC1`, as in `DS2-DC1-10k`) or `mix` / `mixture` / `polyclonal`. Returns the series label
+ * (upper-cased `DS2-DC1`, or `null` when only a mixture word matched), or `undefined` when not a mixture.
+ */
+export function mixtureControlSeries(sample: string, strain?: string | null): string | null | undefined {
+  for (const text of [sample, strain ?? ""]) {
+    const m = MIXTURE_SERIES_RE.exec(text);
+    if (m) return m[1]!.toUpperCase();
+  }
+  return MIXTURE_WORD_RE.test(sample) || MIXTURE_WORD_RE.test(strain ?? "") ? null : undefined;
+}
+
+export function mixtureStrainNote(series: string | null): string {
+  return `Polyclonal mixture control${series ? ` (${series})` : ""} — expected multi-allele ratios not in clonal strain catalog`;
+}
+
 function positiveRow(
   sample: string,
   rawStrain: string | undefined,
@@ -266,12 +430,16 @@ function positiveRow(
         totalReads: c?.total_reads ?? 0,
       };
     });
+    const series = mixtureControlSeries(sample, rawStrain);
+    const isMixture = series !== undefined;
+    const strainNote = isMixture ? mixtureStrainNote(series) : undefined;
     return {
       sample,
       strain: rawStrain?.trim() || null,
       strainKnown: false,
+      ...(isMixture ? { isMixture, strainNote } : {}),
       verdict: "unknown_strain",
-      verdictText: "Strain unknown — set in sample sheet",
+      verdictText: strainNote ?? "Strain unknown — set in sample sheet",
       checks,
       mismatches: [],
       noCalls: 0,
@@ -362,11 +530,16 @@ export function buildControlsView(input: ControlsInput): ControlsView {
       });
     }
   }
+  const posObserved = positives.filter((p) => p.verdict === "unknown_strain").length;
+  const posFailed = positives.filter((p) => p.verdict === "mismatch" || p.verdict === "unexpected_mixed").length;
   return {
     positives,
     negatives,
     summary: {
       posOk: positives.filter((p) => p.verdict === "match").length,
+      posChecked: positives.length - posObserved,
+      posObserved,
+      posFailed,
       posTotal: positives.length,
       negOk: negatives.filter((n) => n.verdict === "clean").length,
       negTotal: negatives.length,
@@ -419,7 +592,7 @@ export interface LabFindingsInput {
 }
 
 const CRITICAL = new Set<ResistanceAlert["id"]>(["pos-control-mismatch", "neg-control-leak", "k13-validated"]);
-export const CONTROLS_DEEP_LINK: Partial<RunViewState> = { tab: "resistance", resView: "novel", resNovelMode: "controls", resSelection: null };
+export const CONTROLS_DEEP_LINK: Partial<RunViewState> = { tab: "resistance", resView: "controls", resSelection: null };
 
 /**
  * Critical resistance signals for the Overview & QC Actionable Lab Findings card: a control that
