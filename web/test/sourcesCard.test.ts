@@ -21,7 +21,7 @@ const enaMates = (acc: string): InputSourceRecord["mates"] =>
     md5: "f".repeat(32),
   }));
 
-const odp = (acc: string, crcVerified = true): InputSourceRecord => ({
+const odp = (acc: string, crcVerified = true, blobChecksum = crcVerified ? "crc32" : "none"): InputSourceRecord => ({
   sample: acc,
   provider: "ena",
   mates: [],
@@ -35,7 +35,7 @@ const odp = (acc: string, crcVerified = true): InputSourceRecord => ({
     crcVerified,
     format: "sra",
   },
-  attributes: { run_accession: acc, transport: "aws-odp-sra", sra_url: `${ODP}/sra/${acc}/${acc}` },
+  attributes: { run_accession: acc, transport: "aws-odp-sra", sra_url: `${ODP}/sra/${acc}/${acc}`, sra_blob_checksum: blobChecksum },
 });
 const fellBack = (acc: string, reason: string): InputSourceRecord => ({
   sample: acc,
@@ -61,13 +61,22 @@ describe("SourcesCard transports", () => {
     expect(t).toContain("SRR33216516.sra");
     expect(t).toContain("25.4 MB");
     expect(t).toContain(MD5);
-    // Size checked against Content-Length on both; blob CRCs only on the archive that carries them.
+    // Size checked against Content-Length on both; blob checksums only on the archive that carries them.
     expect(t).toMatch(/size ✓/);
-    expect(t).toMatch(/CRC ✓/);
-    expect(t).toMatch(/no CRC/);
+    expect(t).toMatch(/SRR11867614\.sra .*CRC-32 ✓/);
+    expect(t).toMatch(/SRR33216516\.sra .*no blob checksums/);
     expect(html).toContain(`href="${ODP}/sra/SRR33216516/SRR33216516"`);
     expect(t).toContain("AWS Open Data SRR33216516");
     expect(t).not.toContain("fell back");
+  });
+
+  it("names the blob checksum kind it verified", () => {
+    const t = text(render([odp("SRR1", true, "md5"), odp("SRR2", false, "mixed"), { ...odp("SRR3", true), attributes: { transport: "aws-odp-sra" } }]));
+    expect(t).toMatch(/SRR1\.sra .*MD5 ✓/);
+    expect(t).not.toMatch(/SRR1\.sra [^S]*CRC/);
+    expect(t).toMatch(/SRR2\.sra .*some blobs without checksums/);
+    // A record without the kind (none recorded) still says what was checked.
+    expect(t).toMatch(/SRR3\.sra .*blob checksums ✓/);
   });
 
   it("shows a fallback sample as ENA FASTQ with its reason, counted by reason", () => {

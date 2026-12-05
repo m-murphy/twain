@@ -6,11 +6,11 @@ import { CredentialError, type FetchPlan } from "../src/lib/remote/fetchPlan";
 import {
   PROBE_BYTES,
   RemoteFetchError,
-  downloadRemoteFastq,
+  downloadRemoteFile,
   probeRemoteFastq,
   withRemoteTempFastqs,
   type PipelineDeps,
-  type TempFastqWriter,
+  type TempFileWriter,
 } from "../src/lib/remote/fetchPipeline";
 
 const enc = new TextEncoder();
@@ -49,7 +49,7 @@ function fakeWriter() {
   const events: string[] = [];
   let data: Uint8Array<ArrayBuffer>[] = [];
   let exists = false;
-  const writer: TempFastqWriter = {
+  const writer: TempFileWriter = {
     async open() {
       events.push("open");
       exists = true;
@@ -114,12 +114,12 @@ describe("probeRemoteFastq", () => {
   });
 });
 
-describe("downloadRemoteFastq", () => {
+describe("downloadRemoteFile", () => {
   it("streams the plan URL into the temp file and verifies size", async () => {
     const f = fakeFetch([200]);
     const w = fakeWriter();
     let progressed = 0;
-    const res = await downloadRemoteFastq(plan(), w.writer, deps(f, { onBytes: (d) => (progressed += d) }));
+    const res = await downloadRemoteFile(plan(), w.writer, deps(f, { onBytes: (d) => (progressed += d) }));
     expect(f.calls).toHaveLength(1);
     expect(f.calls[0]!.url).toBe(SIGNED);
     expect(f.calls[0]!.headers.Range).toBeUndefined();
@@ -135,7 +135,7 @@ describe("downloadRemoteFastq", () => {
       inits.push(init);
       return new Response(BODY, { status: 200 });
     };
-    await downloadRemoteFastq(plan(), fakeWriter().writer, deps(fakeFetch([record])));
+    await downloadRemoteFile(plan(), fakeWriter().writer, deps(fakeFetch([record])));
     await probeRemoteFastq(plan(), deps(fakeFetch([record])));
     expect(inits[0]!.cache).toBe("no-store");
     expect(inits.map((i) => i.referrerPolicy)).toEqual(["no-referrer", "no-referrer"]);
@@ -143,7 +143,7 @@ describe("downloadRemoteFastq", () => {
 
   it("reports bytesVerified false when no expected size is known", async () => {
     const f = fakeFetch([200]);
-    const res = await downloadRemoteFastq(plan({ expected: undefined }), fakeWriter().writer, deps(f));
+    const res = await downloadRemoteFile(plan({ expected: undefined }), fakeWriter().writer, deps(f));
     expect(res.verification.bytesVerified).toBe(false);
     expect(res.verification.bytes).toBe(BODY.byteLength);
   });
@@ -153,7 +153,7 @@ describe("downloadRemoteFastq", () => {
       const f = fakeFetch([first, 200]);
       const d = deps(f);
       const w = fakeWriter();
-      const res = await downloadRemoteFastq(plan(), w.writer, d);
+      const res = await downloadRemoteFile(plan(), w.writer, d);
       expect(res.verification.bytesVerified).toBe(true);
       expect(f.calls).toHaveLength(2);
       expect(d.freshCount()).toBe(1);
@@ -169,7 +169,7 @@ describe("downloadRemoteFastq", () => {
         throw new Error("BaseSpace API error resolving S1 (HTTP 404) https://api.example/x?token=SECRET");
       },
     });
-    const err = await downloadRemoteFastq(plan(), w.writer, d).catch((e) => e);
+    const err = await downloadRemoteFile(plan(), w.writer, d).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.retryable).toBe(false);
     expect(err.message).toMatch(/S1_R1_001\.fastq\.gz/);
@@ -186,7 +186,7 @@ describe("downloadRemoteFastq", () => {
         throw new CredentialError("basespace", "expired", "BaseSpace session expired");
       },
     });
-    const err = await downloadRemoteFastq(plan(), fakeWriter().writer, d).catch((e) => e);
+    const err = await downloadRemoteFile(plan(), fakeWriter().writer, d).catch((e) => e);
     expect(err).toBeInstanceOf(CredentialError);
     expect(err.reason).toBe("expired");
   });
@@ -194,7 +194,7 @@ describe("downloadRemoteFastq", () => {
   it("gives up after 3 attempts and deletes the temp file", async () => {
     const f = fakeFetch([503, 502, 500, 200]);
     const w = fakeWriter();
-    const err = await downloadRemoteFastq(plan(), w.writer, deps(f)).catch((e) => e);
+    const err = await downloadRemoteFile(plan(), w.writer, deps(f)).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.status).toBe(500);
     expect(err.attempts).toBe(3);
@@ -211,7 +211,7 @@ describe("downloadRemoteFastq", () => {
       const f = fakeFetch([status, 200]);
       const w = fakeWriter();
       const d = deps(f);
-      const err = await downloadRemoteFastq(plan(), w.writer, d).catch((e) => e);
+      const err = await downloadRemoteFile(plan(), w.writer, d).catch((e) => e);
       expect(err).toBeInstanceOf(RemoteFetchError);
       expect(err.status).toBe(status);
       expect(err.message).toContain(`HTTP ${status}`);
@@ -225,7 +225,7 @@ describe("downloadRemoteFastq", () => {
     const f = fakeFetch([200]);
     const w = fakeWriter();
     const p = plan({ expected: { bytes: BODY.byteLength + 10 } });
-    const err = await downloadRemoteFastq(p, w.writer, deps(f, {}, p)).catch((e) => e);
+    const err = await downloadRemoteFile(p, w.writer, deps(f, {}, p)).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(f.calls).toHaveLength(3);
     expect(err.message).toMatch(/expected \d+ bytes/);
@@ -240,7 +240,7 @@ describe("downloadRemoteFastq", () => {
     const md5 = md5Hex(BODY);
     let net = 0;
     const p = plan({ expected: { bytes: BODY.byteLength, md5: md5.toUpperCase() } });
-    const res = await downloadRemoteFastq(p, w.writer, deps(f, { onBytes: (d) => (net += d) }, p));
+    const res = await downloadRemoteFile(p, w.writer, deps(f, { onBytes: (d) => (net += d) }, p));
     expect(f.calls).toHaveLength(2);
     expect(res.verification).toEqual({ bytes: BODY.byteLength, md5, bytesVerified: true, md5Verified: true });
     expect(await blobBytes(res.file)).toEqual(BODY);
@@ -251,7 +251,7 @@ describe("downloadRemoteFastq", () => {
   it("keeps the first plan's expectations when a fresh plan omits them", async () => {
     const f = fakeFetch([503, 200]);
     const p = plan({ expected: { bytes: BODY.byteLength + 1 } });
-    const err = await downloadRemoteFastq(p, fakeWriter().writer, deps(f, {}, plan({ expected: undefined }))).catch(
+    const err = await downloadRemoteFile(p, fakeWriter().writer, deps(f, {}, plan({ expected: undefined }))).catch(
       (e) => e
     );
     expect(err).toBeInstanceOf(RemoteFetchError);
@@ -261,7 +261,7 @@ describe("downloadRemoteFastq", () => {
   it("fails after repeated MD5 mismatches with an md5 message", async () => {
     const f = fakeFetch([200]);
     const p = plan({ expected: { md5: "00000000000000000000000000000000" } });
-    const err = await downloadRemoteFastq(p, fakeWriter().writer, deps(f, {}, p)).catch((e) => e);
+    const err = await downloadRemoteFile(p, fakeWriter().writer, deps(f, {}, p)).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.message).toMatch(/MD5/);
     expect(f.calls).toHaveLength(3);
@@ -287,7 +287,7 @@ describe("downloadRemoteFastq", () => {
       },
     ]);
     const w = fakeWriter();
-    const err = await downloadRemoteFastq(plan({ expected: undefined }), w.writer, deps(f, { signal: ac.signal })).catch(
+    const err = await downloadRemoteFile(plan({ expected: undefined }), w.writer, deps(f, { signal: ac.signal })).catch(
       (e) => e
     );
     expect(err).toBeInstanceOf(DOMException);
@@ -298,7 +298,7 @@ describe("downloadRemoteFastq", () => {
 
   it("never puts the query string, fragment or headers in errors", async () => {
     const f = fakeFetch([404]);
-    const err: RemoteFetchError = await downloadRemoteFastq(
+    const err: RemoteFetchError = await downloadRemoteFile(
       plan({ headers: { Authorization: "Bearer HEADERSECRET" } }),
       fakeWriter().writer,
       deps(f)
@@ -314,13 +314,13 @@ describe("downloadRemoteFastq", () => {
         throw new TypeError(`connect ECONNRESET ${SIGNED}`);
       },
     ]);
-    const err = await downloadRemoteFastq(plan(), fakeWriter().writer, deps(f)).catch((e) => e);
+    const err = await downloadRemoteFile(plan(), fakeWriter().writer, deps(f)).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.message).not.toMatch(/SECRET|X-Amz/);
   });
 });
 
-describe("downloadRemoteFastq for a container file (MD5 always, size from Content-Length)", () => {
+describe("downloadRemoteFile for a container file (MD5 always, size from Content-Length)", () => {
   const sized = (body: Uint8Array<ArrayBuffer>, length: number) => () =>
     new Response(body, { status: 200, headers: { "Content-Length": String(length) } });
   const odp = plan({ url: "https://proxy.example/sra/SRR1", displayName: "SRR1.sra", expected: undefined });
@@ -328,7 +328,7 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
 
   it("computes the MD5 while streaming even with none expected, and verifies bytes against Content-Length", async () => {
     const f = fakeFetch([sized(BODY, BODY.byteLength)]);
-    const res = await downloadRemoteFastq(odp, fakeWriter().writer, deps(f, {}, odp), container);
+    const res = await downloadRemoteFile(odp, fakeWriter().writer, deps(f, {}, odp), container);
     expect(res.verification).toEqual({ bytes: BODY.byteLength, md5: md5Hex(BODY), bytesVerified: true, md5Verified: false });
   });
 
@@ -336,7 +336,7 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
     const f = fakeFetch([sized(BODY.slice(0, 100), BODY.byteLength), sized(BODY, BODY.byteLength)]);
     const w = fakeWriter();
     let net = 0;
-    const err = await downloadRemoteFastq(odp, w.writer, deps(f, { onBytes: (d) => (net += d) }, odp), container).catch((e) => e);
+    const err = await downloadRemoteFile(odp, w.writer, deps(f, { onBytes: (d) => (net += d) }, odp), container).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.retryable).toBe(false);
     expect(f.calls).toHaveLength(1);
@@ -346,7 +346,7 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
 
   it("fails with a size error naming Content-Length when it keeps disagreeing", async () => {
     const f = fakeFetch([sized(BODY.slice(0, 100), BODY.byteLength)]);
-    const err = await downloadRemoteFastq(odp, fakeWriter().writer, deps(f, {}, odp), container).catch((e) => e);
+    const err = await downloadRemoteFile(odp, fakeWriter().writer, deps(f, {}, odp), container).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.failure).toBe("size");
     expect(err.message).toMatch(/Content-Length/);
@@ -355,7 +355,7 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
   it("fails at once, as no-length, when the response has no Content-Length", async () => {
     const f = fakeFetch([() => new Response(new Blob([BODY]).stream(), { status: 200 })]);
     const w = fakeWriter();
-    const err = await downloadRemoteFastq(odp, w.writer, deps(f, {}, odp), container).catch((e) => e);
+    const err = await downloadRemoteFile(odp, w.writer, deps(f, {}, odp), container).catch((e) => e);
     expect(err).toBeInstanceOf(RemoteFetchError);
     expect(err.failure).toBe("no-length");
     expect(err.message).toMatch(/Content-Length/);
@@ -365,13 +365,13 @@ describe("downloadRemoteFastq for a container file (MD5 always, size from Conten
 
   it("FASTQ downloads (no options) ignore Content-Length and hash only when an MD5 is expected", async () => {
     const f = fakeFetch([sized(BODY, BODY.byteLength + 5)]);
-    const res = await downloadRemoteFastq(plan(), fakeWriter().writer, deps(f));
+    const res = await downloadRemoteFile(plan(), fakeWriter().writer, deps(f));
     expect(res.verification).toEqual({ bytes: BODY.byteLength, bytesVerified: true, md5Verified: false });
   });
 });
 
 describe("withRemoteTempFastqs", () => {
-  const mates = (w1: TempFastqWriter, w2: TempFastqWriter) => [
+  const mates = (w1: TempFileWriter, w2: TempFileWriter) => [
     { plan: plan(), writer: w1, requestFreshPlan: async () => plan() },
     { plan: plan({ displayName: "S1_R2_001.fastq.gz" }), writer: w2, requestFreshPlan: async () => plan() },
   ];
@@ -450,7 +450,7 @@ describe("ENA-shaped download (resolver plan → pipeline)", () => {
     return { fn, calls };
   }
 
-  async function enaMates(a: TempFastqWriter, b: TempFastqWriter) {
+  async function enaMates(a: TempFileWriter, b: TempFileWriter) {
     const d1 = ena(1, R1);
     const d2 = ena(2, R2);
     const ctx = { purpose: "download" as const };

@@ -15,7 +15,9 @@ import {
   type InputSourceContainer,
   type InputSourceMate,
   type InputSourceRecord,
+  type SraBlobChecksum,
 } from "../types";
+import { isSraBlobChecksum } from "./demuxSummary";
 import type { LocalFileFingerprint, ResumablePair } from "./runCheckpoint";
 import {
   enaPairRunAccession,
@@ -264,6 +266,8 @@ export interface SampleTransportRow {
   transport: SampleTransport;
   fallbackReason?: OdpFailureReason;
   container?: InputSourceContainer;
+  /** The `.sra`'s blob checksum kind (`sra_blob_checksum`), when recorded. */
+  blobChecksum?: SraBlobChecksum;
 }
 
 export interface RunTransports {
@@ -285,6 +289,7 @@ export function summarizeTransports(records: readonly InputSourceRecord[]): RunT
       transport,
       ...(transport === "ena-fastq" && isOdpFailureReason(reason) ? { fallbackReason: reason } : {}),
       ...(r.container ? { container: r.container } : {}),
+      ...(isSraBlobChecksum(r.attributes.sra_blob_checksum) ? { blobChecksum: r.attributes.sra_blob_checksum } : {}),
     });
   }
   if (samples.length === 0) return null;

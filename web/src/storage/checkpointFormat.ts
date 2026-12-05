@@ -6,6 +6,7 @@
 import type { DemuxMateResult } from "../engine/worker";
 import type { ContainerVerification } from "../lib/remote/fetchPlan";
 import { isOdpFailureReason } from "../lib/sraTransport";
+import { isCount, isSraBlobChecksum } from "../lib/demuxSummary";
 import { redactUrlForDisplay } from "../lib/remote/presignedLinkStore";
 import {
   CHECKPOINT_VERSION,
@@ -25,7 +26,6 @@ import {
   type RunOptions,
   type SampleMeta,
   type SampleRole,
-  type SraBlobChecksum,
 } from "../types";
 import { sanitizeSampleAttributes } from "../lib/sampleAttributes";
 import { normalizeDemuxSummary, normalizeFailedSamples, normalizeSampleSheetSources } from "./recordFormat";
@@ -198,8 +198,6 @@ function normalizeMates(raw: unknown): DemuxMateResult[] | undefined {
   });
 }
 
-const SRA_BLOB_CHECKSUMS: ReadonlySet<unknown> = new Set<SraBlobChecksum>(["none", "crc32", "md5", "mixed"]);
-const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** A stored `.sra` verification with only its declared fields, or `null` when any is mistyped. */
 function normalizeContainer(raw: unknown): ContainerVerification | null {
@@ -207,7 +205,7 @@ function normalizeContainer(raw: unknown): ContainerVerification | null {
   const c = raw as Record<string, unknown>;
   if (!isCount(c.bytes) || !isCount(c.spots)) return null;
   if (typeof c.bytesVerified !== "boolean" || typeof c.md5Verified !== "boolean" || typeof c.crcVerified !== "boolean") return null;
-  if (!SRA_BLOB_CHECKSUMS.has(c.blobChecksum)) return null;
+  if (!isSraBlobChecksum(c.blobChecksum)) return null;
   if (typeof c.schema !== "string" || typeof c.qualityColumn !== "string") return null;
   if (c.md5 !== undefined && typeof c.md5 !== "string") return null;
   return {
@@ -216,7 +214,7 @@ function normalizeContainer(raw: unknown): ContainerVerification | null {
     bytesVerified: c.bytesVerified,
     md5Verified: c.md5Verified,
     crcVerified: c.crcVerified,
-    blobChecksum: c.blobChecksum as SraBlobChecksum,
+    blobChecksum: c.blobChecksum,
     spots: c.spots,
     schema: c.schema,
     qualityColumn: c.qualityColumn,

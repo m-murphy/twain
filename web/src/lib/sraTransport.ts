@@ -11,7 +11,10 @@ import { isRemoteFastq, type EnaRemoteFastq } from "../types";
 /** How a sample's reads reach the worker. Pairs that aren't ENA runs have none (`null`). */
 export type SampleTransport = "aws-odp-sra" | "ena-fastq";
 
-/** The `SraUnsupportedError` codes the `.sra` reader throws (`code: message`). */
+/**
+ * The `SraUnsupportedError` codes the `.sra` reader throws (`code: message`). Canonical list:
+ * `SraError::code` in `src/sra/error.rs`; `ts/src/types.ts` keeps its own copy.
+ */
 const SRA_ERROR_CODES = [
   "not-sra",
   "aligned",
@@ -33,6 +36,13 @@ const odpFailureReasons: ReadonlySet<string> = new Set(ODP_FAILURE_REASONS);
 
 export function isSraErrorCode(v: unknown): v is SraErrorCode {
   return typeof v === "string" && sraErrorCodes.has(v);
+}
+
+/** The code of a WASM `SraUnsupportedError` (`"<code>: …"`), or `null` for any other error. Mirrors `sraErrorCode` in `ts/src/parsers.ts`. */
+export function sraErrorCodeOf(err: unknown): SraErrorCode | null {
+  if (!(err instanceof Error) || err.name !== "SraUnsupportedError") return null;
+  const code = err.message.slice(0, Math.max(0, err.message.indexOf(":")));
+  return isSraErrorCode(code) ? code : null;
 }
 
 export function isOdpFailureReason(v: unknown): v is OdpFailureReason {
@@ -74,7 +84,7 @@ export interface SampleTransportResult {
   fallbackReason?: OdpFailureReason;
 }
 
-/** Run accessions the proxy serves (it refuses anything else with 400). */
+/** Run accessions the proxy serves (it refuses anything else with 400). Keep in step with `RUN_ACCESSION` in `web/sra-odp-proxy/src/index.ts`. */
 const ODP_RUN_ACCESSION = /^[SED]RR\d{1,12}$/;
 
 /** The public AWS Open Data bucket that mirrors SRA runs. */

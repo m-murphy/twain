@@ -413,7 +413,10 @@ export interface InputSourceContainer {
   bytesVerified: boolean;
   /** Always false for ODP: the bucket publishes no MD5. */
   md5Verified: boolean;
-  /** Every blob carried a checksum and all matched (false when the archive has none). */
+  /**
+   * Every blob carried a checksum and all matched (false when the archive has none). The kind,
+   * CRC-32 or MD5, is the record's `sra_blob_checksum` attribute.
+   */
   crcVerified: boolean;
   format: "sra";
 }

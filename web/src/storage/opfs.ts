@@ -1,5 +1,5 @@
 import type { RunBundleReader } from "../lib/export/bundle";
-import type { TempFastqSink, TempFastqWriter } from "../lib/remote/fetchPipeline";
+import type { TempFileSink, TempFileWriter } from "../lib/remote/fetchPipeline";
 const ROOT_DIR = "twain-pwa";
 
 function toBlobPart(input: Uint8Array): BlobPart {
@@ -463,7 +463,7 @@ type RunTempDir = (typeof RUN_TEMP_DIRS)[number];
  * stream a download to disk without holding it in RAM. `open()` truncates and (re)starts the file;
  * `close()` returns a disk-backed `File` the worker reads back with `FileReaderSync`.
  */
-function tempDownloadWriter(runId: string, tempDir: RunTempDir, fileName: string): TempFastqWriter {
+function tempDownloadWriter(runId: string, tempDir: RunTempDir, fileName: string): TempFileWriter {
   return {
     async open() {
       const dir = await getDir(["runs", runId, tempDir], true);
@@ -493,7 +493,7 @@ function tempDownloadWriter(runId: string, tempDir: RunTempDir, fileName: string
               sync.close();
             }
           },
-        } satisfies TempFastqSink;
+        } satisfies TempFileSink;
       }
       const writable = await handle.createWritable();
       return {
@@ -521,12 +521,12 @@ function tempDownloadWriter(runId: string, tempDir: RunTempDir, fileName: string
 }
 
 /** The temp-FASTQ slot for one mate: `runs/<runId>/temp-fastq/<sample>_R<mate>.fastq.gz`. */
-export function tempFastqWriter(runId: string, sample: string, mate: 1 | 2): TempFastqWriter {
+export function tempFastqWriter(runId: string, sample: string, mate: 1 | 2): TempFileWriter {
   return tempDownloadWriter(runId, "temp-fastq", `${safeFileKey(sample)}_R${mate}.fastq.gz`);
 }
 
 /** The temp slot for one sample's AWS ODP `.sra`: `runs/<runId>/temp-sra/<sample>.sra`. */
-export function tempSraWriter(runId: string, sample: string): TempFastqWriter {
+export function tempSraWriter(runId: string, sample: string): TempFileWriter {
   return tempDownloadWriter(runId, "temp-sra", `${safeFileKey(sample)}.sra`);
 }
 

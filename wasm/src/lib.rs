@@ -106,6 +106,7 @@ impl ReadAt for JsReadAt {
         self.len
     }
 
+    // The short-read wording follows `twain::sra`'s native adapter (`src/sra/io.rs`, `short_read`).
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SraError> {
         let io = |detail: String| SraError::Io { detail };
         if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.len) {

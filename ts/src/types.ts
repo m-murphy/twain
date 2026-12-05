@@ -157,7 +157,10 @@ export interface DemuxSummary {
   sra?: SraSummary;
 }
 
-/** Stable `SraUnsupportedError` codes: the prefix of the error message (`"<code>: ..."`). */
+/**
+ * Stable `SraUnsupportedError` codes: the prefix of the error message (`"<code>: ..."`). Canonical
+ * list: `SraError::code` in `src/sra/error.rs`; `web/src/lib/sraTransport.ts` keeps its own copy.
+ */
 export type SraErrorCode =
   | "not-sra"
   | "aligned"

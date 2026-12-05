@@ -10,7 +10,20 @@ import {
 import { formatBytes } from "../lib/format";
 import { FALLBACK_REASON_LABELS, TRANSPORT_LABELS } from "../lib/sraTransport";
 import type { ResolverRegistry } from "../lib/remote/resolverRegistry";
-import type { InputSourceRecord } from "../types";
+import type { InputSourceRecord, SraBlobChecksum } from "../types";
+
+/**
+ * The `.sra`'s blob-checksum check, named by its kind: `crcVerified` (provenance's `crc_verified`)
+ * means every blob's CRC-32 or MD5 matched; `kind` (`sra_blob_checksum`) says which.
+ */
+export function blobChecksumLabel(crcVerified: boolean, kind: SraBlobChecksum | undefined): { label: string; title: string } {
+  if (crcVerified) {
+    const label = kind === "crc32" ? "CRC-32 ✓" : kind === "md5" ? "MD5 ✓" : "blob checksums ✓";
+    return { label, title: "Every blob's checksum matched" };
+  }
+  if (kind === "mixed") return { label: "some blobs without checksums", title: "Not every column of the archive stores blob checksums" };
+  return { label: "no blob checksums", title: "The archive carries no blob checksums (common for recent runs)" };
+}
 
 /** Links beyond this many are summarised as "+N more"; per-sample links stay in the inspector. */
 const MAX_LINKS = 6;
@@ -168,14 +181,8 @@ function TransportsSection({ transports }: { transports: RunTransports }) {
                       <>
                         <span title="Bytes received equal the response's Content-Length">{c.bytesVerified ? "size ✓" : "size –"}</span>
                         {" · "}
-                        <span
-                          title={
-                            c.crcVerified
-                              ? "Every blob's checksum matched"
-                              : "The archive carries no blob checksums (common for recent runs), or not every blob had one"
-                          }
-                        >
-                          {c.crcVerified ? "CRC ✓" : "no CRC"}
+                        <span title={blobChecksumLabel(c.crcVerified, s.blobChecksum).title}>
+                          {blobChecksumLabel(c.crcVerified, s.blobChecksum).label}
                         </span>
                       </>
                     ) : (

@@ -1,7 +1,7 @@
 /**
- * Provider-agnostic remote FASTQ pipeline, run inside the worker. It receives fetch plans only and
- * imports no provider code. Responsibilities: a 256 KiB `Range` probe, streamed download into the
- * OPFS temp FASTQ, bounded retries with a fresh plan per retry, size and MD5 verification,
+ * Provider-agnostic remote download pipeline (FASTQ mates, and ODP `.sra` files), run inside the
+ * worker. It receives fetch plans only and imports no provider code. Responsibilities: a 256 KiB
+ * `Range` probe, streamed download into an OPFS temp file, bounded retries with a fresh plan per retry, size and MD5 verification,
  * `AbortSignal` cancellation, sanitised errors, and temp-file deletion.
  */
 import { abortableSleep, abortError, isAbortError } from "../abort";
@@ -14,16 +14,16 @@ const BACKOFF_BASE_MS = 500;
 const BACKOFF_CAP_MS = 8000;
 
 /** One open temp file. `close()` returns the finished file for demux. */
-export interface TempFastqSink {
+export interface TempFileSink {
   write(chunk: Uint8Array): void | Promise<void>;
   close(): Promise<Blob>;
   /** Releases the file without finishing it (before a retry, delete, or abort). */
   abort?(): void | Promise<void>;
 }
 
-/** The OPFS temp-FASTQ slot for one mate. `open()` (re)starts it at byte 0. */
-export interface TempFastqWriter {
-  open(): Promise<TempFastqSink>;
+/** One OPFS temp download slot (a FASTQ mate's, or an ODP `.sra`'s). `open()` (re)starts it at byte 0. */
+export interface TempFileWriter {
+  open(): Promise<TempFileSink>;
   delete(): Promise<void>;
 }
 
@@ -259,9 +259,9 @@ function declaredLength(res: Response): number | null {
   return Number(raw);
 }
 
-export async function downloadRemoteFastq(
+export async function downloadRemoteFile(
   plan: FetchPlan,
-  writer: TempFastqWriter,
+  writer: TempFileWriter,
   deps: PipelineDeps,
   opts: DownloadOptions = {}
 ): Promise<{ file: Blob; verification: MateVerification }> {
@@ -361,7 +361,7 @@ export async function downloadRemoteFastq(
 
 export interface RemoteMate {
   plan: FetchPlan;
-  writer: TempFastqWriter;
+  writer: TempFileWriter;
   requestFreshPlan: () => Promise<FetchPlan>;
 }
 
@@ -381,7 +381,7 @@ export async function withRemoteTempFastqs<T>(
   try {
     const results = await Promise.all(
       mates.map((m) =>
-        downloadRemoteFastq(m.plan, m.writer, { ...deps, signal: local.signal, requestFreshPlan: m.requestFreshPlan }).catch(
+        downloadRemoteFile(m.plan, m.writer, { ...deps, signal: local.signal, requestFreshPlan: m.requestFreshPlan }).catch(
           (err) => {
             local.abort();
             throw err;

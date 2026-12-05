@@ -282,6 +282,7 @@ const SRA_ERROR_CODES: readonly SraErrorCode[] = [
   "corrupt",
   "io",
 ];
+// Canonical list: Rust `BlobChecksum` (`src/sra/mod.rs`); `web/src/lib/demuxSummary.ts` keeps its own copy.
 const SRA_BLOB_CHECKSUMS: readonly SraBlobChecksum[] = ["none", "crc32", "md5", "mixed"];
 
 /**

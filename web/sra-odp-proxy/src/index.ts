@@ -26,6 +26,7 @@ export type UpstreamFetch = (input: string, init: UpstreamInit) => Promise<Respo
 
 const ODP_BASE = "https://sra-pub-run-odp.s3.amazonaws.com/sra";
 const DEFAULT_ALLOWED_ORIGINS = "https://twain.eppi.center";
+// Keep in step with `ODP_RUN_ACCESSION` in `web/src/lib/sraTransport.ts` (the planner never asks for others).
 const ACCESSION = /^[SED]RR\d{1,12}$/;
 const RANGE = /^bytes=(?:(\d{1,15})-(\d{1,15})?|-(\d{1,15}))$/;
 const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/;

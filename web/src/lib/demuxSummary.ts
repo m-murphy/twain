@@ -68,8 +68,14 @@ export function normalizeDemuxSummary(raw: unknown): DemuxSummary {
   };
 }
 
-const SRA_BLOB_CHECKSUMS: readonly SraBlobChecksum[] = ["none", "crc32", "md5", "mixed"];
-const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+// Canonical list: Rust `BlobChecksum` (`src/sra/mod.rs`); `ts/src/parsers.ts` keeps its own copy.
+const SRA_BLOB_CHECKSUMS: ReadonlySet<unknown> = new Set<SraBlobChecksum>(["none", "crc32", "md5", "mixed"]);
+
+/** A `.sra` blob-checksum kind as the reader reports it (summary `sra.blob_checksum`, checkpoint `container`). */
+export const isSraBlobChecksum = (v: unknown): v is SraBlobChecksum => SRA_BLOB_CHECKSUMS.has(v);
+
+/** A non-negative safe integer (byte, spot and blob counts). */
+export const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** Checks a `.sra` summary object; the error names the offending key. */
 function checkSra(raw: unknown): SraDemuxSummary | string {
@@ -78,13 +84,13 @@ function checkSra(raw: unknown): SraDemuxSummary | string {
   if (!isCount(r.spots)) return "sra.spots";
   if (typeof r.schema !== "string") return "sra.schema";
   if (typeof r.quality_column !== "string") return "sra.quality_column";
-  if (!(SRA_BLOB_CHECKSUMS as readonly unknown[]).includes(r.blob_checksum)) return "sra.blob_checksum";
+  if (!isSraBlobChecksum(r.blob_checksum)) return "sra.blob_checksum";
   if (!isCount(r.blobs_verified)) return "sra.blobs_verified";
   return {
     spots: r.spots,
     schema: r.schema,
     quality_column: r.quality_column,
-    blob_checksum: r.blob_checksum as SraBlobChecksum,
+    blob_checksum: r.blob_checksum,
     blobs_verified: r.blobs_verified,
   };
 }

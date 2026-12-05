@@ -35,7 +35,10 @@ export interface MateVerification {
  * checks plus what the SRA reader reported while demuxing it.
  */
 export interface ContainerVerification extends MateVerification {
-  /** `blobChecksum` isn't `none` and every blob's checksum matched. */
+  /**
+   * Every blob carried a checksum (`blobChecksum` `crc32` or `md5`) and all matched. Named after
+   * provenance's `crc_verified`, though MD5 blobs count too.
+   */
   crcVerified: boolean;
   blobChecksum: SraBlobChecksum;
   spots: number;

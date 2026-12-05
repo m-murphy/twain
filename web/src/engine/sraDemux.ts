@@ -11,9 +11,9 @@
  */
 import { abortError, isAbortError } from "../lib/abort";
 import { parseDemuxSummary } from "../lib/demuxSummary";
-import { downloadRemoteFastq, RemoteFetchError, type PipelineDeps, type TempFastqWriter } from "../lib/remote/fetchPipeline";
+import { downloadRemoteFile, RemoteFetchError, type PipelineDeps, type TempFileWriter } from "../lib/remote/fetchPipeline";
 import type { ContainerVerification, FetchPlan } from "../lib/remote/fetchPlan";
-import { isSraErrorCode, type OdpFailureReason } from "../lib/sraTransport";
+import { sraErrorCodeOf, type OdpFailureReason } from "../lib/sraTransport";
 
 export { isOdpFailureReason, type OdpFailureReason } from "../lib/sraTransport";
 
@@ -40,11 +40,7 @@ export function odpFailureReason(err: unknown): OdpFailureReason {
     if (err.failure === "http" && err.status !== null && err.status >= 500) return "proxy-unavailable";
     return "sra-error";
   }
-  if (err instanceof Error && err.name === "SraUnsupportedError") {
-    const code = err.message.slice(0, Math.max(0, err.message.indexOf(":")));
-    if (isSraErrorCode(code)) return code;
-  }
-  return "sra-error";
+  return sraErrorCodeOf(err) ?? "sra-error";
 }
 
 /**
@@ -70,7 +66,7 @@ export interface DemuxSraArgs {
   accession: string;
   /** ENA's `read_count`, when known: the `.sra` must have exactly this many spots. */
   expectedSpots?: number;
-  writer: TempFastqWriter;
+  writer: TempFileWriter;
   pipeline: Omit<PipelineDeps, "onBytes">;
   /** Byte progress: the download and the demux read each count half, like the FASTQ path. */
   onBytes?: (delta: number) => void;
@@ -160,7 +156,7 @@ function downloadMeter(report: ((p: SraDownloadProgress) => void) | undefined): 
 /** One download of the `.sra` and one demux of it; any failure propagates as thrown. */
 async function downloadAndDemux(args: DemuxSraArgs, half: (delta: number) => void, meter: DownloadMeter): Promise<SraDemuxResult> {
   const { plan, writer, pipeline } = args;
-  const { file, verification } = await downloadRemoteFastq(
+  const { file, verification } = await downloadRemoteFile(
     plan,
     writer,
     {
