@@ -841,12 +841,18 @@ pub fn run(opts: &Options) -> Result<()> {
     Ok(())
 }
 
-/// Opens a `.sra` as a pair source with headers named after its file stem. Errors name the file
-/// and, through `SraError`'s message, the alternative (`fasterq-dump` or ENA FASTQ).
+/// Opens and classifies a `.sra` file (`demux --sra`, `sra-info`). Errors name the file once and,
+/// through `SraError`'s message, the alternative (`fasterq-dump` or ENA FASTQ).
+#[cfg(feature = "native")]
+pub fn open_sra(path: &Path) -> Result<crate::sra::SraRun<crate::sra::SraFile>> {
+    let run = crate::sra::SraFile::open(path).and_then(crate::sra::open);
+    run.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// Opens a `.sra` as a pair source with headers named after its file stem.
 #[cfg(feature = "native")]
 fn sra_source(path: &Path) -> Result<Box<dyn PairSource>> {
-    let open = || crate::sra::open(crate::sra::SraFile::open(path)?)?.pairs(sra_stem(path));
-    let src = open().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let src = open_sra(path)?.pairs(sra_stem(path)).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     Ok(Box::new(src))
 }
 

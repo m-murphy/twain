@@ -77,7 +77,8 @@ pub struct SraFile {
 #[cfg(feature = "native")]
 impl SraFile {
     pub fn open(path: &std::path::Path) -> Result<Self, SraError> {
-        let io = |e: std::io::Error| SraError::Io { detail: format!("{}: {e}", path.display()) };
+        // Callers name the path (`demux::open_sra`).
+        let io = |e: std::io::Error| SraError::Io { detail: e.to_string() };
         let file = std::fs::File::open(path).map_err(io)?;
         let len = file.metadata().map_err(io)?.len();
         Ok(Self { file, len })

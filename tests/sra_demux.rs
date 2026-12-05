@@ -71,6 +71,11 @@ fn unsupported_sra_names_the_alternative() {
     let out = twain(&["demux", "--sra", s(&amp), "-a", s(&amp), "--derep-dir", s(&work)]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("not an SRA (.sra) file"), "{err}");
+
+    let missing = work.join("no_such_run.sra");
+    let out = twain(&["demux", "--sra", s(&missing), "-a", s(&amp), "--derep-dir", s(&work)]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.matches("no_such_run.sra").count() == 1, "{err}");
 }
 
 #[test]

@@ -898,8 +898,7 @@ fn main() -> Result<()> {
             })
         }
         Command::SraInfo { file } => {
-            let run = twain::sra::open(twain::sra::SraFile::open(&file)?)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let run = twain::demux::open_sra(&file)?;
             println!("{}", serde_json::to_string_pretty(run.meta())?);
             Ok(())
         }

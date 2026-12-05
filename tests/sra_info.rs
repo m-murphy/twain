@@ -60,3 +60,11 @@ fn not_an_sra_file() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not an SRA (.sra) file"));
 }
+
+#[test]
+fn missing_file_names_the_path_once() {
+    let out = sra_info("no_such_run.sra");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.matches("no_such_run.sra").count(), 1, "{err}");
+}
