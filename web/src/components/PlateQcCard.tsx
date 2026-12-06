@@ -31,6 +31,7 @@ interface PlateQcCardProps {
   onChangeBrush: (next: Set<string>) => void;
   onCommitBrush?: (final: Set<string>) => void;
   onAttachPlateMap: (file: File) => void;
+  onEditMetadata?: () => void;
   onInspectSample: (sample: string) => void;
   onInspectBrushed: (ids: Set<string>) => void;
   onViewUnmapped: () => void;
@@ -142,6 +143,7 @@ export function PlateQcCard({
   onChangeBrush,
   onCommitBrush,
   onAttachPlateMap,
+  onEditMetadata,
   sampleMeta,
   demuxSummaries,
   onInspectSample,
@@ -336,6 +338,16 @@ export function PlateQcCard({
           >
             <Download size={12} /> Template
           </button>
+          {onEditMetadata && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={onEditMetadata}
+              title="Edit sample roles, strains, plate/well positions, density, and custom Group by fields"
+            >
+              Edit metadata
+            </button>
+          )}
 
           <input
             ref={fileRef}

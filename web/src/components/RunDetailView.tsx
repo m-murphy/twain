@@ -82,6 +82,7 @@ import type {
   RunOptions,
   RunRecord,
   SampleFilterPreset,
+  SampleMeta,
   SampleQcRow,
   SampleRole,
 } from "../types";
@@ -151,6 +152,8 @@ interface RunDetailViewProps {
   onUpdateSampleRole?: (sample: string, role: SampleRole) => void;
   /** Bulk role edit (e.g. assigning lab controls from the Resistance tab); re-evaluates QC once. */
   onUpdateSampleRoles?: (runId: string, updates: Readonly<Record<string, SampleRole>>) => void;
+  /** Bulk sample metadata edit (roles, strains, plate/well, density, custom fields); re-evaluates QC once. */
+  onUpdateSampleMeta?: (runId: string, mergedMeta: Record<string, SampleMeta>, changedCount: number) => void | Promise<void>;
   onDeleteRun: (runId: string) => void;
   onRecordExport: (runId: string, receipt: ExportReceipt) => void;
   onNotify: (msg: string) => void;
@@ -243,6 +246,7 @@ export function RunDetailView({
   onAttachPlateMap,
   onUpdateSampleRole,
   onUpdateSampleRoles,
+  onUpdateSampleMeta,
   onDeleteRun,
   onRecordExport,
   onNotify,
@@ -527,21 +531,37 @@ export function RunDetailView({
 
   const viewStateRef = useRef(viewState);
   viewStateRef.current = viewState;
+  const metadataDirtyRef = useRef(false);
 
   const patchView = (
     patch: Partial<RunViewState>,
     mode: "push" | "replace" | "none" = "push"
   ) => {
-    const next = { ...viewStateRef.current, ...patch };
+    const cur = viewStateRef.current;
+    const next = { ...cur, ...patch };
+    const leavingMetadata =
+      cur.tab === "samples" &&
+      cur.sampleMode === "metadata" &&
+      (next.tab !== "samples" || next.sampleMode !== "metadata");
+    if (leavingMetadata && metadataDirtyRef.current) {
+      if (typeof window !== "undefined" && !window.confirm("You have unsaved metadata edits. Leave without saving?")) {
+        return;
+      }
+      metadataDirtyRef.current = false;
+    }
     viewStateRef.current = next;
     onChangeView(next, mode);
   };
 
   // Cross-link navigation helpers (each pushes a browser history step)
+  const openSampleMetadataEditor = () =>
+    patchView({ tab: "samples", sampleMode: "metadata", expandedSample: null }, "push");
+
   const jumpToSample = (sample: string) => {
     patchView(
       {
         tab: "samples",
+        sampleMode: "calls",
         sampleFilter: "all",
         sampleQuery: "",
         // Keep the shared brush so returning to the previous tab restores its scope.
@@ -556,6 +576,7 @@ export function RunDetailView({
     patchView(
       {
         tab: "samples",
+        sampleMode: "calls",
         sampleFilter: filter,
         sampleQuery: query,
         brushedSamples: [],
@@ -569,6 +590,7 @@ export function RunDetailView({
     patchView(
       {
         tab: "samples",
+        sampleMode: "calls",
         sampleFilter: "all",
         sampleQuery: "",
         brushedSamples: [...ids],
@@ -1131,7 +1153,13 @@ export function RunDetailView({
   ];
 
   const switchTab = (nextTab: RunSubTab) => {
-    patchView(tabSwitchPatch(viewState, nextTab), "push");
+    patchView(
+      {
+        ...tabSwitchPatch(viewState, nextTab),
+        ...(nextTab !== "samples" ? { sampleMode: "calls" as const } : {}),
+      },
+      "push"
+    );
   };
 
   return (
@@ -2017,6 +2045,7 @@ export function RunDetailView({
             onChangeBrush={(next) => patchView({ brushedSamples: [...next] }, "none")}
             onCommitBrush={(final) => patchView({ brushedSamples: [...final] }, "push")}
             onAttachPlateMap={onAttachPlateMap}
+            onEditMetadata={openSampleMetadataEditor}
             onInspectSample={jumpToSample}
             onInspectBrushed={jumpToBrushedSamples}
             onViewUnmapped={() => jumpToSamplesFilter("unmapped")}
@@ -2060,6 +2089,7 @@ export function RunDetailView({
           exportKinds={resistanceExportKinds}
           extraExportItems={resistanceExtraExportItems}
           onAssignSampleRoles={onUpdateSampleRoles ? (updates) => onUpdateSampleRoles(run.id, updates) : undefined}
+          onOpenMetadataEditor={openSampleMetadataEditor}
         />
       )}
 
@@ -2099,6 +2129,19 @@ export function RunDetailView({
           onExportSamples={exportSamplesTsv}
           onExportRerunList={exportRerunListTsv}
           onChangeRole={onUpdateSampleRole}
+          sampleMode={viewState.sampleMode}
+          onSampleModeChange={(sampleMode) =>
+            patchView({ sampleMode, ...(sampleMode === "metadata" ? { expandedSample: null } : {}) }, "push")
+          }
+          onMetadataDirtyChange={(dirty) => {
+            metadataDirtyRef.current = dirty;
+          }}
+          onSaveSampleMeta={
+            onUpdateSampleMeta
+              ? (mergedMeta, changedCount) => onUpdateSampleMeta(run.id, mergedMeta, changedCount)
+              : undefined
+          }
+          onImportPlateMap={onAttachPlateMap}
         />
       )}
 

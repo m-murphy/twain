@@ -99,6 +99,8 @@ export interface ResistanceTabProps {
   extraExportItems?: readonly ExtraResistanceExportItem[];
   /** Persists bulk sample-role edits for this run (QC re-evaluates); absent = read-only roles. */
   onAssignSampleRoles?: (updates: Readonly<Record<string, SampleRole>>) => void;
+  /** Jumps to Samples & Calls → Metadata & Roles editor (strains, plate/well, Group by fields). */
+  onOpenMetadataEditor?: () => void;
 }
 
 const VIEWS: Array<[ResistanceView, string]> = [
@@ -251,6 +253,7 @@ function AssignRolesDialog({
   preselect,
   onSave,
   onClose,
+  onOpenMetadataEditor,
 }: {
   samples: readonly Pick<SampleQcRow, "sample" | "role">[];
   displayMap: SampleDisplayMap;
@@ -258,6 +261,7 @@ function AssignRolesDialog({
   preselect: readonly string[];
   onSave: (updates: Record<string, SampleRole>) => void;
   onClose: () => void;
+  onOpenMetadataEditor?: () => void;
 }) {
   const current = useMemo(() => new Map(samples.map((s) => [s.sample, s.role])), [samples]);
   const [draft, setDraft] = useState<Record<string, SampleRole>>(() => {
@@ -320,6 +324,19 @@ function AssignRolesDialog({
               Controls never enter clinical prevalence. Positive controls with a known strain are validated against expected genotypes; negative
               controls are checked for resistance-marker reads.
             </div>
+            {onOpenMetadataEditor && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                style={{ marginTop: 4, paddingLeft: 0, color: "var(--brand)" }}
+                onClick={() => {
+                  onClose();
+                  onOpenMetadataEditor();
+                }}
+              >
+                Full metadata &amp; strain editor ›
+              </button>
+            )}
           </div>
           <button type="button" className="btn ghost sm" aria-label="Close" onClick={onClose}>
             <X size={14} />
@@ -1051,6 +1068,16 @@ export function ResistanceTab(props: ResistanceTabProps) {
             <Users size={12} /> Assign roles…
           </button>
         )}
+        {view === "controls" && props.onOpenMetadataEditor && (
+          <button
+            type="button"
+            className="btn ghost sm"
+            onClick={props.onOpenMetadataEditor}
+            title="Edit control strains, plate/well positions, density, and custom Group by fields"
+          >
+            Edit metadata &amp; strains ›
+          </button>
+        )}
         {groupApplies && groupFields.length > 0 && (
           <label className="res-toolbar-label">
             Group by
@@ -1260,6 +1287,7 @@ export function ResistanceTab(props: ResistanceTabProps) {
           preselect={assignRoles.preselect}
           onSave={(updates) => props.onAssignSampleRoles?.(updates)}
           onClose={() => setAssignRoles(null)}
+          onOpenMetadataEditor={props.onOpenMetadataEditor}
         />
       )}
     </div>

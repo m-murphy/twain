@@ -1544,6 +1544,33 @@ export function App() {
     [applySampleRoles, notify]
   );
 
+  const handleUpdateSampleMeta = useCallback(
+    async (run: RunRecord, mergedMeta: Record<string, SampleMeta>, changedCount: number) => {
+      try {
+        const updatedQc = reapplyQcThresholds(
+          run.qc,
+          qcThresholds,
+          mergedMeta,
+          run.options.negativePatterns
+        );
+        const updated: RunRecord = {
+          ...run,
+          sampleMeta: mergedMeta,
+          qc: updatedQc,
+          updatedAt: Date.now(),
+        };
+        await saveRun(updated);
+        setRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        usageAnalytics.recordAction("sample-role-edited");
+        notify(`Saved metadata for ${changedCount} sample${changedCount === 1 ? "" : "s"}`);
+      } catch (err) {
+        notify(`Failed to save sample metadata: ${err instanceof Error ? err.message : String(err)}`);
+        throw err;
+      }
+    },
+    [qcThresholds, notify]
+  );
+
   const handleReannotateRun = useCallback(
     async (run: RunRecord) => {
       if (reannotatingRunId) return;
@@ -2203,6 +2230,10 @@ export function App() {
               onUpdateSampleRoles={(runId, updates) => {
                 const target = runs.find((r) => r.id === runId) ?? selectedRun;
                 if (target.id === runId) void handleUpdateSampleRoles(target, updates);
+              }}
+              onUpdateSampleMeta={(runId, mergedMeta, changedCount) => {
+                const target = runs.find((r) => r.id === runId);
+                if (target) return handleUpdateSampleMeta(target, mergedMeta, changedCount);
               }}
               onDeleteRun={(id) => void handleDeleteRun(id)}
               onNotify={notify}

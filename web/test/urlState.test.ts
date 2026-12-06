@@ -229,3 +229,31 @@ describe("Resistance view URL state", () => {
     expect(back).toMatchObject({ tab: "resistance", resView: "matrix", resGene: "dhps", expandedSample: null });
   });
 });
+
+describe("Samples & Calls sub-view URL state", () => {
+  const run = (patch: Partial<AppUrlState["runView"]> = {}): AppUrlState => ({
+    route: { kind: "run", runId: "run_meta" },
+    runView: { ...DEFAULT_RUN_VIEW, tab: "samples", ...patch },
+  });
+
+  it("defaults to the calls view and leaves existing hashes unchanged", () => {
+    expect(DEFAULT_RUN_VIEW.sampleMode).toBe("calls");
+    expect(serializeAppHash(run())).toBe("#/run/run_meta?tab=samples");
+    expect(parseAppLocation("#/run/run_meta?tab=samples", null).state.runView.sampleMode).toBe("calls");
+  });
+
+  it("round-trips sm=metadata", () => {
+    const state = run({ sampleMode: "metadata" });
+    const hash = serializeAppHash(state);
+    expect(hash).toBe("#/run/run_meta?tab=samples&sm=metadata");
+    const parsed = parseAppLocation(hash, null);
+    expect(parsed.state.runView.sampleMode).toBe("metadata");
+    expect(appStateEquals(parsed.state, state)).toBe(true);
+  });
+
+  it("treats differing sample modes as unequal and ignores invalid values", () => {
+    expect(appStateEquals(run(), run({ sampleMode: "metadata" }))).toBe(false);
+    expect(parseAppLocation("#/run/run_meta?sm=bogus", null).state.runView.sampleMode).toBe("calls");
+    expect(parseAppLocation("#/run/run_meta?sm=calls", null).state.runView.sampleMode).toBe("calls");
+  });
+});

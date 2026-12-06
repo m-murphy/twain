@@ -6,6 +6,8 @@ export type LocusStatusFilter = "all" | "warn" | "low" | "species";
 export type PlotDomainMode = "fit" | "full";
 export type ResistanceView = "overview" | "matrix" | "haplotypes" | "novel" | "controls";
 export type ResistanceHapMode = "within" | "multi";
+/** Samples & Calls sub-view (`sm`): the call table or the metadata & roles editor. */
+export type SampleViewMode = "calls" | "metadata";
 /** @deprecated Novel and Controls are separate `ResistanceView`s; kept until the Novel view stops reading it. */
 export type ResistanceNovelMode = "novel" | "controls";
 
@@ -20,6 +22,8 @@ export interface RunViewState {
   tab: RunSubTab;
   sampleFilter: SampleFilterPreset;
   sampleQuery: string;
+  /** Samples & Calls sub-view (`sm`); `"calls"` is the default and is never written. */
+  sampleMode: SampleViewMode;
   expandedSample: string | null;
   brushedSamples: string[];
   samplePlot?: PlotViewConfig;
@@ -61,6 +65,7 @@ export const DEFAULT_RUN_VIEW: RunViewState = {
   tab: "qc",
   sampleFilter: "all",
   sampleQuery: "",
+  sampleMode: "calls",
   expandedSample: null,
   brushedSamples: [],
   locusQuery: "",
@@ -115,6 +120,7 @@ const VALID_SAMPLE_FILTERS = new Set<SampleFilterPreset>([
 ]);
 const VALID_LOCUS_STATUS = new Set<LocusStatusFilter>(["all", "warn", "low", "species"]);
 const VALID_RES_VIEWS: ReadonlySet<string> = new Set<ResistanceView>(["overview", "matrix", "haplotypes", "novel", "controls"]);
+const VALID_SAMPLE_MODES: ReadonlySet<string> = new Set<SampleViewMode>(["calls", "metadata"]);
 const VALID_RES_HAP_MODES: ReadonlySet<string> = new Set<ResistanceHapMode>(["within", "multi"]);
 
 function parseEnum<T extends string>(raw: string | null, valid: ReadonlySet<string>, fallback: T): T {
@@ -179,6 +185,7 @@ export function runViewEquals(a: RunViewState, b: RunViewState): boolean {
     a.tab === b.tab &&
     a.sampleFilter === b.sampleFilter &&
     a.sampleQuery === b.sampleQuery &&
+    a.sampleMode === b.sampleMode &&
     a.expandedSample === b.expandedSample &&
     a.locusQuery === b.locusQuery &&
     a.locusPool === b.locusPool &&
@@ -220,6 +227,7 @@ export function serializeAppHash(state: AppUrlState): string {
   if (runView.tab !== "qc") params.set("tab", runView.tab);
   if (runView.sampleFilter !== "all") params.set("filter", runView.sampleFilter);
   if (runView.sampleQuery.trim()) params.set("sq", runView.sampleQuery);
+  if (runView.sampleMode !== "calls") params.set("sm", runView.sampleMode);
   if (runView.expandedSample) params.set("sample", runView.expandedSample);
   if (runView.locusQuery.trim()) params.set("lq", runView.locusQuery);
   if (runView.locusPool !== "all") params.set("pool", runView.locusPool);
@@ -348,6 +356,7 @@ export function parseAppLocation(
       sampleFilter:
         rawFilter && VALID_SAMPLE_FILTERS.has(rawFilter) ? rawFilter : "all",
       sampleQuery: params.get("sq") ?? "",
+      sampleMode: parseEnum(params.get("sm"), VALID_SAMPLE_MODES, DEFAULT_RUN_VIEW.sampleMode),
       expandedSample: params.get("sample") || null,
       brushedSamples: normalizeStringList(payload.brushedSamples),
       ...(samplePlot ? { samplePlot } : {}),

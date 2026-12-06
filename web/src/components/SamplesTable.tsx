@@ -11,13 +11,14 @@ import {
 } from "../lib/qc";
 import { DEFAULT_QC_THRESHOLDS, type QcThresholds } from "../lib/qcThresholds";
 import { buildSampleDisplayMap, shortSampleName } from "../lib/sampleNames";
-import type { PlotViewConfig } from "../lib/urlState";
+import type { PlotViewConfig, SampleViewMode } from "../lib/urlState";
 import { readRunOutputText } from "../storage/opfs";
 import type {
   RerunAction,
   RunQcSummary,
   RunRecord,
   SampleFilterPreset,
+  SampleMeta,
   SampleQcRow,
   SampleRole,
 } from "../types";
@@ -31,6 +32,7 @@ import { ScatterExplorer, type ColorOption } from "./charts/ScatterExplorer";
 import { buildSampleStatusColorOption, sampleStatusPill } from "./PlateQcCard";
 import type { SampleResistanceSummary } from "../lib/resistance/matrix";
 import { SampleInspector } from "./SelectionInspector";
+import { SampleMetadataEditor } from "./SampleMetadataEditor";
 import { resolverRegistry } from "../lib/remote/resolverRegistry";
 import { buildIndexContext, flowcellOf } from "../lib/indexContext";
 import { annotateContamSources, bestPlateMatch } from "../lib/qcIndexContext";
@@ -133,6 +135,11 @@ interface SamplesTableProps {
   onExportSamples: (rows: SampleQcRow[], label?: string) => void;
   onExportRerunList?: (rows: SampleQcRow[]) => void;
   onChangeRole?: (sample: string, role: SampleRole) => void;
+  sampleMode?: SampleViewMode;
+  onSampleModeChange?: (mode: SampleViewMode) => void;
+  onMetadataDirtyChange?: (dirty: boolean) => void;
+  onSaveSampleMeta?: (mergedMeta: Record<string, SampleMeta>, changedCount: number) => void | Promise<void>;
+  onImportPlateMap?: (file: File) => void;
 }
 
 type SortKey =
@@ -188,7 +195,13 @@ export function SamplesTable({
   onExportSamples,
   onExportRerunList,
   onChangeRole,
+  sampleMode,
+  onSampleModeChange,
+  onMetadataDirtyChange,
+  onSaveSampleMeta,
+  onImportPlateMap,
 }: SamplesTableProps) {
+  const mode = sampleMode ?? "calls";
   const [plateFilter, setPlateFilter] = useState<string>("all");
   const [rerunBucket, setRerunBucket] = useState<RerunAction | "all">("all");
   const [sortKey, setSortKey] = useState<SortKey>("status");
@@ -510,7 +523,7 @@ export function SamplesTable({
 
   // Keyboard ↑/↓ (or j/k) stepping when the inspector is open, Esc to close
   useEffect(() => {
-    if (!expandedSample) return;
+    if (!expandedSample || mode === "metadata") return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -529,7 +542,7 @@ export function SamplesTable({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expandedSample, filtered, selectedIdx, onExpandedSampleChange]);
+  }, [expandedSample, filtered, selectedIdx, onExpandedSampleChange, mode]);
 
   const showPlateWell = hasWells && optCols.plateWell;
   const showGenomes = optCols.genomes;
@@ -545,10 +558,46 @@ export function SamplesTable({
     </span>
   );
 
+  if (mode === "metadata") {
+    return (
+      <SampleMetadataEditor
+        run={run}
+        qc={qc}
+        displayMap={displayMap}
+        brushedSamples={brushedSamples}
+        query={query}
+        onQueryChange={onQueryChange}
+        onSwitchToCalls={onSampleModeChange ? () => onSampleModeChange("calls") : undefined}
+        onDirtyChange={onMetadataDirtyChange}
+        onSave={onSaveSampleMeta}
+        onImportPlateMap={onImportPlateMap}
+      />
+    );
+  }
+
   return (
     <div className="table-workspace">
       <div className="table-toolbar">
         <div className="toolbar-group">
+          {onSampleModeChange && (
+            <div className="seg" role="group" aria-label="Samples workspace view">
+              <button
+                type="button"
+                className="active"
+                aria-pressed={true}
+                onClick={() => onSampleModeChange("calls")}
+              >
+                Calls
+              </button>
+              <button
+                type="button"
+                aria-pressed={false}
+                onClick={() => onSampleModeChange("metadata")}
+              >
+                Metadata &amp; Roles
+              </button>
+            </div>
+          )}
           <input
             type="text"
             aria-label="Filter samples, wells, plates, or runs"
